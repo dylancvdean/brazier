@@ -48,6 +48,11 @@ impl Section {
     }
 }
 
+pub enum PendingLeave {
+    Entry(shell::Entry),
+    Job(Box<Job>),
+}
+
 #[derive(Default)]
 pub struct Form {
     original: Value,
@@ -60,7 +65,11 @@ pub struct Form {
     clear_key: bool,
     pub tab: usize,
     pub issued_key: Option<String>,
-    pub pending: Option<shell::Entry>,
+    pub pending: Option<PendingLeave>,
+    pub conflict: Option<String>,
+    pub(crate) auto_id: Option<String>,
+    pub(crate) server_tools_open: Option<String>,
+    pub(crate) draft_test: Option<Value>,
     record: Option<automations::Record>,
 }
 
@@ -131,6 +140,25 @@ impl Form {
                 form.inputs.insert(key, input);
             }
         }
+        let remote_create = fields.iter().any(|f| matches!(f, Field::Input("base_url", ..)))
+            && source["id"].is_null();
+        if remote_create && let Some(trigger) = form.inputs.get("label").cloned() {
+            cx.subscribe_in(&trigger, w, |view, _, event: &InputEvent, w, cx| {
+                if matches!(event, InputEvent::Change) {
+                    integrations::auto_slug_remote(view, w, cx);
+                }
+                cx.notify();
+            })
+            .detach();
+            let trigger = form.inputs["base_url"].clone();
+            cx.subscribe_in(&trigger, w, |view, _, event: &InputEvent, w, cx| {
+                if matches!(event, InputEvent::Change) {
+                    integrations::auto_slug_remote(view, w, cx);
+                }
+                cx.notify();
+            })
+            .detach();
+        }
         form
     }
 
@@ -172,7 +200,12 @@ impl Form {
 
     pub(crate) fn source_matches(&self, section: Section, data: &Value) -> bool {
         if matches!(section, Mcp | Remote) {
-            return true;
+            let Some(existing) = self.editing.as_ref().filter(|existing| existing.is_object()) else {
+                return true;
+            };
+            return data["data"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row == existing));
         }
         let source = if section == Automations {
             &data["settings"]
@@ -180,6 +213,35 @@ impl Form {
             data
         };
         self.original == *source
+    }
+
+    pub(crate) fn current_change(&self, section: Section, cx: &App) -> Result<Option<Change>> {
+        if section == Server {
+            return self.server_change(cx);
+        }
+        self.command(section, cx)
+    }
+
+    pub(crate) fn save_label(&self, section: Section) -> &'static str {
+        if section == Engine {
+            return "Apply & Restart";
+        }
+        if matches!(section, Mcp | Remote)
+            && self.editing.as_ref().is_some_and(Value::is_null)
+        {
+            return "Add Server";
+        }
+        if section == Automations && self.record.is_some() {
+            let creating = self
+                .editing
+                .as_ref()
+                .and_then(|source| source["id"].as_str())
+                .is_none();
+            if creating {
+                return "Create";
+            }
+        }
+        "Save Changes"
     }
 
     fn has_unsaved_changes(&self, section: Section, cx: &App) -> bool {
@@ -291,6 +353,44 @@ impl Form {
             self.original[key] = value.clone();
         }
     }
+
+    fn field_error(&self, key: &str, label: &str, kind: Kind, cx: &App) -> Option<String> {
+        if matches!(kind, Kind::Password) {
+            return None;
+        }
+        let raw = self.inputs.get(key)?.read(cx).value().trim().to_owned();
+        if key == "client_name" {
+            let len = raw.chars().count();
+            if len > 80 {
+                return Some("Key names can be up to 80 characters.".into());
+            }
+            return None;
+        }
+        if raw.is_empty() && !matches!(kind, Kind::Required(_)) {
+            return None;
+        }
+        if key == "id" && self.inputs.contains_key("base_url") && !raw.is_empty() {
+            if raw.chars().count() > 64
+                || !raw
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+            {
+                return Some(
+                    "Connection IDs may only contain letters, digits, - and _ (up to 64 characters)."
+                        .into(),
+                );
+            }
+        }
+        if key == "base_url"
+            && !raw.is_empty()
+            && (!(raw.starts_with("http://") || raw.starts_with("https://"))
+                || reqwest::Url::parse(&raw).is_err())
+        {
+            return Some("Enter an HTTP or HTTPS server URL.".into());
+        }
+        kind.parse(label, &raw).err().map(|error| format!("{error:#}"))
+    }
+
 }
 
 fn action(
@@ -494,8 +594,46 @@ impl Desktop {
                             )
                             .child(div().flex_1().min_w_0().child(input)),
                     );
+                    let error = if key == "server_port" && form.draft["enabled"] != true {
+                        None
+                    } else {
+                        form.field_error(key, label, kind, cx)
+                    };
+                    if let Some(error) = error {
+                        let error = div()
+                            .id(format!("settings-error-{key}"))
+                            .role(Role::Alert)
+                            .aria_label(error.clone())
+                            .text_size(px(12.))
+                            .text_color(cx.theme().danger)
+                            .child(error);
+                        #[cfg(test)]
+                        let error = {
+                            use gpui_kit::TestSupportExt as _;
+                            error.test_support()
+                        };
+                        content = content.child(error);
+                    }
                     if let Some(help) = schema::help(key) {
                         content = content.child(crate::ember::caption(help, cx));
+                    }
+                    if key == "brave_api_key" {
+                        content = content.child(
+                            row()
+                                .gap_2()
+                                .flex_wrap()
+                                .items_center()
+                                .child(
+                                    control("brave-key-docs", "Get a Brave Search API key", false, cx)
+                                        .on_click(|_, _, cx| {
+                                            cx.open_url("https://api-dashboard.search.brave.com/app/keys")
+                                        }),
+                                )
+                                .child(caption(
+                                    "Brave Search has a free tier (1,000 queries/month). Provider gating only uses this key when Brave Search API is selected.",
+                                    cx,
+                                )),
+                        );
                     }
                     if key == "brave_api_key"
                         && form.original["key_saved"] != true
@@ -535,16 +673,21 @@ impl Desktop {
                         && form.draft["generation_memory_policy"] == "coresident")
                         || (key == "persistent_agent_enabled"
                             && self.panel["access"]["persistent_agent_allowed"] == false);
-                    content.child(
-                        crate::ember::toggle(key)
-                            .label(label)
-                            .checked(form.draft[key] == true)
-                            .disabled(self.busy || gated)
-                            .on_change(cx.listener(move |v, on, _, cx| {
-                                v.settings.draft[key] = json!(*on);
-                                cx.notify()
-                            })),
-                    )
+                    let toggle = crate::ember::toggle(key)
+                        .label(label)
+                        .checked(form.draft[key] == true)
+                        .disabled(self.busy || gated)
+                        .on_change(cx.listener(move |v, on, _, cx| {
+                            v.settings.draft[key] = json!(*on);
+                            cx.notify()
+                        }));
+                    let toggle = match schema::help(key) {
+                        Some(help) => toggle.tooltip(help),
+                        None => toggle,
+                    };
+                    content.child(toggle).when_some(schema::help(key), |d, help| {
+                        d.child(crate::ember::caption(help, cx))
+                    })
                 }
                 Field::Choice(key, label, values) => {
                     let mut choices = crate::ember::group(cx).flex_wrap();
@@ -552,15 +695,23 @@ impl Desktop {
                         choices =
                             choices.child(self.setting_choice(key, i, value, name.to_string(), cx));
                     }
-                    content.child(
-                        row()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(div().flex_1().min_w(px(140.)).child(label))
-                            .child(choices),
-                    )
+                    content
+                        .child(
+                            row()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(div().flex_1().min_w(px(140.)).child(label))
+                                .child(choices),
+                        )
+                        .when_some(schema::help(key), |d, help| {
+                            d.child(crate::ember::caption(help, cx))
+                        })
                 }
-                Field::Model(key, label) => content.child(self.model_setting(key, label, cx)),
+                Field::Model(key, label) => content
+                    .child(self.model_setting(key, label, cx))
+                    .when_some(schema::help(key), |d, help| {
+                        d.child(crate::ember::caption(help, cx))
+                    }),
                 Field::Targets => {
                     let hw = &self.panel["hardware"];
                     let recommended = text(&hw["recommended_target"]);
@@ -651,15 +802,31 @@ impl Desktop {
             .flex_shrink_0()
             .border_t_1()
             .border_color(cx.theme().border);
-        if let Some(entry) = self.settings.pending.clone() {
-            return Some(
-                bar.child(if self.settings.issued_key.is_some() {
-                    "Leave without copying the new key?"
-                } else {
-                    "Discard unsaved changes?"
-                })
+        if self.settings.pending.is_some() {
+            let editing = self.settings.has_editor(section);
+            let change = if editing || section == Server {
+                self.settings.current_change(section, cx)
+            } else {
+                Ok(None)
+            };
+            let can_save = matches!(&change, Ok(Some(_)));
+            let mut controls = row()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .flex_wrap()
                 .child(
-                    control("keep-settings", "Stay", true, cx).on_click(cx.listener(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(if self.settings.issued_key.is_some() {
+                            "You generated a new API key. Save changes before leaving, or discard them?"
+                        } else {
+                            "Save unsaved changes before leaving?"
+                        }),
+                )
+                .child(
+                    control("keep-settings", "Cancel", false, cx).on_click(cx.listener(
                         |v, _, _, cx| {
                             v.settings.pending = None;
                             cx.notify()
@@ -670,15 +837,68 @@ impl Desktop {
                     control("discard-settings", "Discard", false, cx)
                         .danger()
                         .on_click(cx.listener(move |v, _, w, cx| {
+                            let pending = v.settings.pending.take();
                             v.settings = Form::open(section, &v.panel, w, cx);
-                            v.execute(&entry, w, cx)
+                            v.settings.tab = if section == Automations {
+                                v.settings.tab.max(0)
+                            } else {
+                                0
+                            };
+                            if let Some(pending) = pending {
+                                v.run_pending_leave(pending, w, cx);
+                            }
                         })),
-                ),
-            );
+                );
+            if editing || section == Server {
+                controls = controls.child(
+                    control("save-leave-settings", "Save Changes", true, cx)
+                        .disabled(self.busy || !can_save)
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            if let Ok(Some(change)) = v.settings.current_change(section, cx) {
+                                if let Change::OpenAiServer(payload) = change {
+                                    v.pending_confirm = Some(PendingConfirm::ServerSave { payload });
+                                    v.confirm_focus.open(true, w, cx);
+                                } else {
+                                    let pending = v.settings.pending.take();
+                                    v.after_configure = pending;
+                                    v.start(Job::Work(Command::Configure(change)));
+                                }
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            if let Err(error) = &change {
+                controls = controls.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(cx.theme().danger)
+                        .child(format!("{error:#}")),
+                );
+            }
+            return Some(bar.child(controls));
         }
-        self.settings.has_editor(section).then(|| {
-            bar.child(self.settings_buttons(section, self.settings.command(section, cx), cx))
-        })
+        let dirty = self.settings.dirty(section, cx);
+        let has_editor = self.settings.has_editor(section);
+        if !has_editor && !dirty {
+            return None;
+        }
+        Some(bar.child(self.settings_buttons(section, self.settings.current_change(section, cx), cx)))
+    }
+
+    pub(crate) fn run_pending_leave(
+        &mut self,
+        pending: PendingLeave,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match pending {
+            PendingLeave::Entry(entry) => self.execute(&entry, window, cx),
+            PendingLeave::Job(job) => {
+                self.start(*job);
+                cx.notify();
+            }
+        }
     }
 
     fn settings_buttons(
@@ -692,6 +912,7 @@ impl Desktop {
         let editing = self.settings.editing.is_some();
         let tab = self.settings.tab;
         let label = if editing { "Cancel" } else { "Revert" };
+        let save_label = self.settings.save_label(section);
         if let Err(e) = &change {
             bar = bar.child(
                 div()
@@ -714,11 +935,12 @@ impl Desktop {
                     v.settings = Form::open(section, &v.panel, w, cx);
                     v.settings.tab = tab;
                     v.notice.clear();
+                    v.status.clear();
                     cx.notify()
                 })),
         )
         .child(
-            control("save-settings", "Save Changes", true, cx)
+            control("save-settings", save_label, true, cx)
                 .disabled(self.busy || command.is_none())
                 .on_click(cx.listener(move |v, _, _, cx| {
                     if let Some(command) = command.clone() {
@@ -735,6 +957,13 @@ impl Desktop {
         section: Section,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        if let Some(conflict) = &self.settings.conflict {
+            body = body.child(crate::ember::notice_kind(
+                conflict.clone(),
+                crate::ember::NoticeKind::Warning,
+                cx,
+            ));
+        }
         match section {
             Mcp | Remote => return self.integration_panel(body, section, cx),
             Automations => return self.automations_panel(body, cx),
@@ -743,14 +972,14 @@ impl Desktop {
         }
         let summary = match section {
             Engine => {
-                "Host-wide inference defaults: hardware target, context, sampling, loading, and runtime builds."
+                "Host-wide inference defaults: hardware target, context, sampling, loading, and runtime builds. Apply & Restart stops and restarts running local model engines when launch settings change; sampling applies to the next message."
             }
             Chat => "Default chat model and conversation memory preferences for this host.",
             Agent => "Defaults for new agent tasks on this host.",
             Computer => "Chat and agent computer use, permissions, and desktop safety.",
             Generate => "Default image and video models and how generations are shared with chat.",
             Voice => "Default voice model and persona used when no model is selected.",
-            Web => "Search provider, SafeSearch, and region for chat and tools.",
+            Web => "Search provider, SafeSearch, and region for chat and tools. The Brave key is only used when Brave Search API is the selected provider; saving applies to the next search.",
             Server => "OpenAI-compatible API server for other apps on your network.",
             Automations => "Global Zot settings, schedules, dreaming, and resource limits.",
             Mcp | Remote => "",

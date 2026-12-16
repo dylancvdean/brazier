@@ -729,11 +729,13 @@ impl Desktop {
                     | Entry::Mode(_)
                     | Entry::CheckUpdates
                     | Entry::About
+                    | Entry::Quit
+                    | Entry::Connections
             )
             && !matches!(entry,Entry::Visit(page) if *page==self.page)
             && self.settings.dirty(section, cx)
         {
-            self.settings.pending = Some(entry.clone());
+            self.settings.pending = Some(crate::settings::PendingLeave::Entry(entry.clone()));
             cx.notify();
             return;
         }
@@ -954,6 +956,28 @@ impl Desktop {
 
     pub fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
+        if key.key == "q"
+            && !key.modifiers.alt
+            && !key.modifiers.shift
+            && (if cfg!(target_os = "macos") {
+                key.modifiers.platform
+            } else {
+                key.modifiers.control
+            })
+        {
+            self.execute(&Entry::Quit, window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if key.key == "escape" && self.settings.pending.is_some() {
+            self.settings.pending = None;
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         self.delete_confirm.expire(std::time::Instant::now());
         if self.delete_confirm.suppress_repeat(event.is_held) {
             window.prevent_default();
@@ -965,16 +989,6 @@ impl Desktop {
             window.prevent_default();
             cx.stop_propagation();
             cx.notify();
-            return;
-        }
-        if !cfg!(target_os = "macos")
-            && key.key == "q"
-            && key.modifiers.control
-            && !key.modifiers.alt
-            && !key.modifiers.shift
-        {
-            cx.quit();
-            cx.stop_propagation();
             return;
         }
         if self.picker.is_some() {
@@ -1913,6 +1927,12 @@ impl Desktop {
             .gap(px(space::HAIR));
         let section = self.visible_section();
         for (i, (label, glyph, page)) in MANAGE.iter().enumerate() {
+            if *page == Page::Devices && !self.can_manage() {
+                continue;
+            }
+            if *page == Page::Users && !self.can_administer_users() {
+                continue;
+            }
             if let Some(header) = match page {
                 Page::Models => Some("Models & Engine"),
                 Page::Modes => Some("Workspace Modes"),

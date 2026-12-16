@@ -10,6 +10,7 @@ pub enum Stage {
     Token,
     Checklist,
     Models,
+    Background,
 }
 
 pub struct Welcome {
@@ -27,6 +28,15 @@ pub struct Welcome {
     pub loading: bool,
     pub error: Option<String>,
     pub initialized: bool,
+    pub persistent_agent: bool,
+    pub dreaming: bool,
+    pub dreaming_mode: &'static str,
+    pub background_overview: Value,
+    pub background_runtime: Value,
+    pub background_allowed: bool,
+    pub background_reason: String,
+    pub first_responsibility: Entity<InputState>,
+    pub background_loads: u64,
 }
 
 const FEATURES: &[(&str, &str, &str)] = &[
@@ -69,6 +79,14 @@ fn platform_lines(hardware: &Value) -> Vec<String> {
 impl Welcome {
     pub fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
         let token_input = cx.new(|cx| InputState::new(window, cx).placeholder("hf_…").masked(true));
+        let first_responsibility = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional: e.g. Check this project’s releases every morning")
+        });
+        cx.subscribe(&token_input, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
+        cx.subscribe(&first_responsibility, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
         Self {
             stage: Stage::Features,
             wanted: vec!["text"],
@@ -84,17 +102,41 @@ impl Welcome {
             loading: false,
             error: None,
             initialized: false,
+            persistent_agent: false,
+            dreaming: false,
+            dreaming_mode: "ask",
+            background_overview: Value::Null,
+            background_runtime: Value::Null,
+            background_allowed: true,
+            background_reason: String::new(),
+            first_responsibility,
+            background_loads: 0,
         }
     }
 
-    pub fn should_auto_open(appearance: &Value, models: &[Value]) -> bool {
+    /// Whether a completion recorded in the local appearance file should be
+    /// migrated to the host preference instead of reopening onboarding.
+    pub fn local_fallback_completed(
+        local_host: bool,
+        host_completed: bool,
+        local_done: bool,
+    ) -> bool {
+        local_host && !host_completed && local_done
+    }
+
+    /// Pure auto-open rule used by tests. Force overrides everything; otherwise
+    /// onboarding opens whenever the host preference has not been completed,
+    /// regardless of whether models are already installed on the host.
+    pub fn auto_open_decision(host_completed: bool, migrated_local: bool, force: bool) -> bool {
+        force || (!host_completed && !migrated_local)
+    }
+
+    pub fn should_auto_open(host_completed: bool, migrated_local: bool, _models: &[Value]) -> bool {
         if cfg!(test) {
             return false;
         }
-        if std::env::var("BRAZIER_FORCE_WELCOME").is_ok_and(|v| v == "1") {
-            return true;
-        }
-        !appearance["welcome_done"].as_bool().unwrap_or(false) && models.is_empty()
+        let force = std::env::var("BRAZIER_FORCE_WELCOME").is_ok_and(|v| v == "1");
+        Self::auto_open_decision(host_completed, migrated_local, force)
     }
 
     fn needs_query(&self) -> String {
@@ -121,11 +163,35 @@ impl Desktop {
     pub fn open_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.picker_return = window.focused(cx);
         self.picker = Some(Picker::Welcome);
+        // Every open starts from a clean slate and refetches host state.
         self.welcome.stage = Stage::Features;
-        self.welcome.error = None;
+        self.welcome.wanted = vec!["text"];
+        self.welcome.computer_use = false;
+        self.welcome.custom_runtimes = false;
+        self.welcome.token_source = "none".into();
+        self.welcome.hardware = Value::Null;
+        self.welcome.toolchain = Value::Null;
+        self.welcome.recommendations = Value::Null;
         self.welcome.setup_output.clear();
+        self.welcome.queued.clear();
+        self.welcome.loading = false;
+        self.welcome.error = None;
+        self.welcome.persistent_agent = false;
+        self.welcome.dreaming = false;
+        self.welcome.dreaming_mode = "ask";
+        self.welcome.background_overview = Value::Null;
+        self.welcome.background_runtime = Value::Null;
+        self.welcome.background_allowed = true;
+        self.welcome.background_reason.clear();
+        self.welcome
+            .token_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.welcome
+            .first_responsibility
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.overlay_focus.focus(window, cx);
         self.welcome_load_initial(cx);
+        self.welcome_load_recommendations(cx);
         cx.notify();
     }
 
@@ -135,6 +201,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.welcome.loading {
+            return;
+        }
         if self.welcome.computer_use
             && let Some(client) = self.queue_client.as_ref().map(|q| q.api())
         {
@@ -159,7 +228,7 @@ impl Desktop {
                 let _ = this.update_in(cx, |v, window, cx| {
                     v.welcome.loading = false;
                     match result {
-                        Ok(()) => v.complete_welcome(show_downloads, window, cx),
+                        Ok(()) => v.save_welcome_to_host(show_downloads, window, cx),
                         Err(error) => {
                             v.welcome.error =
                                 Some(format!("Could not turn on Computer Use mode · {error:#}"));
@@ -172,10 +241,128 @@ impl Desktop {
             cx.notify();
             return;
         }
-        self.complete_welcome(show_downloads, window, cx);
+        self.save_welcome_to_host(show_downloads, window, cx);
     }
 
-    fn complete_welcome(
+    /// Persist onboarding completion and background-task consent on the host,
+    /// then close the walkthrough. The local appearance flag is only a fallback.
+    fn save_welcome_to_host(
+        &mut self,
+        show_downloads: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+            self.complete_welcome_local(show_downloads, window, cx);
+            return;
+        };
+        let host = client.generation;
+        let persistent = self.welcome.persistent_agent && self.welcome.background_allowed;
+        let dreaming = self.welcome.dreaming;
+        let dreaming_mode = if dreaming {
+            self.welcome.dreaming_mode
+        } else {
+            "off"
+        };
+        let first = self
+            .welcome
+            .first_responsibility
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let overview = self.welcome.background_overview.clone();
+        let existing_enabled = overview["settings"]["enabled"] == true;
+        let timezone = text(&overview["settings"]["timezone"]);
+        let offset = overview["settings"]["utc_offset_minutes"].as_i64();
+        let system_timezone = text(&overview["system_timezone"]);
+        let system_offset = overview["system_utc_offset_minutes"].as_i64();
+        let (timezone_name, offset_minutes) = if !timezone.is_empty() && timezone != "UTC" {
+            (timezone, offset.unwrap_or(0))
+        } else if !system_timezone.is_empty() && system_timezone != "UTC" {
+            (system_timezone, system_offset.unwrap_or(0))
+        } else {
+            (timezone, offset.unwrap_or(0))
+        };
+        self.welcome.loading = true;
+        self.welcome.error = None;
+        let handle = self.runtime.spawn(async move {
+            checked(
+                client
+                    .request(Method::PUT, "/api/v1/preferences/welcome")
+                    .json(&json!({"completed": true})),
+            )
+            .await?;
+            let enabled = existing_enabled || persistent || dreaming;
+            let mut settings = json!({
+                "enabled": enabled,
+                "persistent_agent_enabled": persistent,
+                "onboarding_completed": true,
+            });
+            if !timezone_name.is_empty() {
+                settings["timezone"] = json!(timezone_name);
+                settings["utc_offset_minutes"] = json!(offset_minutes);
+            }
+            checked(
+                client
+                    .request(Method::PUT, "/api/v1/automations/settings")
+                    .json(&settings),
+            )
+            .await?;
+            checked(
+                client
+                    .request(Method::PUT, "/api/v1/memories/settings")
+                    .json(&json!({"dreaming": dreaming_mode})),
+            )
+            .await?;
+            if persistent && !first.is_empty() {
+                let overview = crate::workspace::get(&client, "/api/v1/automations/overview")
+                    .await?;
+                if let Some(agent) = overview["agents"].as_array().and_then(|agents| {
+                    agents.iter().find(|agent| {
+                        agent["is_primary"] == true && agent["status"] != "retired"
+                    })
+                }) {
+                    let id = text(&agent["id"]);
+                    let safe = crate::workspace::segment(&id)?;
+                    let path = format!("/api/v1/automations/agents/{safe}/goals");
+                    crate::workspace::post(
+                        &client,
+                        &path,
+                        json!({
+                            "title": first,
+                            "instructions": "",
+                            "success_criteria": "",
+                            "cadence_minutes": 720
+                        }),
+                    )
+                    .await?;
+                }
+            }
+            anyhow::Ok(())
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update_in(cx, |v, window, cx| {
+                if v.connection_generation != host {
+                    return;
+                }
+                v.welcome.loading = false;
+                match result {
+                    Ok(()) => v.complete_welcome_local(show_downloads, window, cx),
+                    Err(error) => {
+                        v.welcome.error =
+                            Some(format!("Could not save onboarding on the host · {error:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn complete_welcome_local(
         &mut self,
         show_downloads: bool,
         window: &mut Window,
@@ -186,7 +373,9 @@ impl Desktop {
             settings = json!({});
         }
         settings["welcome_done"] = json!(true);
-        if settings::appearance::save(&settings).is_ok() {
+        if cfg!(test) {
+            self.appearance = settings;
+        } else if settings::appearance::save(&settings).is_ok() {
             self.appearance = settings;
         }
         if show_downloads {
@@ -200,6 +389,9 @@ impl Desktop {
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
+        self.welcome.background_loads = self.welcome.background_loads.wrapping_add(1);
+        let load = self.welcome.background_loads;
+        let host = client.generation;
         let handle = self.runtime.spawn(async move {
             let token =
                 match checked(client.request(Method::GET, "/api/v1/huggingface/token")).await {
@@ -213,22 +405,68 @@ impl Desktop {
                 Some(r) => r.json::<Value>().await.unwrap_or_default(),
                 None => Value::Null,
             };
-            (token, hw_json)
+            let overview = match checked(
+                client.request(Method::GET, "/api/v1/automations/overview"),
+            )
+            .await
+            {
+                Ok(response) => response.json::<Value>().await.unwrap_or(Value::Null),
+                Err(_) => Value::Null,
+            };
+            let runtime = match checked(
+                client.request(Method::GET, "/api/v1/runtime/settings"),
+            )
+            .await
+            {
+                Ok(response) => response.json::<Value>().await.unwrap_or(Value::Null),
+                Err(_) => Value::Null,
+            };
+            (token, hw_json, overview, runtime)
         });
         cx.spawn(async move |this, cx| {
-            if let Ok((token, hw)) = handle.await {
+            if let Ok((token, hw, overview, runtime)) = handle.await {
                 let _ = this.update(cx, |v, cx| {
+                    if v.connection_generation != host || v.welcome.background_loads != load {
+                        return;
+                    }
                     if let Some(src) = token["source"].as_str() {
                         v.welcome.token_source = src.to_owned();
                     }
                     if hw.is_object() {
                         v.welcome.hardware = hw;
                     }
+                    v.welcome.background_runtime = runtime;
+                    if overview.is_object() {
+                        let already = overview["settings"]["onboarding_completed"] == true;
+                        v.welcome.background_allowed =
+                            overview["access"]["persistent_agent_allowed"] != false;
+                        v.welcome.background_reason =
+                            text(&overview["access"]["reason"]);
+                        if already {
+                            v.welcome.persistent_agent =
+                                overview["settings"]["persistent_agent_enabled"] == true
+                                    && v.welcome.background_allowed;
+                            let dreaming = text(&overview["memory_preference"]["dreaming"]);
+                            v.welcome.dreaming = matches!(dreaming.as_str(), "ask" | "auto");
+                            v.welcome.dreaming_mode = if dreaming == "auto" { "auto" } else { "ask" };
+                        } else {
+                            v.welcome.persistent_agent = false;
+                            v.welcome.dreaming = false;
+                            v.welcome.dreaming_mode = "ask";
+                        }
+                        v.welcome.background_overview = overview;
+                    }
                     cx.notify();
                 });
             }
         })
         .detach();
+    }
+
+    pub(crate) fn welcome_load_background(&mut self, cx: &mut Context<Self>) {
+        if self.picker == Some(Picker::Welcome) {
+            self.welcome_load_initial(cx);
+        }
     }
 
     fn welcome_save_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -365,12 +603,14 @@ impl Desktop {
             Stage::Token => 2,
             Stage::Checklist => 3,
             Stage::Models => 4,
+            Stage::Background => 5,
         };
         let title = match w.stage {
             Stage::Features => "Welcome to Brazier",
             Stage::Token => "Connect Hugging Face",
             Stage::Checklist => "Check this machine",
             Stage::Models => "Recommended for this machine",
+            Stage::Background => "Background work",
         };
         let subtitle = match w.stage {
             Stage::Features => "What do you want to use it for? You can change this later.",
@@ -379,6 +619,9 @@ impl Desktop {
             }
             Stage::Checklist => "Only the tools your choices need.",
             Stage::Models => "Downloads run in the background.",
+            Stage::Background => {
+                "Choose whether this host may do background work for you. You can change this later in Automations."
+            }
         };
 
         let header = row()
@@ -400,7 +643,7 @@ impl Desktop {
             .child(
                 column()
                     .gap(px(2.))
-                    .child(caption(format!("Step {step_num} of 4"), cx))
+                    .child(caption(format!("Step {step_num} of 5"), cx))
                     .child(
                         div()
                             .text_size(px(20.))
@@ -414,6 +657,7 @@ impl Desktop {
             Stage::Token => self.welcome_token_step(cx),
             Stage::Checklist => self.welcome_checklist_step(cx),
             Stage::Models => self.welcome_models_step(cx),
+            Stage::Background => self.welcome_background_step(cx),
         };
 
         let mut footer = row().justify_between().w_full().gap_2();
@@ -444,6 +688,7 @@ impl Desktop {
                             Stage::Token => Stage::Features,
                             Stage::Checklist => Stage::Token,
                             Stage::Models => Stage::Checklist,
+                            Stage::Background => Stage::Models,
                         };
                         cx.notify();
                     })),
@@ -523,6 +768,31 @@ impl Desktop {
                     );
                 }
                 right = right.child(
+                    control("welcome-next-background", "Continue", true, cx)
+                        .disabled(w.loading)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.welcome.stage = Stage::Background;
+                            if v.welcome.background_overview.is_null() {
+                                v.welcome_load_initial(cx);
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            Stage::Background => {
+                right = right.child(
+                    control("welcome-background-not-now", "Not now", false, cx)
+                        .disabled(w.loading)
+                        .on_click(cx.listener(|v, _, window, cx| {
+                            v.welcome.persistent_agent = false;
+                            v.welcome.dreaming = false;
+                            v.welcome.first_responsibility.update(cx, |s, cx| {
+                                s.set_value("", window, cx)
+                            });
+                            v.finish_welcome(false, window, cx);
+                        })),
+                );
+                right = right.child(
                     control("welcome-done", "Start Using Brazier", true, cx)
                         .disabled(w.loading)
                         .on_click(cx.listener(|v, _, window, cx| {
@@ -577,6 +847,222 @@ impl Desktop {
             })
             .child(div().h(px(1.)).bg(cx.theme().border))
             .child(footer)
+    }
+
+    fn welcome_background_step(&self, cx: &Context<Self>) -> Div {
+        let w = &self.welcome;
+        let overview = &w.background_overview;
+        let allowed = w.background_allowed && overview["access"]["persistent_agent_allowed"] != false;
+        let mut col = column().gap_2();
+        // Host selection: local host or an existing paired host.
+        let current = self.host == "This computer";
+        let local_label = self.host_name().to_owned();
+        let mut hosts = row().gap_1().flex_wrap().child(
+            choice_button(
+                "welcome-host-local",
+                if current { format!("{local_label} (this host)") } else { "This computer".into() },
+                current,
+                cx,
+            )
+            .disabled(w.loading)
+            .on_click(cx.listener(|v, _, _, cx| {
+                if v.host != "This computer" && !v.busy {
+                    v.start(Job::Connect(None));
+                    v.welcome_load_background(cx);
+                    cx.notify();
+                }
+            })),
+        );
+        for (i, profile) in self.hosts.saved.iter().enumerate() {
+            let selected = !current
+                && self
+                    .hosts
+                    .current
+                    .as_ref()
+                    .is_some_and(|current| current.id == profile.id);
+            let id = profile.id.clone();
+            hosts = hosts.child(
+                choice_button(
+                    ("welcome-host", i),
+                    profile.name.clone(),
+                    selected,
+                    cx,
+                )
+                .disabled(w.loading)
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    if v.busy {
+                        return;
+                    }
+                    if selected {
+                        return;
+                    }
+                    v.start(Job::Work(Command::Reconnect(id.clone())));
+                    cx.notify();
+                })),
+            );
+        }
+        col = col
+            .child(
+                section_card(cx)
+                    .child(heading("Execution host"))
+                    .child(caption(
+                        "Background work runs on the selected Brazier host. The host must remain running and awake; closing or disconnecting this app does not stop work already on the host.",
+                        cx,
+                    ))
+                    .child(hosts)
+                    .child(
+                        control("welcome-connect", "Connect to a Host…", false, cx)
+                            .disabled(w.loading)
+                            .on_click(cx.listener(|v, _, window, cx| {
+                                v.open_connections(window, cx);
+                            })),
+                    ),
+            );
+        if overview.is_object() {
+            let host_name = text(&overview["host_name"]);
+            let dream_model = text(&overview["settings"]["dream_model"]);
+            let default_model = text(&w.background_runtime["default_chat_model"]);
+            let model = if !dream_model.is_empty() {
+                dream_model
+            } else {
+                default_model
+            };
+            let model_label = if model.is_empty() {
+                "the host’s default chat model".to_owned()
+            } else {
+                crate::ember::model_name(&model)
+            };
+            let mut info = section_card(cx)
+                .child(heading("Where and how it runs"))
+                .child(caption(
+                    format!(
+                        "Execution host · {}",
+                        if host_name.is_empty() { local_label.clone() } else { host_name }
+                    ),
+                    cx,
+                ))
+                .child(caption(
+                    format!(
+                        "Model · {model_label}. Local models run on this host’s hardware. A remote or provider-backed model may incur provider charges while background work runs.",
+                        ),
+                    cx,
+                ))
+                .child(caption(
+                    "Enabling persistent work does not invent a goal, grant tools, or connect accounts. Additional named agents can be created later within your quota.",
+                    cx,
+                ));
+            if !allowed {
+                let reason = if w.background_reason.is_empty() {
+                    "Administrator policy does not allow persistent agents for this account on this host.".to_owned()
+                } else {
+                    w.background_reason.clone()
+                };
+                info = info.child(crate::ember::notice_kind(
+                    reason,
+                    crate::ember::NoticeKind::Warning,
+                    cx,
+                ));
+            }
+            col = col.child(info);
+        } else {
+            col = col.child(section_card(cx).child(
+                row()
+                    .gap_2()
+                    .items_center()
+                    .child(crate::ember::spinner(cx))
+                    .child(caption("Loading background policy and model for this host…", cx)),
+            ));
+        }
+        col = col
+            .child(
+                section_card(cx)
+                    .child(heading("Background choices"))
+                    .child(
+                        crate::ember::toggle("welcome-persistent-agent")
+                            .label("Persistent agent (Zot)")
+                            .checked(w.persistent_agent && allowed)
+                            .disabled(w.loading || !allowed)
+                            .on_change(cx.listener(|v, on, _, cx| {
+                                v.welcome.persistent_agent = *on;
+                                cx.notify();
+                            })),
+                    )
+                    .child(caption(
+                        "Persistent work follows your ongoing goals, checks in on a schedule, and can ask for input when a responsibility needs your decision. You can pause or stop it at any time in Automations.",
+                        cx,
+                    ))
+                    .child(
+                        crate::ember::toggle("welcome-dreaming")
+                            .label("Dreaming")
+                            .checked(w.dreaming)
+                            .disabled(w.loading)
+                            .on_change(cx.listener(|v, on, _, cx| {
+                                v.welcome.dreaming = *on;
+                                if *on && !matches!(v.welcome.dreaming_mode, "ask" | "auto") {
+                                    v.welcome.dreaming_mode = "ask";
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(caption(
+                        "Dreaming reviews eligible conversation history to consolidate and improve saved memory. Incognito content and other users’ conversations are excluded. It works independently of the persistent agent.",
+                        cx,
+                    ))
+                    .when(w.dreaming, |d| {
+                        d.child(
+                            row()
+                                .gap_1()
+                                .flex_wrap()
+                                .child("Dreaming schedule")
+                                .child(
+                                    choice_button(
+                                        "welcome-dreaming-ask",
+                                        "Ask first",
+                                        w.dreaming_mode == "ask",
+                                        cx,
+                                    )
+                                    .disabled(w.loading)
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.welcome.dreaming_mode = "ask";
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    choice_button(
+                                        "welcome-dreaming-auto",
+                                        "Automatic",
+                                        w.dreaming_mode == "auto",
+                                        cx,
+                                    )
+                                    .disabled(w.loading)
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.welcome.dreaming_mode = "auto";
+                                        cx.notify();
+                                    })),
+                                ),
+                        )
+                        .child(caption(
+                            "Ask first pauses before each consolidation pass so you can review it; Automatic runs on the configured interval.",
+                            cx,
+                        ))
+                    }),
+            )
+            .when(w.persistent_agent && allowed, |d| {
+                d.child(
+                    section_card(cx)
+                        .child(heading("First responsibility (optional)"))
+                        .child(caption(
+                            "Give your persistent agent something useful to follow, such as checking releases or preparing a recurring briefing. Leave blank to configure it later in Automations.",
+                            cx,
+                        ))
+                        .child(crate::ember::field(&w.first_responsibility, cx).aria_label("First responsibility"))
+                        .child(caption(
+                            "This creates one goal for your primary agent on this host. You can edit, pause, or remove it at any time.",
+                            cx,
+                        )),
+                )
+            });
+        col
     }
 
     fn welcome_choice_card(
@@ -1099,5 +1585,27 @@ impl Desktop {
             col = col.child(rec_card);
         }
         col.child(caption("Find more in Manage → Recommended.", cx))
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::Welcome;
+
+    #[test]
+    fn onboarding_auto_open_follows_host_preference_not_model_list() {
+        assert!(Welcome::auto_open_decision(false, false, false));
+        assert!(!Welcome::auto_open_decision(true, false, false));
+        assert!(!Welcome::auto_open_decision(false, true, false));
+        assert!(Welcome::auto_open_decision(true, true, true));
+    }
+
+    #[test]
+    fn local_fallback_only_migrates_for_uncompleted_local_host() {
+        assert!(Welcome::local_fallback_completed(true, false, true));
+        assert!(!Welcome::local_fallback_completed(false, false, true));
+        assert!(!Welcome::local_fallback_completed(true, true, true));
+        assert!(!Welcome::local_fallback_completed(true, false, false));
     }
 }

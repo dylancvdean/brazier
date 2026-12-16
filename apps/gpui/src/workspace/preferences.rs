@@ -29,8 +29,10 @@ pub(crate) async fn load(api: &Daemon, section: Section) -> Result<Value> {
         let clients = api.list("/api/v1/auth/clients").await?;
         let lan_address = crate::pairing::Route::Automatic.local_address().ok();
         let runtime = get(api, RUNTIME).await.ok();
+        let info = get(api, "/api/v1/daemon/info").await.ok();
         return Ok(
             json!({"server_port":access["openai_server"]["port"].as_u64().unwrap_or(7614),
+            "uptime_ms":info.as_ref().map(|i| i["uptime_ms"].clone()).unwrap_or(Value::Null),
             "enabled":access["openai_server"]["enabled"],"localhost_only":access["openai_server"]["localhost_only"],
             "require_api_key":access["openai_server"]["require_api_key"],
             "allow_insecure_remote":access["openai_server"]["allow_insecure_remote"],"access":access,

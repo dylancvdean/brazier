@@ -16,7 +16,6 @@ mod manage_extras;
 mod onboarding;
 mod pairing;
 mod panels;
-mod scanner;
 mod session;
 mod settings;
 mod shell;
@@ -50,6 +49,19 @@ use workspace::{Action as Command, Page};
 enum AfterDiscard {
     New(bool),
     Start(Box<Job>),
+}
+
+#[derive(Clone)]
+enum PendingConfirm {
+    ServerSave { payload: Value },
+    RemoveIntegration {
+        section: settings::Section,
+        id: String,
+        name: String,
+    },
+    RemoveKnowledge { kind: String, id: String },
+    ClearHostKey { id: String },
+    DeleteRuntime { id: String },
 }
 
 #[derive(Clone)]
@@ -184,6 +196,10 @@ struct Desktop {
     runtime: tokio::runtime::Handle,
     hosts: hosts::Hosts,
     connections: connections::Connections,
+    session: Value,
+    support_bundle: Option<std::path::PathBuf>,
+    pending_confirm: Option<PendingConfirm>,
+    confirm_focus: ember::ConfirmFocus,
     welcome: onboarding::Welcome,
     zots: zots::ZotsState,
     agent_editor: domains::agents::Editor,
@@ -258,6 +274,12 @@ struct Desktop {
     fast_model: bool,
     naming: std::collections::HashMap<String, tokio::task::AbortHandle>,
     settings: settings::Form,
+    after_configure: Option<settings::PendingLeave>,
+    memory_pinned_only: bool,
+    memory_loading: bool,
+    memory_has_more: bool,
+    memory_total: Option<u64>,
+    memory_search_generation: u64,
     editor: configure::Editor,
     inference: Option<inference::State>,
     build: configure::Build,
@@ -329,6 +351,204 @@ struct Desktop {
 }
 
 impl Desktop {
+    pub fn access_json(&self) -> Value {
+        if self.session["access"].is_object() {
+            return self.session["access"].clone();
+        }
+        if self.panel["session"]["access"].is_object() {
+            return self.panel["session"]["access"].clone();
+        }
+        if self.connections.devices["session"]["access"].is_object() {
+            return self.connections.devices["session"]["access"].clone();
+        }
+        Value::Null
+    }
+
+    pub fn can_manage(&self) -> bool {
+        self.access_json()["can_manage"].as_bool().unwrap_or(true)
+    }
+
+    pub fn can_administer_users(&self) -> bool {
+        self.can_manage()
+            && self.access_json()["can_administer_users"]
+                .as_bool()
+                .unwrap_or(true)
+    }
+
+    pub(crate) fn memory_query_params(&self, offset: usize, cx: &App) -> Value {
+        let mut params = json!({
+            "q": self.fields.memory_search.read(cx).value().trim(),
+            "kind": self.fields.memory_kind.read(cx).value().trim(),
+            "source": self.fields.memory_source.read(cx).value().trim(),
+            "limit": 50,
+            "offset": offset,
+        });
+        if self.memory_pinned_only {
+            params["pinned"] = json!(true);
+        }
+        for key in ["q", "kind", "source"] {
+            if params[key].as_str().is_some_and(str::is_empty)
+                && let Some(object) = params.as_object_mut()
+            {
+                object.remove(key);
+            }
+        }
+        params
+    }
+
+    pub(crate) fn schedule_memory_search(&mut self, cx: &mut Context<Self>) {
+        if self.page != Page::Memories {
+            return;
+        }
+        self.memory_search_generation = self.memory_search_generation.wrapping_add(1);
+        let generation = self.memory_search_generation;
+        let host = self.connection_generation;
+        self.memory_loading = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(350))
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if v.connection_generation != host
+                    || v.page != Page::Memories
+                    || v.memory_search_generation != generation
+                {
+                    return;
+                }
+                if v.busy {
+                    v.memory_loading = false;
+                    cx.notify();
+                    return;
+                }
+                let params = v.memory_query_params(0, cx);
+                v.start(Job::Work(Command::MemoryQuery(params)));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_modal(&mut self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let pending = self.pending_confirm.clone()?;
+        let (title, message, confirm_label, destructive) = match &pending {
+            PendingConfirm::ServerSave { .. } => {
+                let uptime = self.panel["uptime_ms"]
+                    .as_u64()
+                    .map(|ms| crate::ember::format_elapsed(std::time::Duration::from_millis(ms)));
+                let message = match uptime {
+                    Some(uptime) => format!(
+                        "Applying server settings restarts the local server. The daemon has been running for {uptime}; active replies, downloads, and agent tasks may be interrupted."
+                    ),
+                    None => "Applying server settings restarts the local server. Active replies, downloads, and agent tasks may be interrupted.".to_owned(),
+                };
+                (
+                    "Apply server settings?".to_owned(),
+                    message,
+                    "Apply and Restart".to_owned(),
+                    true,
+                )
+            }
+            PendingConfirm::RemoveIntegration { name, .. } => (
+                "Remove server?".to_owned(),
+                format!("Remove {name}? Saved credentials and its cached tools or models are removed from this host."),
+                "Remove Server".to_owned(),
+                true,
+            ),
+            PendingConfirm::RemoveKnowledge { .. } => (
+                "Remove knowledge source?".to_owned(),
+                "Remove this offline knowledge source? Its indexed data will be removed from the host.".to_owned(),
+                "Remove source".to_owned(),
+                true,
+            ),
+            PendingConfirm::DeleteRuntime { .. } => (
+                "Delete runtime?".to_owned(),
+                "Remove this runtime from Brazier? The engine files managed by Brazier are removed. This cannot be undone.".to_owned(),
+                "Delete Runtime".to_owned(),
+                true,
+            ),
+            PendingConfirm::ClearHostKey { id } => {
+                let name = self
+                    .hosts
+                    .saved
+                    .iter()
+                    .find(|p| &p.id == id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| "this host".to_owned());
+                (
+                    "Clear saved API key?".to_owned(),
+                    format!(
+                        "Remove the saved API key for {name} from the OS credential store? The host profile and address stay saved, but connecting again requires a new key."
+                    ),
+                    "Clear API Key".to_owned(),
+                    true,
+                )
+            }
+        };
+        let cancel_target = cx.weak_entity();
+        let confirm_target = cx.weak_entity();
+        let focus = self.confirm_focus.clone();
+        let on_cancel = move |window: &mut Window, cx: &mut gpui_kit::App| {
+            if let Some(view) = cancel_target.upgrade() {
+                view.update(cx, |v, cx| {
+                    v.pending_confirm = None;
+                    let mut focus = focus.clone();
+                    focus.close(window, cx);
+                    cx.notify();
+                });
+            }
+        };
+        let focus = self.confirm_focus.clone();
+        let on_confirm = move |window: &mut Window, cx: &mut gpui_kit::App| {
+            if let Some(view) = confirm_target.upgrade() {
+                view.update(cx, |v, cx| {
+                    let pending = v.pending_confirm.take();
+                    let mut focus = focus.clone();
+                    focus.close(window, cx);
+                    match pending {
+                        Some(PendingConfirm::ServerSave { payload }) => {
+                            if v.settings.pending.is_some() {
+                                v.after_configure = v.settings.pending.take();
+                            }
+                            v.start(Job::Work(Command::Configure(
+                                workspace::preferences::Change::OpenAiServer(payload),
+                            )));
+                        }
+                        Some(PendingConfirm::RemoveIntegration { section, id, .. }) => {
+                            v.start(Job::Work(Command::Configure(
+                                workspace::preferences::Change::Remove(section, id),
+                            )));
+                        }
+                        Some(PendingConfirm::RemoveKnowledge { kind, id }) => {
+                            v.remove_knowledge_source(kind, id, cx);
+                        }
+                        Some(PendingConfirm::ClearHostKey { id }) => {
+                            v.clear_saved_key(id, cx);
+                        }
+                        Some(PendingConfirm::DeleteRuntime { id }) => {
+                            if !v.busy {
+                                v.delete_runtime_id(id, cx);
+                            }
+                        }
+                        None => {}
+                    }
+                    cx.notify();
+                });
+            }
+        };
+        Some(crate::ember::confirm_dialog(
+            "settings-confirm",
+            title,
+            message,
+            confirm_label,
+            destructive,
+            false,
+            &self.confirm_focus,
+            on_cancel,
+            on_confirm,
+            cx,
+        ))
+    }
+
     fn chat_coordinator_key(&self) -> String {
         if self.options.private {
             "private".into()
@@ -774,21 +994,30 @@ impl Desktop {
         cx.spawn(async move |this, cx| {
             let mut tick = 0u64;
             let mut fast_downloads = false;
+            let mut fast_countdown = false;
             loop {
-                let wait = if fast_downloads {
+                let wait = if fast_countdown {
+                    std::time::Duration::from_secs(1)
+                } else if fast_downloads {
                     std::time::Duration::from_millis(1200)
                 } else {
                     std::time::Duration::from_secs(3)
                 };
                 cx.background_executor().timer(wait).await;
                 let mut next_fast = false;
+                let mut next_countdown = false;
                 if this
                     .update(cx, |view, cx| {
                         tick = tick.wrapping_add(1);
                         view.advance_queues();
                         let invites = view.showing_invitations();
+                        let reviewing = view.connections.review.is_object();
+                        next_countdown = reviewing
+                            || view.connections.invite.is_some()
+                            || (invites && view.connections.pending());
                         if view.connections.invite.is_some()
-                            || invites && view.connections.pending()
+                            || reviewing
+                            || (invites && view.connections.pending())
                         {
                             view.connections.expire();
                             cx.notify();
@@ -875,6 +1104,7 @@ impl Desktop {
                     break;
                 }
                 fast_downloads = next_fast;
+                fast_countdown = next_countdown;
             }
         })
         .detach();
@@ -902,6 +1132,10 @@ impl Desktop {
             runtime,
             hosts: hosts::Hosts::default(),
             connections: connections::Connections::new(window, cx),
+            session: Value::Null,
+            support_bundle: None,
+            pending_confirm: None,
+            confirm_focus: ember::ConfirmFocus::new(cx),
             welcome: onboarding::Welcome::new(window, cx),
             zots: zots::ZotsState::new(window, cx),
             agent_editor: Default::default(),
@@ -1008,6 +1242,12 @@ impl Desktop {
             fast_model: false,
             naming: Default::default(),
             settings: Default::default(),
+            after_configure: None,
+            memory_pinned_only: false,
+            memory_loading: false,
+            memory_has_more: false,
+            memory_total: None,
+            memory_search_generation: 0,
             editor: Default::default(),
             inference: None,
             build: configure::Build::new(window, cx),
@@ -2008,10 +2248,11 @@ impl Desktop {
         kind: session::JobKind,
         key: String,
         result: Result<()>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use session::JobKind;
+        let failed = result.is_err();
         if matches!(
             kind,
             JobKind::Voice
@@ -2136,6 +2377,16 @@ impl Desktop {
             )
         {
             self.status.clear();
+        }
+        if kind == JobKind::Exclusive {
+            if failed {
+                self.after_configure = None;
+            } else if let Some(pending) = self.after_configure.take()
+                && matches!(self.page, Page::Preferences(_))
+                && !self.notice.is_empty()
+            {
+                self.run_pending_leave(pending, window, cx);
+            }
         }
         if matches!(kind, JobKind::Desktop | JobKind::Exclusive) {
             self.advance_computer_auto(cx);
@@ -2341,6 +2592,9 @@ impl Desktop {
                     self.connections.update_devices(data);
                 }
             }
+            Event::SupportBundleSaved(path) => {
+                self.support_bundle = Some(path);
+            }
             Event::Invitation(invite, qr) => {
                 self.connections.invite = Some((invite, qr));
             }
@@ -2459,8 +2713,24 @@ impl Desktop {
             }
             Event::MemoryMatches(mut data) => {
                 if self.page == Page::Memories {
-                    self.panel["data"] = data["data"].take();
-                    self.notice = "Search results".into();
+                    let append = data["append"] == true;
+                    let rows = data["data"].take();
+                    if append {
+                        if !self.panel["data"].is_array() {
+                            self.panel["data"] = json!([]);
+                        }
+                        if let (Some(existing), Some(more)) =
+                            (self.panel["data"].as_array_mut(), rows.as_array())
+                        {
+                            existing.extend(more.iter().cloned());
+                        }
+                    } else {
+                        self.panel["data"] = rows;
+                    }
+                    self.memory_has_more = data["has_more"] == true;
+                    self.memory_total = data["total"].as_u64();
+                    self.memory_loading = false;
+                    self.notice.clear();
                 }
             }
             Event::AgentSnapshot(id, data) => {
@@ -2746,6 +3016,9 @@ impl Desktop {
             Event::Host(generation, host, profile, warning) => {
                 self.connection_generation = generation;
                 self.queue_client = None;
+                self.session = Value::Null;
+                self.support_bundle = None;
+                self.pending_confirm = None;
                 self.residency = Value::Null;
                 self.model_operation = None;
                 self.model_picker_profiles = Value::Null;
@@ -2781,6 +3054,15 @@ impl Desktop {
                 self.manage
                     .hf_token_input
                     .update(cx, |input, cx| input.set_value("", window, cx));
+                self.manage.knowledge_import_open = false;
+                self.manage.knowledge_importing = false;
+                for input in [
+                    self.manage.knowledge_name.clone(),
+                    self.manage.knowledge_path.clone(),
+                    self.manage.knowledge_license.clone(),
+                ] {
+                    input.update(cx, |input, cx| input.set_value("", window, cx));
+                }
                 self.manage.discover_source = manage_extras::DiscoverSource::HuggingFace;
                 self.manage.discover_engine = "llama.cpp";
                 self.computer.reset_permissions();
@@ -2943,6 +3225,9 @@ impl Desktop {
                     }
                 }
                 if page == Page::Memories {
+                    self.memory_loading = false;
+                    self.memory_has_more = data["has_more"] == true;
+                    self.memory_total = data["total"].as_u64();
                     if let Some(chars) = data["preferences"]["recall_chars"].as_u64() {
                         self.recall_chars.update(cx, |input, cx| {
                             input.set_value(chars.to_string(), window, cx);
@@ -3044,17 +3329,19 @@ impl Desktop {
                         .update(cx, |s, cx| s.set_value("", window, cx));
                 }
                 if let Page::Preferences(section) = page {
-                    let keep_draft = self.page == page
-                        && !matches!(
-                            section,
-                            settings::Section::Mcp
-                                | settings::Section::Remote
-                                | settings::Section::Server
-                        )
-                        && self.settings.dirty(section, cx)
-                        && self.settings.source_matches(section, &data);
-                    if !keep_draft {
-                        let tab = if self.page == page {
+                    let same_page = self.page == page;
+                    let dirty = same_page && self.settings.dirty(section, cx);
+                    let saved = !notice.is_empty();
+                    let keep_draft = same_page && dirty && !saved;
+                    if keep_draft {
+                        if !self.settings.source_matches(section, &data) {
+                            self.settings.conflict = Some(
+                                "The host settings changed while you were editing. Your draft was kept; saving will check for conflicts, or Revert to load the host version."
+                                    .into(),
+                            );
+                        }
+                    } else {
+                        let tab = if same_page {
                             self.settings.tab
                         } else {
                             0
@@ -3235,6 +3522,10 @@ impl Desktop {
                     self.set_modes(modes, cx);
                 }
                 let default_chat = client.default_chat.clone();
+                let host_welcome_completed = client.welcome_completed;
+                let local_host = client.api().is_local();
+                let welcome_client = client.api();
+                self.session = client.session.clone();
                 self.queue_client = Some(client);
                 if self.preference_scope != scope {
                     self.preference_scope = scope;
@@ -3295,7 +3586,42 @@ impl Desktop {
                 self.downloads = downloads;
                 if !self.welcome.initialized {
                     self.welcome.initialized = true;
-                    if onboarding::Welcome::should_auto_open(&self.appearance, &self.models) {
+                    let local_done = self.appearance["welcome_done"].as_bool().unwrap_or(false);
+                    let migrate_local = onboarding::Welcome::local_fallback_completed(
+                        local_host,
+                        host_welcome_completed,
+                        local_done,
+                    );
+                    if migrate_local {
+                        let handle = self.runtime.spawn(async move {
+                            crate::daemon::checked(
+                                welcome_client
+                                    .request(reqwest::Method::PUT, "/api/v1/preferences/welcome")
+                                    .json(&json!({"completed": true})),
+                            )
+                            .await?;
+                            anyhow::Ok(())
+                        });
+                        cx.spawn(async move |this, cx| {
+                            let _ = handle.await;
+                            let _ = this.update(cx, |_, cx| cx.notify());
+                        })
+                        .detach();
+                    } else if host_welcome_completed && !local_done {
+                        let mut settings = self.appearance.clone();
+                        if !settings.is_object() {
+                            settings = json!({});
+                        }
+                        settings["welcome_done"] = json!(true);
+                        if settings::appearance::save(&settings).is_ok() {
+                            self.appearance = settings;
+                        }
+                    }
+                    if onboarding::Welcome::should_auto_open(
+                        host_welcome_completed,
+                        migrate_local,
+                        &self.models,
+                    ) {
                         self.open_welcome(window, cx);
                     }
                     if self.chat.is_empty()
@@ -3325,6 +3651,9 @@ impl Desktop {
                         .unwrap_or_default();
                 }
                 self.refresh_residency(cx);
+                if self.picker == Some(Picker::Welcome) {
+                    self.welcome_load_background(cx);
+                }
             }
             Event::StreamThread(id, _)
                 if self.page != Page::Chat
@@ -3482,6 +3811,15 @@ impl Desktop {
                 self.busy = false;
                 self.foreground_controls = None;
                 self.controls.clear();
+                let failed = result.is_err();
+                if failed {
+                    self.after_configure = None;
+                } else if let Some(pending) = self.after_configure.take()
+                    && matches!(self.page, Page::Preferences(_))
+                    && !self.notice.is_empty()
+                {
+                    self.run_pending_leave(pending, window, cx);
+                }
                 if std::mem::take(&mut self.tools_request)
                     && result.is_err()
                     && self.picker == Some(Picker::Tools)
@@ -3990,6 +4328,9 @@ impl Render for Desktop {
             root = root.child(preview);
         }
         if let Some(modal) = self.updater.install_modal(cx) {
+            root = root.child(modal);
+        }
+        if let Some(modal) = self.confirm_modal(cx) {
             root = root.child(modal);
         }
         root

@@ -470,6 +470,10 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             delete(delete_remote_connection),
         )
         .route(
+            "/api/v1/remote/connections/test",
+            post(test_remote_connection_draft),
+        )
+        .route(
             "/api/v1/remote/connections/{id}/test",
             post(test_remote_connection),
         )
@@ -3850,6 +3854,47 @@ async fn test_remote_connection(
 ) -> ApiResult<Json<Value>> {
     let connection = remote::find(&state.data_dir, &id)
         .ok_or_else(|| ApiError::bad_request(format!("no remote connection `{id}`")))?;
+    match remote::fetch_model_names(&state.http, &connection).await {
+        Ok(models) => Ok(Json(json!({ "reachable": true, "models": models }))),
+        Err(error) => Ok(Json(json!({
+            "reachable": false,
+            "error": error.to_string(),
+            "models": [],
+        }))),
+    }
+}
+
+/// Test an unsaved remote connection draft without storing it. If the draft
+/// names an existing connection and omits the API key, reuse the stored key so
+/// editing a label or URL can still be tested.
+async fn test_remote_connection_draft(
+    State(state): State<AppState>,
+    Json(request): Json<RemoteConnectionRequest>,
+) -> ApiResult<Json<Value>> {
+    let base_url = remote::normalize_base_url(&request.base_url)
+        .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+    let id = if request.id.trim().is_empty() {
+        "draft".to_owned()
+    } else {
+        remote::normalize_id(&request.id)
+            .map_err(|error| ApiError::bad_request(format!("{error:#}")))?
+    };
+    let existing = remote::find(&state.data_dir, &id);
+    let api_key = request
+        .api_key
+        .filter(|key| !key.is_empty())
+        .or_else(|| existing.as_ref().and_then(|entry| entry.api_key.clone()));
+    let connection = remote::StoredConnection {
+        id,
+        label: request.label,
+        base_url,
+        api_key,
+        enabled: true,
+        llama_cpp_compatible: request.llama_cpp_compatible,
+        certificate_sha256: request
+            .certificate_sha256
+            .or_else(|| existing.and_then(|entry| entry.certificate_sha256)),
+    };
     match remote::fetch_model_names(&state.http, &connection).await {
         Ok(models) => Ok(Json(json!({ "reachable": true, "models": models }))),
         Err(error) => Ok(Json(json!({
@@ -15065,6 +15110,46 @@ mod tests {
             StatusCode::CONFLICT,
             "no controller outside a desktop launch"
         );
+    }
+
+    #[tokio::test]
+    async fn remote_connection_draft_tests_without_saving() {
+        let dir = tempdir().unwrap();
+        let app = router(test_state(dir.path()).await);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mock = Router::new().route(
+            "/v1/models",
+            get(|| async { Json(json!({"data":[{"id":"mock-model"}]})) }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, mock).await.unwrap();
+        });
+        let (status, body) = json_request(
+            &app,
+            "POST",
+            "/api/v1/remote/connections/test",
+            json!({
+                "id":"draft-check",
+                "label":"Draft",
+                "base_url":format!("http://{address}"),
+                "enabled":true,
+                "llama_cpp_compatible":false
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["reachable"], true);
+        assert_eq!(body["models"], json!(["mock-model"]));
+        let (_, listed) = json_request(
+            &app,
+            "GET",
+            "/api/v1/remote/connections",
+            json!({}),
+        )
+        .await;
+        assert_eq!(listed["data"], json!([]));
+        server.abort();
     }
 
     #[tokio::test]

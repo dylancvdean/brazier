@@ -132,7 +132,11 @@ pub enum Action {
     AddUser(String),
     IssueKey(String),
     EditUser(String, Value),
+    RenameUser(String, String),
+    RevokeUserDevices(String),
     RenameHost(String),
+    ResetHostName,
+    MemoryQuery(Value),
     Search(String, &'static str),
     FindKnowledge(String),
     InstallArchive(&'static str, String),
@@ -222,7 +226,7 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
     crate::domains::visit(api, page).await
 }
 
-pub(crate) fn save(name: &str, bytes: &[u8]) -> Result<String> {
+pub(crate) fn save_file(name: &str, bytes: &[u8]) -> Result<std::path::PathBuf> {
     use std::io::Write;
     let dir = std::env::home_dir()
         .context("Missing home directory")?
@@ -237,6 +241,11 @@ pub(crate) fn save(name: &str, bytes: &[u8]) -> Result<String> {
         options.mode(0o600);
     }
     options.open(&path)?.write_all(bytes)?;
+    Ok(path)
+}
+
+pub(crate) fn save(name: &str, bytes: &[u8]) -> Result<String> {
+    let path = save_file(name, bytes)?;
     Ok(format!("Saved {}", path.display()))
 }
 

@@ -37,6 +37,39 @@ impl Desktop {
         );
         body.child(section_card(cx).child(heading("Redacted Support Bundle"))
             .child(caption("Export engine, runtime and hardware details. Conversations, credentials and logs are excluded. Inspect the ZIP before sharing it.", cx))
+            .child(caption("Redaction detail · Removed: conversation messages and titles, saved API keys, pairing secrets, tokens, credentials, prompts, file contents and log bodies. Kept: app/host versions, OS and architecture, hardware capabilities, runtime status, non-secret settings and redacted diagnostics. Always inspect the ZIP before sharing.", cx))
+            .when_some(self.support_bundle.as_ref(), |card, path| {
+                card.child(
+                    row()
+                        .gap(px(space::SM))
+                        .flex_wrap()
+                        .items_center()
+                        .child({
+                            let el = crate::ember::middle_ellipsis(
+                                "support-bundle-path",
+                                path.display().to_string(),
+                                cx,
+                            )
+                            .flex_1()
+                            .min_w(px(160.))
+                            .role(Role::Status)
+                            .text_size(px(12.))
+                            .text_color(cx.theme().muted_foreground);
+                            #[cfg(test)]
+                            let el = {
+                                use gpui_kit::TestSupportExt as _;
+                                el.test_support()
+                            };
+                            el
+                        })
+                        .child(
+                            control("reveal-bundle", "Reveal in File Manager", false, cx).on_click({
+                                let path = path.clone();
+                                move |_, _, cx| cx.reveal_path(&path)
+                            }),
+                        ),
+                )
+            })
             .child(
                 row().gap(px(space::SM)).flex_wrap().child(control("bundle", "Save Support Bundle…", true, cx)
                     .disabled(self.busy)

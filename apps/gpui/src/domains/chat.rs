@@ -1391,122 +1391,320 @@ impl Desktop {
     }
 
     fn memories_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
-        let rows = entries(&self.panel["data"]);
-        if let Some(enabled) = self.panel["preferences"]["enabled"].as_bool() {
+        let pref = &self.panel["preferences"];
+        let enabled = pref["enabled"] != false;
+        if let Some(enabled_value) = pref["enabled"].as_bool() {
             body = body.child(task(
                 "memory-enabled",
-                if enabled {
+                if enabled_value {
                     "Disable memory"
                 } else {
                     "Enable memory"
                 },
-                A::MemoryPreference(serde_json::json!({"enabled":!enabled})),
+                A::MemoryPreference(serde_json::json!({"enabled":!enabled_value})),
                 cx,
             ));
         }
-        let pref = &self.panel["preferences"];
         if pref.is_object() {
-            let mut recall = row()
-                .gap_1()
-                .child(format!("Recall · {} memories", pref["recall_count"]));
-            for count in [0usize, 3, 6, 12] {
-                recall = recall.child(task(
-                    ("recall-count", count),
-                    count.to_string(),
-                    A::MemoryPreference(serde_json::json!({"recall_count":count})),
-                    cx,
-                ));
-            }
-            let mut dreaming = row()
-                .gap_1()
-                .child(format!("Memory dreaming · {}", text(&pref["dreaming"])));
-            for mode in ["off", "ask", "auto"] {
-                dreaming = dreaming.child(task(
-                    mode,
-                    mode,
-                    A::MemoryPreference(serde_json::json!({"dreaming":mode})),
-                    cx,
-                ));
-            }
-            body = body
-                .child(recall)
-                .child(
-                    row()
-                        .gap(px(space::SM))
-                        .flex_wrap()
-                        .child(caption("Memories recalled per turn", cx))
-                        .child(
-                            div()
-                                .max_w(px(space::LG * 4.))
-                                .child(crate::ember::field(&self.recall_count, cx)),
-                        )
-                        .child(caption("Recalled characters per turn", cx))
-                        .child(
-                            div()
-                                .max_w(px(space::LG * 4.))
-                                .child(crate::ember::field(&self.recall_chars, cx)),
-                        )
-                        .child(
-                            control("save-recall-budget", "Save", false, cx).on_click(
-                                cx.listener(|view, _, _, cx| {
-                                    let count = view.recall_count.read(cx).value().trim().parse::<u32>();
-                                    let chars = view.recall_chars.read(cx).value().trim().parse::<u32>();
-                                    match (count, chars) {
-                                        (Ok(count), Ok(chars)) if count <= 100 && chars <= 40_000 => {
-                                            view.start(Job::Work(A::MemoryPreference(
-                                                serde_json::json!({
-                                                    "recall_count": count,
-                                                    "recall_chars": chars
-                                                }),
-                                            )))
+            if enabled {
+                let mut recall = row()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(format!("Recall · {} memories", pref["recall_count"]));
+                for count in [0usize, 3, 6, 12] {
+                    recall = recall.child(task(
+                        ("recall-count", count),
+                        count.to_string(),
+                        A::MemoryPreference(serde_json::json!({"recall_count":count})),
+                        cx,
+                    ));
+                }
+                let mut dreaming = row()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(format!("Memory dreaming · {}", text(&pref["dreaming"])));
+                for mode in ["off", "ask", "auto"] {
+                    dreaming = dreaming.child(task(
+                        mode,
+                        mode,
+                        A::MemoryPreference(serde_json::json!({"dreaming":mode})),
+                        cx,
+                    ));
+                }
+                body = body
+                    .child(recall)
+                    .child(
+                        row()
+                            .gap(px(space::SM))
+                            .flex_wrap()
+                            .child(caption("Memories recalled per turn", cx))
+                            .child(
+                                div()
+                                    .max_w(px(space::LG * 4.))
+                                    .child(crate::ember::field(&self.recall_count, cx)),
+                            )
+                            .child(caption("Recalled characters per turn", cx))
+                            .child(
+                                div()
+                                    .max_w(px(space::LG * 4.))
+                                    .child(crate::ember::field(&self.recall_chars, cx)),
+                            )
+                            .child(
+                                control("save-recall-budget", "Save", false, cx)
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        let count = view
+                                            .recall_count
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .parse::<u32>();
+                                        let chars = view
+                                            .recall_chars
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .parse::<u32>();
+                                        match (count, chars) {
+                                            (Ok(count), Ok(chars))
+                                                if count <= 100 && chars <= 40_000 =>
+                                            {
+                                                view.start(Job::Work(A::MemoryPreference(
+                                                    serde_json::json!({
+                                                        "recall_count": count,
+                                                        "recall_chars": chars
+                                                    }),
+                                                )))
+                                            }
+                                            _ => {
+                                                view.status =
+                                                    "Enter 0–100 memories and 0–40,000 characters."
+                                                        .into()
+                                            }
                                         }
-                                        _ => {
-                                            view.status =
-                                                "Enter 0–100 memories and 0–40,000 characters."
-                                                    .into()
-                                        }
-                                    }
-                                    cx.notify();
-                                }),
+                                        cx.notify();
+                                    })),
                             ),
-                        ),
-                )
-                .child(dreaming);
+                    )
+                    .child(dreaming)
+                    .child(
+                        row()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(caption(
+                                "Memory settings belong here. Dreaming schedule and review live in Automations.",
+                                cx,
+                            ))
+                            .child(task(
+                                "memory-dreaming",
+                                "Open Dreaming in Automations",
+                                A::Visit(Page::Preferences(
+                                    crate::settings::Section::Automations,
+                                )),
+                                cx,
+                            ))
+                            .child(task(
+                                "memory-chat-settings",
+                                "Chat memory settings",
+                                A::Visit(Page::Preferences(crate::settings::Section::Chat)),
+                                cx,
+                            )),
+                    );
+            } else {
+                body = body
+                    .child(crate::ember::notice_kind(
+                        "Memory is disabled on this host. Recall and dreaming controls are unavailable until memory is enabled.",
+                        crate::ember::NoticeKind::Warning,
+                        cx,
+                    ))
+                    .child(
+                        row()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(task(
+                                "memory-dreaming",
+                                "Dreaming in Automations",
+                                A::Visit(Page::Preferences(
+                                    crate::settings::Section::Automations,
+                                )),
+                                cx,
+                            ))
+                            .child(task(
+                                "memory-chat-settings",
+                                "Chat memory settings",
+                                A::Visit(Page::Preferences(crate::settings::Section::Chat)),
+                                cx,
+                            )),
+                    );
+            }
         }
         if let Some(id) = self.fields.editing_memory.clone() {
-            body = body
-                .child(form(
-                    &self.fields.memory,
-                    "Save edit",
-                    move |_, v, _| A::EditMemory(id.clone(), v),
-                    cx,
-                ))
-                .child(
-                    control("cancel-edit", "Cancel edit", false, cx).on_click(cx.listener(
-                        |v, _, w, cx| {
-                            v.fields.editing_memory = None;
-                            v.fields.memory.update(cx, |s, cx| s.set_value("", w, cx));
-                            cx.notify()
-                        },
-                    )),
-                );
+            body = body.child(
+                card(cx, radius::CARD)
+                    .p(px(space::MD))
+                    .gap_2()
+                    .flex()
+                    .flex_col()
+                    .child(heading("Edit memory"))
+                    .child(caption("Update the saved fact. Keep it self-contained and specific.", cx))
+                    .child(form(
+                        &self.fields.memory,
+                        "Save edit",
+                        move |_, v, _| A::EditMemory(id.clone(), v),
+                        cx,
+                    ))
+                    .child(
+                        control("cancel-edit", "Cancel edit", false, cx).on_click(cx.listener(
+                            |v, _, w, cx| {
+                                v.fields.editing_memory = None;
+                                v.fields.memory.update(cx, |s, cx| s.set_value("", w, cx));
+                                cx.notify()
+                            },
+                        )),
+                    ),
+            );
         } else {
             body = body
-                .child(form(
-                    &self.fields.memory,
-                    "Remember",
-                    |_, v, _| A::Memory(v),
-                    cx,
-                ))
-                .child(form(
-                    &self.fields.memory_search,
-                    "Search memories",
-                    |_, v, _| A::FindMemory(v),
-                    cx,
-                ))
-                .child(task("all-memory", "Show all", A::Visit(Page::Memories), cx));
+                .child(
+                    section_card(cx)
+                        .child(heading("Add a memory"))
+                        .child(caption(
+                            "Save a fact or preference the model may recall in later chats. Incognito chats never read or write memories.",
+                            cx,
+                        ))
+                        .child(form(
+                            &self.fields.memory,
+                            "Remember",
+                            |_, v, _| A::Memory(v),
+                            cx,
+                        )),
+                )
+                .child(
+                    section_card(cx)
+                        .child(heading("Find memories"))
+                        .child(caption(
+                            "Filter locally as you type; the host is searched after a short pause with kind, source, tag and pinned filters.",
+                            cx,
+                        ))
+                        .child(
+                            row()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    div().flex_1().min_w(px(180.)).child(
+                                        crate::ember::field(&self.fields.memory_search, cx)
+                                            .aria_label("Search memories"),
+                                    ),
+                                )
+                                .child(
+                                    div().max_w(px(140.)).child(
+                                        crate::ember::field(&self.fields.memory_kind, cx)
+                                            .aria_label("Memory kind filter"),
+                                    ),
+                                )
+                                .child(
+                                    div().max_w(px(140.)).child(
+                                        crate::ember::field(&self.fields.memory_source, cx)
+                                            .aria_label("Memory source filter"),
+                                    ),
+                                )
+                                .child(
+                                    crate::ember::toggle("memory-pinned-filter")
+                                        .label("Pinned only")
+                                        .checked(self.memory_pinned_only)
+                                        .on_change(cx.listener(|v, on, _, cx| {
+                                            v.memory_pinned_only = *on;
+                                            v.schedule_memory_search(cx);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    control("memory-search-now", "Search now", false, cx)
+                                        .disabled(self.busy || self.memory_loading)
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            let params = v.memory_query_params(0, cx);
+                                            v.memory_loading = true;
+                                            v.start(Job::Work(A::MemoryQuery(params)));
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .when(self.memory_loading, |d| {
+                            d.child(
+                                row()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(crate::ember::spinner(cx))
+                                    .child(caption("Searching memories…", cx)),
+                            )
+                        }),
+                );
         }
-        for (i, m) in rows.iter().enumerate() {
+        let query = self
+            .fields
+            .memory_search
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let kind_filter = self
+            .fields
+            .memory_kind
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let source_filter = self
+            .fields
+            .memory_source
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let all_rows = entries(&self.panel["data"]);
+        let rows: Vec<(usize, &Value)> = all_rows
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                let matches_query = query.is_empty()
+                    || text(&m["text"]).to_lowercase().contains(&query)
+                    || text(&m["kind"]).to_lowercase().contains(&query)
+                    || text(&m["source"]).to_lowercase().contains(&query)
+                    || entries(&m["tags"]).iter().any(|tag| {
+                        text(tag).to_lowercase().contains(&query)
+                    });
+                let matches_kind = kind_filter.is_empty()
+                    || text(&m["kind"]).to_lowercase().contains(&kind_filter);
+                let matches_source = source_filter.is_empty()
+                    || text(&m["source"]).to_lowercase().contains(&source_filter);
+                let matches_pinned = !self.memory_pinned_only || m["pinned"] == true;
+                matches_query && matches_kind && matches_source && matches_pinned
+            })
+            .collect();
+        let filtering = !query.is_empty()
+            || !kind_filter.is_empty()
+            || !source_filter.is_empty()
+            || self.memory_pinned_only;
+        if all_rows.is_empty() && !self.memory_loading {
+            body = body.child(crate::ember::empty_state(
+                Glyph::Brain,
+                if filtering { "No matching memories" } else { "No saved memories yet" },
+                if filtering {
+                    "Try a different search, kind, source or pinned filter."
+                } else {
+                    "Add a fact above or let chat remember things for you."
+                },
+                cx,
+            ));
+        } else if rows.is_empty() && !self.memory_loading {
+            body = body.child(crate::ember::empty_state(
+                Glyph::Brain,
+                "No matching memories",
+                "No local memory matches those filters yet. Clear the filters or search the host again.",
+                cx,
+            ));
+        }
+        for (i, m) in rows {
             let pinned = m["pinned"] == true;
             let key = text(&m["id"]);
             let val = text(&m["text"]);
@@ -1535,10 +1733,66 @@ impl Desktop {
                     cx.notify()
                 },
             ));
+            let kind = text(&m["kind"]);
+            let source = text(&m["source"]);
+            let tags = entries(&m["tags"])
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|tag| format!("#{tag}"))
+                .collect::<Vec<_>>();
+            let mut meta = Vec::new();
+            if let Some(created) = m["created_at"].as_str().filter(|s| !s.is_empty()) {
+                meta.push(format!("Created {}", crate::ember::humanize_timestamp(created)));
+            }
+            if let Some(updated) = m["updated_at"].as_str().filter(|s| !s.is_empty()) {
+                meta.push(format!("Updated {}", crate::ember::humanize_timestamp(updated)));
+            }
+            let mut content = column()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .child(
+                    row()
+                        .gap_2()
+                        .flex_wrap()
+                        .items_center()
+                        .child(text(&m["text"]))
+                        .when(pinned, |r| {
+                            r.child(crate::ember::badge(
+                                "Pinned",
+                                crate::ember::Tone::Accent,
+                                cx,
+                            ))
+                        })
+                        .when(!kind.is_empty(), |r| {
+                            r.child(crate::ember::badge(
+                                kind.clone(),
+                                crate::ember::Tone::Neutral,
+                                cx,
+                            ))
+                        })
+                        .when(!source.is_empty(), |r| {
+                            r.child(crate::ember::badge(
+                                format!("source · {source}"),
+                                crate::ember::Tone::Info,
+                                cx,
+                            ))
+                        }),
+                );
+            if !tags.is_empty() {
+                content = content.child(caption(tags.join(" "), cx));
+            }
+            if !meta.is_empty() {
+                content = content.child(caption(meta.join(" · "), cx));
+            }
             body = body.child(
-                row()
+                card(cx, radius::GROUP)
+                    .p(px(space::SM))
+                    .flex()
+                    .flex_wrap()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().child(text(&m["text"])))
+                    .items_start()
+                    .child(content)
                     .child(edit)
                     .child(delete)
                     .child(task(
@@ -1547,7 +1801,34 @@ impl Desktop {
                         A::Pin(text(&m["id"]), !pinned),
                         cx,
                     )),
-            )
+            );
+        }
+        let has_more = self.memory_has_more || self.panel["has_more"] == true;
+        if has_more {
+            let offset = all_rows.len();
+            body = body.child(
+                div().flex().justify_center().w_full().child(
+                    control(
+                        "memory-load-more",
+                        if self.memory_loading { "Loading…" } else { "Load more memories" },
+                        false,
+                        cx,
+                    )
+                    .disabled(self.busy || self.memory_loading)
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        let params = v.memory_query_params(offset, cx);
+                        v.memory_loading = true;
+                        v.start(Job::Work(A::MemoryQuery(params)));
+                        cx.notify();
+                    })),
+                ),
+            );
+        }
+        if let Some(total) = self.memory_total {
+            body = body.child(caption(
+                format!("Showing {} of {total} memories", all_rows.len()),
+                cx,
+            ));
         }
         body
     }

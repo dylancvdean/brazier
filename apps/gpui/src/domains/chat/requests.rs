@@ -44,6 +44,29 @@ pub(crate) async fn execute(
             events.unbounded_send(Event::MemoryMatches(data))?;
             return Ok(None);
         }
+        MemoryQuery(params) => {
+            let mut query: Vec<(String, String)> = Vec::new();
+            for key in ["q", "kind", "source"] {
+                if let Some(value) = params[key].as_str().filter(|v| !v.is_empty()) {
+                    query.push((key.to_owned(), value.to_owned()));
+                }
+            }
+            if let Some(pinned) = params["pinned"].as_bool() {
+                query.push(("pinned".to_owned(), pinned.to_string()));
+            }
+            if let Some(limit) = params["limit"].as_u64() {
+                query.push(("limit".to_owned(), limit.to_string()));
+            }
+            let offset = params["offset"].as_u64().unwrap_or(0);
+            query.push(("offset".to_owned(), offset.to_string()));
+            let mut data = checked(api.request(Method::GET, "/api/v1/memories").query(&query))
+                .await?
+                .json::<Value>()
+                .await?;
+            data["append"] = json!(offset > 0);
+            events.unbounded_send(Event::MemoryMatches(data))?;
+            return Ok(None);
+        }
         EditMemory(id, body) => {
             checked(
                 api.request(

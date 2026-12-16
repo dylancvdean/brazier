@@ -1,5 +1,5 @@
 use super::*;
-use pairing::Profile;
+use pairing::{HostHealth, Profile};
 
 #[derive(Default)]
 pub struct Hosts {
@@ -8,6 +8,7 @@ pub struct Hosts {
     pub switching: bool,
     loading: bool,
     pub error: Option<String>,
+    pub health: std::collections::HashMap<String, HostHealth>,
 }
 
 const LOCAL: &str = if cfg!(target_os = "macos") {
@@ -35,6 +36,112 @@ impl Desktop {
         }
     }
 
+    pub fn probe_host(&mut self, profile: Profile, cx: &mut Context<Self>) {
+        let id = profile.id.clone();
+        self.hosts.health.insert(id.clone(), HostHealth::Checking);
+        let work = self.runtime.spawn(async move { pairing::ping(&profile).await });
+        cx.spawn(async move |this, cx| {
+            let health = work.await.unwrap_or_else(|error| {
+                HostHealth::Unreachable(format!("Health check failed · {error}"))
+            });
+            let _ = this.update(cx, |v, cx| {
+                if v.hosts.saved.iter().any(|p| p.id == id) {
+                    v.hosts.health.insert(id, health);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn probe_saved_hosts(&mut self, cx: &mut Context<Self>) {
+        for profile in self.hosts.saved.clone() {
+            let already = self
+                .hosts
+                .health
+                .get(&profile.id)
+                .is_some_and(|health| *health == HostHealth::Checking);
+            if !already {
+                self.probe_host(profile, cx);
+            }
+        }
+    }
+
+    pub fn rename_saved_host(&mut self, id: String, name: String, cx: &mut Context<Self>) {
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            self.connections.error = Some("Enter a host name.".into());
+            cx.notify();
+            return;
+        }
+        let work_id = id.clone();
+        let work = self.runtime.spawn(async move {
+            let profile = pairing::rename_profile(&work_id, &name).await?;
+            anyhow::Ok(profile)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |v, cx| {
+                match result {
+                    Ok(profile) => {
+                        if let Some(saved) = v.hosts.saved.iter_mut().find(|p| p.id == id) {
+                            *saved = profile.clone();
+                        }
+                        if v.hosts.current.as_ref().is_some_and(|p| p.id == id) {
+                            v.hosts.current = Some(profile.clone());
+                        }
+                        if v.host == profile.origin {
+                            v.host = profile.origin.clone();
+                        }
+                        v.notice = format!("Renamed host to {}.", profile.name);
+                        v.connections.error = None;
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        v.connections.error = Some(format!("{error:#}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn clear_saved_key(&mut self, id: String, cx: &mut Context<Self>) {
+        let work_id = id.clone();
+        let work = self.runtime.spawn(async move {
+            let profile = pairing::clear_api_key(&work_id).await?;
+            anyhow::Ok(profile)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |v, cx| {
+                match result {
+                    Ok(profile) => {
+                        if let Some(saved) = v.hosts.saved.iter_mut().find(|p| p.id == id) {
+                            *saved = profile.clone();
+                        }
+                        if v.hosts.current.as_ref().is_some_and(|p| p.id == id) {
+                            v.hosts.current = Some(profile);
+                        }
+                        v.connections.confirm = None;
+                        v.connections.error = None;
+                        v.notice = "Cleared the saved API key for this host. The host profile was kept.".into();
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        v.connections.error = Some(format!("Could not clear the saved key · {error:#}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub fn open_connections(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.picker = Some(Picker::Connections);
         self.underlying_connections = Some(std::mem::replace(
@@ -42,6 +149,7 @@ impl Desktop {
             connections::Connections::new(w, cx),
         ));
         self.connections.name.read(cx).focus_handle(cx).focus(w, cx);
+        self.probe_saved_hosts(cx);
         cx.notify();
     }
 
@@ -77,7 +185,11 @@ impl Desktop {
             let _ = this.update(cx, |v, cx| {
                 v.hosts.loading = false;
                 match result {
-                    Ok(profiles) => v.hosts.saved = profiles,
+                    Ok(profiles) => {
+                        v.hosts.saved = profiles;
+                        v.hosts.health.retain(|id, _| v.hosts.saved.iter().any(|p| &p.id == id));
+                        v.probe_saved_hosts(cx);
+                    }
                     Err(e) => {
                         v.hosts.saved.clear();
                         v.hosts.error = Some(e.to_string());
@@ -115,7 +227,11 @@ impl Desktop {
             .disabled(self.busy)
             .toggled(selected)
             .accessibility_label(name.to_owned())
-            .tooltip(origin.unwrap_or(name).to_owned())
+            .tooltip(match (origin, id.as_deref().and_then(|id| self.hosts.health.get(id))) {
+                (Some(origin), Some(health)) => format!("{origin} · {} · {}", health.label(), health.detail()),
+                (Some(origin), None) => origin.to_owned(),
+                (None, _) => name.to_owned(),
+            })
             .child(Icon::new(if remote { Glyph::Cloud } else { Glyph::Monitor }).small())
             .child(
                 column()
@@ -162,6 +278,14 @@ impl Desktop {
                     None => Job::Connect(None),
                     Some(id) => Job::Work(Command::Reconnect(id.clone())),
                 };
+                if let Page::Preferences(section) = v.page
+                    && v.settings.dirty(section, cx)
+                {
+                    v.settings.pending = Some(crate::settings::PendingLeave::Job(Box::new(job)));
+                    v.picker = None;
+                    cx.notify();
+                    return;
+                }
                 v.start(job);
                 if quick && v.busy {
                     v.picker = Some(Picker::Hosts);
@@ -169,6 +293,87 @@ impl Desktop {
                 }
                 cx.notify();
             }))
+    }
+
+    pub fn host_health_row(&self, index: usize, profile: &Profile, cx: &Context<Self>) -> Div {
+        let health = self.hosts.health.get(&profile.id);
+        let (label, detail, tone) = match health {
+            Some(health) => (
+                health.label().to_owned(),
+                health.detail().to_owned(),
+                health.tone(),
+            ),
+            None => (
+                "Not tested".to_owned(),
+                "Use Test to probe this host without switching.".to_owned(),
+                crate::ember::Tone::Neutral,
+            ),
+        };
+        let color = crate::ember::tone_color(tone, cx);
+        let id_clear = profile.id.clone();
+        let mut actions = row().gap_1().flex_wrap();
+        actions = actions.child(
+            control(("test-host", index), "Test", false, cx)
+                .disabled(self.busy || matches!(health, Some(HostHealth::Checking)))
+                .on_click(cx.listener({
+                    let profile = profile.clone();
+                    move |v, _, _, cx| v.probe_host(profile.clone(), cx)
+                })),
+        );
+        actions = actions.child(
+            control(("reconnect-host", index), "Reconnect", false, cx)
+                .disabled(self.busy)
+                .tooltip("Reconnect and switch to this host")
+                .on_click(cx.listener({
+                    let id = profile.id.clone();
+                    move |v, _, _, cx| {
+                        if let Page::Preferences(section) = v.page
+                            && v.settings.dirty(section, cx)
+                        {
+                            v.settings.pending = Some(crate::settings::PendingLeave::Job(
+                                Box::new(Job::Work(Command::Reconnect(id.clone()))),
+                            ));
+                            cx.notify();
+                            return;
+                        }
+                        v.start(Job::Work(Command::Reconnect(id.clone())));
+                        cx.notify();
+                    }
+                })),
+        );
+        if profile.has_key {
+            actions = actions.child(
+                control(("clear-host-key", index), "Clear Key…", false, cx)
+                    .disabled(self.busy)
+                    .tooltip("Remove the saved API key while keeping this host profile")
+                    .on_click(cx.listener(move |v, _, window, cx| {
+                        v.pending_confirm = Some(crate::PendingConfirm::ClearHostKey {
+                            id: id_clear.clone(),
+                        });
+                        v.confirm_focus.open(true, window, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        column()
+            .gap(px(2.))
+            .pl_2()
+            .pr_1()
+            .pb_1()
+            .child(
+                row()
+                    .gap_2()
+                    .items_center()
+                    .child(div().size(px(8.)).rounded_full().bg(color).flex_shrink_0())
+                    .child(div().text_size(px(12.)).text_color(color).child(label))
+                    .child(
+                        crate::ember::ellipsis(("host-health-detail", index), detail, cx)
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .min_w_0(),
+                    ),
+            )
+            .child(actions)
     }
 
     pub fn host_list(&self, cx: &Context<Self>) -> Div {
@@ -191,17 +396,21 @@ impl Desktop {
                 Some(p.id.clone()),
                 cx,
             );
-            rows = if self.picker == Some(Picker::Hosts) {
-                rows.child(button)
+            let entry = if self.picker == Some(Picker::Hosts) {
+                column().gap(px(1.)).child(button).child(self.host_health_row(i + 2, p, cx))
             } else {
-                rows.child(
-                    row()
-                        .gap_1()
-                        .flex_shrink_0()
-                        .child(div().flex_1().min_w_0().child(button))
-                        .child(self.profile_actions(i, p, self.hosts.selected(p), cx)),
-                )
+                column()
+                    .gap(px(1.))
+                    .child(
+                        row()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(div().flex_1().min_w_0().child(button))
+                            .child(self.profile_actions(i, p, self.hosts.selected(p), cx)),
+                    )
+                    .child(self.host_health_row(i + 2, p, cx))
             };
+            rows = rows.child(entry);
         }
         column()
             .gap_1()

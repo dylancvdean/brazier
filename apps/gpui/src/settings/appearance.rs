@@ -166,19 +166,24 @@ impl Desktop {
         let mut modes = row().gap_2().flex_wrap();
         for (id, label) in [
             ("always", "Always"),
-            ("fast", "Fast models only"),
+            ("fast", "When faster than 20 tok/s"),
             ("never", "Never"),
         ] {
             modes = modes.child(self.local_option("titles", id, label, titles == id, cx));
         }
         let help = concat!(
             "Ask the current model for a short title after its first reply. ",
-            "Fast models generate at least 20 tokens per second. Private chats are excluded."
+            "Ask only when faster than 20 tok/s (faster than 20 generated tokens per second). ",
+            "Private chats are excluded. Theme follows your system appearance."
         );
         body = body
             .child(
                 section_card(cx)
                     .child(heading("Accent color").mt_0())
+                    .child(caption(
+                        "Theme follows your system appearance; the accent color is saved for this computer.",
+                        cx,
+                    ))
                     .child(swatches),
             )
             .child(
