@@ -116,10 +116,6 @@ impl VideoTools {
         self.ffmpeg
     }
 
-    pub(crate) fn embedded_ready(self) -> bool {
-        self.ffmpeg && self.ffprobe
-    }
-
     pub(crate) fn external_ready(self) -> bool {
         self.ffplay
     }
