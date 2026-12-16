@@ -193,6 +193,7 @@ struct PendingChatJob {
     coordinator_key: String,
     revision: u64,
     payload: ChatJobPayload,
+    pending_send: Option<PendingSend>,
 }
 
 fn coordinator_messages(id: &str, values: &[Value]) -> Vec<coordinator::ConversationMessage> {
@@ -373,6 +374,7 @@ struct Desktop {
     drafts: std::collections::HashMap<String, DraftSnapshot>,
     attachment_error: Option<String>,
     pending_send: Option<PendingSend>,
+    staged_pending_send: Option<PendingSend>,
     failed_send: Option<FailedSend>,
     send_error: Option<String>,
     follow_stream: bool,
@@ -605,7 +607,32 @@ impl Desktop {
                     self.notice.clear();
                 }
                 Effect::ChatResponseStarted { correlation_id, .. } => {
-                    if let Some(pending) = self.pending_chat_jobs.remove(&correlation_id) {
+                    if let Some(mut pending) = self.pending_chat_jobs.remove(&correlation_id) {
+                        if let Some(send) = pending.pending_send.take() {
+                            self.pending_send = Some(send);
+                        }
+                        if let ChatJobPayload::Send {
+                            chat,
+                            branching,
+                            history,
+                            ..
+                        } = &mut pending.payload
+                            && !*branching
+                            && self.chat_revision == pending.revision
+                        {
+                            if chat.is_empty() && !self.chat.is_empty() {
+                                *chat = self.chat.clone();
+                            }
+                            if *chat == self.chat {
+                                let committed: Vec<Value> = self
+                                    .messages
+                                    .iter()
+                                    .filter(|m| m["status"] != "queued")
+                                    .cloned()
+                                    .collect();
+                                *history = branch(&committed, None);
+                            }
+                        }
                         let id = uuid::Uuid::parse_str(&correlation_id)
                             .unwrap_or_else(|_| uuid::Uuid::new_v4());
                         let chat = pending.payload.chat().to_owned();
@@ -716,18 +743,25 @@ impl Desktop {
                 history,
                 branching,
                 options,
-            } => (
-                chat.clone(),
-                prompt.clone(),
-                ChatJobPayload::Send {
-                    chat,
-                    model,
-                    prompt,
-                    history,
-                    branching,
-                    options,
-                },
-            ),
+            } => {
+                let coordinator_prompt = if prompt.trim().is_empty() {
+                    "[Attachment]".to_owned()
+                } else {
+                    prompt.clone()
+                };
+                (
+                    chat.clone(),
+                    coordinator_prompt,
+                    ChatJobPayload::Send {
+                        chat,
+                        model,
+                        prompt,
+                        history,
+                        branching,
+                        options,
+                    },
+                )
+            }
             Job::Regenerate {
                 chat,
                 model,
@@ -760,12 +794,14 @@ impl Desktop {
         let _ = &chat_id;
         let key = self.prepare_chat_coordinator();
         let correlation = uuid::Uuid::new_v4().to_string();
+        let staged_send = self.staged_pending_send.take();
         self.pending_chat_jobs.insert(
             correlation.clone(),
             PendingChatJob {
                 coordinator_key: key.clone(),
                 revision: self.chat_revision,
                 payload,
+                pending_send: staged_send,
             },
         );
         let effects = {
@@ -1269,6 +1305,7 @@ impl Desktop {
             drafts: Default::default(),
             attachment_error: None,
             pending_send: None,
+            staged_pending_send: None,
             failed_send: None,
             send_error: None,
             follow_stream: false,
@@ -2575,6 +2612,7 @@ impl Desktop {
         (matches!(self.page, Page::Profile(_)) && self.editor.dirty(cx))
             || (self.picker == Some(Picker::Inference)
                 && self.inference.as_ref().is_some_and(|state| state.dirty(cx)))
+            || matches!(self.page, Page::Preferences(section) if self.settings.dirty(section, cx))
     }
 
     fn open_confirm(&mut self, action: ConfirmAction, window: &mut Window, cx: &mut Context<Self>) {
@@ -2714,9 +2752,20 @@ impl Desktop {
     }
 
     pub(crate) fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_unsaved_edits(cx) {
+        if (matches!(self.page, Page::Profile(_)) && self.editor.dirty(cx))
+            || (self.picker == Some(Picker::Inference)
+                && self.inference.as_ref().is_some_and(|state| state.dirty(cx)))
+        {
             self.open_confirm(ConfirmAction::Unsaved(PendingNav::Quit), window, cx);
             cx.stop_propagation();
+            return;
+        }
+        if let Page::Preferences(section) = self.page
+            && self.settings.dirty(section, cx)
+        {
+            self.settings.pending = Some(crate::settings::PendingLeave::Entry(shell::Entry::Quit));
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         cx.quit();
@@ -2790,15 +2839,8 @@ impl Desktop {
             }
         }
         if self.picker == Some(Picker::Inference) {
+            self.after_save_nav = Some(nav);
             self.save_inference(window, cx);
-            if matches!(nav, PendingNav::DismissInference) {
-                if self.pending_confirm.is_none() {
-                    // save_inference dismisses the picker when it finishes.
-                }
-                self.execute_pending_nav(nav, window, cx);
-            } else {
-                self.execute_pending_nav(nav, window, cx);
-            }
             cx.notify();
             return;
         }
@@ -3294,8 +3336,7 @@ impl Desktop {
             job,
             Job::Work(Command::Visit(Page::Customization | Page::Updates))
         ) {
-            if matches!(job, Job::Work(Command::Visit(Page::Updates))) && self.page == Page::Updates
-            {
+            if matches!(job, Job::Work(Command::Visit(Page::Updates))) {
                 self.updater.check();
             }
             self.status.clear();
@@ -3600,6 +3641,7 @@ impl Desktop {
                 self.busy = false;
                 self.hosts.switching = false;
                 self.decision = None;
+                self.memory_loading = false;
                 if self.page == Page::Control {
                     self.page = Page::Computer;
                     self.panel = Value::Null;
@@ -3687,6 +3729,18 @@ impl Desktop {
                 {
                     self.loading_page = None;
                 }
+                if std::mem::take(&mut self.tools_request)
+                    && failed
+                    && self.picker == Some(Picker::Tools)
+                {
+                    self.dismiss_picker(window, cx);
+                }
+            }
+            JobKind::Search => {
+                self.searching = false;
+            }
+            JobKind::Other => {
+                self.memory_loading = false;
             }
             _ => {}
         }
@@ -3744,13 +3798,27 @@ impl Desktop {
             self.status.clear();
         }
         if kind == JobKind::Exclusive {
+            if let Page::Preferences(section) = self.page
+                && self.settings.pending_save
+            {
+                self.settings.pending_save = false;
+                if !failed {
+                    self.settings.mark_saved(section, cx);
+                }
+            }
             if failed {
                 self.after_configure = None;
-            } else if let Some(pending) = self.after_configure.take()
-                && matches!(self.page, Page::Preferences(_))
-                && !self.notice.is_empty()
-            {
-                self.run_pending_leave(pending, window, cx);
+                self.after_save_nav = None;
+            } else {
+                if let Some(pending) = self.after_configure.take()
+                    && matches!(self.page, Page::Preferences(_))
+                    && !self.notice.is_empty()
+                {
+                    self.run_pending_leave(pending, window, cx);
+                }
+                if let Some(nav) = self.after_save_nav.take() {
+                    self.execute_pending_nav(nav, window, cx);
+                }
             }
         }
         if matches!(kind, JobKind::Desktop | JobKind::Exclusive) {
@@ -4663,6 +4731,9 @@ impl Desktop {
                 self.manage.build_id = None;
                 self.manage.build_trusted = false;
                 self.manage.build_error_plan = None;
+                self.tools_request = false;
+                self.image_cache.clear();
+                self.image_loading.clear();
                 self.manage.integration_status.clear();
                 self.manage.pirate = crate::domains::models::pirate::Form::new(window, cx);
                 self.sdcpp = domains::models::sdcpp::State::new(window, cx);
@@ -4865,6 +4936,7 @@ impl Desktop {
                     self.set_modes(data.clone(), cx);
                 }
                 if page == Page::Tools && self.tools_request {
+                    self.tools_request = false;
                     if self.picker == Some(Picker::Tools) {
                         self.panel = data;
                     }
@@ -5941,7 +6013,12 @@ impl Desktop {
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.watching || self.page != Page::Chat || self.after_discard.is_some() {
+        if self.busy
+            || self.watching
+            || self.stopping
+            || self.page != Page::Chat
+            || self.after_discard.is_some()
+        {
             return;
         }
         let draft_text = self.draft.read(cx).value().to_string();
@@ -5987,22 +6064,31 @@ impl Desktop {
         } else {
             prompt.clone()
         };
+        let optimistic_parent = target.clone().or_else(|| {
+            history
+                .last()
+                .and_then(|message| message["id"].as_str())
+                .map(str::to_owned)
+        });
         let optimistic = json!({
             "id": optimistic_id,
             "role": "user",
             "content": visible,
-            "parent_id": target,
+            "parent_id": optimistic_parent,
             "status": "queued"
         });
         self.messages.push(optimistic);
         self.leaf = None;
-        if !self.streaming {
-            self.pending_send = Some(PendingSend {
-                chat: self.chat.clone(),
-                prompt: prompt.clone(),
-                draft,
-                optimistic_id,
-            });
+        let pending_send = PendingSend {
+            chat: self.chat.clone(),
+            prompt: prompt.clone(),
+            draft,
+            optimistic_id,
+        };
+        if self.streaming {
+            self.staged_pending_send = Some(pending_send);
+        } else {
+            self.pending_send = Some(pending_send);
         }
         self.draft
             .update(cx, |state, cx| state.set_value("", window, cx));

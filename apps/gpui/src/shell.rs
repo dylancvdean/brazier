@@ -363,7 +363,6 @@ fn highlighted_snippet(
     query: &str,
 ) -> Stateful<Div> {
     let query_lower = query.trim().to_lowercase();
-    let lower = snippet.to_lowercase();
     let mut line = div()
         .id(id)
         .flex()
@@ -373,36 +372,56 @@ fn highlighted_snippet(
         .text_size(px(11.))
         .line_height(relative(1.35));
     let tip = snippet.clone();
-    if query_lower.is_empty() || lower.len() != snippet.len() {
+    if query_lower.is_empty() {
         line = line.child(div().text_color(cx.theme().muted_foreground).child(snippet));
     } else {
-        let mut cursor = 0usize;
-        while let Some(found) = lower[cursor..].find(&query_lower) {
-            let start = cursor + found;
-            let end = start + query_lower.len();
-            if start > cursor {
+        // Map lowercased byte offsets back to original char indices so
+        // expanding/shrinking Unicode lowercases never slice mid-character.
+        let chars: Vec<char> = snippet.chars().collect();
+        let mut mapped_lower = String::with_capacity(snippet.len());
+        let mut byte_to_char: Vec<usize> = Vec::with_capacity(snippet.len() + 1);
+        for (idx, ch) in chars.iter().enumerate() {
+            for lc in ch.to_lowercase() {
+                mapped_lower.push(lc);
+                byte_to_char.resize(mapped_lower.len(), idx);
+            }
+        }
+        byte_to_char.push(chars.len());
+        let mut cursor_byte = 0usize;
+        let mut cursor_char = 0usize;
+        while let Some(found) = mapped_lower[cursor_byte..].find(&query_lower) {
+            let match_start_byte = cursor_byte + found;
+            let match_end_byte = (match_start_byte + query_lower.len()).min(mapped_lower.len());
+            let start_char = byte_to_char[match_start_byte].max(cursor_char);
+            let end_char = byte_to_char[match_end_byte]
+                .max(start_char)
+                .min(chars.len());
+            if start_char > cursor_char {
                 line = line.child(
                     div()
                         .text_color(cx.theme().muted_foreground)
-                        .child(snippet[cursor..start].to_owned()),
+                        .child(chars[cursor_char..start_char].iter().collect::<String>()),
                 );
             }
-            line = line.child(
-                div()
-                    .text_color(cx.theme().primary)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(snippet[start..end].to_owned()),
-            );
-            cursor = end;
-            if end >= snippet.len() {
+            if end_char > start_char {
+                line = line.child(
+                    div()
+                        .text_color(cx.theme().primary)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(chars[start_char..end_char].iter().collect::<String>()),
+                );
+            }
+            cursor_byte = match_end_byte;
+            cursor_char = end_char;
+            if cursor_byte >= mapped_lower.len() || cursor_char >= chars.len() {
                 break;
             }
         }
-        if cursor < snippet.len() {
+        if cursor_char < chars.len() {
             line = line.child(
                 div()
                     .text_color(cx.theme().muted_foreground)
-                    .child(snippet[cursor..].to_owned()),
+                    .child(chars[cursor_char..].iter().collect::<String>()),
             );
         }
     }
@@ -2061,16 +2080,6 @@ impl Desktop {
             cx.notify();
             return;
         }
-        if !cfg!(target_os = "macos")
-            && key.key == "q"
-            && key.modifiers.control
-            && !key.modifiers.alt
-            && !key.modifiers.shift
-        {
-            self.request_quit(window, cx);
-            cx.stop_propagation();
-            return;
-        }
         if self.picker.is_some() {
             if matches!(self.picker, Some(Picker::Models | Picker::Commands))
                 && self.filter.read(cx).is_composing()
@@ -3167,7 +3176,8 @@ impl Desktop {
     pub(crate) fn manage_visible_indices(&self, query: &str) -> Vec<usize> {
         let query = query.trim().to_lowercase();
         let tokens: Vec<&str> = query.split_whitespace().collect();
-        let admin_allowed = access_allows_admin(&self.hosts.access);
+        let can_manage = self.can_manage();
+        let can_admin_users = self.can_administer_users();
         MANAGE
             .iter()
             .enumerate()
@@ -3175,7 +3185,10 @@ impl Desktop {
                 if !page.available_in_build() {
                     return false;
                 }
-                if matches!(page, Page::Users | Page::Devices) && !admin_allowed {
+                if *page == Page::Devices && !can_manage {
+                    return false;
+                }
+                if *page == Page::Users && !can_admin_users {
                     return false;
                 }
                 if tokens.is_empty() {
@@ -3552,17 +3565,9 @@ impl Desktop {
                     }))
                     .into_any_element()
             };
-            let mut row_item = row()
-                .id(("chat-history-row", i))
-                .group(format!("chat-history-hover-{i}"))
-                .w_full()
-                .min_w_0()
-                .gap(px(2.))
-                .rounded(px(radius::CONTROL))
-                .when(active, |r| r.bg(cx.theme().accent.opacity(0.55)))
-                .child(div().flex_1().min_w_0().child(title_block));
+            let mut main_col = column().flex_1().min_w_0().child(title_block);
             if let Some(snippet) = snippet {
-                row_item = row_item.child(div().ml(px(10.)).mr(px(6.)).pb(px(3.)).child(
+                main_col = main_col.child(div().ml(px(10.)).mr(px(6.)).pb(px(3.)).child(
                     crate::observed(highlighted_snippet(
                         cx,
                         ("chat-snippet", i),
@@ -3571,6 +3576,15 @@ impl Desktop {
                     )),
                 ));
             }
+            let mut row_item = row()
+                .id(("chat-history-row", i))
+                .group(format!("chat-history-hover-{i}"))
+                .w_full()
+                .min_w_0()
+                .gap(px(2.))
+                .rounded(px(radius::CONTROL))
+                .when(active, |r| r.bg(cx.theme().accent.opacity(0.55)))
+                .child(main_col);
             let armed = self.delete_confirm.is_armed_for(&id);
             if armed && !self.busy {
                 row_item = row_item

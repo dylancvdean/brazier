@@ -1043,25 +1043,36 @@ impl Desktop {
     }
 
     pub fn ensure_inline_image(&mut self, blob: &Value, cx: &mut Context<Self>) {
+        const MAX_INLINE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
         let Some(hash) = blob["sha256"].as_str() else {
             return;
         };
+        if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return;
+        }
         if self.image_cache.contains_key(hash) || self.image_loading.contains(hash) {
             return;
         }
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
+        let generation = self.connection_generation;
         let hash_owned = hash.to_owned();
         let mime = blob["mime_type"].as_str().unwrap_or("image/png").to_owned();
         self.image_loading.insert(hash_owned.clone());
         let loading_hash = hash_owned.clone();
         let handle = self.runtime.spawn(async move {
-            let bytes =
+            let mut response =
                 checked(client.request(Method::GET, &format!("/api/v1/blobs/{hash_owned}")))
-                    .await?
-                    .bytes()
                     .await?;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                anyhow::ensure!(
+                    bytes.len().saturating_add(chunk.len()) <= MAX_INLINE_IMAGE_BYTES,
+                    "Inline image exceeds maximum size"
+                );
+                bytes.extend_from_slice(&chunk);
+            }
             let format = match mime.as_str() {
                 "image/jpeg" => ImageFormat::Jpeg,
                 "image/webp" => ImageFormat::Webp,
@@ -1070,12 +1081,15 @@ impl Desktop {
             };
             anyhow::Ok((
                 hash_owned,
-                std::sync::Arc::new(Image::from_bytes(format, bytes.to_vec())),
+                std::sync::Arc::new(Image::from_bytes(format, bytes)),
             ))
         });
         cx.spawn(async move |this, cx| {
             let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
+                if v.connection_generation != generation {
+                    return;
+                }
                 match result {
                     Ok((hash, image)) => {
                         v.image_loading.remove(&hash);

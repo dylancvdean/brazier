@@ -284,8 +284,8 @@ impl Desktop {
                         state.context_slider = Some(slider);
                         state.residency = residency;
                         for key in ["temperature", "top_p"] {
-                            if !source[key].is_null() {
-                                let value = source[key].to_string();
+                            if let Some(number) = source[key].as_f64() {
+                                let value = crate::foundation::format_decimal(number);
                                 form.inputs[key].update(cx, |input, cx| {
                                     input.set_value(value.clone(), w, cx);
                                 });
@@ -369,12 +369,17 @@ impl Desktop {
 
     pub(crate) fn save_inference(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(api) = self.queue_client.as_ref().map(|client| client.api()) else {
+            self.after_save_nav = None;
             return;
         };
         let Some(state) = self.inference.as_mut().filter(|state| !state.saving) else {
+            self.after_save_nav = None;
             return;
         };
-        let Some(form) = &state.form else { return };
+        let Some(form) = &state.form else {
+            self.after_save_nav = None;
+            return;
+        };
         if let Some(max) = state.capabilities["max_context_length"]
             .as_u64()
             .filter(|max| *max > 0)
@@ -408,12 +413,16 @@ impl Desktop {
             Ok(changes) => changes,
             Err(error) => {
                 state.error = Some(error.to_string());
+                self.after_save_nav = None;
                 cx.notify();
                 return;
             }
         };
         let global_changed = !global.as_object().unwrap().is_empty();
         if !global_changed && profile.is_none() {
+            if let Some(nav) = self.after_save_nav.take() {
+                self.execute_pending_nav(nav, window, cx);
+            }
             return;
         }
         let request = state.request;
@@ -493,15 +502,24 @@ impl Desktop {
                             let _ = form;
                         }
                         v.notice = "Inference settings saved".into();
+                        let pending_nav = v.after_save_nav.take();
                         if v.picker == Some(Picker::Inference) {
                             v.pending_confirm = None;
                             v.picker = None;
-                            if let Some(focus) = v.picker_return.take() {
+                            if pending_nav.is_none()
+                                && let Some(focus) = v.picker_return.take()
+                            {
                                 focus.focus(window, cx);
                             }
                         }
+                        if let Some(nav) = pending_nav {
+                            v.execute_pending_nav(nav, window, cx);
+                        }
                     }
-                    Err(error) => state.error = Some(format!("{error:#}")),
+                    Err(error) => {
+                        v.after_save_nav = None;
+                        state.error = Some(format!("{error:#}"));
+                    }
                 }
                 cx.notify();
             });
@@ -548,9 +566,6 @@ impl Desktop {
                 state.saving,
                 cx,
             ))
-            .when(text(&state.residency["model_id"]) == state.model, |body| {
-                body.child(residency_bars(&state.residency, cx))
-            })
             .child(heading("Host defaults"))
             .child(caption(
                 "Applies to Chat and Agent on this host, unless the model profile overrides it.",
@@ -596,7 +611,11 @@ impl Desktop {
                     let mut context = column()
                         .gap_1()
                         .flex_shrink_0()
-                        .child(row().justify_between().child(label).child(current));
+                        .child(row().justify_between().child(label).child(current))
+                        .child(
+                            crate::ember::field(&form.inputs["context_size"], cx)
+                                .disabled(disabled),
+                        );
                     if let Some(slider) = &state.context_slider {
                         context = context.child(
                             crate::ember::slider(slider)
@@ -613,6 +632,10 @@ impl Desktop {
                                 .child(caption(first.to_string(), cx))
                                 .child(caption(last.to_string(), cx)),
                         );
+                    }
+                    if let Some(max) = state.capabilities["max_context_length"].as_u64() {
+                        context =
+                            context.child(caption(format!("Model maximum · {max} tokens"), cx));
                     }
                     body.child(context)
                 }
@@ -635,18 +658,12 @@ impl Desktop {
                         "max_tool_rounds" => "Most tool-call rounds one reply may take. Blank allows as many as the model asks for.".to_owned(),
                         _ => kind.hint(),
                     };
-                    let mut field_column = column()
+                    let field_column = column()
                         .flex_1()
                         .min_w_0()
                         .gap_1()
                         .child(crate::ember::field(&form.inputs[key], cx).disabled(disabled))
                         .child(caption(hint, cx));
-                    if key == "context_size"
-                        && let Some(max) = state.capabilities["max_context_length"].as_u64()
-                    {
-                        field_column = field_column
-                            .child(caption(format!("Model maximum · {max} tokens"), cx));
-                    }
                     body.child(
                         row()
                             .gap_2()
@@ -865,7 +882,11 @@ impl Desktop {
                     .filter(|_| v.chat_settings.request == request && !v.chat_settings.saving)
             {
                 state.inputs["temperature"].update(cx, |input, cx| {
-                    input.set_value(value.to_string(), window, cx)
+                    input.set_value(
+                        crate::foundation::format_decimal(f64::from(*value)),
+                        window,
+                        cx,
+                    )
                 });
                 cx.notify();
             }
@@ -887,7 +908,11 @@ impl Desktop {
                     .filter(|_| v.chat_settings.request == request && !v.chat_settings.saving)
             {
                 state.inputs["top_p"].update(cx, |input, cx| {
-                    input.set_value(value.to_string(), window, cx)
+                    input.set_value(
+                        crate::foundation::format_decimal(f64::from(*value)),
+                        window,
+                        cx,
+                    )
                 });
                 cx.notify();
             }
@@ -1258,87 +1283,6 @@ impl Desktop {
         );
         body
     }
-}
-
-fn residency_bars(residency: &Value, cx: &Context<Desktop>) -> Div {
-    let gpu = residency["gpu_bytes"].as_u64().unwrap_or_default();
-    let cpu = residency["cpu_bytes"].as_u64().unwrap_or_default();
-    let ssd = residency["ssd_bytes"].as_u64().unwrap_or_default();
-    let gpu_kv = residency["gpu_kv_bytes"].as_u64().unwrap_or_default();
-    let cpu_kv = residency["cpu_kv_bytes"].as_u64().unwrap_or_default();
-    let capacity = residency["gpu_capacity_bytes"].as_u64().unwrap_or_default();
-    let total = gpu
-        .saturating_add(cpu)
-        .saturating_add(ssd)
-        .saturating_add(gpu_kv)
-        .saturating_add(cpu_kv);
-    if total == 0 {
-        return div();
-    }
-    let scale = if capacity > 0 {
-        capacity.max(total) as f32
-    } else {
-        total as f32
-    };
-    let bar = |label: String, bytes: u64, color: Hsla, cx: &Context<Desktop>| {
-        if bytes == 0 {
-            return None;
-        }
-        let frac = (bytes as f32 / scale).clamp(0.0, 1.0);
-        let is_gpu = label.contains("GPU");
-        Some(
-            column()
-                .gap(px(2.))
-                .child(
-                    row()
-                        .justify_between()
-                        .child(caption(label, cx))
-                        .child(caption(
-                            if capacity > 0 && bytes <= capacity && is_gpu {
-                                format!(
-                                    "{} / {}",
-                                    crate::domains::models::downloads::format_bytes(bytes),
-                                    crate::domains::models::downloads::format_bytes(capacity)
-                                )
-                            } else {
-                                crate::domains::models::downloads::format_bytes(bytes)
-                            },
-                            cx,
-                        )),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(5.))
-                        .rounded_full()
-                        .overflow_hidden()
-                        .bg(cx.theme().secondary)
-                        .child(div().h_full().w(relative(frac)).rounded_full().bg(color)),
-                ),
-        )
-    };
-    let mut bars = column().gap_2().pt_1();
-    for item in [
-        bar(
-            format!(
-                "GPU weights · {}",
-                residency["placement"].as_str().unwrap_or("resident")
-            ),
-            gpu,
-            cx.theme().primary,
-            cx,
-        ),
-        bar("GPU KV cache".into(), gpu_kv, cx.theme().info, cx),
-        bar("System RAM weights".into(), cpu, cx.theme().warning, cx),
-        bar("System RAM KV cache".into(), cpu_kv, cx.theme().success, cx),
-        bar("SSD streaming".into(), ssd, cx.theme().danger, cx),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        bars = bars.child(item);
-    }
-    bars
 }
 
 fn context_presets(max: Option<u64>) -> Vec<u64> {

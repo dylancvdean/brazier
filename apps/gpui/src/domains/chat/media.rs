@@ -168,19 +168,20 @@ async fn playback_source(
 
 impl Desktop {
     pub(crate) fn load_chat_images(&mut self, cx: &mut Context<Self>) {
-        if self.options.private {
-            for message in &self.messages {
-                let Some(id) = message["id"].as_str() else {
-                    continue;
-                };
-                for (index, part) in message["content"].as_array().into_iter().flatten().enumerate() {
-                    if part["type"] == "image_url" {
-                        self.chat_media.private_images
-                            .entry((id.to_owned(), index))
-                            .or_insert_with(|| private_image(part));
-                    }
+        for message in &self.messages {
+            let Some(id) = message["id"].as_str() else {
+                continue;
+            };
+            for (index, part) in message["content"].as_array().into_iter().flatten().enumerate() {
+                if part["type"] == "image_url" {
+                    self.chat_media
+                        .private_images
+                        .entry((id.to_owned(), index))
+                        .or_insert_with(|| private_image(part));
                 }
             }
+        }
+        if self.options.private {
             return;
         }
         let blobs: Vec<_> = self
@@ -431,7 +432,13 @@ impl Desktop {
                 match kind {
                     "image_url" => {
                         let url = part["image_url"]["url"].as_str().unwrap_or_default();
-                        if let Some(image) = private_image(part) {
+                        let decoded = self
+                            .chat_media
+                            .private_images
+                            .get(&(message_id.clone(), part_index))
+                            .and_then(|cached| cached.clone())
+                            .or_else(|| private_image(part));
+                        if let Some(image) = decoded {
                             cards = cards.child(
                                 column()
                                     .id(eid("private-attachment"))
@@ -497,7 +504,13 @@ impl Desktop {
             match kind {
                 "image_url" => {
                     let url = part["image_url"]["url"].as_str().unwrap_or_default();
-                    if let Some(image) = private_image(part) {
+                    let decoded = self
+                        .chat_media
+                        .private_images
+                        .get(&(message_id.clone(), part_index))
+                        .and_then(|cached| cached.clone())
+                        .or_else(|| private_image(part));
+                    if let Some(image) = decoded {
                         cards = cards.child(
                             column()
                                 .id(eid("data-image"))

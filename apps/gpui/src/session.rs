@@ -1436,12 +1436,15 @@ impl ComputerTurn {
         };
         let requires_approval = action.requires_approval(ComputerPermissionMode::Ask);
         if !requires_approval && !trusted {
+            let location = json!({
+                "kind": if target == "desktop" { "desktop" } else { "browser" },
+            });
             let decision = ask_computer(
                 events,
                 chat,
                 target,
                 &action_json,
-                &Value::Null,
+                &location,
                 &mut self.overlay,
                 journal,
                 &pending,

@@ -173,23 +173,28 @@ pub fn attach(
                     let _ = handle.update(cx, |_, window, cx| show(window, cx));
                 }
                 Request::Quit => {
-                    let handled = handle
+                    let deferred = handle
                         .update(cx, |_, window, cx| {
                             if let Some(view) = quit_view.upgrade() {
                                 view.update(cx, |view, cx| {
                                     if view.has_unsaved_edits(cx) {
+                                        show(window, cx);
                                         view.request_quit(window, cx);
+                                        true
                                     } else {
                                         cx.quit();
+                                        false
                                     }
-                                });
+                                })
                             } else {
                                 cx.quit();
+                                false
                             }
                         })
-                        .is_ok();
-                    let _ = handled;
-                    break;
+                        .unwrap_or(false);
+                    if !deferred {
+                        break;
+                    }
                 }
             }
         }

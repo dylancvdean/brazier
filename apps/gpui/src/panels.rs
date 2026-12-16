@@ -278,7 +278,7 @@ pub(crate) fn form(
                         && !key.modifiers.shift
                         && !key.modifiers.alt
                         && !state.read(cx).is_composing()
-                        && v.picker.is_none()
+                        && (v.picker.is_none() || v.picker == Some(Picker::Settings))
                         && v.after_discard.is_none()
                     {
                         w.prevent_default();

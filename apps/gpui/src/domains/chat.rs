@@ -379,21 +379,13 @@ impl Desktop {
                             .child("Models are installed on this host, but none is selected for chat."),
                     )
                     .child(
-                        row().gap_2().flex_wrap().justify_center()
-                            .child(
-                                control("setup", "Set Up a Model…", true, cx).on_click(
-                                    cx.listener(|v, _, window, cx| {
-                                        v.show_picker(Picker::Models, window, cx)
-                                    }),
-                                ),
-                            )
-                            .child(
-                                control("choose-model-empty", "Choose Model", false, cx).on_click(
-                                    cx.listener(|v, _, window, cx| {
-                                        v.show_picker(Picker::Models, window, cx)
-                                    }),
-                                ),
+                        row().gap_2().flex_wrap().justify_center().child(
+                            control("choose-model-empty", "Choose Model…", true, cx).on_click(
+                                cx.listener(|v, _, window, cx| {
+                                    v.show_picker(Picker::Models, window, cx)
+                                }),
                             ),
+                        ),
                     );
             } else if selected_missing {
                 empty = empty
@@ -768,15 +760,26 @@ impl Desktop {
                         }
                     }
                     chat_extras::TurnSegment::Tool { index } => {
-                        if show
-                            && let Some(tool) = trace.tools.get(*index)
-                        {
-                            content = content.child(self.render_tool_card(
-                                tool,
-                                &trace_scope,
-                                *index,
-                                cx,
-                            ));
+                        if let Some(tool) = trace.tools.get(*index) {
+                            if show {
+                                content = content.child(self.render_tool_card(
+                                    tool,
+                                    &trace_scope,
+                                    *index,
+                                    cx,
+                                ));
+                            } else {
+                                for (media_index, part) in tool.media.iter().enumerate() {
+                                    if let Some(media) = self.chat_media_part(
+                                        part,
+                                        &format!("{trace_scope}-tool-{index}-media"),
+                                        media_index,
+                                        cx,
+                                    ) {
+                                        content = content.child(media);
+                                    }
+                                }
+                            }
                         }
                     }
                     chat_extras::TurnSegment::Media { part, .. } => {
@@ -1978,15 +1981,14 @@ impl Desktop {
             .child(
                 control("recall", "Recall memory", self.options.memory, cx)
                     .toggled(self.options.memory)
-                    .disabled(self.busy || !supports_tools)
-                    .when_some(unavailable_reason, |b, reason| b.tooltip(reason))
+                    .disabled(self.busy)
                     .icon(if self.options.memory {
                         Glyph::CircleCheck
                     } else {
                         Glyph::Circle
                     })
                     .on_click(cx.listener(move |v, _, _, cx| {
-                        if v.busy || !supports_tools {
+                        if v.busy {
                             return;
                         }
                         v.options.memory = !v.options.memory;

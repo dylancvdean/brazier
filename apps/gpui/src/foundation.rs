@@ -605,19 +605,16 @@ pub fn contrast_ink_rgb(background: u32) -> u32 {
 fn status_code_and_detail(text: &str) -> Option<(u16, String)> {
     let bytes = text.as_bytes();
     for i in 0..bytes.len().saturating_sub(3) {
-        if !bytes[i].is_ascii_digit() {
+        if !bytes[i..i + 3].iter().all(u8::is_ascii_digit) {
             continue;
         }
         if i > 0 && (bytes[i - 1].is_ascii_digit() || bytes[i - 1] == b':') {
             continue;
         }
-        let code = &text[i..i + 3];
-        if !code.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
         if bytes.get(i + 3) != Some(&b' ') {
             continue;
         }
+        let code = &text[i..i + 3];
         let Some(code) = code.parse::<u16>().ok().filter(|c| (400..600).contains(c)) else {
             continue;
         };
