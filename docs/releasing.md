@@ -10,7 +10,6 @@ versions. The workflow verifies the exact tagged commit and builds these package
 - **Brazier.dmg** contains the Apple Silicon GPUI app and the verified daemon and safety helper. Apple Developer ID signing and notarization are mandatory.
 - **latest-mac.yml** points existing Electron installations to **Brazier-<version>-arm64-mac.zip**, made from the same stapled GPUI app. Keep the bundle identifier `com.brazier.desktop` and Developer ID team unchanged. The GPUI Sparkle feed uses this same ZIP.
 - **Brazier-appcast.xml** is the GPUI application’s Sparkle feed and is required for publication. It uses the workflow run number for the build and keeps beta releases on the beta channel.
-- **BrazierNative-macOS-arm64.dmg** and the native ZIP retain the SwiftUI app and its independent Sparkle feed.
 - **Brazier.AppImage** contains the x86_64 GPUI client, daemon, safety helper and input guard.
 - **latest-linux.yml** lets existing x86_64 Electron AppImages update to that GPUI AppImage. The Linux installer check verifies the generated feed against the packaged file before publication.
 - **Brazier-Setup.exe** installs the x86_64 GPUI app, daemon and safety helper. Windows remains experimental.
@@ -32,7 +31,7 @@ the first match, even if another version is marked latest. Verify the ZIP agains
 the manifest's base64 SHA-512 digest. For a manual Mac migration, quit Brazier
 and replace the Electron app in Applications with the app from Brazier.dmg.
 Both clients use `~/Library/Application Support/Brazier` for daemon data.
-A push to master builds and smoke-tests unsigned Linux and Windows installers on
+A push to master builds and smoke-tests unsigned Linux, macOS, and Windows packages on
 the CI runners without invoking the release workflow. Windows remains experimental.
 
 Build a local macOS candidate with `bash apps/gpui/bundle.sh release`. It uses
@@ -86,21 +85,20 @@ signature to this repository's tagged release workflow.
 Every push to `master` warms the release Rust profiles for Linux, macOS and
 Windows. Release jobs use matching shared cache keys and restore those trusted
 branch caches; they do not rely on a previous tag's isolated cache. The first
-run after a toolchain or dependency change can still be cold. SwiftPM build
-products are also cached using the Xcode/Swift/SDK versions, dependencies and
-source files. Stale branch CI runs are canceled when a newer commit is pushed.
+run after a toolchain or dependency change can still be cold. Stale branch CI
+runs are canceled when a newer commit is pushed.
 
-Both macOS applications consume one daemon artifact built with a macOS 14
-deployment target. Consumers verify its exact source commit, target and file
-checksums before independently signing their bundles. Artifact compilation runs
-in parallel with verification. Linux and Windows retain their own cached builds.
+Each platform job checks out the exact validated commit SHA (`needs.validate.outputs.commit`)
+and builds its own release binaries directly from that commit. The macOS job
+compiles the GPUI app, daemon, and safety helper in a single job with a macOS 14
+deployment target before signing, notarizing, and smoke-testing the DMG.
 
-Release verification reuses the `rust`, Linux desktop and qualification-contract
-jobs from a `master` push of the **exact tagged commit**. It waits for those jobs
+Release verification reuses the `rust` and `qualification-contracts` jobs from a
+`master` push of the **exact tagged commit**. It waits for those jobs
 without waiting for optional platform tests or cache warming. Failed, canceled or
 skipped required checks block publication. If no matching branch CI run exists,
 the release runs its full standalone verification suite. The helper tests are
-included in `pnpm qualification:test`.
+included in `npm run qualification:test`.
 
 The Windows workspace test suite includes the AppContainer tests, so CI runs
 those tests once rather than repeating the entire module in a second step.

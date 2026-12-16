@@ -9,8 +9,9 @@ it('keeps voice unavailable in a default build', async () => {
   expect(features.voiceModeAvailable('chat')).toBe(true)
 })
 
-it('retains voice for explicitly enabled builds', async () => {
+it('keeps legacy voice disabled even if the old build global is set', async () => {
   vi.stubGlobal('__BRAZIER_VOICE_ENABLED__', true)
   const features = await import('./buildFeatures')
-  expect(features.voiceModeAvailable('voice')).toBe(true)
+  expect(features.VOICE_ENABLED).toBe(false)
+  expect(features.voiceModeAvailable('voice')).toBe(false)
 })

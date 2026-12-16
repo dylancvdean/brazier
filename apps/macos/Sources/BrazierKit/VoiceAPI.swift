@@ -22,7 +22,10 @@ public enum TranscriptionEvent: Equatable, Sendable {
 
 extension BrazierClient {
     public func startVoice(model: String, persona: String, voice: String) async throws -> VoiceSession {
-        var body: [String: JSONValue] = ["supported_protocols": .array([.string("openai-realtime-duplex")])]
+        // VoiceController still speaks the legacy binary wire format, so do not
+        // advertise openai-realtime-duplex until the Swift voice client is
+        // ported; the daemon's protocol guard rejects unsupported clients.
+        var body: [String: JSONValue] = ["supported_protocols": .array([])]
         if !model.isEmpty { body["model_id"] = .string(model) }
         if !persona.isEmpty { body["persona_text"] = .string(persona) }
         _ = voice

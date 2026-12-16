@@ -5,6 +5,8 @@ export type BuildEngine =
   | 'mlx-lm'
   | 'mlx-vlm'
   | 'vllm'
+  | 'vllm-omni'
+  | 'fish-mlx'
   | 'whisper.cpp'
   | 'streaming-asr'
   | 'stable-diffusion.cpp'

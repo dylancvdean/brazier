@@ -256,6 +256,8 @@ const DISCOVER_ENGINE_LABELS: Record<DiscoverEngine, string> = {
 const BUILD_ENGINE_LABELS: Record<BuildEngine, string> = {
   ...DISCOVER_ENGINE_LABELS,
   vllm: 'Language · vLLM (experimental)',
+  'vllm-omni': 'Voice · vLLM-Omni',
+  'fish-mlx': 'Voice · Fish MLX',
   whisperkit: 'ASR · WhisperKit'
 }
 
@@ -278,6 +280,14 @@ const BUILD_ENGINE_DEFAULTS: Record<
   vllm: {
     repository: 'https://github.com/vllm-project/vllm',
     revision: 'main'
+  },
+  'vllm-omni': {
+    repository: 'https://github.com/vllm-project/vllm-omni',
+    revision: 'main'
+  },
+  'fish-mlx': {
+    repository: 'https://github.com/ml-explore/mlx-lm',
+    revision: 'bundled'
   },
   'whisper.cpp': {
     repository: 'https://github.com/ggml-org/whisper.cpp',
@@ -4438,7 +4448,7 @@ type RuntimeTab = 'language' | 'speech' | 'media'
 /** Engines grouped by modality, mirroring the main UI's Chat/Voice/Generate split. */
 const RUNTIME_TAB_ENGINES: Record<RuntimeTab, string[]> = {
   language: ['llama.cpp', 'mlx-lm', 'mlx-vlm', 'vllm'],
-  speech: ['whisper.cpp', 'whisperkit', 'streaming-asr'],
+  speech: ['whisper.cpp', 'whisperkit', 'streaming-asr', 'vllm-omni', 'fish-mlx'],
   media: ['stable-diffusion.cpp']
 }
 
@@ -4454,6 +4464,8 @@ const BUILD_ENGINE_PLATFORMS: Partial<Record<BuildEngine, string[]>> = {
   'mlx-lm': ['macos-arm64'],
   'mlx-vlm': ['macos-arm64'],
   vllm: ['linux-x64', 'linux-arm64', 'macos-arm64'],
+  'vllm-omni': ['linux-x64', 'linux-arm64'],
+  'fish-mlx': ['macos-arm64'],
   'streaming-asr': ['macos-arm64', 'macos-x64', 'linux-x64', 'linux-arm64'],
   'stable-diffusion.cpp': [
     'linux-x64',

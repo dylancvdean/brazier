@@ -99,9 +99,14 @@ describe('modelLibraryKey and modelDisplayName', () => {
       subtitle: 'Gen · sd.cpp · Video'
     })
 
-    expect(modelDisplayName('personaplex:nvidia/personaplex-7b-v1')).toEqual({
-      title: 'personaplex-7b-v1',
-      subtitle: 'Voice · PersonaPlex · Local library'
+    expect(modelDisplayName('vllm-omni:fishaudio/realtime1-mini-thinker')).toEqual({
+      title: 'realtime1-mini-thinker',
+      subtitle: 'Voice · vLLM-Omni · Local library'
+    })
+
+    expect(modelDisplayName('fish-mlx:pratikgx/realtime1-mini-thinker-mlx-4bit')).toEqual({
+      title: 'realtime1-mini-thinker-mlx-4bit',
+      subtitle: 'Voice · Fish MLX · Local library'
     })
 
     expect(modelDisplayName('whisper:ggerganov/ggml-large-v3-turbo.bin')).toEqual({

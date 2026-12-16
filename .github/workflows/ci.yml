@@ -132,6 +132,16 @@ jobs:
       - name: Build unsigned macOS release bundle
         if: runner.os == 'macOS'
         run: bash apps/gpui/bundle.sh release
+      - name: Smoke-test unsigned macOS release bundle
+        if: runner.os == 'macOS'
+        env:
+          BRAZIER_BUILD_COMMIT: ${{ github.sha }}
+          BRAZIER_PACKAGE_SMOKE: '1'
+          BRAZIER_PACKAGE_SMOKE_OUTPUT: ${{ runner.temp }}/qualification-results/macos-arm64-bundle.json
+          BRAZIER_DATA_DIR: ${{ runner.temp }}/brazier-smoke-data
+        run: |
+          mkdir -p "$RUNNER_TEMP/qualification-results"
+          apps/gpui/dist/Brazier.app/Contents/MacOS/brazier
       - name: Assemble unsigned GPUI test package
         if: runner.os != 'macOS'
         shell: bash

@@ -116,7 +116,8 @@ final class GenerationVoiceTests: XCTestCase {
         let client = BrazierClient(origin: URL(string: "https://localhost:1234")!, apiKey: "test")
         let request = try XCTUnwrap(client.voiceSocket(session, prompt: "a + b").originalRequest)
         XCTAssertEqual(request.url?.scheme, "wss")
-        XCTAssertTrue(request.url?.absoluteString.contains("a%20%2B%20b") == true)
+        XCTAssertEqual(request.url?.path, "/api/v1/voice/sessions/v/stream")
+        XCTAssertNil(request.url?.query)
         XCTAssertEqual(request.value(forHTTPHeaderField: "Sec-WebSocket-Protocol"), "brazier.voice.test")
         XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
     }
