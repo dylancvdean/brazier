@@ -208,6 +208,7 @@ fn percentile(values: &[f64], fraction: f64) -> f64 {
 
 /// Convert captured 48 kHz frames into 16 kHz mono PCM16LE, matching dictation
 /// WAV output and the ASR endpoint's preferred format.
+#[allow(dead_code)]
 pub fn append_frames_pcm_16k(pcm: &mut Vec<u8>, frames: &[Vec<f32>], sample_rate: u32) {
     if sample_rate == crate::domains::voice::vad::RATE {
         for frame in frames {

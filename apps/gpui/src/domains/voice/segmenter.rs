@@ -45,12 +45,11 @@ impl Default for SegmenterOptions {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct CapturedUtterance {
-    #[allow(dead_code)]
     pub id: u64,
     pub frames: Vec<Vec<f32>>,
     pub sample_rate: u32,
-    #[allow(dead_code)]
     pub voiced_frames: u32,
     pub closed_at: std::time::Instant,
 }

@@ -5,7 +5,7 @@
 use crate::{
     daemon::{Daemon, checked},
     domains::voice::{
-        capture::{SpeechCapture, append_frames_pcm_16k},
+        capture::SpeechCapture,
         segmenter::SegmentEvent,
         types::{LiveSessionConfig, VoiceEvent, VoiceJob, VoicePhase},
         vad::{AudioFrame, FRAME, RATE, append_pcm_16k, rms, wav_from_pcm_16k},
@@ -546,6 +546,7 @@ async fn talk_vllm_omni(
     let mut capture = CaptureVad::new();
     let mut active_tools: usize = 0;
     let mut renew_requested = false;
+    let mut user_partial = String::new();
     let renewal_deadline = deadline;
 
     let outcome: Result<TalkOutcome> = loop {
@@ -658,6 +659,48 @@ async fn talk_vllm_omni(
                                 let _ = events.unbounded_send(Event::VoiceText(delta.to_owned()));
                             }
                         }
+                        Some(
+                            "response.audio_transcript.done"
+                            | "response.output_audio_transcript.done"
+                            | "response.text.done"
+                            | "response.output_text.done",
+                        ) => {
+                            let completed = payload["transcript"]
+                                .as_str()
+                                .or_else(|| payload["text"].as_str())
+                                .unwrap_or_default()
+                                .to_owned();
+                            let _ = events.unbounded_send(Event::Voice(
+                                VoiceEvent::AssistantDone(completed),
+                            ));
+                        }
+                        Some("response.done") => {
+                            let _ = events.unbounded_send(Event::Voice(
+                                VoiceEvent::ResponseDone,
+                            ));
+                        }
+                        Some("conversation.item.input_audio_transcription.delta") => {
+                            if let Some(delta) = payload["delta"].as_str()
+                                && !delta.is_empty()
+                            {
+                                user_partial.push_str(delta);
+                                let _ = events.unbounded_send(Event::Voice(
+                                    VoiceEvent::UserPartial(user_partial.clone()),
+                                ));
+                            }
+                        }
+                        Some("conversation.item.input_audio_transcription.failed") => {
+                            user_partial.clear();
+                            let _ = events.unbounded_send(Event::Voice(
+                                VoiceEvent::UserPartial(String::new()),
+                            ));
+                            let message = payload["error"]["message"]
+                                .as_str()
+                                .unwrap_or("User speech transcription failed");
+                            let _ = events.unbounded_send(Event::Voice(
+                                VoiceEvent::Notice(message.to_owned()),
+                            ));
+                        }
                         Some("conversation.item.input_audio_transcription.completed") => {
                             if let Some(transcript) = payload["transcript"].as_str() {
                                 let now = Instant::now();
@@ -666,6 +709,10 @@ async fn talk_vllm_omni(
                                         VoiceEvent::TranscriptWait(wait),
                                     ));
                                 }
+                                user_partial.clear();
+                                let _ = events.unbounded_send(Event::Voice(
+                                    VoiceEvent::UserPartial(String::new()),
+                                ));
                                 let _ = events.unbounded_send(Event::Voice(
                                     VoiceEvent::UserTranscript(transcript.to_owned()),
                                 ));
@@ -881,9 +928,11 @@ pub async fn dictate(
     events: &UnboundedSender<Event>,
     jobs: &mut UnboundedReceiver<Job>,
 ) -> Result<Option<Vec<u8>>> {
-    let (tx, mut frames) = mpsc::channel(25);
+    const LIMIT_SECS: u64 = 60;
+    const LIMIT_MS: u64 = LIMIT_SECS * 1_000;
+    let (tx, mut frames) = mpsc::channel(96);
     let (shutdown, stop) = std::sync::mpsc::channel::<()>();
-    let (ready, started) = tokio::sync::oneshot::channel();
+    let (ready, mut started) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("Brazier dictation".into())
         .spawn(move || {
@@ -901,52 +950,62 @@ pub async fn dictate(
                 }
             }
         })?;
-    tokio::select! {
-        result = started => result??,
-        _ = jobs.recv() => return Ok(None),
+    let mut finish_early = false;
+    loop {
+        tokio::select! {
+            result = &mut started => {
+                result??;
+                break;
+            }
+            job = jobs.recv() => match job {
+                Some(Job::Stop) | None => return Ok(None),
+                Some(Job::UseRecording) => {
+                    finish_early = true;
+                    continue;
+                }
+                _ => {}
+            },
+        }
     }
-    events.unbounded_send(Event::Status("Listening for speech…".into()))?;
+    if finish_early {
+        drop(shutdown);
+        return Ok(None);
+    }
+    let _ = events.unbounded_send(Event::Voice(VoiceEvent::DictationLevel {
+        input: 0.0,
+        elapsed_ms: 0,
+        limit_ms: LIMIT_MS,
+        speaking: false,
+    }));
+    events.unbounded_send(Event::Status("Recording · up to 60 s".into()))?;
     let mut capture = SpeechCapture::new();
     let mut pcm = Vec::new();
     let mut speaking = false;
-    let limit = tokio::time::sleep(Duration::from_secs(60));
+    let mut at_limit = false;
+    let limit = tokio::time::sleep(Duration::from_secs(LIMIT_SECS));
     tokio::pin!(limit);
     let began = Instant::now();
-    let mut next_second = 0u64;
-    let mut approved = false;
+    let mut last_emit = Instant::now() - Duration::from_millis(100);
     let mut fallback_notice_sent = false;
     'capture: loop {
-        let elapsed = began.elapsed().as_secs();
-        if elapsed >= next_second {
-            let label = if speaking { "Listening" } else { "Recording" };
-            events.unbounded_send(Event::Status(format!("{label} · {elapsed} / 60 s")))?;
-            next_second = elapsed + 1;
-        }
         tokio::select! {
             _ = &mut limit => {
-                for event in capture.flush(Instant::now()) {
-                    if let SegmentEvent::Utterance(value) = event {
-                        append_frames_pcm_16k(&mut pcm, &value.frames, value.sample_rate);
-                    }
-                }
+                at_limit = true;
                 break 'capture;
             }
             job = jobs.recv() => match job {
-                Some(Job::UseRecording) => {
-                    approved = true;
-                    for event in capture.flush(Instant::now()) {
-                        if let SegmentEvent::Utterance(value) = event {
-                            append_frames_pcm_16k(&mut pcm, &value.frames, value.sample_rate);
-                        }
-                    }
-                    break 'capture;
-                }
-                _ => return Ok(None),
+                Some(Job::UseRecording) => break 'capture,
+                Some(Job::Stop) | None => return Ok(None),
+                _ => {}
             },
             frame = frames.recv() => {
-                let frame = frame.context("Microphone disconnected")?;
-                let (segment_events, fallback_error) =
-                    capture.push_frame(&frame, RATE, Instant::now());
+                let frame = frame.context("Microphone disconnected during dictation. Check the connection and retry.")?;
+                let now = Instant::now();
+                let level = rms(&frame);
+                // Keep the whole session, including pauses between words. The
+                // user explicitly finishes (or the 60 s cap stops capture).
+                append_pcm_16k(&mut pcm, &frame);
+                let (segment_events, fallback_error) = capture.push_frame(&frame, RATE, now);
                 if let Some(error) = fallback_error
                     && !fallback_notice_sent
                 {
@@ -959,32 +1018,51 @@ pub async fn dictate(
                     match event {
                         SegmentEvent::SpeechStarted { .. }
                         | SegmentEvent::SustainedSpeech { .. } => speaking = true,
-                        SegmentEvent::Utterance(value) => {
-                            append_frames_pcm_16k(&mut pcm, &value.frames, value.sample_rate);
+                        SegmentEvent::Utterance(_) | SegmentEvent::Discarded { .. } => {
                             speaking = false;
-                            if !pcm.is_empty() {
-                                approved = true;
-                                break 'capture;
-                            }
                         }
-                        SegmentEvent::Discarded { .. } => speaking = false,
                     }
                 }
-                if pcm.len() >= 60 * 32_000 {
-                    approved = true;
+                if last_emit.elapsed() >= Duration::from_millis(60) {
+                    last_emit = now;
+                    let elapsed_ms = began
+                        .elapsed()
+                        .as_millis()
+                        .min(LIMIT_MS as u128) as u64;
+                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::DictationLevel {
+                        input: level,
+                        elapsed_ms,
+                        limit_ms: LIMIT_MS,
+                        speaking,
+                    }));
+                }
+                if pcm.len() >= LIMIT_SECS as usize * 32_000 {
+                    at_limit = true;
                     break 'capture;
                 }
             }
         }
     }
     drop(shutdown);
-    ensure!(!pcm.is_empty(), "No audio captured");
-    if !approved {
-        events.unbounded_send(Event::Status("Recording stopped at 60 s".into()))?;
+    if at_limit {
+        let _ = events.unbounded_send(Event::Voice(VoiceEvent::DictationLimit));
+        let _ = events.unbounded_send(Event::Voice(VoiceEvent::DictationLevel {
+            input: 0.0,
+            elapsed_ms: LIMIT_MS,
+            limit_ms: LIMIT_MS,
+            speaking: false,
+        }));
+        let _ = events.unbounded_send(Event::Status(
+            "Recording reached 60 s — choose Transcribe or Discard.".into(),
+        ));
         if !matches!(jobs.recv().await, Some(Job::UseRecording)) {
             return Ok(None);
         }
     }
+    ensure!(
+        !pcm.is_empty(),
+        "No audio was captured. Check that a microphone is connected and allowed, then retry."
+    );
     Ok(Some(wav_from_pcm_16k(&pcm)))
 }
 

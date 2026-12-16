@@ -200,14 +200,14 @@ pub fn fields(section: Section) -> &'static [Field] {
             Model("whisper_model", "Default whisper.cpp transcription model"),
             Model("streaming_asr_model", "Default streaming ASR model"),
             Hint(
-                "Dictation and voice prompts try whisper.cpp first and fall back to Streaming ASR when a streaming model or worker is configured.",
+                "Dictation and WAV transcription use whisper.cpp first and fall back to streaming ASR when a streaming model or worker is configured. Live voice uses a native-tool duplex model only.",
             ),
         ],
         Advanced => &[
             Heading("Experimental features"),
             Flag("voice_enabled", "Enable realtime voice mode"),
             Hint(
-                "Enables Voice mode in the workspace bar, Fish Realtime1-Mini via vLLM-Omni with native tool calling, and voice model recommendations.",
+                "Enables Voice mode in the workspace bar, native-tool duplex voice models via vLLM-Omni or Fish MLX, and voice model recommendations.",
             ),
         ],
         Generate => &[
