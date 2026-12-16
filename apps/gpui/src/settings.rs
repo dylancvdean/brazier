@@ -62,6 +62,7 @@ pub struct Form {
     pub issued_key: Option<String>,
     pub pending: Option<shell::Entry>,
     record: Option<automations::Record>,
+    utc_offset: i32,
 }
 
 fn display(value: &Value) -> String {
@@ -85,7 +86,14 @@ impl Form {
         } else {
             data
         };
-        Self::new(schema::fields(section), source, w, cx)
+        let mut form = Self::new(schema::fields(section), source, w, cx);
+        if section == Automations {
+            form.utc_offset = data["system_utc_offset_minutes"]
+                .as_i64()
+                .or_else(|| data["settings"]["utc_offset_minutes"].as_i64())
+                .unwrap_or_default() as i32;
+        }
+        form
     }
 
     pub(crate) fn new(
@@ -137,7 +145,7 @@ impl Form {
     fn has_editor(&self, section: Section) -> bool {
         match section {
             Mcp | Remote => self.editing.is_some(),
-            Automations => self.tab == 0 || self.record.is_some(),
+            Automations => true,
             Server => false,
             _ => true,
         }
@@ -145,7 +153,11 @@ impl Form {
 
     fn command(&self, section: Section, cx: &App) -> Result<Option<Change>> {
         if let Some(record) = self.record {
-            return record.command(&self.original, self.patch(record.fields(), cx)?);
+            let mut patch = self.patch(record.fields(), cx)?;
+            if matches!(record, automations::Record::Job) {
+                automations::normalize_job_patch(&mut patch, &self.original, self.utc_offset)?;
+            }
+            return record.command(&self.original, patch);
         }
         let patch = self.patch(schema::fields(section), cx)?;
         if let Some(existing) = &self.editing {
@@ -459,6 +471,7 @@ impl Desktop {
                         let kind = form.draft["schedule_kind"].as_str().unwrap_or("daily");
                         if (key == "interval_minutes" && kind != "interval")
                             || (matches!(key, "daily_hour" | "daily_minute") && kind != "daily")
+                            || (key == "run_at_local" && kind != "once")
                         {
                             continue;
                         }
@@ -685,9 +698,16 @@ impl Desktop {
     ) -> Div {
         let mut bar = row().w_full().gap_2().flex_wrap();
         let disabled = self.busy || matches!(change, Ok(None));
-        let editing = self.settings.editing.is_some();
+        let editing = self.settings.editing.is_some() || self.settings.record.is_some();
         let tab = self.settings.tab;
         let label = if editing { "Cancel" } else { "Revert" };
+        let save_label = match self.settings.record {
+            Some(record) => {
+                let create = self.settings.original["id"].is_null();
+                record.save_label(create)
+            }
+            None => "Save Changes",
+        };
         if let Err(e) = &change {
             bar = bar.child(
                 div()
@@ -714,7 +734,7 @@ impl Desktop {
                 })),
         )
         .child(
-            control("save-settings", "Save Changes", true, cx)
+            control("save-settings", save_label, true, cx)
                 .disabled(self.busy || command.is_none())
                 .on_click(cx.listener(move |v, _, _, cx| {
                     if let Some(command) = command.clone() {

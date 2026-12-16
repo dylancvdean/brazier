@@ -11,6 +11,130 @@ fn schedule_defaults() -> Value {
     })
 }
 
+fn system_offset_minutes() -> i32 {
+    crate::zots::local_timezone().1 as i32
+}
+
+fn parse_local_datetime_ms(raw: &str, offset_minutes: i32) -> Result<i64> {
+    let raw = raw.trim();
+    let naive = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M"))
+        .map_err(|_| anyhow::anyhow!("Enter a date and time as YYYY-MM-DD HH:MM."))?;
+    Ok(naive.and_utc().timestamp_millis() - i64::from(offset_minutes) * 60_000)
+}
+
+fn format_local_datetime_input(ms: i64, offset_minutes: i32) -> String {
+    let local_ms = ms + i64::from(offset_minutes) * 60_000;
+    chrono::DateTime::from_timestamp_millis(local_ms)
+        .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+pub(super) fn normalize_job_patch(patch: &mut Value, original: &Value, offset_minutes: i32) -> Result<()> {
+    let Some(object) = patch.as_object_mut() else {
+        return Ok(());
+    };
+    let Some(raw) = object.remove("run_at_local") else {
+        return Ok(());
+    };
+    let kind = patch
+        .get("schedule_kind")
+        .and_then(Value::as_str)
+        .or_else(|| original["schedule_kind"].as_str())
+        .unwrap_or("daily");
+    let raw = raw.as_str().map(str::trim).unwrap_or_default();
+    if kind != "once" {
+        return Ok(());
+    }
+    if raw.is_empty() {
+        if patch.get("run_at_ms").is_none() && original["run_at_ms"].is_null() {
+            anyhow::bail!("Choose a date and time for the one-time task.");
+        }
+        return Ok(());
+    }
+    let ms = parse_local_datetime_ms(raw, offset_minutes)?;
+    let now = chrono::Utc::now().timestamp_millis();
+    ensure!(ms > now, "Choose a future date and time for the one-time task.");
+    patch["run_at_ms"] = json!(ms);
+    Ok(())
+}
+
+fn gib_to_mib(gib: f64) -> i64 {
+    (gib * 1024.0).round() as i64
+}
+
+fn mib_to_gib_label(mib: i64) -> String {
+    if mib <= 0 {
+        "Not limited".into()
+    } else {
+        format!("{:.2} GiB", mib as f64 / 1024.0)
+    }
+}
+
+fn preview_job_summary(
+    kind: &str,
+    interval_minutes: Option<i64>,
+    hour: Option<u8>,
+    minute: Option<u8>,
+    run_at_ms: Option<i64>,
+) -> String {
+    match kind {
+        "once" => run_at_ms
+            .map(|ms| format!("Once at {}", crate::ember::format_datetime_millis(ms)))
+            .unwrap_or_else(|| "Once (choose a date and time)".into()),
+        "interval" => format!(
+            "Every {}",
+            crate::zots::format_cadence(
+                interval_minutes
+                    .filter(|minutes| *minutes > 0)
+                    .unwrap_or(DEFAULT_CADENCE_MINUTES as i64) as u64
+            )
+        ),
+        _ => format!(
+            "Daily at {:02}:{:02}",
+            hour.unwrap_or(9),
+            minute.unwrap_or(0)
+        ),
+    }
+}
+
+fn preview_next_run(
+    kind: &str,
+    interval_minutes: Option<i64>,
+    hour: Option<u8>,
+    minute: Option<u8>,
+    run_at_ms: Option<i64>,
+    now_ms: i64,
+    offset_minutes: i32,
+) -> Option<i64> {
+    match kind {
+        "once" => run_at_ms.filter(|ms| *ms > now_ms),
+        "interval" => {
+            let minutes = interval_minutes
+                .filter(|minutes| *minutes > 0)
+                .unwrap_or(DEFAULT_CADENCE_MINUTES as i64);
+            Some(now_ms + minutes * 60_000)
+        }
+        _ => {
+            let hour = hour.unwrap_or(9);
+            let minute = minute.unwrap_or(0);
+            let local_now = now_ms + i64::from(offset_minutes) * 60_000;
+            let day_ms = 24 * 60 * 60_000;
+            let mut local_midnight = local_now.div_euclid(day_ms) * day_ms;
+            let mut candidate = local_midnight
+                + i64::from(hour) * 60 * 60_000
+                + i64::from(minute) * 60_000;
+            if candidate <= local_now {
+                local_midnight += day_ms;
+                candidate = local_midnight
+                    + i64::from(hour) * 60 * 60_000
+                    + i64::from(minute) * 60_000;
+            }
+            Some(candidate - i64::from(offset_minutes) * 60_000)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +236,98 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn once_cadence_requires_a_future_local_time_and_clears_repeating_fields() -> Result<()> {
+        let offset = -420;
+        let future_ms = chrono::Utc::now().timestamp_millis() + 2 * 60 * 60_000;
+        let future_local = super::format_local_datetime_input(future_ms, offset);
+        let expected_ms = future_ms - future_ms.rem_euclid(60_000);
+        assert_eq!(super::parse_local_datetime_ms(&future_local, offset)?, expected_ms);
+
+        let mut patch = json!({"schedule_kind":"once","run_at_local":future_local});
+        super::normalize_job_patch(&mut patch, &json!({}), offset)?;
+        assert_eq!(patch["run_at_ms"], expected_ms);
+        assert!(patch.get("run_at_local").is_none());
+
+        let past_local = super::format_local_datetime_input(
+            chrono::Utc::now().timestamp_millis() - 60_000,
+            offset,
+        );
+        let mut past = json!({"schedule_kind":"once","run_at_local":past_local});
+        assert!(super::normalize_job_patch(&mut past, &json!({}), offset).is_err());
+
+        let future = chrono::Utc::now().timestamp_millis() + 3_600_000;
+        let Some(Change::Automation(Method::POST, path, body)) =
+            Record::Job.command(&schedule_defaults(), json!({
+                "name":"One shot",
+                "prompt":"Run once",
+                "schedule_kind":"once",
+                "run_at_ms":future
+            }))?
+        else {
+            panic!("Expected one-time task create");
+        };
+        assert_eq!(path, "jobs");
+        assert_eq!(body["schedule_kind"], "once");
+        assert_eq!(body["run_at_ms"], future);
+        assert!(body["interval_minutes"].is_null());
+        assert!(body["daily_hour"].is_null());
+
+        let Some(Change::Automation(Method::PATCH, _, body)) =
+            Record::Job.command(&json!({
+                "id":"job","kind":"agent_prompt","prompt":"Run once",
+                "schedule_kind":"daily","daily_hour":9,"daily_minute":0,
+                "enabled":true,"allowed_tools":[]
+            }), json!({"schedule_kind":"once","run_at_ms":future}))?
+        else {
+            panic!("Expected one-time task update");
+        };
+        assert!(body["interval_minutes"].is_null());
+        assert!(body["daily_hour"].is_null());
+        assert_eq!(body["run_at_ms"], future);
+
+        assert!(
+            Record::Job
+                .command(&schedule_defaults(), json!({
+                    "name":"Missing time","prompt":"Run once","schedule_kind":"once"
+                }))
+                .is_err()
+        );
+        assert!(
+            Record::Job
+                .command(&schedule_defaults(), json!({
+                    "name":"Past","prompt":"Run once","schedule_kind":"once","run_at_ms":1
+                }))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn resource_limit_presets_convert_gib_to_mib_and_previews_are_human_readable() {
+        assert_eq!(super::gib_to_mib(1.0), 1024);
+        assert_eq!(super::gib_to_mib(2.5), 2560);
+        assert_eq!(super::mib_to_gib_label(4096), "4.00 GiB");
+        assert_eq!(super::mib_to_gib_label(0), "Not limited");
+        assert_eq!(
+            super::preview_job_summary("interval", Some(720), None, None, None),
+            "Every 12 hours"
+        );
+        let now = 1_800_000_000_000i64;
+        let next = super::preview_next_run("interval", Some(60), None, None, None, now, 0);
+        assert_eq!(next, Some(now + 3_600_000));
+        assert!(super::preview_job_summary("daily", None, Some(9), Some(30), None).contains("09:30"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn record_editors_use_explicit_create_and_edit_verbs() {
+        assert_eq!(Record::Job.save_label(true), "Create Task");
+        assert_eq!(Record::Job.save_label(false), "Save Task");
+        assert_eq!(Record::Goal.title(true), "New Goal");
+        assert_eq!(Record::Zot.save_label(true), "Create Zot");
+        assert_eq!(Record::Access.title(false), "Member defaults");
+    }
+
+    #[::core::prelude::v1::test]
     fn webhook_changes_stay_in_host_automation_settings() -> Result<()> {
         for invalid in ["ftp://example.com", "https://", "not a URL"] {
             assert!(settings_change(&Value::Null, json!({"notify_webhook_url":invalid})).is_err());
@@ -147,7 +363,17 @@ mod tests {
 }
 
 fn schedule_summary(job: &Value) -> String {
+    if let Some(summary) = job["schedule_summary"]
+        .as_str()
+        .filter(|summary| !summary.is_empty())
+    {
+        return summary.to_owned();
+    }
     match job["schedule_kind"].as_str() {
+        Some("once") => job["run_at_ms"]
+            .as_i64()
+            .map(|ms| format!("Once at {}", crate::ember::format_datetime_millis(ms)))
+            .unwrap_or_else(|| "Once".into()),
         Some("daily") => {
             let hour = job["daily_hour"].as_u64().unwrap_or(9);
             let minute = job["daily_minute"].as_u64().unwrap_or(0);
@@ -210,6 +436,34 @@ pub(super) enum Record {
 }
 
 impl Record {
+    pub(super) fn save_label(self, create: bool) -> &'static str {
+        match (self, create) {
+            (Self::Job, true) => "Create Task",
+            (Self::Job, false) => "Save Task",
+            (Self::Goal, true) => "Create Goal",
+            (Self::Goal, false) => "Save Goal",
+            (Self::Zot, true) => "Create Zot",
+            (Self::Zot, false) => "Save Zot",
+            (Self::Steer, _) => "Send steering note",
+            (Self::Access, _) => "Save member defaults",
+            (Self::Dream, _) => "Save dreaming settings",
+        }
+    }
+
+    pub(super) fn title(self, create: bool) -> &'static str {
+        match (self, create) {
+            (Self::Job, true) => "New Task",
+            (Self::Job, false) => "Edit Task",
+            (Self::Goal, true) => "New Goal",
+            (Self::Goal, false) => "Edit Goal",
+            (Self::Zot, true) => "New Zot",
+            (Self::Zot, false) => "Edit Zot",
+            (Self::Steer, _) => "Steer Goal",
+            (Self::Access, _) => "Member defaults",
+            (Self::Dream, _) => "Dreaming settings",
+        }
+    }
+
     pub(super) fn fields(self) -> &'static [Field] {
         use Field::*;
         match self {
@@ -251,16 +505,17 @@ impl Record {
                 Model("model", "Chat model"),
                 Choice(
                     "schedule_kind",
-                    "Repeat",
-                    &[("interval", "Interval"), ("daily", "Daily")],
+                    "Cadence",
+                    &[("interval", "Interval"), ("daily", "Daily"), ("once", "Once")],
                 ),
+                Input("run_at_local", "One-time run (local time, YYYY-MM-DD HH:MM)", Text("2026-12-16 09:00")),
                 Input(
                     "interval_minutes",
                     "Interval (minutes)",
                     Optional(1, i32::MAX as i64),
                 ),
-                Input("daily_hour", "Daily hour (0–23)", Optional(0, 23)),
-                Input("daily_minute", "Daily minute (0–59)", Optional(0, 59)),
+                Input("daily_hour", "Daily time — hour (0–23)", Optional(0, 23)),
+                Input("daily_minute", "Daily time — minute (0–59)", Optional(0, 59)),
                 Choice(
                     "missed_policy",
                     "Missed runs",
@@ -336,8 +591,10 @@ impl Record {
                             "Enter the hour and minute for the daily run."
                         );
                         merged["interval_minutes"] = Value::Null;
+                        merged["run_at_ms"] = Value::Null;
                         if kind_changed {
                             changes["interval_minutes"] = Value::Null;
+                            changes["run_at_ms"] = Value::Null;
                         }
                     }
                     Some("interval") => {
@@ -345,14 +602,30 @@ impl Record {
                             merged["interval_minutes"].is_number(),
                             "Enter the interval in minutes."
                         );
-                        for key in ["daily_hour", "daily_minute"] {
+                        for key in ["daily_hour", "daily_minute", "run_at_ms"] {
                             merged[key] = Value::Null;
                             if kind_changed {
                                 changes[key] = Value::Null;
                             }
                         }
                     }
-                    _ => {}
+                    Some("once") => {
+                        let run_at = merged["run_at_ms"]
+                            .as_i64()
+                            .ok_or_else(|| anyhow::anyhow!("Choose a date and time for the one-time task."))?;
+                        let now = chrono::Utc::now().timestamp_millis();
+                        ensure!(
+                            run_at > now,
+                            "Choose a future date and time for the one-time task."
+                        );
+                        for key in ["interval_minutes", "daily_hour", "daily_minute"] {
+                            merged[key] = Value::Null;
+                            if kind_changed {
+                                changes[key] = Value::Null;
+                            }
+                        }
+                    }
+                    other => anyhow::bail!("Unknown schedule cadence: {}", other.unwrap_or("missing")),
                 }
                 "jobs".into()
             }
@@ -395,6 +668,11 @@ impl Desktop {
         control(id, label, false, cx)
             .disabled(self.busy)
             .on_click(cx.listener(move |v, _, w, cx| {
+                if v.settings.record.is_none() && v.settings.dirty(Automations, cx) {
+                    v.notice = "Save or revert changes before editing a record.".into();
+                    cx.notify();
+                    return;
+                }
                 let mut source = source.clone();
                 if matches!(kind, Record::Dream) && source["dream_prompt"].is_null() {
                     let default = v.panel["default_dream_prompt"].clone();
@@ -402,7 +680,18 @@ impl Desktop {
                         source["dream_prompt"] = default;
                     }
                 }
+                let offset = v.panel["system_utc_offset_minutes"]
+                    .as_i64()
+                    .or_else(|| v.panel["settings"]["utc_offset_minutes"].as_i64())
+                    .unwrap_or_else(|| i64::from(system_offset_minutes())) as i32;
+                if matches!(kind, Record::Job)
+                    && source["run_at_local"].is_null()
+                    && let Some(ms) = source["run_at_ms"].as_i64()
+                {
+                    source["run_at_local"] = json!(format_local_datetime_input(ms, offset));
+                }
                 let mut form = Form::new(kind.fields(), &source, w, cx);
+                form.utc_offset = offset;
                 form.editing = Some(source.clone());
                 form.record = Some(kind);
                 form.tab = v.settings.tab;
@@ -444,6 +733,425 @@ impl Desktop {
         }
     }
 
+    fn job_schedule_controls(&self, cx: &Context<Self>) -> Div {
+        let form = &self.settings;
+        let offset = form.utc_offset;
+        let read = |key: &'static str| -> String {
+            form.inputs
+                .get(key)
+                .map(|input| input.read(cx).value().to_string())
+                .unwrap_or_default()
+        };
+        let kind = {
+            let value = text(&form.draft["schedule_kind"]);
+            if value.is_empty() {
+                text(&form.original["schedule_kind"])
+            } else {
+                value
+            }
+        };
+        let interval = read("interval_minutes").trim().parse::<i64>().ok();
+        let hour = read("daily_hour").trim().parse::<u8>().ok();
+        let minute = read("daily_minute").trim().parse::<u8>().ok();
+        let run_raw = read("run_at_local");
+        let run_at_ms = parse_local_datetime_ms(&run_raw, offset).ok();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let summary = preview_job_summary(
+            &kind,
+            interval,
+            hour,
+            minute,
+            run_at_ms,
+        );
+        let next = preview_next_run(&kind, interval, hour, minute, run_at_ms, now_ms, offset);
+        let once_error = kind == "once"
+            && (run_raw.trim().is_empty() || run_at_ms.is_none_or(|ms| ms <= now_ms));
+        let default_once = format_local_datetime_input(now_ms + 60 * 60_000, offset);
+
+        let time_presets = row().gap(px(space::XS)).flex_wrap().children(
+            [("09:00", "9", "0"), ("12:00", "12", "0"), ("18:00", "18", "0")]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (label, hour, minute))| {
+                    control(("schedule-time", i), label, false, cx).on_click(cx.listener(
+                        move |v, _, window, cx| {
+                            v.settings.draft["schedule_kind"] = json!("daily");
+                            if let Some(input) = v.settings.inputs.get("daily_hour") {
+                                input.update(cx, |state, cx| state.set_value(hour, window, cx));
+                            }
+                            if let Some(input) = v.settings.inputs.get("daily_minute") {
+                                input.update(cx, |state, cx| state.set_value(minute, window, cx));
+                            }
+                            cx.notify();
+                        },
+                    ))
+                }),
+        );
+        let once_presets = row().gap(px(space::XS)).flex_wrap()
+            .child(control(("schedule-once", 0usize), "In 1 hour", false, cx).on_click({
+                let default_once = default_once.clone();
+                cx.listener(move |v, _, window, cx| {
+                    v.settings.draft["schedule_kind"] = json!("once");
+                    if let Some(input) = v.settings.inputs.get("run_at_local") {
+                        input.update(cx, |state, cx| {
+                            state.set_value(default_once.clone(), window, cx)
+                        });
+                    }
+                    cx.notify();
+                })
+            }))
+            .child(control(("schedule-once", 1usize), "Tomorrow 09:00", false, cx).on_click({
+                let tomorrow = {
+                    let local_now = chrono::Utc::now().timestamp_millis()
+                        + i64::from(offset) * 60_000;
+                    let day_ms = 24 * 60 * 60_000;
+                    let tomorrow_ms = local_now.div_euclid(day_ms) * day_ms
+                        + day_ms
+                        + 9 * 60 * 60_000;
+                    format_local_datetime_input(tomorrow_ms - i64::from(offset) * 60_000, offset)
+                };
+                cx.listener(move |v, _, window, cx| {
+                    v.settings.draft["schedule_kind"] = json!("once");
+                    if let Some(input) = v.settings.inputs.get("run_at_local") {
+                        input.update(cx, |state, cx| {
+                            state.set_value(tomorrow.clone(), window, cx)
+                        });
+                    }
+                    cx.notify();
+                })
+            }));
+        let existing_next = form.original["next_run_at_local"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        section_card(cx)
+            .child(heading("Schedule"))
+            .child(caption("Cadence presets", cx))
+            .child(row().gap(px(space::XS)).flex_wrap()
+                .child(self.self_preset("Every 15m", "interval", Some("15"), None, None, false, cx, ("schedule-preset", 0usize)))
+                .child(self.self_preset("Hourly", "interval", Some("60"), None, None, false, cx, ("schedule-preset", 1usize)))
+                .child(self.self_preset("Every 4h", "interval", Some("240"), None, None, false, cx, ("schedule-preset", 2usize)))
+                .child(self.self_preset("Every 12h", "interval", Some("720"), None, None, false, cx, ("schedule-preset", 3usize)))
+                .child(self.self_preset("Daily 9:00", "daily", None, Some("9"), Some("0"), false, cx, ("schedule-preset", 4usize)))
+                .child(self.self_preset("Once", "once", None, None, None, true, cx, ("schedule-preset", 5usize))))
+            .when(kind == "daily", |d| {
+                d.child(caption("Daily time presets", cx)).child(time_presets)
+            })
+            .when(kind == "once", |d| d.child(caption("One-time presets", cx)).child(once_presets))
+            .child(caption(format!("Schedule preview: {summary}"), cx))
+            .when_some(next, |d, next| {
+                d.child(caption(
+                    format!("Next run preview: {}", crate::ember::format_datetime_millis(next)),
+                    cx,
+                ))
+            })
+            .when_some(existing_next, |d, next| {
+                d.child(caption(format!("Host scheduled next run: {next}"), cx))
+            })
+            .when(once_error, |d| {
+                d.child(
+                    caption("Choose a future date and time for the one-time task.", cx)
+                        .text_color(cx.theme().danger),
+                )
+            })
+            .when_some(interval.filter(|minutes| *minutes > 0), |d, minutes| {
+                d.child(caption(
+                    format!("Interval: {}", crate::zots::format_cadence(minutes as u64)),
+                    cx,
+                ))
+            })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn self_preset(
+        &self,
+        label: &'static str,
+        kind: &'static str,
+        interval: Option<&'static str>,
+        hour: Option<&'static str>,
+        minute: Option<&'static str>,
+        once: bool,
+        cx: &Context<Self>,
+        id: (&'static str, usize),
+    ) -> Button {
+        let offset = self.settings.utc_offset;
+        let default_once =
+            format_local_datetime_input(chrono::Utc::now().timestamp_millis() + 60 * 60_000, offset);
+        control(id, label, false, cx).on_click(cx.listener(move |v, _, window, cx| {
+            v.settings.draft["schedule_kind"] = json!(kind);
+            if let Some(input) = v.settings.inputs.get("interval_minutes") {
+                input.update(cx, |state, cx| {
+                    state.set_value(interval.unwrap_or_default(), window, cx)
+                });
+            }
+            if let Some(input) = v.settings.inputs.get("daily_hour") {
+                input.update(cx, |state, cx| {
+                    state.set_value(hour.unwrap_or_default(), window, cx)
+                });
+            }
+            if let Some(input) = v.settings.inputs.get("daily_minute") {
+                input.update(cx, |state, cx| {
+                    state.set_value(minute.unwrap_or_default(), window, cx)
+                });
+            }
+            if once && let Some(input) = v.settings.inputs.get("run_at_local")
+                && input.read(cx).value().trim().is_empty()
+            {
+                input.update(cx, |state, cx| {
+                    state.set_value(default_once.clone(), window, cx)
+                });
+            }
+            cx.notify();
+        }))
+    }
+
+    fn automation_time_window_card(&self, cx: &Context<Self>) -> Div {
+        let form = &self.settings;
+        let start_value = form
+            .inputs
+            .get("window_start_hour")
+            .map(|input| input.read(cx).value().to_string())
+            .unwrap_or_default();
+        let end_value = form
+            .inputs
+            .get("window_end_hour")
+            .map(|input| input.read(cx).value().to_string())
+            .unwrap_or_default();
+        let enabled = !start_value.trim().is_empty() && !end_value.trim().is_empty();
+        let timezone = self.panel["system_timezone"]
+            .as_str()
+            .filter(|zone| !zone.is_empty())
+            .or_else(|| self.panel["settings"]["timezone"].as_str())
+            .unwrap_or("UTC")
+            .to_owned();
+        let offset_label = self.panel["system_utc_offset"]
+            .as_str()
+            .filter(|offset| !offset.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let minutes = self.panel["system_utc_offset_minutes"]
+                    .as_i64()
+                    .or_else(|| self.panel["settings"]["utc_offset_minutes"].as_i64())
+                    .unwrap_or_default();
+                let sign = if minutes < 0 { '-' } else { '+' };
+                let abs = minutes.abs();
+                format!("UTC{sign}{:02}:{:02}", abs / 60, abs % 60)
+            });
+        section_card(cx)
+            .child(heading("When to run"))
+            .child(caption(
+                format!("System time zone: {timezone} ({offset_label}) · derived from the host (read-only)"),
+                cx,
+            ))
+            .child(
+                crate::ember::toggle("automation-window-enabled")
+                    .label("Only run during a time window")
+                    .checked(enabled)
+                    .disabled(self.busy)
+                    .on_change(cx.listener(|v, on, window, cx| {
+                        let on = *on;
+                        if let Some(input) = v.settings.inputs.get("window_start_hour") {
+                            input.update(cx, |state, cx| {
+                                state.set_value(if on { "22" } else { "" }, window, cx)
+                            });
+                        }
+                        if let Some(input) = v.settings.inputs.get("window_end_hour") {
+                            input.update(cx, |state, cx| {
+                                state.set_value(if on { "7" } else { "" }, window, cx)
+                            });
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(enabled, |d| {
+                let mut row_div = row().gap(px(space::MD)).flex_wrap();
+                if let (Some(start), Some(end)) = (
+                    form.inputs.get("window_start_hour"),
+                    form.inputs.get("window_end_hour"),
+                ) {
+                    row_div = row_div
+                        .child(
+                            column().gap(px(space::XS))
+                                .child(caption("Start hour (0–23)", cx))
+                                .child(div().w(px(120.)).child(crate::ember::field(start, cx).small())),
+                        )
+                        .child(
+                            column().gap(px(space::XS))
+                                .child(caption("End hour (0–23)", cx))
+                                .child(div().w(px(120.)).child(crate::ember::field(end, cx).small())),
+                        );
+                }
+                d.child(row_div).child(caption(
+                    "Outside this window automatic runs are deferred using the host time zone above.",
+                    cx,
+                ))
+            })
+    }
+
+    fn automation_resource_limits_card(&self, cx: &Context<Self>) -> Div {
+        let form = &self.settings;
+        let row_for = |label: &'static str,
+                       unit: &'static str,
+                       key: &'static str,
+                       presets: Vec<(&'static str, i64)>,
+                       allow_clear: bool,
+                       cx: &Context<Self>| {
+            let Some(input) = form.inputs.get(key) else {
+                return column();
+            };
+            let raw = input.read(cx).value().trim().to_owned();
+            let current = raw.parse::<i64>().ok();
+            let human = if unit == "GiB" {
+                mib_to_gib_label(current.unwrap_or_default())
+            } else {
+                current
+                    .map(|value| format!("{value}%"))
+                    .unwrap_or_else(|| "Not limited".into())
+            };
+            let mut presets_row = row().gap(px(space::XS)).flex_wrap();
+            for (j, (preset_label, preset_value)) in presets.into_iter().enumerate() {
+                presets_row = presets_row.child(
+                    control((key, j), preset_label, current == Some(preset_value), cx).on_click(
+                        cx.listener(move |v, _, window, cx| {
+                            if let Some(input) = v.settings.inputs.get(key) {
+                                input.update(cx, |state, cx| {
+                                    state.set_value(preset_value.to_string(), window, cx)
+                                });
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                );
+            }
+            if allow_clear {
+                presets_row = presets_row.child(
+                    control((key, 99usize), "No limit", current.is_none(), cx).on_click(
+                        cx.listener(move |v, _, window, cx| {
+                            if let Some(input) = v.settings.inputs.get(key) {
+                                input.update(cx, |state, cx| state.set_value("", window, cx));
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                );
+            }
+            column().gap(px(space::XS)).child(
+                row().gap(px(space::SM)).flex_wrap().items_center()
+                    .child(div().font_weight(FontWeight::MEDIUM).child(label))
+                    .child(caption(format!("Current: {human}"), cx)),
+            )
+            .child(presets_row)
+            .child(
+                row().gap(px(space::SM)).items_center()
+                    .child(div().w(px(160.)).child(crate::ember::field(input, cx).small()))
+                    .child(caption(format!("Custom value in {unit}"), cx)),
+            )
+        };
+        let min_mem_presets: Vec<(&'static str, i64)> = vec![
+            ("1 GiB", gib_to_mib(1.0)),
+            ("2 GiB", gib_to_mib(2.0)),
+            ("4 GiB", gib_to_mib(4.0)),
+            ("8 GiB", gib_to_mib(8.0)),
+        ];
+        let max_model_presets: Vec<(&'static str, i64)> = vec![
+            ("4 GiB", gib_to_mib(4.0)),
+            ("8 GiB", gib_to_mib(8.0)),
+            ("16 GiB", gib_to_mib(16.0)),
+            ("32 GiB", gib_to_mib(32.0)),
+        ];
+        section_card(cx)
+            .child(heading("Resource limits"))
+            .child(caption(
+                "Presets convert GiB to MiB for the host. Custom MiB values remain editable.",
+                cx,
+            ))
+            .child(row_for(
+                "Minimum free memory",
+                "GiB",
+                "min_free_memory_mb",
+                min_mem_presets,
+                true,
+                cx,
+            ))
+            .child(row_for(
+                "Maximum model size",
+                "GiB",
+                "max_background_memory_mb",
+                max_model_presets,
+                true,
+                cx,
+            ))
+            .child(row_for(
+                "Maximum CPU load",
+                "%",
+                "max_cpu_load_percent",
+                vec![
+                    ("25%", 25),
+                    ("50%", 50),
+                    ("75%", 75),
+                    ("90%", 90),
+                ],
+                true,
+                cx,
+            ))
+    }
+
+    fn refresh_automations_panel(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if self.settings.dirty(Automations, cx) {
+            self.notice = "Save or revert changes before refreshing Automations.".into();
+            cx.notify();
+            return;
+        }
+        self.start(Job::Work(Command::Visit(Page::Preferences(Automations))));
+    }
+
+    fn load_more_automation_activity(&mut self, cx: &mut Context<Self>) {
+        if self.automation_activity_loading {
+            return;
+        }
+        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+            return;
+        };
+        let host = client.generation;
+        let offset = entries(&self.panel["activity"]).len();
+        self.automation_activity_loading = true;
+        let handle = self.runtime.spawn(async move {
+            let value = crate::workspace::get(
+                &client,
+                &format!("/api/v1/automations/activity?limit=50&offset={offset}"),
+            )
+            .await?;
+            let data = value["data"].as_array().cloned().unwrap_or_default();
+            let total = value["total"].as_i64().unwrap_or_default();
+            Ok::<(Vec<Value>, i64), anyhow::Error>((data, total))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |view, cx| {
+                if view.connection_generation != host {
+                    return;
+                }
+                view.automation_activity_loading = false;
+                match result {
+                    Ok((data, total)) => {
+                        if let Some(existing) = view.panel["activity"].as_array_mut() {
+                            existing.extend(data);
+                        }
+                        view.panel["activity_total"] = json!(total);
+                        view.panel["activity_offset"] = json!(entries(&view.panel["activity"]).len());
+                    }
+                    Err(error) => view.notice = format!("Could not load activity: {error:#}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(super) fn automations_panel(
         &self,
         mut body: Stateful<Div>,
@@ -452,10 +1160,73 @@ impl Desktop {
         let form = &self.settings;
         let data = &self.panel;
         if let Some(record) = form.record {
+            let create = form.original["id"].is_null();
             let fields = record.fields();
-            body = body.child(self.settings_fields(fields, cx));
+            let owning_zot = form.original["agent_id"]
+                .as_str()
+                .and_then(|id| {
+                    entries(&data["agents"])
+                        .iter()
+                        .find(|agent| agent["id"] == id)
+                        .map(|agent| text(&agent["name"]))
+                });
+            let context = match record {
+                Record::Job => format!(
+                    "{} · Owning Zot: {}",
+                    if create {
+                        "Create a scheduled task"
+                    } else {
+                        "Edit scheduled task"
+                    },
+                    owning_zot.unwrap_or_else(|| "Standalone".into())
+                ),
+                Record::Goal => format!(
+                    "{} · Owning Zot: {}",
+                    if create {
+                        "Create a goal for this Zot"
+                    } else {
+                        "Edit goal"
+                    },
+                    owning_zot.unwrap_or_else(|| "Unknown Zot".into())
+                ),
+                Record::Zot => if create {
+                    "Create a named persistent Zot".to_owned()
+                } else {
+                    "Edit persistent Zot identity and instructions".to_owned()
+                },
+                Record::Steer => "Send a steering note for the next review".to_owned(),
+                Record::Access => "Default access and quota policy for members".to_owned(),
+                Record::Dream => "Choose how dreaming runs and customize its prompt".to_owned(),
+            };
+            let cancel_tab = form.tab;
+            let mut editor = column().gap(px(space::MD)).w_full().child(
+                section_card(cx)
+                    .child(
+                        row().justify_between().gap_2().flex_wrap()
+                            .child(heading(record.title(create)))
+                            .child(
+                                control("close-automation-editor", "Cancel", false, cx)
+                                    .on_click(cx.listener(move |v, _, window, cx| {
+                                        v.settings = Form::open(
+                                            Automations,
+                                            &v.panel,
+                                            window,
+                                            cx,
+                                        );
+                                        v.settings.tab = cancel_tab;
+                                        v.notice.clear();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(caption(context, cx)),
+            );
+            editor = editor.child(self.settings_fields(fields, cx));
+            if matches!(record, Record::Job) {
+                editor = editor.child(self.job_schedule_controls(cx));
+            }
             if matches!(record, Record::Dream) {
-                body = body
+                editor = editor
                     .child(
                         control("default-prompt", "Reset to Default", false, cx)
                             .disabled(self.busy)
@@ -470,7 +1241,7 @@ impl Desktop {
                         cx,
                     ));
             }
-            return body;
+            return body.child(editor);
         }
         let fields = schema::fields(Automations);
         let patch = form.patch(fields, cx);
@@ -580,7 +1351,15 @@ impl Desktop {
                         .child(crate::ember::badge(status, status_tone, cx)),
                 );
                 let actions = if !enabled || stopped {
-                    let (timezone, offset) = crate::zots::local_timezone();
+                    let (fallback_timezone, fallback_offset) = crate::zots::local_timezone();
+                    let timezone = data["system_timezone"]
+                        .as_str()
+                        .filter(|zone| !zone.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or(fallback_timezone);
+                    let offset = data["system_utc_offset_minutes"]
+                        .as_i64()
+                        .unwrap_or(fallback_offset);
                     row().gap_2().child(
                         action(
                             "enable-automations",
@@ -641,6 +1420,23 @@ impl Desktop {
                             effective["max_additional_agents"],
                             member["runs_today"]
                         );
+                        let user_id = text(&member["user_id"]);
+                        let max_additional = effective["max_additional_agents"]
+                            .as_i64()
+                            .unwrap_or_default();
+                        let max_path = format!("access/users/{user_id}");
+                        let max_policy = policy.clone();
+                        let make_max_change = |delta: i64, path: String, policy: Value| {
+                            let new_max = (max_additional + delta).max(0);
+                            let patch = json!({
+                                "persistent_agent_allowed": policy["persistent_agent_allowed"],
+                                "additional_agents_allowed": policy["additional_agents_allowed"],
+                                "max_additional_agents": new_max
+                            });
+                            Change::Automation(Method::PUT, path, patch)
+                        };
+                        let minus_change = make_max_change(-1, max_path.clone(), max_policy.clone());
+                        let plus_change = make_max_change(1, max_path.clone(), max_policy.clone());
                         let mut access_row = column().gap(px(space::XS)).child(
                             row()
                                 .gap_2()
@@ -657,7 +1453,38 @@ impl Desktop {
                                         cx,
                                     ))
                                 })
-                                .child(caption(stats, cx)),
+                                .child(caption(stats, cx))
+                                .when(!is_admin, |r| {
+                                    r.child(
+                                        control(("member-max-minus", i), "−", false, cx)
+                                            .accessibility_label(format!(
+                                                "Decrease maximum additional Zots for {}",
+                                                text(&member["user_name"])
+                                            ))
+                                            .disabled(self.busy || max_additional <= 0)
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                v.start(Job::Work(Command::Configure(
+                                                    minus_change.clone(),
+                                                )));
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(caption(format!("Max additional Zots: {max_additional}"), cx))
+                                    .child(
+                                        control(("member-max-plus", i), "+", false, cx)
+                                            .accessibility_label(format!(
+                                                "Increase maximum additional Zots for {}",
+                                                text(&member["user_name"])
+                                            ))
+                                            .disabled(self.busy || max_additional >= 1000)
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                v.start(Job::Work(Command::Configure(
+                                                    plus_change.clone(),
+                                                )));
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
                         );
                         if !is_admin {
                             let toggle = crate::ember::toggle(("zot-access", i))
@@ -688,11 +1515,30 @@ impl Desktop {
                     "Zot enablement, notification webhook, and host limits apply to every background run on this host.",
                     cx,
                 ));
+                let custom_keys = [
+                    "window_start_hour",
+                    "window_end_hour",
+                    "min_free_memory_mb",
+                    "max_background_memory_mb",
+                    "max_cpu_load_percent",
+                ];
+                let generic_fields: Vec<Field> = fields
+                    .iter()
+                    .copied()
+                    .filter(|field| match field {
+                        Field::Input(key, ..) if custom_keys.contains(key) => false,
+                        Field::Model(key, ..) if *key == "dream_model" => false,
+                        Field::Heading("Resource limits") | Field::Heading("When to run") => false,
+                        _ => true,
+                    })
+                    .collect();
                 body.child(caption(
                     "Notification destinations: an ntfy topic or a compatible HTTP(S) webhook.",
                     cx,
                 ))
-                .child(self.settings_fields(fields, cx))
+                .child(self.settings_fields(&generic_fields, cx))
+                .child(self.automation_time_window_card(cx))
+                .child(self.automation_resource_limits_card(cx))
             }
             1 => {
                 let access = &data["access"];
@@ -850,7 +1696,30 @@ impl Desktop {
                 }
                 for (i, job) in entries(&data["jobs"]).iter().enumerate() {
                     let enabled = job["enabled"] == true;
-                    body = body
+                    let owner = job["owner"]["name"]
+                        .as_str()
+                        .or_else(|| job["owner_id"].as_str())
+                        .filter(|owner| !owner.is_empty())
+                        .unwrap_or("This user");
+                    let zot = job["agent_name"]
+                        .as_str()
+                        .or_else(|| job["zot"]["name"].as_str())
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or("Standalone");
+                    let effective_model = job["effective_model"]
+                        .as_str()
+                        .filter(|model| !model.is_empty())
+                        .map(crate::ember::model_name)
+                        .unwrap_or_else(|| "Host default chat model".into());
+                    let tool_count = job["tool_count"]
+                        .as_u64()
+                        .unwrap_or_else(|| entries(&job["effective_tools"]).len() as u64);
+                    let next_run = job["next_run_at_local"]
+                        .as_str()
+                        .filter(|next| !next.is_empty())
+                        .map(str::to_owned);
+                    let mut job_card = section_card(cx)
+                        .gap(px(space::SM))
                         .child(
                             row()
                                 .gap_2()
@@ -876,12 +1745,27 @@ impl Desktop {
                                 )),
                         )
                         .child(caption(text(&job["prompt"]), cx))
+                        .child(caption(
+                            format!(
+                                "Owner: {owner} · Zot: {zot} · Model: {effective_model} · {tool_count} {}",
+                                if tool_count == 1 { "tool" } else { "tools" }
+                            ),
+                            cx,
+                        ))
+                        .when_some(next_run, |card, next| {
+                            card.child(caption(format!("Next run: {next}"), cx))
+                        })
                         .child(self.automation_row(i, job, true, cx));
-                    for key in ["last_result", "defer_reason"] {
-                        if let Some(note) = job[key].as_str() {
-                            body = body.child(caption(note.to_owned(), cx));
-                        }
+                    if let Some(result) = job["last_result"].as_str().filter(|value| !value.is_empty()) {
+                        job_card = job_card.child(caption(format!("Last result: {result}"), cx));
                     }
+                    if let Some(reason) = job["defer_reason"].as_str().filter(|value| !value.is_empty()) {
+                        job_card = job_card.child(
+                            caption(format!("Deferred: {reason}"), cx)
+                                .text_color(cx.theme().warning),
+                        );
+                    }
+                    body = body.child(job_card);
                 }
                 body
             }
@@ -900,19 +1784,36 @@ impl Desktop {
                         cx,
                     ));
                 }
-                if let Some(last) = data["dream_last_success_ms"].as_i64()
-                    && let Some(local) = chrono::DateTime::from_timestamp_millis(last)
-                {
+                if let Some(last) = data["dream_last_success_ms"].as_i64() {
                     body = body.child(caption(
                         format!(
                             "Last consolidated {}",
-                            local
-                                .with_timezone(&chrono::Local)
-                                .format("%b %-d, %Y at %-I:%M %p")
+                            crate::ember::format_datetime_millis(last)
                         ),
                         cx,
                     ));
+                } else {
+                    body = body.child(caption("Last consolidated: never", cx));
                 }
+                if let Some(last) = data["dream_last_attempt_ms"].as_i64() {
+                    body = body.child(caption(
+                        format!(
+                            "Last attempt {}",
+                            crate::ember::format_datetime_millis(last)
+                        ),
+                        cx,
+                    ));
+                } else {
+                    body = body.child(caption("Last attempt: never", cx));
+                }
+                body = body.child(
+                    section_card(cx)
+                        .child(self.model_setting("dream_model", "Dreaming model", cx))
+                        .child(caption(
+                            "Dreaming uses the configured model, or the host default chat model when Automatic.",
+                            cx,
+                        )),
+                );
                 if memory.is_object() {
                     body = body.child(self.automation_editor(
                         "dream-settings",
@@ -999,33 +1900,62 @@ impl Desktop {
                 for (i, dream) in history.iter().enumerate() {
                     let status = text(&dream["status"]);
                     let changes = entries(&dream["changes"]);
+                    let created = dream["created_count"].as_u64().unwrap_or_else(|| {
+                        changes.iter().filter(|change| change["action"] == "created").count() as u64
+                    });
+                    let updated = dream["updated_count"].as_u64().unwrap_or_else(|| {
+                        changes.iter().filter(|change| change["action"] == "updated").count() as u64
+                    });
+                    let deleted = dream["deleted_count"].as_u64().unwrap_or_else(|| {
+                        changes.iter().filter(|change| change["action"] == "deleted").count() as u64
+                    });
+                    let when = if let Some(local) = dream["local_created_at"].as_str().filter(|value| !value.is_empty()) {
+                        local.to_owned()
+                    } else if let Some(ms) = dream["created_at_ms"].as_i64().filter(|ms| *ms > 0) {
+                        crate::ember::format_datetime_millis(ms)
+                    } else {
+                        crate::ember::humanize_timestamp(&text(&dream["created_at"]))
+                    };
+                    let model = dream["model"]
+                        .as_str()
+                        .filter(|model| !model.is_empty())
+                        .map(crate::ember::model_name);
                     body = body.child(
                         row()
                             .gap_2()
                             .flex_wrap()
-                            .child(caption(text(&dream["created_at"]), cx))
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .child(caption(when, cx))
                             .child(crate::ember::badge(
                                 crate::zots::goal_status_label(&status),
                                 crate::zots::goal_status_tone(&status),
                                 cx,
                             ))
-                            .when(!changes.is_empty(), |r| {
-                                r.child(caption(
-                                    format!(
-                                        "{} {}",
-                                        changes.len(),
-                                        if changes.len() == 1 {
-                                            "change"
-                                        } else {
-                                            "changes"
-                                        }
-                                    ),
-                                    cx,
-                                ))
-                            }),
+                            .when_some(model, |r, model| r.child(caption(model, cx)))
+                            .child(caption(
+                                format!("{created} added · {updated} updated · {deleted} removed"),
+                                cx,
+                            )),
                     );
+                    if let Some(reverted) = dream["reverted_at_ms"]
+                        .as_i64()
+                        .filter(|ms| *ms > 0)
+                    {
+                        body = body.child(caption(
+                            format!("Reverted {}", crate::ember::format_datetime_millis(reverted)),
+                            cx,
+                        ));
+                    }
                     if changes.is_empty() {
-                        body = body.child(caption("No memory changes.", cx));
+                        body = body.child(caption(
+                            dream["summary"]
+                                .as_str()
+                                .filter(|summary| !summary.is_empty())
+                                .unwrap_or("No memory changes."),
+                            cx,
+                        ));
                     }
                     for change in changes {
                         body = body.child(
@@ -1063,6 +1993,31 @@ impl Desktop {
             }
             _ => {
                 let activity = entries(&data["activity"]);
+                let total = data["activity_total"]
+                    .as_u64()
+                    .unwrap_or(activity.len() as u64)
+                    .max(activity.len() as u64);
+                body = body.child(
+                    row()
+                        .justify_between()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(heading("Recent Activity"))
+                        .child(
+                            row().gap_2().flex_wrap()
+                                .child(caption(
+                                    format!("{} of {total} entries", activity.len()),
+                                    cx,
+                                ))
+                                .child(
+                                    control("refresh-automation-activity", "Refresh", false, cx)
+                                        .disabled(self.busy || self.automation_activity_loading)
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.refresh_automations_panel(cx);
+                                        })),
+                                ),
+                        ),
+                );
                 if activity.is_empty() {
                     body = body.child(crate::ember::empty_state(
                         Glyph::RefreshCw,
@@ -1089,6 +2044,11 @@ impl Desktop {
                     {
                         meta.push(format!("{:.1}s", ms as f64 / 1000.));
                     }
+                    let when = if let Some(ms) = item["created_at_ms"].as_i64().filter(|ms| *ms > 0) {
+                        crate::ember::format_datetime_millis(ms)
+                    } else {
+                        crate::ember::humanize_timestamp(&text(&item["created_at"]))
+                    };
                     body = body.child(
                         row()
                             .gap_2()
@@ -1106,17 +2066,52 @@ impl Desktop {
                                 crate::zots::goal_status_tone(&status),
                                 cx,
                             ))
-                            .child(caption(text(&item["created_at"]), cx))
+                            .child(caption(when, cx))
                             .when(!meta.is_empty(), |r| r.child(caption(meta.join(" · "), cx))),
                     );
-                    if !text(&item["summary"]).is_empty() {
-                        body = body.child(caption(text(&item["summary"]), cx));
+                    let summary = item["summary_text"]
+                        .as_str()
+                        .or_else(|| item["summary"].as_str())
+                        .unwrap_or_default();
+                    if !summary.is_empty() {
+                        body = body.child(caption(summary.to_owned(), cx));
                     }
-                    if let Some(detail) = item["detail"].as_str() {
+                    if let Some(detail) = item["detail"].as_str().filter(|detail| !detail.is_empty()) {
+                        let escaped = detail
+                            .replace('&', "&amp;")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;");
+                        let copy_key = format!("copy-automation-activity-{}", text(&item["id"]));
                         body = body.child(
                             card(cx, radius::GROUP)
                                 .p(px(space::SM))
-                                .child(div().text_size(px(12.)).child(detail.to_owned())),
+                                .gap(px(space::SM))
+                                .child(
+                                    row().justify_between().gap_2()
+                                        .child(caption("Result", cx))
+                                        .child(crate::ember::copy_button(
+                                            ("copy-automation-activity", i),
+                                            copy_key.clone(),
+                                            "Copy result",
+                                            detail.to_owned(),
+                                            self.copy_feedback_is_copied(&copy_key),
+                                            cx,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id(("automation-activity-detail", i))
+                                        .max_h(px(240.))
+                                        .overflow_y_scroll()
+                                        .child(
+                                            gpui_kit::component::text::TextView::html(
+                                                ("automation-activity-text", i),
+                                                format!("<pre>{escaped}</pre>"),
+                                            )
+                                            .selectable(true)
+                                            .text_size(px(12.)),
+                                        ),
+                                ),
                         );
                     }
                     if item["finished_at"].is_null() {
@@ -1130,6 +2125,30 @@ impl Desktop {
                             .disabled(self.busy),
                         );
                     }
+                }
+                if activity.len() < total as usize || self.automation_activity_loading {
+                    body = body.child(
+                        row().gap_2().pt_2()
+                            .when(self.automation_activity_loading, |r| {
+                                r.child(crate::ember::spinner(cx))
+                            })
+                            .child(
+                                control(
+                                    "load-more-automation-activity",
+                                    if self.automation_activity_loading {
+                                        "Loading activity…"
+                                    } else {
+                                        "Load more activity"
+                                    },
+                                    false,
+                                    cx,
+                                )
+                                .disabled(self.automation_activity_loading)
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.load_more_automation_activity(cx);
+                                })),
+                            ),
+                    );
                 }
                 body
             }

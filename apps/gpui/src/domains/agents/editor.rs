@@ -19,6 +19,16 @@ pub(super) const PERMISSIONS: [(&str, &str); 4] = [
     ("skip-permissions", "Skip permissions"),
 ];
 
+pub(super) fn permission_help(mode: &str) -> &'static str {
+    match mode {
+        "ask" => "Ask before actions that need approval, including sandboxed commands and host access.",
+        "approve-for-me" => "Review safe actions against your instructions and auto-approve them; risky or host actions still ask you.",
+        "sandbox-only" => "Run only inside the OS sandbox. Commands cannot access the host and network access is blocked.",
+        "skip-permissions" => SKIP_PERMISSIONS_WARNING,
+        _ => "Choose how this task asks for approval.",
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Editor {
     pub(crate) scroll: ScrollHandle,
@@ -44,6 +54,16 @@ enum Content {
 
 pub(super) fn session_patch(id: &str, patch: Value, api: &Daemon) -> Result<reqwest::RequestBuilder> {
     permission_request(api, Method::PATCH, &format!("{AGENTS}/{}", path_segment(id)?), patch)
+}
+
+pub(super) fn session_title_patch(
+    id: &str,
+    title: &str,
+    api: &Daemon,
+) -> Result<reqwest::RequestBuilder> {
+    Ok(api
+        .request(Method::PATCH, &format!("{AGENTS}/{}", path_segment(id)?))
+        .json(&json!({"title": title})))
 }
 
 pub(super) fn permission_request(api: &Daemon, method: Method, path: &str, mut body: Value) -> Result<reqwest::RequestBuilder> {
@@ -323,9 +343,7 @@ impl Desktop {
                     segment(("agent-session-permission", i), label, mode == value, cx)
                         .disabled(busy || (value == "skip-permissions" && !self.can_skip_agent_permissions())
                             || (value == "sandbox-only" && self.panel["sandbox"]["sandboxed_execution"] != true))
-                        .when(value == "skip-permissions", |button| button.tooltip(
-                            SKIP_PERMISSIONS_WARNING
-                        ))
+                        .tooltip(permission_help(value))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.change_agent_permission(value, window, cx)
                         })),
@@ -356,7 +374,25 @@ impl Desktop {
                 caption(source.to_owned(), cx).max_w(px(320.)).truncate(),
             );
         }
-        let grants = entries(&self.panel["grants"]).len();
+        let grant_values = entries(&self.panel["grants"]);
+        let grants = grant_values.len();
+        let grant_tooltip = grant_values
+            .iter()
+            .map(|grant| {
+                let mut parts = Vec::new();
+                for key in ["tool", "scope", "path", "reason", "summary", "environment"] {
+                    if let Some(value) = grant[key].as_str().filter(|value| !value.is_empty()) {
+                        parts.push(value.to_owned());
+                    }
+                }
+                if parts.is_empty() {
+                    grant.to_string()
+                } else {
+                    parts.join(" · ")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         let sandbox = &self.panel["sandbox"];
         let sandbox_label = if sandbox["isolated"] == true {
             format!("Sandbox · {}", text(&sandbox["backend"]))
@@ -389,11 +425,28 @@ impl Desktop {
                         cx,
                     ))
                     .when(grants > 0, |r| {
-                        r.child(crate::ember::badge(
-                            format!("{grants} session {}", if grants == 1 { "grant" } else { "grants" }),
-                            crate::ember::Tone::Accent,
-                            cx,
-                        ))
+                        let label = format!(
+                            "{grants} session {}",
+                            if grants == 1 { "grant" } else { "grants" }
+                        );
+                        let tip = if grant_tooltip.is_empty() {
+                            label.clone()
+                        } else {
+                            format!("Session grants:\n{grant_tooltip}")
+                        };
+                        r.child(
+                            crate::ember::button("session-grants-badge")
+                                .ghost()
+                                .p_0()
+                                .rounded_full()
+                                .accessibility_label(tip.clone())
+                                .tooltip(tip)
+                                .child(crate::ember::badge(
+                                    label,
+                                    crate::ember::Tone::Accent,
+                                    cx,
+                                )),
+                        )
                     }),
             )
             .child(workspace_controls)
@@ -402,27 +455,48 @@ impl Desktop {
 
     pub(super) fn agent_editor_panel(&self, cx: &Context<Self>) -> Option<Div> {
         if self.agent_editor.pending {
-            return Some(section_card(cx).child(caption("Loading agent options…", cx)));
+            return Some(
+                section_card(cx)
+                    .max_w(px(820.))
+                    .child(row().gap(px(space::SM)).child(crate::ember::spinner(cx)).child(caption("Loading agent options…", cx))),
+            );
         }
         let state = &self.agent_editor;
         if !state.scope.as_ref().is_some_and(|scope| scope.current(self, cx)) {
             return None;
         }
-        let mut panel = section_card(cx);
+        let mut header = row().w_full().gap(px(space::SM)).items_center();
         if let Some(error) = &state.error {
-            panel = panel.child(notice(error, cx));
+            header = header.child(
+                div().flex_1().min_w_0().child(notice(error, cx)),
+            );
+        } else {
+            header = header.child(div().flex_1());
         }
-        panel = panel.child(control("close-agent-editor", "Close", false, cx).on_click(
-            cx.listener(|view, _, _, cx| {
-                view.agent_editor = Editor::default();
-                cx.notify();
-            }),
-        ));
-        Some(match state.content.as_ref() {
-            None => panel,
+        header = header.child(
+            control("close-agent-editor", "Close", false, cx).on_click(cx.listener(
+                |view, _, _, cx| {
+                    view.agent_editor = Editor::default();
+                    cx.notify();
+                },
+            )),
+        );
+        let mut body = column().id("agent-editor-scroll").gap(px(space::SM)).min_w_0();
+        match state.content.as_ref() {
+            None => {}
             Some(Content::Prompt(prompt, area)) => {
                 let input = area.clone();
-                panel.child(heading("Workspace system prompt"))
+                let prompt_text = text(&prompt["system_prompt"]);
+                header = header.child(crate::ember::copy_button(
+                    "copy-agent-prompt",
+                    "copy-agent-prompt",
+                    "Copy prompt",
+                    prompt_text.clone(),
+                    self.copy_feedback_is_copied("copy-agent-prompt"),
+                    cx,
+                ));
+                body = body
+                    .child(heading("Workspace system prompt"))
                     .child(caption(if prompt["customized"] == true {
                         "Workspace override · shared by agent tasks in this folder"
                     } else {
@@ -442,64 +516,164 @@ impl Desktop {
                             .child(heading(text(&part["placeholder"])))
                             .child(caption(text(&part["name"]), cx))
                             .child(div().text_size(px(type_scale::BODY)).child(text(&part["content"])))
-                    }))
+                    }));
             }
-            Some(Content::Tools(catalog, selected)) => panel
-                .child(heading("Agent tools"))
-                .child(caption("Changes apply to this task only. Tool approvals still follow its permission policy.", cx))
-                .children(catalog.iter().enumerate().map(|(index, tool)| {
-                    let name = text(&tool["name"]);
-                    let enabled = selected.contains(&name);
-                    let label = format!("{} · {}", text(&tool["label"]), text(&tool["risk"]));
-                    let description = text(&tool["description"]);
-                    row().gap(px(space::SM)).child(
-                        control(("agent-tool-toggle", index), label, enabled, cx)
-                            .tooltip(description)
-                            .toggled(enabled)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if let Some(Content::Tools(_, tools)) = &mut view.agent_editor.content {
-                                    if let Some(position) = tools.iter().position(|tool| tool == &name) {
-                                        tools.remove(position);
-                                    } else {
-                                        tools.push(name.clone());
+            Some(Content::Tools(catalog, selected)) => {
+                let all_names: Vec<String> = catalog.iter().map(|tool| text(&tool["name"])).collect();
+                let all_selected = !all_names.is_empty()
+                    && all_names.iter().all(|name| selected.contains(name));
+                header = header.child(heading("Agent tools"));
+                body = body
+                    .child(caption("Changes apply to this task only. Tool approvals still follow its permission policy.", cx))
+                    .child(
+                        row().gap(px(space::SM)).flex_wrap()
+                            .child(control("agent-tools-all", "All", all_selected, cx)
+                                .disabled(all_selected)
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    if let Some(Content::Tools(_, tools)) = &mut view.agent_editor.content {
+                                        *tools = all_names.clone();
+                                        cx.notify();
                                     }
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                }))
-                .child(control("save-agent-tools", "Save tool selection", true, cx).on_click(
-                    cx.listener(|view, _, window, cx| {
-                        if let Some(Content::Tools(_, tools)) = &view.agent_editor.content {
-                            let tools = tools.clone();
-                            match view.page.clone() {
-                                Page::Agent(id) => view.patch_agent_session(id, json!({"enabled_tools":tools}), window, cx),
-                                Page::Agents => {
-                                    view.fields.agent_settings.enabled_tools = Some(tools);
-                                    view.agent_editor = Editor::default();
-                                    cx.notify();
-                                }
-                                _ => {}
-                            }
+                                })))
+                            .child(control("agent-tools-none", "None", selected.is_empty(), cx)
+                                .disabled(selected.is_empty())
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    if let Some(Content::Tools(_, tools)) = &mut view.agent_editor.content {
+                                        tools.clear();
+                                        cx.notify();
+                                    }
+                                })))
+                            .child(caption(format!("{} of {} selected", selected.len(), catalog.len()), cx)),
+                    );
+                for group in ["Bundled", "This computer", "MCP"] {
+                    let mut group_rows = column().gap(px(space::SM));
+                    let mut any = false;
+                    for (index, tool) in catalog.iter().enumerate() {
+                        if tool_group(tool) != group {
+                            continue;
                         }
-                    }),
-                )),
-            Some(Content::Artifact(output)) => panel
-                .child(heading("Full tool output"))
-                .child(control("copy-agent-artifact", "Copy output", false, cx).on_click({
-                    let output = output.clone();
-                    move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(output.clone()))
-                }))
-                .child(div().text_size(px(type_scale::BODY)).child(output.clone())),
+                        any = true;
+                        let name = text(&tool["name"]);
+                        let enabled = selected.contains(&name);
+                        let label = format!("{} · {}", text(&tool["label"]), text(&tool["risk"]));
+                        let description = text(&tool["description"]);
+                        let server = text(&tool["server_name"]);
+                        group_rows = group_rows.child(
+                            column().gap(px(space::XS)).child(
+                                row().gap(px(space::SM)).flex_wrap().min_w_0()
+                                    .child(
+                                        control(("agent-tool-toggle", index), label, enabled, cx)
+                                            .toggled(enabled)
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                if let Some(Content::Tools(_, tools)) = &mut view.agent_editor.content {
+                                                    if let Some(position) = tools.iter().position(|tool| tool == &name) {
+                                                        tools.remove(position);
+                                                    } else {
+                                                        tools.push(name.clone());
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .when(tool_is_network(tool), |r| {
+                                        r.child(crate::ember::badge("Network", crate::ember::Tone::Info, cx))
+                                    })
+                                    .when(tool["default_environment"] == "host" && group != "This computer", |r| {
+                                        r.child(crate::ember::badge("Host", crate::ember::Tone::Warning, cx))
+                                    })
+                                    .when(tool["source"] == "mcp", |r| {
+                                        r.child(crate::ember::badge(
+                                            if server.is_empty() { "MCP".to_owned() } else { format!("MCP · {server}") },
+                                            crate::ember::Tone::Neutral,
+                                            cx,
+                                        ))
+                                    }),
+                            )
+                            .when(!description.is_empty(), |d| d.child(hint(description, cx))),
+                        );
+                    }
+                    if any {
+                        body = body
+                            .child(crate::ember::section_label(group, cx).pt_2())
+                            .child(group_rows);
+                    }
+                }
+                body = body.child(
+                    control("save-agent-tools", "Save tool selection", true, cx).on_click(
+                        cx.listener(|view, _, window, cx| {
+                            if let Some(Content::Tools(_, tools)) = &view.agent_editor.content {
+                                let tools = tools.clone();
+                                match view.page.clone() {
+                                    Page::Agent(id) => view.patch_agent_session(id, json!({"enabled_tools":tools}), window, cx),
+                                    Page::Agents => {
+                                        view.fields.agent_settings.enabled_tools = Some(tools);
+                                        view.agent_editor = Editor::default();
+                                        cx.notify();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }),
+                    ),
+                );
+            }
+            Some(Content::Artifact(output)) => {
+                header = header
+                    .child(heading("Full tool output"))
+                    .child(crate::ember::copy_button(
+                        "copy-agent-artifact",
+                        "copy-agent-artifact",
+                        "Copy output",
+                        output.clone(),
+                        self.copy_feedback_is_copied("copy-agent-artifact"),
+                        cx,
+                    ));
+                let escaped = output
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;");
+                body = body.child(
+                    div()
+                        .id("agent-artifact-scroll")
+                        .max_h(px(340.))
+                        .overflow_y_scroll()
+                        .rounded(px(radius::GROUP))
+                        .bg(cx.theme().background.opacity(0.55))
+                        .p_2()
+                        .child(
+                            gpui_kit::component::text::TextView::html(
+                                "agent-artifact-text",
+                                format!("<pre>{escaped}</pre>"),
+                            )
+                            .selectable(true)
+                            .text_size(px(12.)),
+                        ),
+                );
+            }
             Some(Content::Worktree(tree, confirm_discard)) => {
                 let Page::Agent(key) = &self.page else { return None };
                 let key = key.clone();
                 let discard_key = key.clone();
-                let dirty = tree["has_discardable_changes"] == true;
-                panel.child(heading(text(&tree["branch"])))
+                let exists = tree["exists"] != false;
+                let dirty = tree["dirty"] == true;
+                let ahead = tree["ahead_of_source"] == true;
+                let discardable = tree["has_discardable_changes"] == true;
+                let branch = text(&tree["branch"]);
+                body = body
+                    .child(heading(branch.clone()))
                     .child(caption(format!("Source: {}", text(&tree["source_path"])), cx))
                     .child(caption(format!("Worktree: {}", text(&tree["path"])), cx))
-                    .child(caption(if dirty { "This worktree has unapplied changes." } else { "No unapplied changes." }, cx))
+                    .child(caption(if !exists {
+                        "The managed worktree checkout no longer exists.".to_owned()
+                    } else if dirty && ahead {
+                        format!("This worktree has uncommitted changes not yet reflected in the source checkout. Committed work stays on branch {branch}.")
+                    } else if ahead {
+                        format!("The worktree has committed work not yet applied to the source checkout. It stays recoverable on branch {branch}.")
+                    } else if dirty {
+                        "The worktree has changes already reflected in the source checkout.".to_owned()
+                    } else {
+                        "No unapplied changes.".to_owned()
+                    }, cx))
                     .child(row().gap(px(space::SM)).flex_wrap()
                         .child(control("apply-worktree-details", "Apply to source checkout", false, cx)
                             .disabled(self.busy)
@@ -510,6 +684,8 @@ impl Desktop {
                             })))
                         .child(control("leave-agent-worktree", if *confirm_discard {
                             "Discard unapplied changes and switch"
+                        } else if discardable {
+                            "Continue to discard confirmation"
                         } else {
                             "Switch to source checkout"
                         }, false, cx)
@@ -524,10 +700,47 @@ impl Desktop {
                                         view.patch_agent_session(discard_key.clone(), json!({"confine_to_worktree":false,"discard_unapplied":dirty}), window, cx);
                                     }
                                 }
-                            }))))
+                            }))));
             }
-        })
+        }
+        Some(
+            section_card(cx)
+                .w_full()
+                .max_w(px(820.))
+                .max_h(px(540.))
+                .gap(px(space::SM))
+                .child(header)
+                .child(
+                    div()
+                        .id("agent-editor-body")
+                        .max_h(px(430.))
+                        .overflow_y_scroll()
+                        .child(body),
+                ),
+        )
     }
+}
+
+fn tool_group(tool: &Value) -> &'static str {
+    if tool["source"] == "mcp" {
+        "MCP"
+    } else if tool["default_environment"] == "host" {
+        "This computer"
+    } else {
+        "Bundled"
+    }
+}
+
+fn tool_is_network(tool: &Value) -> bool {
+    if tool["network"] == true {
+        return true;
+    }
+    let name = text(&tool["name"]).to_ascii_lowercase();
+    name.starts_with("web")
+        || name.starts_with("fetch")
+        || name.starts_with("browser")
+        || name.starts_with("http")
+        || name == "computer_use"
 }
 
 fn tool_selection(catalog: Vec<Value>, selection: Option<Vec<String>>, powerful: bool, vision: bool) -> (Vec<Value>, Vec<String>) {
@@ -551,6 +764,34 @@ fn tool_selection(catalog: Vec<Value>, selection: Option<Vec<String>>, powerful:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn tool_catalog_groups_bundled_host_and_mcp_tools_with_network_badges() {
+        let bundled = json!({"name":"read","default_environment":"sandbox"});
+        let host = json!({"name":"bash","default_environment":"host"});
+        let mcp = json!({"name":"mcp/github/issues","source":"mcp","default_environment":"host"});
+        assert_eq!(super::tool_group(&bundled), "Bundled");
+        assert_eq!(super::tool_group(&host), "This computer");
+        assert_eq!(super::tool_group(&mcp), "MCP");
+        assert!(super::tool_is_network(&json!({"name":"web_search"})));
+        assert!(super::tool_is_network(&json!({"name":"custom","network":true})));
+        assert!(!super::tool_is_network(&json!({"name":"read","network":false})));
+        assert!(super::permission_help("approve-for-me").contains("instructions"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn session_rename_uses_the_daemon_title_patch_contract() -> Result<()> {
+        let api = Daemon::test_daemon(None);
+        let request = session_title_patch("task-1", "Renamed task", &api)?.build()?;
+        assert_eq!(request.method(), reqwest::Method::PATCH);
+        assert_eq!(request.url().path(), "/api/v1/agent/sessions/task-1");
+        let body: Value = serde_json::from_slice(
+            request.body().and_then(reqwest::Body::as_bytes).unwrap(),
+        )?;
+        assert_eq!(body, json!({"title": "Renamed task"}));
+        assert!(session_title_patch("../escape", "x", &api).is_err());
+        Ok(())
+    }
 
     #[::core::prelude::v1::test]
     fn skip_permissions_requires_local_desktop_authority() -> Result<()> {

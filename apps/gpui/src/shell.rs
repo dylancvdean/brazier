@@ -414,7 +414,7 @@ pub enum Picker {
     Welcome,
 }
 
-fn model_detail(model: &Value) -> String {
+pub(crate) fn model_detail(model: &Value) -> String {
     let id = text(&model["id"]);
     let caps = &model["capabilities"];
     let mut parts = vec![];
@@ -771,7 +771,12 @@ impl Desktop {
             Entry::Welcome => self.open_welcome(window, cx),
             Entry::Mode(i) => {
                 let page = enabled_modes(&self.modes).nth(*i);
-                if let Some(page) = page {
+                if let Some(mut page) = page {
+                    if page == Page::Agents
+                        && let Some(last) = self.last_agent_session.clone()
+                    {
+                        page = Page::Agent(last);
+                    }
                     self.execute(&Entry::Visit(page), window, cx);
                 }
             }
@@ -821,13 +826,26 @@ impl Desktop {
                     cx.notify();
                     return;
                 }
+                if picking_model && self.page == Page::Agents {
+                    self.model = id.clone();
+                    self.model_is_explicit = true;
+                    self.remember();
+                    cx.notify();
+                    return;
+                }
                 if picking_model && let Page::Agent(session) = &self.page {
-                    if id != self.picker_model() && self.can_change_agent_model() {
-                        self.start(Job::Work(Command::SetAgentModel(
-                            session.clone(),
-                            id.clone(),
-                        )));
+                    if id != self.picker_model() {
+                        if self.can_change_agent_model() {
+                            self.start(Job::Work(Command::SetAgentModel(
+                                session.clone(),
+                                id.clone(),
+                            )));
+                        } else {
+                            self.notice =
+                                "Stop or finish the running task before changing its model.".into();
+                        }
                     }
+                    cx.notify();
                     return;
                 }
                 if !picking_model {

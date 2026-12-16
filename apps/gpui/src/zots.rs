@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use crate::daemon::checked;
 use crate::workspace::preferences::Change;
 use brazier_protocol::automations::DEFAULT_ZOT_TOOLS;
@@ -172,6 +173,13 @@ pub struct ZotsState {
     pub messages: Vec<Value>,
     pub activity: Vec<Value>,
     pub loading: bool,
+    pub messages_total: i64,
+    pub messages_has_more: bool,
+    pub messages_loading_more: bool,
+    pub activity_total: i64,
+    pub activity_has_more: bool,
+    pub activity_offset: i64,
+    pub activity_loading_more: bool,
     turns: HashMap<String, ZotTurn>,
     stream_generation: u64,
     stream_abort: Option<tokio::task::AbortHandle>,
@@ -198,6 +206,7 @@ pub struct ZotsState {
     pub edit_name: Entity<InputState>,
     pub edit_role: Entity<InputState>,
     pub edit_instructions: Entity<TextareaState>,
+    pub model_filter: Entity<InputState>,
     pub scroll: ScrollHandle,
 }
 
@@ -221,6 +230,13 @@ impl ZotsState {
             messages: Vec::new(),
             activity: Vec::new(),
             loading: false,
+            messages_total: 0,
+            messages_has_more: false,
+            messages_loading_more: false,
+            activity_total: 0,
+            activity_has_more: false,
+            activity_offset: 0,
+            activity_loading_more: false,
             turns: HashMap::new(),
             stream_generation: 0,
             stream_abort: None,
@@ -264,6 +280,7 @@ impl ZotsState {
                     .rows(4)
                     .placeholder("Standing instructions for this Zot…")
             }),
+            model_filter: cx.new(|cx| InputState::new(window, cx).placeholder("Search models")),
             scroll: ScrollHandle::new(),
         }
     }
@@ -286,6 +303,7 @@ impl Desktop {
         self.zots.tab = ZotTab::Chat;
         self.select_zot(id, window, cx);
         self.zots.create_model = None;
+        self.zots.show_models = false;
         self.zots.create_shared_memory = true;
         self.fields
             .zot
@@ -305,10 +323,20 @@ impl Desktop {
         if self.zots.selected_id.as_deref() != Some(&id) {
             self.zots.messages.clear();
             self.zots.activity.clear();
+            self.zots.messages_total = 0;
+            self.zots.messages_has_more = false;
+            self.zots.messages_loading_more = false;
+            self.zots.activity_total = 0;
+            self.zots.activity_has_more = false;
+            self.zots.activity_offset = 0;
+            self.zots.activity_loading_more = false;
             self.zots.loading = false;
             self.zots.error = None;
             self.zots.detail_request = self.zots.detail_request.wrapping_add(1);
         }
+        self.zots
+            .model_filter
+            .update(cx, |field, cx| field.set_value("", window, cx));
         self.zots.selected_id = Some(id.clone());
         self.zots.steer_goal = None;
         self.zots.expanded_report = None;
@@ -346,31 +374,58 @@ impl Desktop {
         self.zots.detail_request = request;
         self.zots.loading = true;
         let handle = self.runtime.spawn(async move {
-            let msgs_resp = checked(client.request(
-                Method::GET,
-                &format!("/api/v1/automations/agents/{agent_id}/messages"),
-            ))
+            let msgs_resp = checked(
+                client
+                    .request(
+                        Method::GET,
+                        &format!("/api/v1/automations/agents/{agent_id}/messages"),
+                    )
+                    .query(&[("limit", "120"), ("offset", "0")]),
+            )
             .await?
             .json::<Value>()
             .await?;
-            let act_resp = checked(client.request(Method::GET, "/api/v1/automations/activity"))
-                .await
-                .ok();
-            let activity = match act_resp {
-                Some(r) => r
-                    .json::<Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| v["data"].as_array().cloned())
-                    .unwrap_or_default(),
-                None => Vec::new(),
+            let act_resp = checked(
+                client
+                    .request(Method::GET, "/api/v1/automations/activity")
+                    .query(&[("limit", "50"), ("offset", "0")]),
+            )
+            .await
+            .ok();
+            let activity_value = match act_resp {
+                Some(r) => r.json::<Value>().await.ok().unwrap_or(Value::Null),
+                None => Value::Null,
             };
+            let activity = activity_value["data"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
             let messages = msgs_resp["data"]
                 .as_array()
                 .or_else(|| msgs_resp["messages"].as_array())
                 .cloned()
                 .unwrap_or_default();
-            anyhow::Ok((agent_id, messages, activity))
+            let messages_total = msgs_resp["total"]
+                .as_i64()
+                .unwrap_or(messages.len() as i64);
+            let messages_has_more = msgs_resp["has_more"]
+                .as_bool()
+                .unwrap_or(messages_total > messages.len() as i64);
+            let activity_total = activity_value["total"]
+                .as_i64()
+                .unwrap_or(activity.len() as i64);
+            let activity_has_more = activity_value["has_more"]
+                .as_bool()
+                .unwrap_or(activity_total > activity.len() as i64);
+            anyhow::Ok((
+                agent_id,
+                messages,
+                activity,
+                messages_total,
+                messages_has_more,
+                activity_total,
+                activity_has_more,
+            ))
         });
         cx.spawn(async move |this, cx| {
             let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
@@ -380,8 +435,24 @@ impl Desktop {
                 }
                 v.zots.loading = false;
                 match result {
-                    Ok((agent_id, messages, activity)) => {
-                        if v.zot_detail_loaded(&agent_id, messages, activity) {
+                    Ok((
+                        agent_id,
+                        messages,
+                        activity,
+                        messages_total,
+                        messages_has_more,
+                        activity_total,
+                        activity_has_more,
+                    )) => {
+                        if v.zot_detail_loaded_page(
+                            &agent_id,
+                            messages,
+                            activity,
+                            messages_total,
+                            messages_has_more,
+                            activity_total,
+                            activity_has_more,
+                        ) {
                             v.runtime.spawn(async move {
                                 let _ = current
                                     .request(
@@ -411,22 +482,184 @@ impl Desktop {
             && self.zots.selected_id.as_deref() == selected
     }
 
+    #[allow(dead_code)]
     pub(crate) fn zot_detail_loaded(
         &mut self,
         id: &str,
         messages: Vec<Value>,
         activity: Vec<Value>,
     ) -> bool {
+        let messages_total = messages.len() as i64;
+        let activity_total = activity.len() as i64;
+        self.zot_detail_loaded_page(
+            id,
+            messages,
+            activity,
+            messages_total,
+            false,
+            activity_total,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn zot_detail_loaded_page(
+        &mut self,
+        id: &str,
+        messages: Vec<Value>,
+        activity: Vec<Value>,
+        messages_total: i64,
+        messages_has_more: bool,
+        activity_total: i64,
+        activity_has_more: bool,
+    ) -> bool {
         if self.zots.selected_id.as_deref() != Some(id) {
             return false;
         }
         self.zots.messages = messages;
+        self.zots.messages_total = messages_total;
+        self.zots.messages_has_more = messages_has_more;
         self.zots.activity = activity;
-        self.zots.scroll.scroll_to_bottom();
+        self.zots.activity_total = activity_total;
+        self.zots.activity_has_more = activity_has_more;
+        self.zots.activity_offset = self.zots.activity.len() as i64;
+        self.zots
+            .scroll
+            .scroll_to_bottom();
         self.page == Page::Zots
             && self.zots.tab == ZotTab::Chat
             && self.panel["settings"]["persistent_agent_enabled"] == true
             && !self.zots.creating
+    }
+
+    pub(crate) fn zot_is_near_bottom(&self) -> bool {
+        let max = self.zots.scroll.max_offset().y;
+        if max <= px(0.) {
+            return true;
+        }
+        let offset = self.zots.scroll.offset().y;
+        (max + offset) <= px(72.)
+    }
+
+    pub(crate) fn load_older_zot_messages(&mut self, cx: &mut Context<Self>) {
+        if self.zots.messages_loading_more
+            || !self.zots.messages_has_more
+            || self.zots.selected_id.is_none()
+        {
+            return;
+        }
+        let Some(agent_id) = self.zots.selected_id.clone() else {
+            return;
+        };
+        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+            return;
+        };
+        let host = client.generation;
+        let offset = self.zots.messages.len();
+        self.zots.messages_loading_more = true;
+        let request_agent = agent_id.clone();
+        let handle = self.runtime.spawn(async move {
+            let value = checked(
+                client
+                    .request(
+                        Method::GET,
+                        &format!("/api/v1/automations/agents/{agent_id}/messages"),
+                    )
+                    .query(&[
+                        ("limit", "120".to_owned()),
+                        ("offset", offset.to_string()),
+                    ]),
+            )
+            .await?
+            .json::<Value>()
+            .await?;
+            let older = value["data"]
+                .as_array()
+                .or_else(|| value["messages"].as_array())
+                .cloned()
+                .unwrap_or_default();
+            let total = value["total"].as_i64().unwrap_or_default();
+            let has_more = value["has_more"].as_bool().unwrap_or(false);
+            Ok::<(Vec<Value>, i64, bool), anyhow::Error>((older, total, has_more))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |view, cx| {
+                if view.connection_generation != host
+                    || view.zots.selected_id.as_deref() != Some(request_agent.as_str())
+                {
+                    return;
+                }
+                view.zots.messages_loading_more = false;
+                match result {
+                    Ok((older, total, has_more)) => {
+                        let mut merged = older;
+                        merged.extend(std::mem::take(&mut view.zots.messages));
+                        view.zots.messages = merged;
+                        view.zots.messages_total = total;
+                        view.zots.messages_has_more =
+                            has_more || view.zots.messages.len() < total as usize;
+                    }
+                    Err(error) => view.zots.error = Some(format!("{error:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn load_more_zot_activity(&mut self, cx: &mut Context<Self>) {
+        if self.zots.activity_loading_more || !self.zots.activity_has_more {
+            return;
+        }
+        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+            return;
+        };
+        let host = client.generation;
+        let offset = self.zots.activity.len() as i64;
+        let selected = self.zots.selected_id.clone();
+        self.zots.activity_loading_more = true;
+        let handle = self.runtime.spawn(async move {
+            let value = checked(
+                client
+                    .request(Method::GET, "/api/v1/automations/activity")
+                    .query(&[
+                        ("limit", "50".to_owned()),
+                        ("offset", offset.to_string()),
+                    ]),
+            )
+            .await?
+            .json::<Value>()
+            .await?;
+            let data = value["data"].as_array().cloned().unwrap_or_default();
+            let total = value["total"].as_i64().unwrap_or_default();
+            let has_more = value["has_more"].as_bool().unwrap_or(false);
+            Ok::<(Vec<Value>, i64, bool), anyhow::Error>((data, total, has_more))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |view, cx| {
+                if view.connection_generation != host
+                    || view.zots.selected_id != selected
+                {
+                    return;
+                }
+                view.zots.activity_loading_more = false;
+                match result {
+                    Ok((data, total, has_more)) => {
+                        view.zots.activity.extend(data);
+                        view.zots.activity_total = total;
+                        view.zots.activity_offset = view.zots.activity.len() as i64;
+                        view.zots.activity_has_more = has_more;
+                    }
+                    Err(error) => view.zots.error = Some(format!("{error:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn reload_selected_zot(&mut self, cx: &mut Context<Self>) {
@@ -521,11 +754,16 @@ impl Desktop {
                     .update(cx, |v, cx| {
                         if v.connection_generation == host
                             && v.zots.stream_generation == stream
-                            && let Some(turn) = v.zots.turns.get_mut(&agent_id)
                         {
-                            turn.reply.push_str(&delta);
-                            if v.zots.selected_id.as_deref() == Some(&agent_id) {
-                                v.zots.scroll.scroll_to_bottom();
+                            let selected = v.zots.selected_id.as_deref() == Some(&agent_id);
+                            let follow = selected && v.zot_is_near_bottom();
+                            if let Some(turn) = v.zots.turns.get_mut(&agent_id) {
+                                turn.reply.push_str(&delta);
+                            }
+                            if selected {
+                                if follow {
+                                    v.zots.scroll.scroll_to_bottom();
+                                }
                                 cx.notify();
                             }
                         }
@@ -573,9 +811,10 @@ impl Desktop {
         let handle = self.runtime.spawn(async move {
             let req = client.request(method, &path);
             let req = if body.is_null() { req } else { req.json(&body) };
-            checked(req).await?;
+            let response = checked(req).await?;
+            let result = response.json::<Value>().await.unwrap_or(Value::Null);
             let overview = crate::domains::agents::requests::zot_overview(&client).await?;
-            anyhow::Ok(overview)
+            anyhow::Ok((overview, result))
         });
         cx.spawn(async move |this, cx| {
             let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
@@ -588,8 +827,15 @@ impl Desktop {
                     return;
                 }
                 match result {
-                    Ok(overview) => {
+                    Ok((overview, result)) => {
                         v.panel = overview;
+                        if let Some(summary) = result["summary"]
+                            .as_str()
+                            .or_else(|| result["summary_text"].as_str())
+                            .filter(|summary| !summary.is_empty())
+                        {
+                            v.notice = summary.to_owned();
+                        }
                         if let Some(id) =
                             selected.filter(|id| v.zots.selected_id.as_ref() == Some(id))
                         {
@@ -670,6 +916,10 @@ impl Desktop {
                 continue;
             }
             let click_id = id.clone();
+            let menu_id = id.clone();
+            let menu_name = name.clone();
+            let is_primary = agent["is_primary"] == true;
+            let weak = cx.weak_entity();
             let goal_count = goals
                 .iter()
                 .filter(|goal| goal["agent_id"] == id && goal["status"] == "active")
@@ -691,70 +941,111 @@ impl Desktop {
             };
             let active = selected;
             has_active = true;
-            active_list = active_list.child(
-                crate::ember::button(("zot-nav", i))
-                    .ghost()
-                    .cursor_pointer()
-                    .w_full()
-                    .h(px(46.))
-                    .px(px(8.))
-                    .rounded(px(radius::CONTROL))
-                    .when(active, |b| {
-                        b.bg(cx.theme().accent).text_color(cx.theme().primary)
-                    })
-                    .toggled(active)
-                    .accessibility_label(name.clone())
-                    .tooltip(name.clone())
-                    .child(
-                        row()
-                            .w_full()
-                            .gap_2()
-                            .min_w_0()
-                            .child(div().size(px(8.)).rounded_full().bg(dot).flex_shrink_0())
-                            .child(
-                                column()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(2.))
-                                    .child(
-                                        row()
-                                            .gap_1()
-                                            .min_w_0()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(px(type_scale::BODY))
-                                                    .font_weight(if active {
-                                                        FontWeight::SEMIBOLD
-                                                    } else {
-                                                        FontWeight::NORMAL
-                                                    })
-                                                    .child(name),
-                                            )
-                                            .when(agent["is_primary"] == true, |r| {
-                                                r.child(crate::ember::badge(
-                                                    "Primary",
-                                                    crate::ember::Tone::Accent,
-                                                    cx,
-                                                ))
-                                            })
-                                            .when(unread > 0, |r| {
-                                                r.child(crate::ember::badge(
-                                                    unread.to_string(),
-                                                    crate::ember::Tone::Accent,
-                                                    cx,
-                                                ))
-                                            }),
-                                    )
-                                    .child(caption(subtitle, cx)),
-                            ),
-                    )
-                    .on_click(cx.listener(move |v, _, window, cx| {
-                        v.select_zot(click_id.clone(), window, cx);
-                    })),
-            );
+            let nav_button = crate::ember::button(("zot-nav", i))
+                .ghost()
+                .cursor_pointer()
+                .w_full()
+                .h(px(46.))
+                .px(px(8.))
+                .rounded(px(radius::CONTROL))
+                .when(active, |b| {
+                    b.bg(cx.theme().accent).text_color(cx.theme().primary)
+                })
+                .toggled(active)
+                .accessibility_label(name.clone())
+                .tooltip(name.clone())
+                .child(
+                    row()
+                        .w_full()
+                        .gap_2()
+                        .min_w_0()
+                        .child(div().size(px(8.)).rounded_full().bg(dot).flex_shrink_0())
+                        .child(
+                            column()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(
+                                    row()
+                                        .gap_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(type_scale::BODY))
+                                                .font_weight(if active {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .child(name.clone()),
+                                        )
+                                        .when(agent["is_primary"] == true, |r| {
+                                            r.child(crate::ember::badge(
+                                                "Primary",
+                                                crate::ember::Tone::Accent,
+                                                cx,
+                                            ))
+                                        })
+                                        .when(unread > 0, |r| {
+                                            r.child(crate::ember::badge(
+                                                unread.to_string(),
+                                                crate::ember::Tone::Accent,
+                                                cx,
+                                            ))
+                                        }),
+                                )
+                                .child(caption(subtitle, cx)),
+                        ),
+                )
+                .on_click(cx.listener(move |v, _, window, cx| {
+                    v.select_zot(click_id.clone(), window, cx);
+                }));
+            active_list = active_list.child(div().child(nav_button.context_menu(
+                move |mut menu, _, _| {
+                    let rename_id = menu_id.clone();
+                    let rename_name = menu_name.clone();
+                    let rename_weak = weak.clone();
+                    let retire_id = menu_id.clone();
+                    let retire_weak = weak.clone();
+                    let retire_name = menu_name.clone();
+                    menu = menu.item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
+                        let id = rename_id.clone();
+                        let _ = rename_weak.update(cx, |v, cx| {
+                            v.select_zot(id.clone(), window, cx);
+                            v.zots.tab = ZotTab::Settings;
+                            v.zots.edit_name.update(cx, |field, cx| {
+                                field.set_value(rename_name.clone(), window, cx);
+                            });
+                            v.zots
+                                .edit_name
+                                .read(cx)
+                                .focus_handle(cx)
+                                .focus(window, cx);
+                            cx.notify();
+                        });
+                    }));
+                    if !is_primary {
+                        menu = menu.separator().item(
+                            PopupMenuItem::new("Retire Zot")
+                                .danger()
+                                .on_click(move |_, window, cx| {
+                                    let id = retire_id.clone();
+                                    let _ = retire_weak.update(cx, |v, cx| {
+                                        v.select_zot(id.clone(), window, cx);
+                                        v.zots.tab = ZotTab::Settings;
+                                        v.zots.confirm_action = Some(format!("retire-{id}"));
+                                        cx.notify();
+                                    });
+                                }),
+                        );
+                    }
+                    let _ = &retire_name;
+                    menu
+                },
+            )));
         }
         column()
             .gap_2()
@@ -961,7 +1252,17 @@ impl Desktop {
                                 .px_2()
                                 .py(px(2.)),
                         )
-                    }),
+                    })
+                    .child(
+                        icon_button("zot-rename-header", Glyph::Pencil, "Rename Zot")
+                            .ghost()
+                            .tooltip("Rename Zot in Settings")
+                            .on_click(cx.listener(|v, _, window, cx| {
+                                v.zots.tab = ZotTab::Settings;
+                                v.zots.edit_name.read(cx).focus_handle(cx).focus(window, cx);
+                                cx.notify();
+                            })),
+                    ),
             )
             .child(tab_bar);
 
@@ -1029,7 +1330,15 @@ impl Desktop {
                                 json!({}),
                             ))
                         } else {
-                            let (timezone, offset) = local_timezone();
+                            let (fallback_timezone, fallback_offset) = local_timezone();
+                            let timezone = self.panel["system_timezone"]
+                                .as_str()
+                                .filter(|zone| !zone.is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or(fallback_timezone);
+                            let offset = self.panel["system_utc_offset_minutes"]
+                                .as_i64()
+                                .unwrap_or(fallback_offset);
                             let mut body = patch;
                             body["timezone"] = json!(timezone);
                             body["utc_offset_minutes"] = json!(offset);
@@ -1060,9 +1369,10 @@ impl Desktop {
                     crate::ember::notice_kind(reason, crate::ember::NoticeKind::Warning, cx),
                 )
             })
-            .when(allowed_tools_empty, |d| {
+            .when(allowed_tools_empty && self.zots.tab != ZotTab::Settings, |d| {
                 d.child(
                     row()
+                        .id("zot-no-tools-warning")
                         .mx_5()
                         .my_1()
                         .gap_2()
@@ -1157,6 +1467,27 @@ impl Desktop {
             .py(px(space::LG));
 
         let goals = panels::entries(&self.panel["goals"]);
+        if self.zots.messages_has_more || self.zots.messages_loading_more {
+            let remaining = (self.zots.messages_total - self.zots.messages.len() as i64).max(0);
+            thread = thread.child(
+                row().justify_center().child(
+                    control(
+                        "zot-load-older",
+                        if self.zots.messages_loading_more {
+                            "Loading older messages…".to_owned()
+                        } else if remaining > 0 {
+                            format!("Load older messages ({remaining})")
+                        } else {
+                            "Load older messages".to_owned()
+                        },
+                        false,
+                        cx,
+                    )
+                    .disabled(self.zots.messages_loading_more)
+                    .on_click(cx.listener(|v, _, _, cx| v.load_older_zot_messages(cx))),
+                ),
+            );
+        }
         if self.zots.loading && self.zots.messages.is_empty() {
             thread = thread.child(caption("Loading messages…", cx));
         } else if self.zots.messages.is_empty() && turn.is_none() {
@@ -1239,8 +1570,18 @@ impl Desktop {
             } else {
                 ""
             };
+            let msg_time = msg["created_at_ms"]
+                .as_i64()
+                .filter(|ms| *ms > 0)
+                .map(crate::ember::format_datetime_millis)
+                .unwrap_or_else(|| crate::ember::humanize_timestamp(&text(&msg["created_at"])));
+            let msg_model = msg["model"]
+                .as_str()
+                .filter(|model| !model.is_empty())
+                .map(crate::ember::model_name);
             let header = row()
                 .gap_2()
+                .flex_wrap()
                 .h(px(26.))
                 .child(
                     div()
@@ -1252,7 +1593,9 @@ impl Desktop {
                     r.child(
                         caption(badge, cx).when(needs_input, |c| c.text_color(cx.theme().primary)),
                     )
-                });
+                })
+                .when_some(msg_model, |r, model| r.child(caption(model, cx)))
+                .when(!msg_time.is_empty(), |r| r.child(caption(msg_time, cx)));
             let tool_events = panels::entries(&msg["tool_events"]);
             let mut content = column().min_w_0().flex_1().gap(px(space::XS)).child(header);
             if !tool_events.is_empty() {
@@ -1272,6 +1615,16 @@ impl Desktop {
             content = content
                 .when(!body.is_empty(), |d| {
                     d.child(markdown(("zot-msg", i), &body))
+                })
+                .when(request, |d| {
+                    d.child(
+                        control(("zot-msg-settings", i), "Open settings", false, cx).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.zots.tab = ZotTab::Settings;
+                                cx.notify();
+                            }),
+                        ),
+                    )
                 })
                 .when_some(pending_goal, |d, goal| {
                     d.child(div().pt_1().child(self.zot_review_response(i, goal, cx)))
@@ -1652,6 +2005,8 @@ impl Desktop {
                     .child(
                         row()
                             .gap_2()
+                            .flex_wrap()
+                            .min_w_0()
                             .child(
                                 control(("goal-run", i), "Run Now", false, cx)
                                 .disabled(self.zots.loading)
@@ -1785,7 +2140,7 @@ impl Desktop {
             })
             .collect();
         let total_activity = matching_activity.len();
-        let filtered: Vec<&Value> = matching_activity.into_iter().take(20).collect();
+        let filtered: Vec<&Value> = matching_activity;
         let mut act_card = section_card(cx).child(
             row()
                 .justify_between()
@@ -1817,9 +2172,18 @@ impl Desktop {
                         ),
                 ),
         );
-        if total_activity > filtered.len() {
+        if filtered.len() < total_activity
+            || self.zots.activity_has_more
+            || self.zots.activity_total as usize > self.zots.activity.len()
+        {
             act_card = act_card.child(caption(
-                format!("Showing {} of {} entries", filtered.len(), total_activity),
+                format!(
+                    "Showing {} matching {} · {} loaded of {} total entries",
+                    filtered.len(),
+                    if filtered.len() == 1 { "check" } else { "checks" },
+                    self.zots.activity.len(),
+                    self.zots.activity_total.max(self.zots.activity.len() as i64),
+                ),
                 cx,
             ));
         }
@@ -1874,14 +2238,14 @@ impl Desktop {
                                         activity_tone(&status),
                                         cx,
                                     ))
-                                    .when_some(
-                                        item["created_at"].as_str().filter(|s| !s.is_empty()),
-                                        |r, time| r.child(caption(time.to_owned(), cx)),
-                                    ),
+                                    .when(!local_zot_time(item).is_empty(), |r| {
+                                        r.child(caption(local_zot_time(item), cx))
+                                    }),
                             )
                             .when(!meta.is_empty(), |d| d.child(caption(meta.join(" · "), cx)))
                             .when(!summary.is_empty(), |d| d.child(caption(summary, cx)))
-                            .when_some(item["detail"].as_str(), |body, report| {
+                            .when_some(item["detail"].as_str().filter(|d| !d.is_empty()), |body, report| {
+                                let copy_key = format!("zot-report-copy-{act_id}");
                                 body.child(
                                     control(
                                         ("zot-report", i),
@@ -1902,12 +2266,39 @@ impl Desktop {
                                     )),
                                 )
                                 .when(expanded, |body| {
+                                    let escaped = report
+                                        .replace('&', "&amp;")
+                                        .replace('<', "&lt;")
+                                        .replace('>', "&gt;");
+                                    let copied = self.copy_feedback_is_copied(&copy_key);
                                     body.child(
-                                        card(cx, radius::GROUP).p(px(space::SM)).child(
-                                            div()
-                                                .text_size(px(type_scale::BODY))
-                                                .child(report.to_owned()),
-                                        ),
+                                        card(cx, radius::GROUP).p(px(space::SM)).gap(px(space::SM))
+                                            .child(
+                                                row().justify_between().gap_2()
+                                                    .child(caption("Report", cx))
+                                                    .child(crate::ember::copy_button(
+                                                        ("zot-copy-report", i),
+                                                        copy_key.clone(),
+                                                        "Copy report",
+                                                        report.to_owned(),
+                                                        copied,
+                                                        cx,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("zot-report-scroll", i))
+                                                    .max_h(px(260.))
+                                                    .overflow_y_scroll()
+                                                    .child(
+                                                        gpui_kit::component::text::TextView::html(
+                                                            ("zot-report-text", i),
+                                                            format!("<pre>{escaped}</pre>"),
+                                                        )
+                                                        .selectable(true)
+                                                        .text_size(px(12.)),
+                                                    ),
+                                            ),
                                     )
                                 })
                             }),
@@ -1924,6 +2315,26 @@ impl Desktop {
                             }),
                         ))
                     }),
+            );
+        }
+        if self.zots.activity_has_more || self.zots.activity_loading_more {
+            act_card = act_card.child(
+                row().gap_2().pt_2()
+                    .when(self.zots.activity_loading_more, |r| r.child(crate::ember::spinner(cx)))
+                    .child(
+                        control(
+                            "zot-load-more-activity",
+                            if self.zots.activity_loading_more {
+                                "Loading activity…"
+                            } else {
+                                "Load more activity"
+                            },
+                            false,
+                            cx,
+                        )
+                        .disabled(self.zots.activity_loading_more)
+                        .on_click(cx.listener(|v, _, _, cx| v.load_more_zot_activity(cx))),
+                    ),
             );
         }
         column().flex_1().min_h_0().child(body.child(act_card))
@@ -2109,7 +2520,8 @@ impl Desktop {
                                 .when(agent["is_primary"] != true && !retire_pending, |row| {
                                     row.child(
                                         control("zot-retire", "Retire Zot", false, cx)
-                                            .disabled(self.zots.loading || !self.can_create_zot())
+                                            .disabled(self.zots.loading)
+                                            .tooltip("Retire this Zot and release its slot. History is kept and you can restore it later.")
                                             .on_click(cx.listener(move |v, _, _, cx| {
                                                 v.zots.confirm_action = Some(retire_key.clone());
                                                 cx.notify();
@@ -2162,8 +2574,187 @@ impl Desktop {
                             cx,
                         )),
                 )
-                .child(self.zot_tool_settings(agent, cx)),
+                .child(self.zot_tool_settings(agent, cx))
+                .child(self.zot_resource_policy(cx)),
         )
+    }
+
+    fn zot_resource_policy(&self, cx: &Context<Self>) -> Div {
+        let settings = &self.panel["settings"];
+        let resources = &self.panel["host_resources"];
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "Concurrent background runs: {} · per-run timeout: {}s",
+            settings["max_concurrent_runs"].as_u64().unwrap_or(1),
+            settings["max_run_seconds"].as_u64().unwrap_or(180)
+        ));
+        lines.push(format!(
+            "Daily runs: {} · daily tokens: {}",
+            settings["max_daily_runs"].as_u64().unwrap_or(24),
+            settings["max_daily_tokens"]
+                .as_u64()
+                .map(format_count)
+                .unwrap_or_else(|| "Unlimited".into())
+        ));
+        let mut host_parts = Vec::new();
+        if let Some(mb) = settings["min_free_memory_mb"].as_i64() {
+            host_parts.push(format!("min free RAM {:.1} GiB", mb as f64 / 1024.));
+        }
+        if let Some(mb) = settings["max_background_memory_mb"].as_i64() {
+            host_parts.push(format!("max model {:.1} GiB", mb as f64 / 1024.));
+        }
+        if let Some(percent) = settings["max_cpu_load_percent"].as_i64() {
+            host_parts.push(format!("max CPU {percent}%"));
+        }
+        if !host_parts.is_empty() {
+            lines.push(format!("Host limits: {}", host_parts.join(" · ")));
+        }
+        let mut conditions = Vec::new();
+        if settings["idle_only"] == true {
+            conditions.push("only while idle".to_owned());
+        }
+        if settings["require_ac_power"] == true {
+            conditions.push("requires AC power".to_owned());
+        }
+        if let (Some(start), Some(end)) = (
+            settings["window_start_hour"].as_u64(),
+            settings["window_end_hour"].as_u64(),
+        ) {
+            conditions.push(format!("allowed {start:02}:00–{end:02}:00 local"));
+        }
+        let timezone = self.panel["system_timezone"]
+            .as_str()
+            .filter(|zone| !zone.is_empty())
+            .or_else(|| settings["timezone"].as_str())
+            .unwrap_or("UTC");
+        let offset = self.panel["system_utc_offset"].as_str().unwrap_or_default();
+        lines.push(format!(
+            "Scheduling uses host time zone {timezone}{}",
+            if offset.is_empty() { String::new() } else { format!(" ({offset})") }
+        ));
+        if !conditions.is_empty() {
+            lines.push(format!("Run conditions: {}", conditions.join(", ")));
+        }
+        if let Some(available) = resources["available_memory_bytes"].as_u64() {
+            lines.push(format!(
+                "Currently {:.1} GiB RAM free",
+                available as f64 / 1024.0_f64.powi(3)
+            ));
+        }
+        section_card(cx)
+            .child(heading("Resource policy"))
+            .child(caption(
+                "This Zot shares the host's aggregate background limits; adding agents does not multiply them.",
+                cx,
+            ))
+            .children(lines.into_iter().map(|line| caption(line, cx)))
+    }
+
+    fn zot_model_choices(
+        &self,
+        selected: Option<&str>,
+        patch_path: Option<String>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let query = self.zots.model_filter.read(cx).value().to_lowercase();
+        let matches_query = |haystack: &str| {
+            let haystack = haystack.to_lowercase();
+            query.split_whitespace().all(|word| haystack.contains(word))
+        };
+        let mut list = column()
+            .id("zot-model-list")
+            .max_h(px(260.))
+            .overflow_y_scroll()
+            .gap(px(2.));
+        let mut any = false;
+        if matches_query("Host default chat model default fallback") {
+            any = true;
+            let path = patch_path.clone();
+            list = list.child(
+                crate::ember::button("zot-model-default")
+                    .ghost()
+                    .w_full()
+                    .cursor_pointer()
+                    .when(selected.is_none(), |b| b.bg(cx.theme().accent))
+                    .child(
+                        column().gap(px(1.)).min_w_0().items_start()
+                            .child(
+                                div()
+                                    .font_weight(if selected.is_none() { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                    .child("Host default chat model"),
+                            )
+                            .child(caption("Uses this host's configured chat model", cx)),
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.zots.show_models = false;
+                        if let Some(path) = path.clone() {
+                            view.zot_mutate(Method::PATCH, path, json!({"model": Value::Null}), cx);
+                        } else {
+                            view.zots.create_model = None;
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        for (index, model) in self.models.iter().enumerate() {
+            if !chat_model(model) {
+                continue;
+            }
+            let Some(id) = model["id"].as_str() else {
+                continue;
+            };
+            let detail = crate::shell::model_detail(model);
+            let haystack = format!("{id} {detail}");
+            if !matches_query(&haystack) {
+                continue;
+            }
+            any = true;
+            let is_selected = selected == Some(id);
+            let pick_id = id.to_owned();
+            let path = patch_path.clone();
+            let fit = model_fit_badge(model, &self.panel["host_resources"]);
+            list = list.child(
+                crate::ember::button(("zot-model-choice", index))
+                    .ghost()
+                    .w_full()
+                    .cursor_pointer()
+                    .min_w_0()
+                    .when(is_selected, |b| b.bg(cx.theme().accent))
+                    .child(
+                        column().gap(px(1.)).min_w_0().items_start()
+                            .child(
+                                row().gap_2().min_w_0()
+                                    .child(
+                                        div()
+                                            .font_weight(if is_selected { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                            .child(crate::ember::model_name(id)),
+                                    )
+                                    .when_some(fit, |r, (label, tone)| {
+                                        r.child(crate::ember::badge(label, tone, cx))
+                                    }),
+                            )
+                            .child(caption(detail, cx)),
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.zots.show_models = false;
+                        if let Some(path) = path.clone() {
+                            view.zot_mutate(
+                                Method::PATCH,
+                                path,
+                                json!({"model": pick_id.clone()}),
+                                cx,
+                            );
+                        } else {
+                            view.zots.create_model = Some(pick_id.clone());
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        if !any {
+            list = list.child(caption("No matching models", cx));
+        }
+        list
     }
 
     fn zot_tool_settings(&self, agent: &Value, cx: &Context<Self>) -> Div {
@@ -2304,15 +2895,6 @@ impl Desktop {
     fn zot_model_setting(&self, agent: &Value, cx: &Context<Self>) -> Div {
         let model = agent["model"].as_str();
         let path = format!("/api/v1/automations/agents/{}", text(&agent["id"]));
-        let choices = std::iter::once((Value::Null, "Host default chat model".to_string())).chain(
-            self.models
-                .iter()
-                .filter(|model| chat_model(model))
-                .filter_map(|model| {
-                    let id = model["id"].as_str()?;
-                    Some((json!(id), model_name(id)))
-                }),
-        );
         column()
             .gap(px(space::SM))
             .child(
@@ -2325,46 +2907,31 @@ impl Desktop {
                         control(
                             "zot-model",
                             model
-                                .map(model_name)
+                                .map(crate::ember::model_name)
                                 .unwrap_or_else(|| "Host default chat model".into()),
                             false,
                             cx,
                         )
                         .disabled(self.zots.loading)
-                        .on_click(cx.listener(|view, _, _, cx| {
+                        .on_click(cx.listener(|view, _, window, cx| {
                             view.zots.show_models = !view.zots.show_models;
+                            if view.zots.show_models {
+                                view.zots.model_filter.update(cx, |field, cx| {
+                                    field.set_value("", window, cx)
+                                });
+                            }
                             cx.notify();
                         })),
                     ),
             )
             .when(self.zots.show_models, |body| {
-                body.children(choices.enumerate().map(|(index, choice)| {
-                    let path = path.clone();
-                    control(
-                        ("zot-model-choice", index),
-                        choice.1,
-                        choice.0.as_str() == model,
-                        cx,
-                    )
-                    .disabled(self.zots.loading)
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.zots.show_models = false;
-                        view.zot_mutate(Method::PATCH, path.clone(), json!({"model":choice.0}), cx);
-                    }))
-                }))
+                body
+                    .child(crate::ember::field(&self.zots.model_filter, cx).small())
+                    .child(self.zot_model_choices(model, Some(path), cx))
             })
     }
 
     fn zot_creation_form(&self, can_cancel: bool, cx: &Context<Self>) -> Div {
-        let models = std::iter::once((None, "Host default chat model".into())).chain(
-            self.models
-                .iter()
-                .filter(|model| chat_model(model))
-                .filter_map(|model| {
-                    let id = model["id"].as_str()?;
-                    Some((Some(id.to_owned()), model_name(id)))
-                }),
-        );
         let slots = self.panel["access"]["available_additional_slots"]
             .as_i64()
             .unwrap_or(0);
@@ -2387,24 +2954,30 @@ impl Desktop {
                 .child(crate::ember::field(&self.fields.zot, cx))
                 .child(caption("Model", cx))
                 .child(
-                    row()
-                        .gap(px(space::SM))
-                        .flex_wrap()
-                        .children(models.enumerate().map(|(i, (id, label))| {
-                            control(
-                                ("create-zot-model", i),
-                                label,
-                                self.zots.create_model == id,
-                                cx,
-                            )
-                            .on_click(cx.listener(
-                                move |view, _, _, cx| {
-                                    view.zots.create_model = id.clone();
-                                    cx.notify();
-                                },
-                            ))
-                        })),
+                    control(
+                        "create-zot-model-picker",
+                        self.zots
+                            .create_model
+                            .as_deref()
+                            .map(crate::ember::model_name)
+                            .unwrap_or_else(|| "Host default chat model".into()),
+                        false,
+                        cx,
+                    )
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.zots.show_models = !view.zots.show_models;
+                        if view.zots.show_models {
+                            view.zots.model_filter.update(cx, |field, cx| {
+                                field.set_value("", window, cx)
+                            });
+                        }
+                        cx.notify();
+                    })),
                 )
+                .when(self.zots.show_models, |body| {
+                    body.child(crate::ember::field(&self.zots.model_filter, cx).small())
+                        .child(self.zot_model_choices(self.zots.create_model.as_deref(), None, cx))
+                })
                 .child(caption("Role", cx))
                 .child(crate::ember::field(&self.zots.create_role, cx))
                 .child(caption("Standing instructions", cx))
@@ -2457,6 +3030,33 @@ impl Desktop {
                         }),
                 ),
         )
+    }
+}
+
+fn local_zot_time(item: &Value) -> String {
+    item["created_at_ms"]
+        .as_i64()
+        .filter(|ms| *ms > 0)
+        .map(crate::ember::format_datetime_millis)
+        .unwrap_or_else(|| crate::ember::humanize_timestamp(&text(&item["created_at"])))
+}
+
+fn model_fit_badge(model: &Value, resources: &Value) -> Option<(String, crate::ember::Tone)> {
+    let available = resources["available_memory_bytes"].as_u64()?;
+    let bytes = model["size_bytes"]
+        .as_u64()
+        .or_else(|| model["bytes"].as_u64())?;
+    if bytes == 0 || available == 0 {
+        return None;
+    }
+    let gib = bytes as f64 / 1024.0_f64.powi(3);
+    if bytes <= available {
+        Some((format!("Fits RAM · {gib:.1} GiB"), crate::ember::Tone::Success))
+    } else {
+        Some((
+            format!("May not fit RAM · {gib:.1} GiB"),
+            crate::ember::Tone::Warning,
+        ))
     }
 }
 
@@ -2540,11 +3140,7 @@ fn goal_review_label(goal: &Value, now_ms: i64) -> Option<String> {
     if due <= now_ms {
         return Some("Review due".into());
     }
-    let local = chrono::DateTime::from_timestamp_millis(due)?.with_timezone(&chrono::Local);
-    Some(format!(
-        "Next review {}",
-        local.format("%b %-d, %Y at %-I:%M %p")
-    ))
+    Some(format!("Next review {}", crate::ember::format_datetime_millis(due)))
 }
 
 fn zot_goal_body(title: &str, instructions: &str, criteria: &str, cadence: u64) -> Value {

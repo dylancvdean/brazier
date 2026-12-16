@@ -123,7 +123,18 @@ pub(crate) async fn execute(
             Page::Zots
         }
         EnableZot(name) => {
-            let (timezone, offset) = crate::zots::local_timezone();
+            let (fallback_timezone, fallback_offset) = crate::zots::local_timezone();
+            let system = get(api, "/api/v1/automations/overview").await.ok();
+            let timezone = system
+                .as_ref()
+                .and_then(|data| data["system_timezone"].as_str())
+                .filter(|zone| !zone.is_empty())
+                .map(str::to_owned)
+                .unwrap_or(fallback_timezone);
+            let offset = system
+                .as_ref()
+                .and_then(|data| data["system_utc_offset_minutes"].as_i64())
+                .unwrap_or(fallback_offset);
             checked(
                 api.request(Method::PUT, "/api/v1/automations/settings")
                     .json(&json!({
@@ -156,7 +167,7 @@ pub(crate) async fn execute(
             *notice = "Zot is enabled on this host.".into();
             Page::Zots
         }
-        CreateAgent(model, prompt, folder, settings) => {
+        CreateAgent(model, prompt, folder, settings, images) => {
             ensure!(!model.is_empty(), "Select a chat model first");
             let git_path = match probe_git_workspace(api, &folder).await {
                 Ok(WorkspaceProbe::Git(path)) => Some(path),
@@ -170,7 +181,12 @@ pub(crate) async fn execute(
             let preferences = brazier_protocol::desktop::default_data_dir()
                 .join(format!("gpui-worktrees-{}.json", api.preference_scope()));
             let worktree = worktree_default(settings.worktree, git_path.is_some(), git_path.as_deref().and_then(|path| read_worktree_preference(&preferences, path)));
-            let body = json!({"title":prompt.chars().take(64).collect::<String>(),"workspace_path":(!folder.is_empty()).then_some(folder),"model":model,"runtime_id":if settings.powerful{"powerful"}else{"simple"},"permission_mode":settings.permission_mode,"confine_to_worktree":worktree,"enabled_tools":settings.enabled_tools});
+            let title: String = if prompt.trim().is_empty() {
+                "Image task".into()
+            } else {
+                prompt.chars().take(64).collect()
+            };
+            let body = json!({"title":title,"workspace_path":(!folder.is_empty()).then_some(folder),"model":model,"runtime_id":if settings.powerful{"powerful"}else{"simple"},"permission_mode":settings.permission_mode,"confine_to_worktree":worktree,"enabled_tools":settings.enabled_tools});
             let created = checked(super::editor::permission_request(api, Method::POST, AGENTS, body)?)
                 .await?
                 .json::<Value>()
@@ -181,15 +197,15 @@ pub(crate) async fn execute(
             if let Some(path) = git_path.as_deref() {
                 let _ = remember_worktree_preference(&preferences, path, worktree);
             }
-            run_agent(api, &id, prompt, events).await?;
+            run_agent(api, &id, prompt, images, events).await?;
             Page::Agent(id)
         }
         SetAgentModel(id, model) => {
             checked(super::editor::session_patch(&id, json!({"model":model}), api)?).await?;
             Page::Agent(id)
         }
-        Run(id, prompt) => {
-            run_agent(api, &id, prompt, events).await?;
+        Run(id, prompt, images) => {
+            run_agent(api, &id, prompt, images, events).await?;
             Page::Agent(id)
         }
         CancelRun(id, run) => {
@@ -288,12 +304,23 @@ fn remember_worktree_preference(path: &std::path::Path, workspace: &str, worktre
     Ok(())
 }
 
-async fn start_run(api: &Daemon, id: &str, run: uuid::Uuid, prompt: &str) -> Result<Value> {
+async fn start_run(
+    api: &Daemon,
+    id: &str,
+    run: uuid::Uuid,
+    prompt: &str,
+    images: &[String],
+) -> Result<Value> {
+    ensure!(
+        images.len() <= crate::domains::agents::AGENT_IMAGE_LIMIT,
+        "Attach at most {} images.",
+        crate::domains::agents::AGENT_IMAGE_LIMIT
+    );
     let path = format!("{AGENTS}/{}/runs", segment(id)?);
     Ok(checked(
         api.request(Method::POST, &path)
             .timeout(Duration::from_secs(30))
-            .json(&json!({"text":prompt,"runId":run,"images":[]})),
+            .json(&json!({"text":prompt,"runId":run,"images":images})),
     )
     .await?
     .json()
@@ -314,16 +341,17 @@ pub async fn try_followup(
     if runs.iter().any(crate::session::occupied_run) {
         return Ok(None);
     }
-    start_run(api, id, run, prompt).await.map(Some)
+    start_run(api, id, run, prompt, &[]).await.map(Some)
 }
 
 async fn run_agent(
     api: &Daemon,
     id: &str,
     prompt: String,
+    images: Vec<String>,
     events: &UnboundedSender<Event>,
 ) -> Result<()> {
-    let run = start_run(api, id, uuid::Uuid::new_v4(), &prompt).await?;
+    let run = start_run(api, id, uuid::Uuid::new_v4(), &prompt, &images).await?;
     // Keep polling even if the subsequent session read is interrupted.
     events.unbounded_send(Event::AgentSent(prompt, run))?;
     Ok(())
@@ -452,7 +480,7 @@ mod tests {
         let mut notice = String::new();
         let created = execute(
             &api,
-            Action::CreateAgent("model".into(), "Review".into(), "/allowed/repo".into(), Default::default()),
+            Action::CreateAgent("model".into(), "Review".into(), "/allowed/repo".into(), Default::default(), vec![]),
             &events,
             &mut jobs,
             &mut notice,

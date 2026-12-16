@@ -149,7 +149,7 @@ pub(crate) async fn save(api: &Daemon, change: Change) -> Result<(Section, Strin
                     .json(&patch),
             )
             .await?;
-            Automations
+            return Ok((Automations, "Dreaming settings saved".into()));
         }
         MemoryPreference(patch) => {
             checked(
@@ -179,12 +179,14 @@ pub(crate) async fn save(api: &Daemon, change: Change) -> Result<(Section, Strin
             for part in suffix.split('/') {
                 segment(part)?;
             }
-            checked(
-                api.request(method, &format!("{AUTOMATIONS}/{suffix}"))
+            let response = checked(
+                api.request(method.clone(), &format!("{AUTOMATIONS}/{suffix}"))
                     .json(&body),
             )
             .await?;
-            Automations
+            let raw = response.text().await.unwrap_or_default();
+            let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            return Ok((Automations, automation_summary(&method, &suffix, &value)));
         }
     };
     let message = match section {
@@ -193,6 +195,117 @@ pub(crate) async fn save(api: &Daemon, change: Change) -> Result<(Section, Strin
         _ => "Saved",
     };
     Ok((section, message.into()))
+}
+
+fn automation_summary(method: &Method, suffix: &str, value: &Value) -> String {
+    if let Some(summary) = value["summary"]
+        .as_str()
+        .filter(|summary| !summary.is_empty())
+    {
+        return summary.to_owned();
+    }
+    if let Some(message) = value["message"]
+        .as_str()
+        .filter(|message| !message.is_empty())
+    {
+        return message.to_owned();
+    }
+    match method.as_str() {
+        "DELETE" => {
+            if suffix.starts_with("jobs/") {
+                return "Deleted scheduled task".into();
+            }
+            if suffix.starts_with("goals/") {
+                return "Deleted goal".into();
+            }
+            if suffix.starts_with("agents/") {
+                return "Deleted Zot".into();
+            }
+            "Deleted".into()
+        }
+        "POST" => {
+            if suffix.starts_with("jobs/") && suffix.ends_with("/run") {
+                return value["summary_text"]
+                    .as_str()
+                    .or_else(|| value["result"].as_str())
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or("Ran scheduled task")
+                    .to_owned();
+            }
+            if suffix.starts_with("goals/") && suffix.ends_with("/run") {
+                return value["summary_text"]
+                    .as_str()
+                    .or_else(|| value["result"].as_str())
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or("Ran goal check")
+                    .to_owned();
+            }
+            if suffix.starts_with("dream/")
+                && !suffix.ends_with("/revert")
+            {
+                let added = value["created_count"].as_u64().unwrap_or(0);
+                let updated = value["updated_count"].as_u64().unwrap_or(0);
+                let removed = value["deleted_count"].as_u64().unwrap_or(0);
+                return value["summary"]
+                    .as_str()
+                    .filter(|summary| !summary.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        format!("Dreaming: {added} added, {updated} updated, {removed} removed.")
+                    });
+            }
+            if suffix.starts_with("dream/history/") && suffix.ends_with("/revert") {
+                return "Reverted the dream run; its memory changes were undone.".into();
+            }
+            if suffix.starts_with("activity/") && suffix.ends_with("/cancel") {
+                return value["summary"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "Cancellation requested.".into());
+            }
+            if suffix == "jobs" {
+                return "Scheduled task created".into();
+            }
+            if suffix == "dream/decline" {
+                return "Dreaming request declined".into();
+            }
+            if suffix.starts_with("agents/") && suffix.ends_with("/retire") {
+                return "Zot retired".into();
+            }
+            if suffix.starts_with("agents/") && suffix.ends_with("/restore") {
+                return "Zot restored".into();
+            }
+            if suffix.starts_with("agents/") && suffix.ends_with("/pause") {
+                return "Zot paused".into();
+            }
+            if suffix.starts_with("agents/") && suffix.ends_with("/resume") {
+                return "Zot resumed".into();
+            }
+            "Automation settings saved".into()
+        }
+        "PATCH" => {
+            if suffix.starts_with("jobs/") {
+                return "Scheduled task updated".into();
+            }
+            if suffix.starts_with("goals/") {
+                return "Goal updated".into();
+            }
+            if suffix.starts_with("agents/") {
+                return "Zot updated".into();
+            }
+            "Automation settings saved".into()
+        }
+        "PUT" => {
+            if suffix.starts_with("access/users/") {
+                return "Member access updated".into();
+            }
+            if suffix == "access/defaults" {
+                return "Member defaults updated".into();
+            }
+            "Automation settings saved".into()
+        }
+        _ => "Automation settings saved".into(),
+    }
 }
 
 // Issue a normal revocable inference client. The host keeps the hash and
@@ -217,6 +330,50 @@ pub(crate) async fn issue_key(api: &Daemon, name: &str) -> Result<(Value, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automation_summaries_surface_returned_results() {
+        assert_eq!(
+            super::automation_summary(
+                &Method::POST,
+                "jobs/job-1/run",
+                &json!({"summary":"Checked releases","summary_text":"Checked releases"})
+            ),
+            "Checked releases"
+        );
+        assert_eq!(
+            super::automation_summary(
+                &Method::POST,
+                "dream/run",
+                &json!({"summary":"Dreaming: 1 added, 2 updated, 0 removed."})
+            ),
+            "Dreaming: 1 added, 2 updated, 0 removed."
+        );
+        assert_eq!(
+            super::automation_summary(&Method::DELETE, "jobs/job-1", &json!({"deleted":true})),
+            "Deleted scheduled task"
+        );
+        assert_eq!(
+            super::automation_summary(
+                &Method::POST,
+                "activity/act-1/cancel",
+                &json!({"summary":"Cancelled the running automation."})
+            ),
+            "Cancelled the running automation."
+        );
+        assert_eq!(
+            super::automation_summary(
+                &Method::POST,
+                "dream/history/run-1/revert",
+                &json!({"summary":"Reverted the dream run; its memory changes were undone."})
+            ),
+            "Reverted the dream run; its memory changes were undone."
+        );
+        assert_eq!(
+            super::automation_summary(&Method::PUT, "settings", &json!({})),
+            "Automation settings saved"
+        );
+    }
+
     #[test]
     fn merge_keeps_unrelated_settings_and_detects_conflicts() {
         let initial = json!({"threads":2});

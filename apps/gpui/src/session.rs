@@ -81,6 +81,7 @@ impl Options {
 }
 pub enum Poll {
     Chat(String),
+    Agents,
     Agent(String),
     Zots(String),
     Models,
@@ -254,7 +255,7 @@ fn action_key(action: &crate::workspace::Action) -> String {
         A::RequestComputerOsPermissions => "computer-permissions".into(),
         A::Preview(_) => "preview".into(),
         A::PlayVideo(_) => "video".into(),
-        A::Run(id, _) => format!("agent-run:{id}"),
+        A::Run(id, ..) => format!("agent-run:{id}"),
         A::CreateAgent(..) => "agent-create".into(),
         A::Decide(id, run, ..) => format!("agent-approval:{id}:{run}"),
         A::CancelRun(id, run) => format!("agent-cancel:{id}:{run}"),
@@ -326,8 +327,9 @@ pub enum Event {
     ChatComputerActive(String, bool),
     Stats(Value),
     AgentCreated(String),
+    AgentList(Vec<Value>),
     ZotCreated(String),
-    ZotPoll(Value, String, Vec<Value>, Vec<Value>),
+    ZotPoll(Value, String, Vec<Value>, Vec<Value>, i64, bool, i64, bool),
     GenerationActivity(Value),
     AgentSent(String, Value),
     AgentSnapshot(String, Value),
@@ -1949,7 +1951,7 @@ fn clipboard_bitmap_decoder(
     Ok(decoder)
 }
 
-fn clipboard_image_bytes(image: &gpui_kit::Image) -> Result<std::borrow::Cow<'_, [u8]>> {
+pub(crate) fn clipboard_image_bytes(image: &gpui_kit::Image) -> Result<std::borrow::Cow<'_, [u8]>> {
     if image.format() != gpui_kit::ImageFormat::Bmp {
         return Ok(std::borrow::Cow::Borrowed(image.bytes()));
     }
@@ -2229,6 +2231,11 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                         events.unbounded_send(Event::GenerationActivity(data))?;
                         Ok(())
                     }
+                    Poll::Agents => {
+                        let sessions = host.list(crate::workspace::AGENTS).await?;
+                        events.unbounded_send(Event::AgentList(sessions))?;
+                        Ok(())
+                    }
                     Poll::Agent(id) => {
                         let page = crate::workspace::Page::Agent(id.clone());
                         let data = crate::workspace::visit(host, &page).await?;
@@ -2237,30 +2244,65 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                     }
                     Poll::Zots(id) => {
                         let overview = crate::domains::agents::requests::zot_overview(host).await?;
-                        let (messages, activity) = if id.is_empty() {
-                            (Vec::new(), Vec::new())
-                        } else {
-                            let safe = crate::workspace::segment(&id)?;
-                            let messages = crate::workspace::get(
-                                host,
-                                &format!("/api/v1/automations/agents/{safe}/messages"),
-                            )
-                            .await
-                            .ok()
-                            .and_then(|value| {
-                                value["data"]
-                                    .as_array()
-                                    .or_else(|| value["messages"].as_array())
-                                    .cloned()
-                            })
-                            .unwrap_or_default();
-                            let activity = host
-                                .list("/api/v1/automations/activity")
+                        let (messages, activity, messages_total, messages_has_more, activity_total, activity_has_more) =
+                            if id.is_empty() {
+                                (Vec::new(), Vec::new(), 0, false, 0, false)
+                            } else {
+                                let safe = crate::workspace::segment(&id)?;
+                                let messages_value = crate::workspace::get(
+                                    host,
+                                    &format!(
+                                        "/api/v1/automations/agents/{safe}/messages?limit=120&offset=0"
+                                    ),
+                                )
                                 .await
-                                .unwrap_or_default();
-                            (messages, activity)
-                        };
-                        events.unbounded_send(Event::ZotPoll(overview, id, messages, activity))?;
+                                .unwrap_or(Value::Null);
+                                let messages = messages_value["data"]
+                                    .as_array()
+                                    .or_else(|| messages_value["messages"].as_array())
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let messages_total = messages_value["total"]
+                                    .as_i64()
+                                    .unwrap_or(messages.len() as i64);
+                                let messages_has_more = messages_value["has_more"]
+                                    .as_bool()
+                                    .unwrap_or(messages_total > messages.len() as i64);
+                                let activity_value = crate::workspace::get(
+                                    host,
+                                    "/api/v1/automations/activity?limit=50&offset=0",
+                                )
+                                .await
+                                .unwrap_or(Value::Null);
+                                let activity = activity_value["data"]
+                                    .as_array()
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let activity_total = activity_value["total"]
+                                    .as_i64()
+                                    .unwrap_or(activity.len() as i64);
+                                let activity_has_more = activity_value["has_more"]
+                                    .as_bool()
+                                    .unwrap_or(activity_total > activity.len() as i64);
+                                (
+                                    messages,
+                                    activity,
+                                    messages_total,
+                                    messages_has_more,
+                                    activity_total,
+                                    activity_has_more,
+                                )
+                            };
+                        events.unbounded_send(Event::ZotPoll(
+                            overview,
+                            id,
+                            messages,
+                            activity,
+                            messages_total,
+                            messages_has_more,
+                            activity_total,
+                            activity_has_more,
+                        ))?;
                         Ok(())
                     }
                 }
@@ -3301,6 +3343,7 @@ mod tests {
                 "hello".into(),
                 String::new(),
                 Default::default(),
+                vec![],
             ),
             &agent_events,
             &mut jobs,

@@ -4,14 +4,70 @@ mod editor;
 pub(crate) use editor::Editor;
 
 use crate::*;
-use crate::workspace::Action as A;
+use crate::workspace::{Action as A, AGENTS};
 use crate::panels::{entries, heading_role};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use std::collections::HashSet;
 
 const WORKSPACE_WIDTH: f32 = 820.;
+pub(crate) const AGENT_IMAGE_LIMIT: usize = 8;
+const AGENT_IMAGE_MAX_BYTES: usize = 10 * 1024 * 1024;
+
+#[derive(Clone)]
+pub(crate) struct AgentImage {
+    pub(crate) name: String,
+    pub(crate) data_url: String,
+    pub(crate) preview: std::sync::Arc<Image>,
+}
+
+fn agent_image_format(path: &std::path::Path) -> Option<(&'static str, ImageFormat)> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => ("image/png", ImageFormat::Png),
+        "jpg" | "jpeg" => ("image/jpeg", ImageFormat::Jpeg),
+        "webp" => ("image/webp", ImageFormat::Webp),
+        "gif" => ("image/gif", ImageFormat::Gif),
+        _ => return None,
+    })
+}
+
+fn is_wav_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+}
 
 pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<Desktop>) -> Div {
+    let pane = pane.when_some(view.agent_background_outcome.clone(), |pane, outcome| {
+        pane.child(
+            row()
+                .mx_5()
+                .my_1()
+                .gap_2()
+                .items_center()
+                .px_3()
+                .py_2()
+                .rounded(px(9.))
+                .bg(cx.theme().accent)
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(Icon::new(Glyph::Bot).small().text_color(cx.theme().primary))
+                .child(div().flex_1().min_w_0().text_size(px(12.)).child(outcome))
+                .child(
+                    control("dismiss-agent-outcome", "Dismiss", false, cx).on_click(cx.listener(
+                        |v, _, _, cx| {
+                            v.agent_background_outcome = None;
+                            cx.notify();
+                        },
+                    )),
+                ),
+        )
+    });
+    let pane = pane
+        .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().accent))
+        .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
+            v.attach_agent_paths(paths.paths().iter().cloned(), cx);
+        }));
     match &view.page {
         Page::Agents => pane.child(view.workspace_scroll().child(view.new_agent(cx))),
         Page::Zots => pane.child(view.workspace_scroll().child(view.zots_workspace(window, cx))),
@@ -47,10 +103,154 @@ impl Desktop {
         cx.notify()
     }
 
+    pub(crate) fn agent_is_near_bottom(&self) -> bool {
+        let max = self.agent_scroll.max_offset().y;
+        if max <= px(0.) {
+            return true;
+        }
+        let offset = self.agent_scroll.offset().y;
+        (max + offset) <= px(72.)
+    }
+
+    pub(crate) fn agent_scroll_to_bottom(&self) {
+        self.agent_scroll.scroll_to_bottom();
+    }
+
+    pub(crate) fn agent_running_live(&self, id: &str) -> bool {
+        self.agent_stream
+            .as_ref()
+            .is_some_and(|(_, session, _, _)| session == id)
+    }
+
+    pub(crate) fn rename_agent_session(&mut self, id: String, title: String, cx: &mut Context<Self>) {
+        let title = title.trim().to_owned();
+        if title.is_empty() {
+            self.notice = "Enter a session title.".into();
+            cx.notify();
+            return;
+        }
+        let Some(api) = self.queue_client.as_ref().map(|client| client.api()) else {
+            self.notice = "Connect to a host before renaming a session.".into();
+            cx.notify();
+            return;
+        };
+        let rename_id = id.clone();
+        let handle = self.runtime.spawn(async move {
+            let request = editor::session_title_patch(&rename_id, &title, &api)?;
+            let response = crate::daemon::checked(request).await?;
+            response.json::<Value>().await.map_err(anyhow::Error::from)
+        });
+        let generation = self.connection_generation;
+        cx.spawn(async move |this, cx| {
+            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |view, cx| {
+                if view.connection_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(session) => {
+                        let saved_title = text(&session["title"]);
+                        if let Some(existing) = view
+                            .agent_sessions
+                            .iter_mut()
+                            .find(|entry| entry["id"] == id)
+                        {
+                            existing["title"] = json!(saved_title.clone());
+                        }
+                        if matches!(&view.page, Page::Agent(current) if current == &id) {
+                            view.panel["session"]["title"] = json!(saved_title.clone());
+                        }
+                        view.agent_rename_id = None;
+                        view.notice = format!("Renamed session to “{saved_title}”.");
+                    }
+                    Err(error) => {
+                        view.notice = format!("Could not rename session: {error:#}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn stop_agent_session(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(api) = self.queue_client.as_ref().map(|client| client.api()) else {
+            self.notice = "Connect to a host before stopping a task.".into();
+            cx.notify();
+            return;
+        };
+        let generation = self.connection_generation;
+        let stop_id = id.clone();
+        let handle = self.runtime.spawn(async move {
+            let path = format!(
+                "{AGENTS}/{}/cancel",
+                crate::workspace::segment(&stop_id).map_err(anyhow::Error::from)?
+            );
+            let response = crate::daemon::checked(
+                api.request(reqwest::Method::POST, &path)
+                    .json(&json!({})),
+            )
+            .await?;
+            let value = response.json::<Value>().await.unwrap_or(Value::Null);
+            Ok::<Value, anyhow::Error>(value)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |view, cx| {
+                if view.connection_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(value) => {
+                        let detail = if let Some(terminated) = value["terminated_processes"].as_u64() {
+                            let expired = value["expired_approvals"].as_u64().unwrap_or(0);
+                            format!(
+                                "Stop requested · {terminated} processes terminated · {expired} approvals expired"
+                            )
+                        } else if let Some(summary) = value["summary"].as_str() {
+                            summary.to_owned()
+                        } else {
+                            "Stop requested for the running task.".to_owned()
+                        };
+                        view.set_agent_session_status(&id, "cancelled");
+                        view.agent_outcomes.insert(id.clone(), detail.clone());
+                        view.notice = detail;
+                    }
+                    Err(error) => {
+                        view.notice = format!("Could not stop task: {error:#}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn agent_session_running(&self, id: &str) -> bool {
+        if matches!(&self.page, Page::Agent(current) if current == id)
+            && entries(&self.panel["runs"]).iter().any(session::occupied_run)
+        {
+            return true;
+        }
+        self.agent_sessions
+            .iter()
+            .find(|session| session["id"] == id)
+            .is_some_and(|session| {
+                matches!(
+                    text(&session["last_run_status"]).as_str(),
+                    "running" | "awaiting-approval"
+                )
+            })
+    }
+
     fn agent_header(&self, id: &str, cx: &Context<Self>) -> Div {
         let active = entries(&self.panel["runs"]).iter().any(session::occupied_run);
         let has_messages = !entries(&self.panel["data"]).is_empty();
         let delete_id = id.to_owned();
+        let apply_id = id.to_owned();
+        let worktree = &self.panel["session"]["runtime_metadata"]["worktree"];
         let sandbox = &self.panel["sandbox"];
         let unsandboxed = sandbox["isolated"] == false && sandbox["sandboxed_execution"] != true;
         row().justify_center().px(px(space::LG)).pt(px(space::LG)).flex_shrink_0().child(
@@ -58,9 +258,23 @@ impl Desktop {
                 .child(row().flex_wrap().gap(px(space::SM))
                     .child(
                         task("back", "New task", A::Visit(Page::Agents), cx)
-                            .disabled(self.busy || active)
-                            .tooltip("Stop the running task before starting a new task."),
+                            .disabled(self.busy)
+                            .tooltip("Start another task. Running tasks continue in the background."),
                     )
+                    .when(worktree.is_object(), |r| r.child(
+                        control("apply-agent-worktree", "Apply to checkout", false, cx)
+                            .disabled(self.busy || active)
+                            .tooltip(format!(
+                                "Apply changes from branch {} to the source checkout.",
+                                text(&worktree["branch"])
+                            ))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                if !v.busy && !v.agent_session_running(&apply_id) {
+                                    v.start(Job::Work(A::ApplyAgentWorktree(apply_id.clone())));
+                                    cx.notify();
+                                }
+                            })),
+                    ))
                     .child(div().flex_1())
                     .when(has_messages, |r| r.child(
                         task("compact-agent", "Compact context", A::CompactAgent(id.to_owned()), cx)
@@ -70,7 +284,13 @@ impl Desktop {
                         control("delete-agent", "Delete session", false, cx)
                             .danger()
                             .disabled(self.busy || active)
-                            .tooltip("Stop the running task before deleting this session.")
+                            .tooltip(if active {
+                                "Stop the running task before deleting this session."
+                            } else if worktree.is_object() {
+                                "Delete this session after confirming any managed worktree changes."
+                            } else {
+                                "Delete this session and its transcript."
+                            })
                             .on_click(cx.listener(move |v, _, window, cx| {
                                 v.confirm_delete_agent(delete_id.clone(), window, cx);
                             })),
@@ -100,19 +320,99 @@ impl Desktop {
         if self.busy {
             return;
         }
-        let worktree = self.panel["session"]["runtime_metadata"]["worktree"].clone();
-        let message = if worktree.is_object() {
+        if self.agent_session_running(&id) {
+            self.notice = "Stop the running task before deleting this session.".into();
+            cx.notify();
+            return;
+        }
+        let Some(api) = self.queue_client.as_ref().map(|client| client.api()) else {
+            self.start(Job::Work(A::DeleteAgent(id, false)));
+            return;
+        };
+        let request_id = id.clone();
+        let handle = self.runtime.spawn(async move {
+            let path = format!(
+                "/api/v1/agent/sessions/{}/worktree",
+                crate::workspace::segment(&request_id).map_err(|e| e.to_string())?
+            );
+            let response = crate::daemon::checked(api.request(reqwest::Method::GET, &path))
+                .await
+                .map_err(|e| format!("{e:#}"))?;
+            response
+                .json::<Value>()
+                .await
+                .map_err(|e| format!("{e:#}"))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let fetched = handle.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.open_delete_agent_confirm(id.clone(), fetched, window, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn open_delete_agent_confirm(
+        &mut self,
+        id: String,
+        fetched: Result<Value, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        if self.agent_session_running(&id) {
+            self.notice = "Stop the running task before deleting this session.".into();
+            cx.notify();
+            return;
+        }
+        let response = match fetched {
+            Ok(response) => response,
+            Err(error) => {
+                self.notice = format!("Could not inspect the task worktree before deleting: {error}");
+                cx.notify();
+                return;
+            }
+        };
+        let worktree = response["worktree"].clone();
+        if !worktree.is_object() {
+            self.start(Job::Work(A::DeleteAgent(id, false)));
+            cx.notify();
+            return;
+        }
+        let discard = worktree["has_discardable_changes"] == true;
+        let exists = worktree["exists"] != false;
+        let dirty = worktree["dirty"] == true;
+        let ahead = worktree["ahead_of_source"] == true;
+        let branch = text(&worktree["branch"]);
+        let path = text(&worktree["path"]);
+        let message = if !exists {
             format!(
-                "This task uses a managed worktree{} at {}. Deleting it removes the worktree and discards unapplied changes. This cannot be undone.",
-                worktree["branch"]
-                    .as_str()
-                    .filter(|branch| !branch.is_empty())
-                    .map(|branch| format!(" on branch {branch}"))
-                    .unwrap_or_default(),
-                text(&worktree["path"])
+                "This task uses a managed worktree at {path}, but the checkout no longer exists. Deleting the session removes its record and transcript. This cannot be undone."
+            )
+        } else if discard {
+            format!(
+                "This task uses a managed worktree on branch {branch} at {path}. It has unapplied changes that will be discarded when the worktree is removed. This cannot be undone."
+            )
+        } else if ahead {
+            format!(
+                "This task uses a managed worktree on branch {branch} at {path}. It has no unapplied changes; committed work stays recoverable on branch {branch} after the worktree is removed."
+            )
+        } else if dirty {
+            format!(
+                "This task uses a managed worktree on branch {branch} at {path}. Its changes are already reflected in the source checkout, so removing the worktree will not discard source changes."
             )
         } else {
-            "Delete this task and its transcript? This cannot be undone.".to_owned()
+            format!(
+                "This task uses a managed worktree on branch {branch} at {path}. No unapplied changes will be discarded; the worktree is removed and its branch is kept."
+            )
+        };
+        let confirm_label = if discard {
+            "Delete session and discard changes"
+        } else {
+            "Delete session"
         };
         let answer = window.prompt(
             PromptLevel::Warning,
@@ -120,15 +420,14 @@ impl Desktop {
             Some(&message),
             &[
                 PromptButton::Cancel("Cancel".into()),
-                PromptButton::Other("Delete session".into()),
+                PromptButton::Other(confirm_label.into()),
             ],
             cx,
         );
-        let discard = worktree.is_object();
         cx.spawn_in(window, async move |this, cx| {
             if answer.await == Ok(1) {
                 let _ = this.update_in(cx, |v, _, cx| {
-                    if !v.busy {
+                    if !v.busy && !v.agent_session_running(&id) {
                         v.start(Job::Work(A::DeleteAgent(id.clone(), discard)));
                         cx.notify();
                     }
@@ -216,6 +515,8 @@ impl Desktop {
         let decide_session = session_id.to_owned();
         let decide_run = run_id.to_owned();
         let decide_approval = approval.clone();
+        let approval_id = text(&approval["id"]);
+        let review = self.agent_approval_reviews.get(&approval_id);
         let mut card_div = card(cx, radius::CARD)
             .p_3()
             .flex()
@@ -278,17 +579,62 @@ impl Desktop {
                     .child(caption(text(&approval["sandbox"]["detail"]), cx)),
             );
         }
-        card_div = card_div.child(crate::ember::field(&self.fields.agent_note, cx));
+        if let Some(review) = review {
+            let phase = text(&review["phase"]);
+            let reason = review["reason"]
+                .as_str()
+                .or_else(|| review["auto_approval_reason"].as_str())
+                .unwrap_or_default();
+            let line = match phase.as_str() {
+                "reviewing" => "Checking against instructions…".to_owned(),
+                "approved" => {
+                    if reason.is_empty() {
+                        "Auto-approved by your instructions".to_owned()
+                    } else {
+                        format!("Auto-approved by your instructions: {reason}")
+                    }
+                }
+                _ => {
+                    if reason.is_empty() {
+                        "Escalated for your review".to_owned()
+                    } else {
+                        format!("Escalated for your review: {reason}")
+                    }
+                }
+            };
+            card_div = card_div.child(
+                row().gap_2().flex_wrap()
+                    .when(phase == "reviewing", |r| r.child(crate::ember::spinner(cx)))
+                    .child(caption(line, cx)),
+            );
+        }
+        let note_input = self.fields.agent_note_for(&approval_id).clone();
+        if let Some(client) = approval["decided_by_client_id"]
+            .as_str()
+            .filter(|client| !client.is_empty())
+        {
+            card_div = card_div.child(caption(format!("Decided by client {client}"), cx));
+        }
+        card_div = card_div.child(crate::ember::field(&note_input, cx));
+        let approval_key = approval_id.clone();
         let mut actions = row().gap_2().flex_wrap().child(
             control(("decision-deny", index), "Deny", false, cx)
                 .danger()
                 .disabled(self.busy)
+                .tooltip("Deny this action. An optional note is shared with the agent.")
                 .on_click(cx.listener({
                     let session = decide_session.clone();
                     let run = decide_run.clone();
                     let approval = decide_approval.clone();
+                    let approval_key = approval_key.clone();
                     move |v, _, _, cx| {
-                        let note = v.fields.agent_note.read(cx).value().trim().to_owned();
+                        let note = v
+                            .fields
+                            .agent_note_for(&approval_key)
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_owned();
                         let note = (!note.is_empty()).then_some(note);
                         v.start(Job::Work(A::Decide(
                             session.clone(),
@@ -316,6 +662,11 @@ impl Desktop {
                     cx,
                 )
                 .disabled(self.busy)
+                .tooltip(if computer {
+                    "Allow computer use for this task session until it ends."
+                } else {
+                    "Allow this tool for the rest of this task session. It will not ask again until the session ends."
+                })
                 .on_click(cx.listener({
                     let session = decide_session.clone();
                     let run = decide_run.clone();
@@ -346,6 +697,7 @@ impl Desktop {
                 cx,
             )
             .disabled(self.busy)
+            .tooltip("Allow only this action. Future actions will ask again.")
             .on_click(cx.listener({
                 let session = decide_session.clone();
                 let run = decide_run.clone();
@@ -399,7 +751,7 @@ impl Desktop {
                         row()
                             .gap_2()
                             .child(
-                                        caption(if interrupted { "Interrupted" } else if status == "running" { "Running" } else { "Waiting for approval" }, cx)
+                                        caption(if interrupted { "Interrupted" } else if status == "running" { "Running in background" } else { "Waiting for approval" }, cx)
                                     .rounded(px(4.))
                                     .bg(cx.theme().accent)
                                     .text_color(cx.theme().primary)
@@ -500,7 +852,14 @@ impl Desktop {
                     );
                 } else {
                     let user = role == "user";
-                    let reasoning = text(&msg["payload"]["reasoning"]);
+                    let reasoning = {
+                        let payload_reasoning = text(&msg["payload"]["reasoning"]);
+                        if payload_reasoning.is_empty() {
+                            text(&msg["reasoning"])
+                        } else {
+                            payload_reasoning
+                        }
+                    };
                     let has_calls = msg["payload"]["tool_calls"].as_array().is_some_and(|a| !a.is_empty());
                     if !user && content.trim().is_empty() && reasoning.trim().is_empty() && !has_calls {
                         continue;
@@ -520,16 +879,55 @@ impl Desktop {
                                 role
                             }));
                     if !reasoning.trim().is_empty() {
+                        let key = format!("msg:{mi}");
+                        let expanded = self.agent_expanded_reasoning.contains(&key);
+                        let preview: String = reasoning
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .chars()
+                            .take(120)
+                            .collect();
                         card_div = card_div.child(
                             card(cx, radius::GROUP)
                                 .p_2()
-                                .child(caption("Reasoning", cx))
+                                .gap_1()
                                 .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(reasoning),
-                                ),
+                                    crate::ember::button(("agent-reasoning", mi))
+                                        .ghost()
+                                        .w_full()
+                                        .cursor_pointer()
+                                        .accessibility_label(if expanded {
+                                            "Hide reasoning"
+                                        } else {
+                                            "Show reasoning"
+                                        })
+                                        .child(
+                                            row().w_full().gap_2().min_w_0()
+                                                .child(Icon::new(if expanded {
+                                                    Glyph::ChevronDown
+                                                } else {
+                                                    Glyph::ChevronRight
+                                                }).small().text_color(cx.theme().muted_foreground))
+                                                .child(caption("Reasoning", cx))
+                                                .when(!expanded, |r| r.child(
+                                                    crate::ember::ellipsis(
+                                                        ("agent-reasoning-preview", mi),
+                                                        preview.clone(),
+                                                        cx,
+                                                    ).flex_1().text_size(px(type_scale::CAPTION)).text_color(cx.theme().muted_foreground)
+                                                )),
+                                        )
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            if !v.agent_expanded_reasoning.remove(&key) {
+                                                v.agent_expanded_reasoning.insert(key.clone());
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(expanded, |d| {
+                                    d.child(markdown(("agent-reasoning-body", mi), reasoning.trim()))
+                                }),
                         );
                     }
                     if let Some(calls) = msg["payload"]["tool_calls"].as_array() {
@@ -585,48 +983,122 @@ impl Desktop {
                     );
                 }
             }
+            let active = entries(&data["runs"]).iter().any(session::occupied_run);
+            if active && (!self.agent_live_blocks.is_empty() || self.agent_progress.is_some()) {
+                body = body.child(
+                    row().gap(px(space::SM))
+                        .child(crate::ember::spinner(cx))
+                        .when_some(self.agent_progress.as_ref(), |r, progress| {
+                            r.child(caption(progress.clone(), cx))
+                        })
+                        .when(self.agent_progress.is_none(), |r| {
+                            r.child(caption("Working on the task…", cx))
+                        }),
+                );
+            }
+            for (bi, block) in self.agent_live_blocks.iter().enumerate() {
+                match text(&block["kind"]).as_str() {
+                    "text" => {
+                        let content = text(&block["content"]);
+                        if content.trim().is_empty() {
+                            continue;
+                        }
+                        if block["channel"] == "reasoning" {
+                            body = body.child(
+                                card(cx, radius::GROUP).p_2().child(caption("Reasoning · live", cx))
+                                    .child(markdown(("agent-live-reasoning", bi), content.trim())),
+                            );
+                        } else {
+                            body = body.child(markdown(("agent-live-block", bi), content.trim()));
+                        }
+                    }
+                    "progress" => {
+                        body = body.child(caption(text(&block["message"]), cx));
+                    }
+                    "tool" => {
+                        let call_id = text(&block["tool_call_id"]);
+                        if let Some((index, output)) =
+                            next_tool_execution(outputs, Some(call_id.as_str()), &placed_outputs)
+                        {
+                            placed_outputs.insert(index);
+                            body = body.child(self.agent_tool_card(index, output, "", cx));
+                        } else if !outputs.iter().any(|output| output["tool_call_id"] == call_id.as_str()) {
+                            body = body.child(
+                                row().gap_2()
+                                    .child(crate::ember::spinner(cx))
+                                    .child(caption(format!("{} running…", text(&block["tool"])), cx)),
+                            );
+                        }
+                    }
+                    "approval" => {
+                        let phase = text(&block["phase"]);
+                        let tool = text(&block["tool"]).replace('_', " ");
+                        let reason = text(&block["reason"]);
+                        let decided_by = text(&block["decided_by"]);
+                        let status = text(&block["status"]);
+                        let message = if !status.is_empty() {
+                            let mut line = format!(
+                                "Approval {} for {tool}",
+                                match status.as_str() {
+                                    "approved" => "approved",
+                                    "denied" => "denied",
+                                    other => other,
+                                }
+                            );
+                            if !decided_by.is_empty() {
+                                line.push_str(&format!(" by {decided_by}"));
+                            }
+                            line
+                        } else if phase == "approved" {
+                            if reason.is_empty() {
+                                format!("Auto-approved {tool} by your instructions")
+                            } else {
+                                format!("Auto-approved {tool}: {reason}")
+                            }
+                        } else {
+                            if reason.is_empty() {
+                                format!("Approval escalated for {tool}")
+                            } else {
+                                format!("Approval escalated for {tool}: {reason}")
+                            }
+                        };
+                        let kind = if phase == "approved" || status == "approved" {
+                            crate::ember::NoticeKind::Success
+                        } else if phase == "escalated" || status == "denied" {
+                            crate::ember::NoticeKind::Warning
+                        } else {
+                            crate::ember::NoticeKind::Info
+                        };
+                        body = body.child(crate::ember::notice_kind(message, kind, cx));
+                    }
+                    _ => {}
+                }
+            }
+            // Compatibility fallback if live state was restored without blocks.
+            if self.agent_live_blocks.is_empty()
+                && (!self.agent_live_text.trim().is_empty()
+                    || !self.agent_live_reasoning.trim().is_empty())
+            {
+                if !self.agent_live_reasoning.trim().is_empty() {
+                    body = body.child(
+                        card(cx, radius::GROUP).p_2().child(caption("Reasoning · live", cx))
+                            .child(markdown("agent-live-reasoning-legacy", self.agent_live_reasoning.trim())),
+                    );
+                }
+                if !self.agent_live_text.trim().is_empty() {
+                    body = body.child(markdown("agent-live-stream", self.agent_live_text.trim()));
+                }
+            }
             for (index, output) in outputs.iter().enumerate() {
                 if !placed_outputs.contains(&index) {
                     body = body.child(self.agent_tool_card(index, output, "", cx));
                 }
             }
-            if !self.agent_live_text.trim().is_empty()
-                || !self.agent_live_reasoning.trim().is_empty()
-                || self.agent_progress.is_some()
-            {
-                let mut live_card = card(cx, radius::CARD)
-                    .p(px(space::MD))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        row()
-                            .gap_2()
-                            .child(Icon::new(Glyph::Bot).small().text_color(cx.theme().primary))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child("Brazier"))
-                            .child(crate::ember::spinner(cx))
-                            .when_some(self.agent_progress.as_ref(), |r, progress| {
-                                r.child(caption(progress.clone(), cx))
-                            }),
-                    );
-                if !self.agent_live_reasoning.trim().is_empty() {
-                    live_card = live_card.child(
-                        card(cx, radius::GROUP)
-                            .p_2()
-                            .child(caption("Reasoning", cx))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(self.agent_live_reasoning.clone()),
-                            ),
-                    );
-                }
-                if !self.agent_live_text.trim().is_empty() {
-                    live_card = live_card
-                        .child(markdown("agent-live-stream", self.agent_live_text.trim()));
-                }
-                body = body.child(live_card);
+            for (index, subagent) in self.agent_subagents.iter().enumerate() {
+                body = body.child(self.agent_subagent_card(index, subagent, cx));
+            }
+            if let Some(summary) = &self.agent_run_summary {
+                body = body.child(self.agent_summary_panel(summary, cx));
             }
             if let Some(outcome) = self.agent_outcome.as_deref() {
                 let is_error = !matches!(outcome, "Run completed");
@@ -641,6 +1113,18 @@ impl Desktop {
                 ));
             }
             body = body.child(live);
+            if !self.agent_is_near_bottom() && !rows.is_empty() {
+                body = body.child(
+                    row().justify_center().child(
+                        control("agent-jump-bottom", "Jump to latest", false, cx)
+                            .icon(Glyph::ArrowDown)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.agent_scroll_to_bottom();
+                                cx.notify();
+                            })),
+                    ),
+                );
+            }
             if let Some(q) = self.followups.get(id).filter(|q| !q.is_empty()) {
                 if self.paused_queues.contains(id) {
                     let key = id.clone();
@@ -679,6 +1163,282 @@ impl Desktop {
             }
         }
         body
+    }
+
+    fn agent_subagent_card(&self, index: usize, subagent: &Value, cx: &Context<Self>) -> Div {
+        let key = subagent["childSessionId"]
+            .as_str()
+            .or_else(|| subagent["toolCallId"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let expanded = self.agent_expanded_subagents.contains(&key);
+        let status = text(&subagent["status"]);
+        let model = text(&subagent["model"]);
+        let prompt = subagent["prompt"]
+            .as_str()
+            .or_else(|| subagent["task"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let summary = text(&subagent["summary"]);
+        let error = text(&subagent["error"]);
+        let tools = entries(&subagent["toolActivity"]);
+        let approvals = entries(&subagent["approvals"]);
+        let tone = crate::ember::Tone::from_status(if status.is_empty() { "running" } else { &status });
+        let toggle_key = key.clone();
+        let mut card_div = card(cx, radius::GROUP)
+            .p_2()
+            .gap_2()
+            .child(
+                crate::ember::button(("agent-subagent", index))
+                    .ghost()
+                    .w_full()
+                    .cursor_pointer()
+                    .accessibility_label(if expanded {
+                        "Hide subagent details"
+                    } else {
+                        "Show subagent details"
+                    })
+                    .child(
+                        row().w_full().gap_2().min_w_0()
+                            .child(Icon::new(if expanded {
+                                Glyph::ChevronDown
+                            } else {
+                                Glyph::ChevronRight
+                            }).small().text_color(cx.theme().muted_foreground))
+                            .child(Icon::new(Glyph::GitBranch).small().text_color(cx.theme().primary))
+                            .child(div().font_weight(FontWeight::MEDIUM).child("Subagent"))
+                            .when(!model.is_empty(), |r| r.child(caption(model_name(&model), cx)))
+                            .child(crate::ember::badge(
+                                crate::panels::agent_status_label(if status.is_empty() { "running" } else { &status }),
+                                tone,
+                                cx,
+                            ))
+                            .child(div().flex_1())
+                            .when(!tools.is_empty(), |r| {
+                                r.child(caption(format!("{} tools", tools.len()), cx))
+                            })
+                            .when(!approvals.is_empty(), |r| {
+                                r.child(caption(format!("{} pending approvals", approvals.len()), cx))
+                            }),
+                    )
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if !v.agent_expanded_subagents.remove(&toggle_key) {
+                            v.agent_expanded_subagents.insert(toggle_key.clone());
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(!prompt.is_empty(), |d| {
+                if expanded {
+                    d.child(caption("Prompt", cx))
+                        .child(div().text_size(px(type_scale::BODY)).child(prompt.clone()))
+                } else {
+                    d.child(crate::ember::ellipsis(
+                        ("agent-subagent-prompt", index),
+                        prompt.clone(),
+                        cx,
+                    ))
+                }
+            });
+        if expanded {
+            if !tools.is_empty() {
+                let mut list = column().gap(px(2.)).child(caption("Tool activity", cx));
+                for tool in tools {
+                    let tool_status = text(&tool["status"]);
+                    let suffix = if tool["error"].as_str().is_some_and(|e| !e.is_empty()) {
+                        format!(" · {}", text(&tool["error"]))
+                    } else if !tool["environment"].as_str().unwrap_or_default().is_empty() {
+                        format!(" · {}", text(&tool["environment"]))
+                    } else {
+                        String::new()
+                    };
+                    list = list.child(caption(
+                        format!(
+                            "{} · {}{suffix}",
+                            tool["tool"].as_str().unwrap_or("Tool"),
+                            if tool_status.is_empty() { "pending" } else { &tool_status }
+                        ),
+                        cx,
+                    ));
+                }
+                card_div = card_div.child(list);
+            }
+            if !approvals.is_empty() {
+                let mut list = column().gap(px(2.)).child(caption("Pending approvals", cx));
+                for approval in approvals {
+                    list = list.child(caption(
+                        format!(
+                            "{} · {} · {}",
+                            text(&approval["tool"]).replace('_', " "),
+                            text(&approval["risk"]),
+                            text(&approval["summary"])
+                        ),
+                        cx,
+                    ));
+                }
+                card_div = card_div.child(list);
+            }
+            if !summary.is_empty() {
+                card_div = card_div.child(caption("Result", cx)).child(markdown(("agent-subagent-summary", index), &summary));
+            }
+            if !error.is_empty() {
+                card_div = card_div.child(crate::ember::notice_kind(error, crate::ember::NoticeKind::Error, cx));
+            }
+        }
+        card_div
+    }
+
+    fn agent_summary_panel(&self, summary: &Value, cx: &Context<Self>) -> Div {
+        let summary_text = text(&summary["summary"]);
+        let copy_value = if summary_text.is_empty() {
+            summary.to_string()
+        } else {
+            summary_text.clone()
+        };
+        let collapsed = self.agent_summary_collapsed;
+        let tool_count = summary["tool_call_count"]
+            .as_u64()
+            .unwrap_or_else(|| entries(&summary["tool_calls"]).len() as u64);
+        let files = entries(&summary["files_changed"]);
+        let commands = entries(&summary["commands_run"]);
+        let host_actions = entries(&summary["host_actions"]);
+        let failures = entries(&summary["failures"]);
+        let approvals = entries(&summary["approvals"]);
+        let requests = summary["approvals_requested"].as_u64().unwrap_or(0);
+        let auto = summary["approvals_auto_approved"].as_u64().unwrap_or(0);
+        let mut facts = vec![format!("{tool_count} tool calls")];
+        if !files.is_empty() {
+            facts.push(format!(
+                "{} files changed",
+                files.len()
+            ));
+        }
+        if !commands.is_empty() {
+            facts.push(format!("{} commands run", commands.len()));
+        }
+        if requests > 0 {
+            facts.push(format!("{requests} approvals ({auto} auto-approved)"));
+        }
+        if !host_actions.is_empty() {
+            facts.push(format!("{} host actions", host_actions.len()));
+        }
+        if !failures.is_empty() {
+            facts.push(format!("{} failures", failures.len()));
+        }
+        let mut card_div = card(cx, radius::CARD)
+            .p(px(space::MD))
+            .gap(px(space::SM))
+            .child(
+                row().gap_2().flex_wrap()
+                    .child(Icon::new(Glyph::CircleCheck).small().text_color(cx.theme().success))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Run summary"))
+                    .child(div().flex_1())
+                    .child(
+                        control(
+                            "agent-summary-toggle",
+                            if collapsed { "Show details" } else { "Hide details" },
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.agent_summary_collapsed = !v.agent_summary_collapsed;
+                            cx.notify();
+                        })),
+                    )
+                    .child(crate::ember::copy_button(
+                        "copy-agent-summary",
+                        "copy-agent-summary",
+                        "Copy summary",
+                        copy_value.clone(),
+                        self.copy_feedback_is_copied("copy-agent-summary"),
+                        cx,
+                    )),
+            )
+            .child(caption(facts.join(" · "), cx))
+            .when(!summary_text.is_empty(), |d| {
+                d.child(div().text_size(px(type_scale::BODY)).child(summary_text.clone()))
+            });
+        if !collapsed {
+            if !files.is_empty() {
+                card_div = card_div.child(caption(
+                    format!(
+                        "Files changed: {}",
+                        files.iter().map(text).collect::<Vec<_>>().join(", ")
+                    ),
+                    cx,
+                ));
+            }
+            if !commands.is_empty() {
+                card_div = card_div.child(caption(
+                    format!(
+                        "Commands: {}",
+                        commands.iter().map(text).collect::<Vec<_>>().join(" · ")
+                    ),
+                    cx,
+                ));
+            }
+            if !host_actions.is_empty() {
+                card_div = card_div.child(caption(
+                    format!(
+                        "Host actions: {}",
+                        host_actions.iter().map(text).collect::<Vec<_>>().join(", ")
+                    ),
+                    cx,
+                ));
+            }
+            if !failures.is_empty() {
+                card_div = card_div.child(caption(
+                    format!(
+                        "Failures: {}",
+                        failures.iter().map(text).collect::<Vec<_>>().join("; ")
+                    ),
+                    cx,
+                ));
+            }
+            if !approvals.is_empty() {
+                let mut list = column().gap(px(space::XS)).child(caption("Approvals", cx));
+                for approval in approvals {
+                    let mut parts = vec![
+                        approval["tool"].as_str().unwrap_or("tool").replace('_', " "),
+                    ];
+                    if let Some(phase) = approval["phase"].as_str() {
+                        parts.push(phase.to_owned());
+                    }
+                    if let Some(status) = approval["status"].as_str() {
+                        parts.push(status.to_owned());
+                    }
+                    if let Some(decision) = approval["decision"].as_str() {
+                        parts.push(decision.to_owned());
+                    }
+                    if approval["auto_approved"] == true {
+                        parts.push("auto-approved".into());
+                    }
+                    if let Some(reason) = approval["reason"]
+                        .as_str()
+                        .or_else(|| approval["auto_approval_reason"].as_str())
+                        .filter(|r| !r.is_empty())
+                    {
+                        parts.push(format!("reason: {reason}"));
+                    }
+                    if let Some(by) = approval["decided_by_client_id"]
+                        .as_str()
+                        .filter(|v| !v.is_empty())
+                    {
+                        parts.push(format!("decided by client {by}"));
+                    }
+                    if let Some(by) = approval["decided_by"]
+                        .as_str()
+                        .or_else(|| approval["decidedBy"].as_str())
+                        .filter(|v| !v.is_empty())
+                    {
+                        parts.push(format!("decided by {by}"));
+                    }
+                    list = list.child(caption(parts.join(" · "), cx));
+                }
+                card_div = card_div.child(list);
+            }
+        }
+        card_div
     }
 
     fn agent_tool_card(&self, index: usize, output: &Value, fallback: &str, cx: &Context<Self>) -> Div {
@@ -824,17 +1584,253 @@ impl Desktop {
                 })))
     }
 
+    pub(crate) fn pick_agent_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picker.await {
+                let _ = this.update_in(cx, |view, _, cx| {
+                    if !view.busy {
+                        view.attach_agent_paths(paths, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn attach_agent_paths(
+        &mut self,
+        paths: impl IntoIterator<Item = std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        use base64::Engine as _;
+        let mut skipped = 0usize;
+        let mut unsupported = 0usize;
+        let mut limit_hit = false;
+        for path in paths {
+            if is_wav_path(&path) {
+                if path
+                    .metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.len() <= 32 * 1024 * 1024)
+                {
+                    if !self.agent_audio.contains(&path) {
+                        self.agent_audio.push(path);
+                    }
+                } else {
+                    skipped += 1;
+                }
+                continue;
+            }
+            let Some((mime, format)) = agent_image_format(&path) else {
+                unsupported += 1;
+                continue;
+            };
+            if self.agent_images.len() >= AGENT_IMAGE_LIMIT {
+                limit_hit = true;
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                skipped += 1;
+                continue;
+            };
+            if bytes.is_empty() || bytes.len() > AGENT_IMAGE_MAX_BYTES {
+                skipped += 1;
+                continue;
+            }
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let preview = std::sync::Arc::new(Image::from_bytes(format, bytes));
+            self.agent_images.push(AgentImage {
+                name,
+                data_url: format!("data:{mime};base64,{encoded}"),
+                preview,
+            });
+        }
+        self.status = if limit_hit {
+            format!(
+                "At most {AGENT_IMAGE_LIMIT} images can be attached. Remove one before adding another."
+            )
+        } else if skipped > 0 {
+            "Skipped unavailable or oversized attachments. Images must be PNG, JPEG, WebP or GIF under 10 MB; WAV files must be under 32 MB.".into()
+        } else if unsupported > 0 {
+            "Skipped files the agent cannot use. Attach up to 8 PNG, JPEG, WebP or GIF images, or a WAV file to transcribe.".into()
+        } else {
+            String::new()
+        };
+        cx.notify();
+    }
+
+    pub(crate) fn attach_agent_clipboard(
+        &mut self,
+        item: &ClipboardItem,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.busy {
+            return false;
+        }
+        use base64::Engine as _;
+        let mut handled = false;
+        let mut paths = Vec::new();
+        let mut error = None;
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::Image(image) => {
+                    handled = true;
+                    if self.agent_images.len() >= AGENT_IMAGE_LIMIT {
+                        error = Some(format!(
+                            "At most {AGENT_IMAGE_LIMIT} images can be attached."
+                        ));
+                        continue;
+                    }
+                    if let Err(problem) = session::validate_clipboard_image(image) {
+                        error = Some(problem.to_string());
+                        continue;
+                    }
+                    let Some((mime, _extension)) =
+                        crate::domains::chat::clipboard_image_type(image.format())
+                    else {
+                        error = Some("Choose a PNG, JPEG, WebP, GIF or BMP image".into());
+                        continue;
+                    };
+                    match session::clipboard_image_bytes(image) {
+                        Ok(bytes) => {
+                            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                            self.agent_images.push(AgentImage {
+                                name: "Clipboard image".into(),
+                                data_url: format!("data:{mime};base64,{encoded}"),
+                                preview: std::sync::Arc::new(image.clone()),
+                            });
+                        }
+                        Err(problem) => error = Some(format!("{problem:#}")),
+                    }
+                }
+                ClipboardEntry::ExternalPaths(files) => {
+                    handled = true;
+                    paths.extend_from_slice(files.paths());
+                }
+                _ => {}
+            }
+        }
+        if !paths.is_empty() {
+            self.attach_agent_paths(paths, cx);
+        }
+        if let Some(error) = error {
+            self.status = error;
+        }
+        if handled {
+            cx.notify();
+        }
+        handled
+    }
+
+    fn agent_attachments(&self, cx: &Context<Self>) -> Option<Div> {
+        if self.agent_images.is_empty() && self.agent_audio.is_empty() {
+            return None;
+        }
+        let mut row_div = row().gap(px(space::SM)).flex_wrap().items_center();
+        if !self.agent_images.is_empty() {
+            row_div = row_div.child(caption(
+                format!("Images {}/{}", self.agent_images.len(), AGENT_IMAGE_LIMIT),
+                cx,
+            ));
+        }
+        for (i, image) in self.agent_images.iter().enumerate() {
+            row_div = row_div.child(
+                row()
+                    .gap(px(space::XS))
+                    .p_1()
+                    .rounded(px(radius::GROUP))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        img(image.preview.clone())
+                            .w(px(44.))
+                            .h(px(44.))
+                            .object_fit(ObjectFit::Cover),
+                    )
+                    .child(
+                        icon_button(("remove-agent-image", i), Glyph::X, format!("Remove {}", image.name))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                if i < v.agent_images.len() {
+                                    v.agent_images.remove(i);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+        }
+        for (i, path) in self.agent_audio.iter().enumerate() {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            row_div = row_div.child(
+                row()
+                    .gap(px(space::XS))
+                    .rounded(px(radius::GROUP))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .px(px(space::SM))
+                    .py(px(space::XS))
+                    .child(caption(name.clone(), cx))
+                    .child(task(
+                        ("agent-transcribe", i),
+                        "Transcribe WAV",
+                        A::Transcribe(path.clone()),
+                        cx,
+                    ))
+                    .child(
+                        icon_button(("remove-agent-audio", i), Glyph::X, format!("Remove {name}"))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                if i < v.agent_audio.len() {
+                                    v.agent_audio.remove(i);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+        }
+        Some(row_div)
+    }
+
     fn agent_composer(&self, cx: &Context<Self>) -> Div {
         let active = entries(&self.panel["runs"])
             .iter()
             .find(|r| session::occupied_run(r));
+        let has_images = !self.agent_images.is_empty();
         let ready = !self.busy
             && !self.agent_options_pending()
             && !self.agent_dispatching()
-            && !self.fields.agent.read(cx).value().trim().is_empty();
+            && (!self.fields.agent.read(cx).value().trim().is_empty() || has_images);
         let mut actions = row().w_full().gap(px(space::SM)).flex_wrap()
             .child(self.composer_trigger(Picker::Models, self.model_button(cx)))
             .child(self.agent_model_settings(cx))
+            .child(
+                icon_button("attach-agent-images", Glyph::Paperclip, "Attach images or WAV")
+                    .disabled(self.busy || active.is_some())
+                    .tooltip(if active.is_some() {
+                        "Wait for the current run to finish before attaching images."
+                    } else {
+                        "Attach up to 8 images, or a WAV file to transcribe"
+                    })
+                    .on_click(cx.listener(|v, _, window, cx| v.pick_agent_files(window, cx))),
+            )
             .child(
             icon_button("dictate-task", Glyph::Mic, "Dictate follow-up").on_click(cx.listener(
                 |v, _, _, cx| {
@@ -866,26 +1862,64 @@ impl Desktop {
     }
 
     fn agent_compose_box(&self, actions: Div, cx: &Context<Self>) -> Div {
+        let composer = cx.weak_entity();
+        let mut box_div = section_card(cx)
+            .w_full().max_w(px(WORKSPACE_WIDTH))
+            .gap(px(space::SM)).border_color(cx.theme().input).p(px(space::MD));
+        if let Some(attachments) = self.agent_attachments(cx) {
+            box_div = box_div.child(
+                column()
+                    .id("agent-attachments")
+                    .max_h(px(112.))
+                    .overflow_y_scroll()
+                    .child(attachments),
+            );
+        }
         row().justify_center().px(px(space::LG)).pb(px(space::LG)).flex_shrink_0()
-            .child(section_card(cx)
-                .w_full().max_w(px(WORKSPACE_WIDTH))
-                .gap(px(space::SM)).border_color(cx.theme().input).p(px(space::MD))
-                .child(Textarea::new(&self.fields.agent).appearance(false).bordered(false).p_0().min_h(px(44.)).text_size(px(type_scale::BODY)).line_height(relative(1.5)))
+            .child(box_div
+                .child(
+                    Textarea::new(&self.fields.agent)
+                        .on_paste(move |item, _, cx| {
+                            composer
+                                .update(cx, |view, cx| view.attach_agent_clipboard(item, cx))
+                                .unwrap_or_default()
+                        })
+                        .appearance(false).bordered(false).p_0().min_h(px(44.))
+                        .max_h(px(180.)).text_size(px(type_scale::BODY)).line_height(relative(1.5)),
+                )
                 .child(self.agent_command_suggestions(cx))
                 .child(actions))
     }
 
     pub(crate) fn submit_agent(&mut self, cx: &mut Context<Self>) {
         let task = self.fields.agent.read(cx).value().trim().to_owned();
-        if !self.busy && !self.agent_options_pending() && !task.is_empty() && !self.model.is_empty() {
-            self.start(Job::Work(A::CreateAgent(
-                self.model.clone(),
-                task,
-                self.fields.folder.read(cx).value().trim().to_owned(),
-                self.fields.agent_settings.clone(),
-            )));
-            cx.notify()
+        let images: Vec<String> = self
+            .agent_images
+            .iter()
+            .map(|image| image.data_url.clone())
+            .collect();
+        if self.busy || self.agent_options_pending() {
+            return;
         }
+        if task.is_empty() && images.is_empty() {
+            return;
+        }
+        if self.model.is_empty() {
+            self.notice = "Choose a model before starting a task.".into();
+            cx.notify();
+            return;
+        }
+        self.agent_images.clear();
+        self.agent_audio.clear();
+        self.status.clear();
+        self.start(Job::Work(A::CreateAgent(
+            self.model.clone(),
+            task,
+            self.fields.folder.read(cx).value().trim().to_owned(),
+            self.fields.agent_settings.clone(),
+            images,
+        )));
+        cx.notify()
     }
 
     fn new_agent(&self, cx: &Context<Self>) -> Div {
@@ -925,16 +1959,7 @@ impl Desktop {
                         || (mode_id == "sandbox-only"
                             && self.panel["sandbox"]["sandboxed_execution"] != true),
                 )
-                .when(mode_id == "skip-permissions", |button| button.tooltip(
-                    editor::SKIP_PERMISSIONS_WARNING
-                ))
-                .when(mode_id == "sandbox-only", |button| button.tooltip(
-                    if self.panel["sandbox"]["sandboxed_execution"] == true {
-                        "Run only inside the OS sandbox"
-                    } else {
-                        "No OS sandbox is available on this host"
-                    }
-                ))
+                .tooltip(editor::permission_help(mode_id))
                 .on_click(cx.listener(move |v, _, window, cx| {
                     v.change_agent_permission(mode_id, window, cx);
                 })),
@@ -979,6 +2004,8 @@ impl Desktop {
                 .detach();
             },
         ));
+        let sandbox = &self.panel["sandbox"];
+        let unsandboxed = sandbox["isolated"] == false && sandbox["sandboxed_execution"] != true;
         let settings = section_card(cx)
             .w_full()
             .max_w(px(WORKSPACE_WIDTH))
@@ -989,6 +2016,23 @@ impl Desktop {
                 .child(heading("New task"))
                 .child(div().flex_1())
                 .child(caption(self.host_name(), cx)))
+            .when(unsandboxed, |d| {
+                d.child(
+                    row()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .bg(cx.theme().warning.opacity(0.10))
+                        .border_1()
+                        .border_color(cx.theme().warning.opacity(0.32))
+                        .child(Icon::new(Glyph::TriangleAlert).small().text_color(cx.theme().warning))
+                        .child(caption(
+                            "No OS sandbox is available on this host. Commands for new tasks can run unsandboxed with your privileges and will ask first.",
+                            cx,
+                        )),
+                )
+            })
             .child(
                 row()
                     .gap(px(space::SM))
@@ -1012,7 +2056,11 @@ impl Desktop {
                         .disabled(self.busy || self.agent_options_pending())
                         .on_click(cx.listener(|v, _, window, cx| v.open_agent_tools(window, cx)))),
             )
-            .child(perm_row);
+            .child(perm_row)
+            .child(caption(
+                editor::permission_help(settings.permission_mode),
+                cx,
+            ));
         let mut prompts = row().justify_center().flex_wrap().gap_2().mt_2();
         for (i, (title, prompt, needs_source)) in [
             (
@@ -1051,7 +2099,8 @@ impl Desktop {
         let disabled = self.busy
             || self.agent_options_pending()
             || self.model.is_empty()
-            || self.fields.agent.read(cx).value().trim().is_empty();
+            || (self.fields.agent.read(cx).value().trim().is_empty()
+                && self.agent_images.is_empty());
         let run = control("run-agent", "Run", true, cx)
             .icon(Glyph::ArrowUp)
             .disabled(disabled)
@@ -1114,8 +2163,15 @@ impl Desktop {
                             row()
                                 .w_full()
                                 .gap_2()
+                                .flex_wrap()
                                 .child(div().flex_1().min_w_0().child(self.composer_trigger(Picker::Models, self.model_button(cx))))
                                 .child(self.agent_model_settings(cx))
+                                .child(
+                                    icon_button("attach-agent-images", Glyph::Paperclip, "Attach images or WAV")
+                                        .disabled(self.busy)
+                                        .tooltip("Attach up to 8 images, or a WAV file to transcribe")
+                                        .on_click(cx.listener(|v, _, window, cx| v.pick_agent_files(window, cx))),
+                                )
                                 .child(
                                     icon_button("dictate-task", Glyph::Mic, "Dictate task")
                                         .on_click(cx.listener(|v, _, _, cx| {
