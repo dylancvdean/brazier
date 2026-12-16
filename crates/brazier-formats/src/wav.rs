@@ -3,7 +3,7 @@
 //! whisper.cpp reads exactly one shape of audio: 16 kHz, mono, 16-bit PCM. It
 //! does not resample, it refuses. Everything upstream of it here produced
 //! something else — the voice capture graph runs at 24 kHz, because that is what
-//! the Moshi protocol wants — and a `.wav` extension was taken as proof the file
+//! the voice capture graph wants — and a `.wav` extension was taken as proof the file
 //! was already right, so a spoken turn sent to batch whisper failed on every
 //! utterance while streaming ASR worked, since its Python worker resamples.
 //!

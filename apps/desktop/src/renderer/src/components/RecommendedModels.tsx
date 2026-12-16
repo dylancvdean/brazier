@@ -25,7 +25,7 @@ import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react'
 import {
   addHfAccessRequest,
   downloadModel,
-  downloadPersonaplexModel,
+  queueSnapshotDownload,
   buildRuntime,
   activateRuntime,
   formatBytes,
@@ -193,7 +193,7 @@ type Props = {
   /** Called after anything installs, so the caller can refresh its model list. */
   onInstalled?: () => void
   onError?: (message: string | null) => void
-  /** Offer to build the PersonaPlex runtime, which voice also needs. */
+  /** Offer to open runtime management. */
   onOpenRuntimes?: () => void
 }
 
@@ -550,12 +550,12 @@ export function RecommendedModels(props: Props): React.JSX.Element {
       <Card
         key="voice"
         category="voice"
-        title="PersonaPlex and a recogniser"
+        title="Fish Realtime1-Mini and a recogniser"
         summary={summary}
         notes={[
           {
             tone: 'plain',
-            text: 'Also needs the PersonaPlex runtime, which is built from source.'
+            text: 'Also needs vLLM-Omni or Fish MLX runtime support, which is built from source.'
           }
         ]}
         action={
@@ -570,9 +570,9 @@ export function RecommendedModels(props: Props): React.JSX.Element {
                   label={model.label}
                   onClick={() =>
                     void run(key, ['voice'], model.id, async (onProgress) => {
-                      if (model.kind === 'personaplex') {
-                        const result = await downloadPersonaplexModel(model.repo_id, onProgress)
-                        return result.model_id
+                      if (model.kind === 'vllm-omni' || model.kind === 'fish-mlx') {
+                        await queueSnapshotDownload(model.kind, model.repo_id, model.kind)
+                        return model.repo_id
                       }
                       const result = await downloadModel(
                         model.repo_id,

@@ -230,7 +230,6 @@ type DiscoverEngine =
   | 'whisper.cpp'
   | 'streaming-asr'
   | 'stable-diffusion.cpp'
-  | 'personaplex'
 type InputGuardStatus = Awaited<ReturnType<Window['brazier']['computer']['inputGuardStatus']>>
 
 const DISCOVER_ENGINE_HELP: Record<DiscoverEngine, string> = {
@@ -242,7 +241,6 @@ const DISCOVER_ENGINE_HELP: Record<DiscoverEngine, string> = {
     'Nemotron ASR Streaming snapshots for low-latency chunked transcription (Transformers).',
   'stable-diffusion.cpp':
     'Image (SD/Flux/Qwen) and video (Wan/LTX) checkpoints for sd-cli generation.',
-  personaplex: 'PersonaPlex / Moshi speech-to-speech snapshots for realtime Voice mode.'
 }
 
 const DISCOVER_ENGINE_LABELS: Record<DiscoverEngine, string> = {
@@ -251,15 +249,13 @@ const DISCOVER_ENGINE_LABELS: Record<DiscoverEngine, string> = {
   'mlx-vlm': 'MLX · vision',
   'whisper.cpp': 'ASR · whisper.cpp',
   'streaming-asr': 'ASR · streaming',
-  'stable-diffusion.cpp': 'Gen · sd.cpp',
-  personaplex: 'Voice · PersonaPlex'
+  'stable-diffusion.cpp': 'Gen · sd.cpp'
 }
 
 /** Labels for build offers (includes engines that are not download categories). */
 const BUILD_ENGINE_LABELS: Record<BuildEngine, string> = {
   ...DISCOVER_ENGINE_LABELS,
   vllm: 'Language · vLLM (experimental)',
-  'personaplex-mlx': 'Voice · PersonaPlex MLX',
   whisperkit: 'ASR · WhisperKit'
 }
 
@@ -295,14 +291,6 @@ const BUILD_ENGINE_DEFAULTS: Record<
     repository: 'https://github.com/leejet/stable-diffusion.cpp',
     // Leave the revision empty so Git follows upstream's default branch.
     revision: ''
-  },
-  personaplex: {
-    repository: 'https://github.com/NVIDIA/personaplex',
-    revision: 'main'
-  },
-  'personaplex-mlx': {
-    repository: 'https://github.com/mu-hashmi/personaplex-mlx',
-    revision: 'main'
   },
   whisperkit: {
     repository: 'https://github.com/argmaxinc/argmax-oss-swift',
@@ -761,7 +749,7 @@ const MODE_DESCRIPTIONS: Record<
   zots: { label: 'Zots', detail: 'Primary Zot and any named persistent agents allowed on this host.' },
   agent: { label: 'Agent', detail: 'Workspace tasks that edit files and run commands.' },
   generate: { label: 'Generate', detail: 'Image and video generation with sd.cpp models.' },
-  voice: { label: 'Voice (alpha)', detail: 'Realtime speech with PersonaPlex voice models.' },
+  voice: { label: 'Voice (alpha)', detail: 'Direct native-tool duplex voice with Fish Realtime1-Mini.' },
   computer: {
     label: 'Computer (beta)',
     detail: 'Screenshot-driven computer use with Fara-style action models.'
@@ -2657,7 +2645,8 @@ function LibrarySection(props: SectionProps): React.JSX.Element {
                           model.id.startsWith('mlx-vlm:') ||
                           model.id.startsWith('streaming-asr:') ||
                           model.id.startsWith('sdcpp-') ||
-                          model.id.startsWith('personaplex:')
+                          model.id.startsWith('vllm-omni:') ||
+                          model.id.startsWith('fish-mlx:')
                         ? 'Delete this model directory from disk'
                         : 'Delete this model from disk'
                 }
@@ -3364,12 +3353,7 @@ function HuggingFaceDiscoverSection(props: SectionProps): React.JSX.Element {
     props.onError(null)
     // Queued rather than awaited, so more models can be added while this runs.
     try {
-      const kind =
-        discoverEngine === 'streaming-asr'
-          ? 'streaming-asr'
-          : discoverEngine === 'personaplex'
-            ? 'personaplex'
-            : 'mlx'
+      const kind = discoverEngine === 'streaming-asr' ? 'streaming-asr' : 'mlx'
       const engine =
         kind === 'mlx' ? (discoverEngine === 'mlx-vlm' ? 'mlx-vlm' : 'mlx-lm') : undefined
       await queueSnapshotDownload(kind, repoId, engine)
@@ -3544,9 +3528,7 @@ function HuggingFaceDiscoverSection(props: SectionProps): React.JSX.Element {
                 ? 'Nemotron streaming speech-to-text models'
                 : discoverEngine === 'stable-diffusion.cpp'
                   ? 'image and video models for stable-diffusion.cpp'
-                  : discoverEngine === 'personaplex'
-                    ? 'PersonaPlex and Moshi voice models'
-                    : `${engineLabel(discoverEngine)} models for Apple Silicon`}
+                  : `${engineLabel(discoverEngine)} models for Apple Silicon`}
           .
         </p>
         <p className="manage-subtext">{DISCOVER_ENGINE_HELP[discoverEngine]}</p>
@@ -3568,7 +3550,6 @@ function HuggingFaceDiscoverSection(props: SectionProps): React.JSX.Element {
                 'whisper.cpp',
                 'streaming-asr',
                 'stable-diffusion.cpp',
-                'personaplex',
                 ...(props.hardware?.os === 'macos' && props.hardware.architecture === 'aarch64'
                   ? (['mlx-lm', 'mlx-vlm'] as const)
                   : [])
@@ -4105,8 +4086,7 @@ function HuggingFaceDiscoverSection(props: SectionProps): React.JSX.Element {
                   >
                     <span className="model-name-text">{model.id.split('/').at(-1)}</span>
                     {discoverEngine !== 'whisper.cpp' &&
-                      discoverEngine !== 'streaming-asr' &&
-                      discoverEngine !== 'personaplex' && (
+                      discoverEngine !== 'streaming-asr' && (
                         <CapabilityIcons flags={hubCapabilityFlags(model.tags)} inferred />
                       )}
                     {openDescription === model.id ? (
@@ -4458,7 +4438,7 @@ type RuntimeTab = 'language' | 'speech' | 'media'
 /** Engines grouped by modality, mirroring the main UI's Chat/Voice/Generate split. */
 const RUNTIME_TAB_ENGINES: Record<RuntimeTab, string[]> = {
   language: ['llama.cpp', 'mlx-lm', 'mlx-vlm', 'vllm'],
-  speech: ['whisper.cpp', 'whisperkit', 'streaming-asr', 'personaplex', 'personaplex-mlx'],
+  speech: ['whisper.cpp', 'whisperkit', 'streaming-asr'],
   media: ['stable-diffusion.cpp']
 }
 
@@ -4469,7 +4449,7 @@ const RUNTIME_TABS: ReadonlyArray<readonly [RuntimeTab, string]> = [
 ]
 
 /** Recipe `supported_platforms`, mirrored so the UI only offers engines that can
- * actually build on this host (e.g. PersonaPlex is Linux x64 only). */
+ * actually build on this host. */
 const BUILD_ENGINE_PLATFORMS: Partial<Record<BuildEngine, string[]>> = {
   'mlx-lm': ['macos-arm64'],
   'mlx-vlm': ['macos-arm64'],
@@ -4483,8 +4463,6 @@ const BUILD_ENGINE_PLATFORMS: Partial<Record<BuildEngine, string[]>> = {
     'windows-x64',
     'windows-arm64'
   ],
-  personaplex: ['linux-x64'],
-  'personaplex-mlx': ['macos-arm64'],
   whisperkit: ['macos-arm64']
 }
 
@@ -4585,8 +4563,6 @@ function RuntimesSection(props: SectionProps): React.JSX.Element {
       'vllm',
       'streaming-asr',
       'stable-diffusion.cpp',
-      'personaplex',
-      'personaplex-mlx',
       'whisperkit'
     ]
     return candidates.filter((engine) => engineBuildable(engine, props.hardware))
@@ -4883,9 +4859,7 @@ function RuntimesSection(props: SectionProps): React.JSX.Element {
     buildEngine === 'mlx-lm' ||
     buildEngine === 'mlx-vlm' ||
     buildEngine === 'vllm' ||
-    buildEngine === 'streaming-asr' ||
-    buildEngine === 'personaplex' ||
-    buildEngine === 'personaplex-mlx'
+    buildEngine === 'streaming-asr'
   const isSwiftBuild = buildEngine === 'whisperkit'
   const isWhisperBuild = buildEngine === 'whisper.cpp'
   const isStreamingAsrBuild = buildEngine === 'streaming-asr'
@@ -5336,11 +5310,7 @@ function RuntimesSection(props: SectionProps): React.JSX.Element {
                   <span>
                     {engine === 'streaming-asr'
                       ? 'Nemotron streaming speech recognition. Needs uv.'
-                      : engine === 'personaplex'
-                        ? 'Realtime Voice mode with CUDA. Needs uv.'
-                        : engine === 'personaplex-mlx'
-                          ? 'Realtime Voice mode. Needs uv and Hugging Face access to nvidia/personaplex-7b-v1.'
-                          : engine === 'whisperkit'
+                      : engine === 'whisperkit'
                             ? 'CoreML speech recognition. Needs Xcode or Swift. Models download on first use.'
                             : engine === 'stable-diffusion.cpp'
                               ? 'Build sd-cli from source or a trusted fork.'
@@ -5547,8 +5517,6 @@ function RuntimesSection(props: SectionProps): React.JSX.Element {
             buildEngine === 'llama.cpp' ||
             buildEngine === 'streaming-asr' ||
             buildEngine === 'stable-diffusion.cpp' ||
-            buildEngine === 'personaplex' ||
-            buildEngine === 'personaplex-mlx' ||
             buildEngine === 'whisperkit' ? (
               <label>
                 <span>Engine</span>
@@ -5567,9 +5535,7 @@ function RuntimesSection(props: SectionProps): React.JSX.Element {
                       'mlx-vlm',
                       'vllm',
                       'streaming-asr',
-                      'stable-diffusion.cpp',
-                      'personaplex',
-                      'personaplex-mlx'
+                      'stable-diffusion.cpp'
                     ] as BuildEngine[]
                   )
                     .filter((engine) => engineBuildable(engine, props.hardware))

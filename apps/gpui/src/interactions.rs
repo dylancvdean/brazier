@@ -2271,82 +2271,6 @@ async fn agent_run_coordination_tracks_task_and_approval_alongside_chat(cx: &mut
     .await;
 }
 
-#[gpui_kit::test]
-async fn voice_transcript_queues_behind_chat_turn_and_fails_closed(cx: &mut TestAppContext) {
-    in_workspace(cx, |view, requests, w, cx| {
-        let chat_turn = start_chat_turn(view, requests, w, cx, "chat-voice", "Typed first");
-        view.update(cx, |v, cx| {
-            v.voice_config.voice_session_target =
-                crate::domains::voice::config::VoiceSessionTarget::Chat;
-            v.voice_config.voice_background_routing =
-                crate::domains::voice::config::VoiceBackgroundRouting::Always;
-            v.voice_live = true;
-            v.route_voice_transcript("Spoken second", cx);
-            let key = v.chat_coordinator_key();
-            let snapshot = v.coordinators[&key].snapshot();
-            assert_eq!(snapshot.queue.len(), 1);
-            assert_eq!(snapshot.queue[0].text, "Spoken second");
-            assert_eq!(
-                snapshot.active_correlation_id,
-                Some(chat_turn.to_string())
-            );
-            assert_eq!(v.voice.route_status, "Queued: “Spoken second”");
-            // Duplicate echo within the dedupe window is ignored.
-            v.route_voice_transcript("Spoken second", cx);
-            assert_eq!(v.coordinators[&key].snapshot().queue.len(), 1);
-
-            // Approval: ambiguous answers fail closed and keep the call held.
-            v.voice_config.voice_session_target =
-                crate::domains::voice::config::VoiceSessionTarget::Agent;
-            v.voice_agent_session = Some("voice-agent".into());
-            let agent_key = v.ensure_agent_coordinator("voice-agent");
-            v.coordinate_agent_started("voice-agent", "run-v", "Clean up");
-            v.receive(
-                Event::AgentEvent(
-                    0,
-                    "voice-agent".into(),
-                    "run-v".into(),
-                    json!({
-                        "type":"approval-required",
-                        "approval":{
-                            "id":"ap-voice",
-                            "tool":"shell_run",
-                            "summary":"Run rm -rf build",
-                            "risk":"destructive",
-                            "environment":"host",
-                            "execution_location":{"kind":"daemon","daemon_instance_id":"d1","daemon_display_name":"Lab GPU","platform":"linux","arch":"x64"}
-                        }
-                    }),
-                ),
-                w,
-                cx,
-            );
-            assert!(v.coordinators[&agent_key].snapshot().pending_approval.is_some());
-            v.route_voice_transcript("yes but only the temp files", cx);
-            assert!(v.coordinators[&agent_key].snapshot().pending_approval.is_some());
-            assert!(
-                v.voice
-                    .notice
-                    .contains("That was not a yes or a no")
-            );
-            v.route_voice_transcript("Yes", cx);
-            assert!(v.coordinators[&agent_key].snapshot().pending_approval.is_none());
-            // No queue_client in the fixture: the approved decision is not recorded,
-            // but the held call is no longer pending in the coordinator.
-            v.receive(
-                Event::Turn(
-                    0,
-                    chat_turn,
-                    Box::new(Event::StreamFinished("chat-voice".into(), Ok(()))),
-                ),
-                w,
-                cx,
-            );
-        });
-    })
-    .await;
-}
-
 #[test]
 fn job_kinds_separate_exclusive_transitions_from_concurrent_work() {
     use crate::session::JobKind;
@@ -2371,7 +2295,6 @@ fn job_kinds_separate_exclusive_transitions_from_concurrent_work() {
                 crate::domains::voice::types::LiveSessionConfig {
                     voice_model: "m".into(),
                     persona: String::new(),
-                    speaker: String::new(),
                     max_duration_ms: 0,
                 }
             ))

@@ -14,7 +14,7 @@ struct VoiceView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     SectionHeader(title: "Voice",
-                                  summary: "Talk to PersonaPlex and optionally send recognized speech to a background model.")
+                                  summary: "Direct native-tool duplex realtime voice (legacy Moshi transport hidden).")
                     status
                         .padding(14)
                         .emberCard(12, stroke: voice.live ? Theme.accent.opacity(0.4) : Theme.line)
@@ -44,7 +44,7 @@ struct VoiceView: View {
                         }
                     }
                     if !voice.modelText.isEmpty {
-                        GroupBox("PersonaPlex · live speech, not saved") {
+                        GroupBox("Model speech · not saved") {
                             Text(voice.modelText).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
@@ -148,7 +148,7 @@ struct VoiceView: View {
             }
             if !voice.realtimeAvailable {
                 HStack {
-                    Label("This host does not report an installed PersonaPlex runtime and model.", systemImage: "info.circle")
+                    Label("This host does not report an installed vLLM-Omni or Fish MLX voice runtime and model.", systemImage: "info.circle")
                     Spacer()
                     Button("Downloads", action: downloads)
                     Button("Refresh") { Task { await voice.load(client) } }

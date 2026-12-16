@@ -2955,7 +2955,7 @@ mod tests {
         assert!(is_llama_server_path(Path::new("llama-server.exe")));
         // The path that got pinned in place of llama-server.
         assert!(!is_llama_server_path(Path::new(
-            "/data/engines/personaplex-mlx/builds/main-1/venv/bin/python"
+            "/data/engines/vllm-omni/builds/main-1/venv/bin/python"
         )));
         assert!(!is_llama_server_path(Path::new("/usr/bin/python3")));
         assert!(!is_llama_server_path(Path::new("/opt/bin/llama-cli")));

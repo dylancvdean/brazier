@@ -969,10 +969,23 @@ mod tests {
             &interpreter,
             r#"#!/bin/sh
 if [ "$1" = "-c" ]; then
+    case "$2" in
+        *brazier_fish_mlx*) exit 1 ;;
+    esac
     exit 0
 fi
 while [ "$1" != "--port" ]; do shift; done
-exec python3 -m http.server --bind 127.0.0.1 "$2"
+port="$2"
+exec python3 -c '
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+' "$port"
 "#,
         )
         .unwrap();
@@ -990,7 +1003,6 @@ exec python3 -m http.server --bind 127.0.0.1 "$2"
                         model_path: None,
                         model_ref: None,
                         persona_text: "Test".into(),
-                        voice_prompt: None,
                         hf_token: None,
                         profile: None,
                     })

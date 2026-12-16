@@ -19,8 +19,6 @@ const PYTHON_ENGINES: &[&str] = &[
     "vllm-omni",
     "fish-mlx",
     "streaming-asr",
-    "personaplex",
-    "personaplex-mlx",
 ];
 const SDCPP_MANAGED_FLAVORS: &[&str] = &["cuda", "rocm", "vulkan"];
 
@@ -294,8 +292,6 @@ pub fn list(
                 "vllm-omni" => "vLLM-Omni",
                 "fish-mlx" => "Fish MLX (Experimental)",
                 "streaming-asr" => "Streaming ASR",
-                "personaplex" => "PersonaPlex",
-                "personaplex-mlx" => "PersonaPlex MLX",
                 other => other,
             };
             let selected = match *engine {
@@ -303,7 +299,7 @@ pub fn list(
                 "mlx-vlm" => &active.mlx_vlm,
                 "vllm" => &active.vllm,
                 "streaming-asr" => &active.streaming_asr,
-                "personaplex" | "personaplex-mlx" | "vllm-omni" | "fish-mlx" => &active.voice,
+                "vllm-omni" | "fish-mlx" => &active.voice,
                 _ => &None,
             };
             entries.push(RuntimeEntry {
@@ -630,8 +626,6 @@ fn source_id_prefix(engine: &str) -> &'static str {
         "vllm-omni" => "vllm-omni-source-",
         "fish-mlx" => "fish-mlx-source-",
         "streaming-asr" => "streaming-asr-source-",
-        "personaplex" => "personaplex-source-",
-        "personaplex-mlx" => "personaplex-mlx-source-",
         "stable-diffusion.cpp" => "sdcpp-source-",
         "whisper.cpp" => "whisper-source-",
         "whisperkit" => "whisperkit-source-",
@@ -646,8 +640,6 @@ fn source_engine_label(engine: &str) -> &str {
         "vllm-omni" => "vLLM-Omni",
         "fish-mlx" => "Fish MLX (Experimental)",
         "streaming-asr" => "Streaming ASR",
-        "personaplex" => "PersonaPlex",
-        "personaplex-mlx" => "PersonaPlex MLX",
         "whisperkit" => "WhisperKit",
         other => other,
     }
@@ -663,8 +655,6 @@ pub fn check_source_updates(data_dir: &Path) -> Vec<SourceUpdate> {
         "vllm-omni",
         "fish-mlx",
         "streaming-asr",
-        "personaplex",
-        "personaplex-mlx",
         crate::sdcpp::ENGINE,
         crate::whisper::ENGINE,
         crate::whisperkit::ENGINE,
@@ -749,17 +739,8 @@ pub fn engine_for_model_id(model_id: &str) -> Option<&'static str> {
 }
 
 /// Engines that can stand in for each other when the preferred one is gone.
-///
-/// PersonaPlex (Moshi) and PersonaPlex MLX speak the same wire protocol, so a
-/// voice model bound to a deleted Moshi venv can keep running on the MLX
-/// install (and the other way around).
-fn related_engines(engine: &str) -> &'static [&'static str] {
-    match engine {
-        crate::voice::ENGINE | crate::voice::ENGINE_MLX => {
-            &[crate::voice::ENGINE, crate::voice::ENGINE_MLX]
-        }
-        _ => &[],
-    }
+fn related_engines(_engine: &str) -> &'static [&'static str] {
+    &[]
 }
 
 fn ordered_for_engine<'a>(entries: &'a [RuntimeEntry], engine: &str) -> Vec<&'a RuntimeEntry> {
@@ -789,8 +770,7 @@ fn ordered_for_engine<'a>(entries: &'a [RuntimeEntry], engine: &str) -> Vec<&'a 
 
 /// Replacements for a missing runtime of `engine`, preferred first.
 ///
-/// Same-engine entries come first (active, then managed, then any). Voice
-/// runtimes may then fall through to the other PersonaPlex backend.
+/// Same-engine entries come first (active, then managed, then any).
 pub fn fallbacks_for_engine<'a>(
     entries: &'a [RuntimeEntry],
     engine: &str,
@@ -1130,34 +1110,6 @@ mod tests {
     }
 
     #[test]
-    fn voice_fallback_can_use_the_other_personaplex_backend() {
-        let entries = vec![entry(
-            "personaplex-mlx-source-1",
-            "personaplex-mlx",
-            "source",
-            true,
-        )];
-        assert_eq!(
-            fallback_for_engine(&entries, "personaplex").map(|entry| entry.id.as_str()),
-            Some("personaplex-mlx-source-1")
-        );
-        let both = vec![
-            entry("personaplex-source-1", "personaplex", "source", false),
-            entry(
-                "personaplex-mlx-source-1",
-                "personaplex-mlx",
-                "source",
-                true,
-            ),
-        ];
-        assert_eq!(
-            fallback_for_engine(&both, "personaplex").map(|entry| entry.id.as_str()),
-            Some("personaplex-source-1"),
-            "same-engine replacements still win over the related backend"
-        );
-    }
-
-    #[test]
     fn fallback_prefers_active_then_managed() {
         let entries = vec![
             entry("source-old", ENGINE, "source", false),
@@ -1269,8 +1221,8 @@ mod tests {
     #[test]
     fn source_builds_of_one_revision_are_distinguishable() {
         let record = builds::BuildRecord {
-            engine: "personaplex-mlx".into(),
-            repository: "https://github.com/example/personaplex-mlx".into(),
+            engine: "fish-mlx".into(),
+            repository: "https://github.com/ml-explore/mlx-lm".into(),
             revision: "main".into(),
             target: "metal".into(),
             created_at: "1785015875".into(),

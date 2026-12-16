@@ -14,8 +14,9 @@ implementation notes and follow-on work.
   builds, including activation, diagnostics, and JIT loading.
 - [x] Model discovery, gated downloads, resumable queueing, runtime/model
   settings, and hardware-aware recommendations.
-- [x] Batch and streaming transcription, native-model audio fallback, realtime
-  PersonaPlex voice, and the shared voice/chat/agent conversation coordinator.
+- [x] Batch and streaming transcription, native-model audio fallback, and
+  direct native-tool duplex realtime voice (Fish Realtime1-Mini via vLLM-Omni /
+  Fish MLX).
 - [x] Image and video generation through stable-diffusion.cpp, with attachment
   hydration and a dedicated Generate workspace.
 - [x] Brokered Agent mode on all beta platforms and Computer mode on
@@ -91,26 +92,15 @@ implementation notes and follow-on work.
 - **stable-diffusion.cpp** image/video generation (managed + source builds),
   `POST /api/v1/generate/{image,video}`, chat tools `generate_image` /
   `generate_video`, and a dedicated Generate workspace mode.
-- **Realtime voice (PersonaPlex / Moshi protocol)** — engine recipe, session
-  API, Voice workspace mode with persona text; Apple Silicon Moshi/MLX and
-  deeper duplex polish remain follow-ons.
-- **Voice, chat, and agent in one conversation** — a session coordinator between
-  the three, with the daemon's message graph as the only store: messages record
-  which surface produced them, which turn they belong to, and what became of
-  them. Response ownership is explicit, PersonaPlex owns nothing and is treated
-  as untrusted output, and stopping speech, dropping an answer, and cancelling a
-  task stay three separate controls. Voice supplies the two things the Moshi
-  protocol lacks: user transcripts, by segmenting the microphone and
-  transcribing each utterance. PersonaPlex is the only audible voice; a
-  transcript that needs the chat or agent model mutes the live stream until
-  that turn finishes. The background answer remains in chat. The background
-  submission itself is selectable: Auto uses a local no-model classifier to
-  leave lightweight conversation with PersonaPlex, Always keeps the original
-  behavior, and Explicit requires a work cue. Short speech is recovered by
-  retaining Silero-confirmed 100 ms bursts, padding both sides for ASR, and
-  retrying an empty short result with the other recognizer when available. The
-  streaming ASR worker keeps its model loaded between utterances (3.1 s to
-  0.18 s a turn).
+- **Realtime voice (native-tool duplex models)** — Fish Realtime1-Mini over
+  vLLM-Omni or the experimental Fish MLX worker, using the OpenAI Realtime
+  duplex protocol with native tool calling. `/api/v1/voice/sessions` proxies a
+  single loopback-backed session, and the Voice workspace provides persona
+  setup, transcripts, tool activity, VAD diagnostics, and qualification
+  metrics. PersonaPlex and the LLM/ASR routing coordinator were removed.
+- **Dictation and transcription** — batch whisper.cpp / WhisperKit and
+  streaming Nemotron ASR remain available for dictation, WAV transcription, and
+  chat audio attachments, independent of live voice.
 - **Agent mode** — interactive coding and system agent as a fourth workspace
   mode. Agent frameworks are modular stock runtimes selected by `runtime_id`
   (default `simple`). Pi (`@earendil-works/pi-*`, MIT) is the broker-sandboxed
@@ -127,56 +117,23 @@ implementation notes and follow-on work.
 
 ## Voice follow-ons
 
-The nearest-term track. Voice, chat, and the agent share one conversation now;
-what is left is mostly the difference between working and trustworthy.
+Live voice is now direct native-tool duplex speech-to-speech. What remains is
+hardware validation and reliability polish rather than routing orchestration.
 
-- **Whisper as the alternative transcription path.** *Unblocked and measured;
-  the verdict needs a machine with both installed.* Batch whisper could not
-  transcribe a spoken turn at all: capture runs at 24 kHz, whisper.cpp reads
-  only 16 kHz and refuses rather than resamples, and a `.wav` extension was
-  taken as proof the audio was already right. WAVs are now inspected and
-  converted in process (downmix, decode, windowed-sinc resample) with no ffmpeg
-  in the way of a microphone. Every utterance is timed and attributed to the
-  interface that actually served it, and the live pane shows what each is
-  costing — last, average, and multiple of real time — so whether one binary
-  invocation beats a resident Python worker is now a reading rather than an
-  argument.
-- **Turn latency.** *Continuous input streaming is implemented; hardware tuning
-  remains.* VAD opening now starts one authenticated session with the resident
-  Nemotron worker. The pre-roll and every following microphone frame feed a
-  blocking Python feature generator while a separate SSE request returns
-  word-incremental partials; no pause snapshot or file-per-request shim sits in
-  that path. Closing feeds decoder-flush silence through the same session, and
-  the utterance close window has consequently moved from 700 ms to 500 ms. A
-  failed live session falls back to the complete-file endpoint, and an empty
-  short word retains the alternate-recognizer retry. Each utterance still
-  reports engine time and post-close wait. Still open: validate the new close
-  threshold and its p95 end-of-turn latency on the required macOS/Linux voice
-  hosts before reducing it further.
-- **Model-based voice activity detection.** *Silero VAD v5 is bundled and in the
-  live capture path.* The small ONNX model makes the normal speech/no-speech
-  decision from the microphone frames already going to PersonaPlex, so a fan,
-  keyboard, knock, or background audio does not take the assistant's turn just
-  because it is loud. Inference is serialized and its 16 kHz / 512-sample
-  windows are mapped back onto the original 24 kHz capture frames without
-  opening a second microphone graph. The former adaptive energy detector stays
-  as a visible meter, as extra echo protection while the assistant speaks, and
-  as a recoverable fallback if WebAssembly or the model cannot initialize.
-  The checked-in deterministic room/noise corpus and real Silero regression gate
-  are in. Still owed for the release candidate: the two microphone-backed host
-  reports required by `qualification/beta-manifest.json`.
-- **Spoken confirmation before destructive agent actions.** *Held calls are
-  shown and can be answered in words; the warning stays.* A call the permission
-  broker holds is shown prominently — what it will do, and whether it is inside
-  the sandbox — and the next thing said answers it: an unmistakable yes allows
-  it, a no refuses it, and anything else leaves it held, because a
-  qualified answer is not consent and the transcript comes from a microphone, an
-  energy gate, and a recogniser. Decisions are one-shot and written into the
-  conversation, and the voice pane shows the held call with buttons, since
-  speech should be the convenient path and not the only one. What this does not
-  do is cover a session set to skip permissions: nothing is held there.
-  Removing the warning would also need the transcript
-  itself to be trustworthy, which is the VAD and latency work above.
+- **Hardware qualification.** *Silero VAD v5 is bundled and in the live capture
+  path.* The small ONNX model makes the speech/no-speech decision from the
+  microphone frames, with the adaptive energy detector as a visible meter, echo
+  guard while the assistant speaks, and recoverable fallback. The
+  deterministic room/noise corpus and real Silero regression gate are in. Still
+  owed for the release candidate: the two microphone-backed host reports
+  required by `qualification/beta-manifest.json`.
+- **Dictation and streaming ASR latency.** Batch whisper.cpp / WhisperKit and
+  streaming Nemotron ASR remain separate transcription paths for dictation, WAV
+  files, and chat audio attachments. Validate end-of-turn latency and engine
+  choice on macOS and Linux voice hosts.
+- **Fish MLX and vLLM-Omni coverage.** Validate local snapshot management,
+  license consent, and native tool-call continuations across Linux CUDA and
+  Apple Silicon hosts.
 
 ## Remote daemon clients — medium term
 
@@ -253,9 +210,7 @@ what is left is mostly the difference between working and trustworthy.
   memory utilization, tensor parallelism, and reviewed extra arguments. Engine
   diagnostics and broader hardware-specific compatibility tests remain open.
 - Optional mlx-whisper and bundled ffmpeg for stronger offline media prep.
-- Interruption UX polish; Nemotron VoiceChat if open self-host packaging lands.
-  (Moshi MLX for Apple Silicon shipped: the `personaplex-mlx` recipe, the
-  `local_web` backend, and activation are in place.)
+- Interruption UX polish for direct duplex voice sessions.
 - Broader generation families beyond sd.cpp (e.g. Diffusers for Hunyuan/CogVideoX)
   if needed.
 

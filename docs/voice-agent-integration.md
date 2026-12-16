@@ -1,147 +1,68 @@
-# PersonaPlex · Chat · Agent integration
+# Realtime voice: direct native-tool duplex models
 
-Brazier had three independent conversation surfaces: text chat (daemon-persisted
-message graph), Agent mode (daemon-persisted agent sessions driven by a worker
-process), and Voice mode (a PersonaPlex process the renderer talks to directly).
-This document maps what already existed, records where the integration plan met
-the real architecture, and tracks the staged work.
+Brazier's Voice workspace talks directly to a native tool-support duplex
+multimodal model. It no longer supports PersonaPlex / Moshi models and no longer
+orchestrates a voice model with a separate LLM through ASR transcript routing.
+Spoken turns are not submitted to Chat or Agent, there is no shared
+voice/chat/agent coordinator, no voice context prompt builder, and no
+background routing preference.
 
-## Existing components
+## Supported voice engines
+
+| Engine | Runtime | Protocol | Notes |
+| --- | --- | --- | --- |
+| `vllm-omni` | vLLM-Omni Python env (`vllm serve … --omni`) | OpenAI Realtime duplex (`/v1/realtime?duplex=1`) | Fish Realtime1-Mini Thinker/ATD + S2-Pro; native tool calls |
+| `fish-mlx` | Bundled `brazier_fish_mlx` Python worker (Apple Silicon, experimental) | Same OpenAI Realtime duplex subset | Local Fish Realtime1-Mini MLX snapshots; native tool calls |
+
+Model IDs are `vllm-omni:{owner}/{repo}` and `fish-mlx:{owner}/{repo}`.
+PersonaPlex (`personaplex`, `personaplex-mlx`) engine recipes, model IDs, and
+download handling were removed. Persisted settings that still name those values
+are ignored gracefully: stale voice interpreter overrides are skipped, a stale
+PersonaPlex default voice model is cleared, and legacy `personaplex` download
+queue rows fail cleanly.
+
+## Components
 
 | Concern | Owner | Notes |
 | --- | --- | --- |
-| Conversation store | `crates/brazierd/src/db.rs` | SQLite message DAG, `conversations` / `messages`. The only conversation store; the integration extends it rather than adding a second. |
-| Conversation API | `crates/brazierd/src/api.rs` | `/api/v1/conversations`, `…/messages`, `…/runs`, export/import. |
-| Chat UI + send loop | `apps/desktop/src/renderer/src/App.tsx` | `submit()` writes the user message, streams `/v1/chat/completions`, writes assistant + tool messages. |
-| Agent session store | `agent_store.rs`, `agent_types.rs` | Transcript, tool ledger, approvals, grants, artifacts. Authoritative for tools and task state. |
-| Agent runtime | `apps/desktop/src/agent/` | Native runtime in an Electron `utilityProcess`; reached from the renderer through `window.brazier.agent` (`protocol.ts` commands, `AgentEvent` stream). Survives renderer unmount. |
-| Agent UI | `components/AgentMode.tsx` | Own composer and transcript, separate from chat. |
-| Voice runtime | `crates/brazierd/src/voice.rs` | Spawns `moshi.server` (Linux CUDA) or `personaplex_mlx.local_web` (Apple Silicon) on an ephemeral loopback port. Single active session. |
-| Voice API | `/api/v1/voice/sessions` | Create / read / end. Returns a one-session-ticket `ws_url` on the daemon, which proxies the PersonaPlex socket without exposing the process port. |
-| Voice transport | `renderer/src/audio/voiceStream.ts` | WebCodecs Opus + two AudioWorklets over the Moshi binary WebSocket. Tags: `0x00` handshake, `0x01` audio, `0x02` text. |
-| Voice UI | `components/VoiceMode.tsx` | Persona box, start/mute/end, level meters, transcript pane. No conversation binding. |
-| ASR | `whisper.rs`, `whisperkit.rs`, `streaming_asr.rs` | `POST /v1/audio/transcriptions` for complete audio; authenticated `/v1/audio/transcriptions/sessions/{id}/{audio,events}` channels for incremental PCM and SSE partials. |
+| Voice runtime | `crates/brazier-runtime/src/voice.rs` | Resolves the `vllm-omni` / `fish-mlx` Python env and local snapshot, spawns the loopback server, and waits for `/health`. Single active session. |
+| Voice API | `crates/brazierd/src/api.rs` | `POST/GET /api/v1/voice/sessions`, `DELETE /api/v1/voice/sessions/{id}`, `GET …/stream`, `POST …/tools/execute`, `POST /api/v1/voice/license-consent`. |
+| Voice transport | `apps/gpui/src/voice.rs` | Raw PCM16 16 kHz input, 44.1 kHz output, `session.update` with persona and tools, `function_call_arguments.done` handling, backend `input_audio_transcription.completed` display. |
+| Voice capture | `apps/gpui/src/domains/voice/capture.rs`, `segmenter.rs`, `silero.rs` | Bundled Silero VAD v5 with energy fallback for barge-in, echo protection, and qualification metrics. It is not an ASR/routing front-end. |
+| Dictation / transcription | `crates/brazier-runtime/src/{whisper,whisperkit,streaming_asr}.rs`, `apps/gpui/src/domains/voice/requests.rs` | Separate batch WAV transcription and dictation paths over `POST /v1/audio/transcriptions`; independent of live voice. |
+| Voice UI | `apps/gpui/src/domains/voice.rs` | Model/runtime/persona setup, transcript, native tool activity, levels, VAD diagnostics, and qualification report. |
 
-## Where the plan met the architecture
+## Session flow
 
-Four mismatches shaped the implementation.
+1. `POST /api/v1/voice/sessions` requires `openai-realtime-duplex` in
+   `supported_protocols`. The daemon resolves a `vllm-omni` or `fish-mlx`
+   runtime and optional local snapshot, enforces Fish Audio license consent for
+   Fish checkpoints, and starts the server on an ephemeral loopback port.
+2. The client connects through the ticket-authenticated daemon WebSocket proxy.
+   It sends a `session.update` carrying persona instructions and the host's
+   allowed tool definitions.
+3. Audio flows directly between the model and the browser/client capture and
+   playback graph. The model emits audio deltas, assistant text deltas, and
+   user transcripts; the client displays them without persisting them to chat.
+4. When the model emits a native function call
+   (`response.function_call_arguments.done`), the client posts it to
+   `/api/v1/voice/sessions/{id}/tools/execute`. The daemon executes only enabled
+   host tools, returns the result, and the client sends the
+   `function_call_output` plus a `response.create` continuation.
+5. Ending the session or hitting the duration cap stops the Python server and
+   clears the single active session.
 
-1. **PersonaPlex emits no user transcript.** The `0x02` text frames on the Moshi
-   socket are the *model's* inner monologue — what PersonaPlex is saying — not
-   what the user said. The plan's `userTranscriptFinal` event has no source in
-   the existing stack. Resolved by tapping the capture worklet inside
-   `VoiceStream`, segmenting utterances with bundled Silero VAD plus a
-   recoverable energy fallback. When the gate opens, capture pre-roll and every
-   following frame continuously feed a resident ASR worker while its independent
-   SSE channel returns word-incremental partials. The coordinator refuses to
-   invoke the agent from those partials; only the worker's `done` result after
-   close becomes the final transcript. A complete-file decode remains the
-   recovery path if the live session fails.
+## Deliberately removed
 
-2. **PersonaPlex has per-connection prompts, not live prompt mutation.** The
-   binary socket accepts client audio only, but both supported servers read
-   `text_prompt` from the WebSocket URL when a connection starts. Reconnecting
-   therefore keeps the loaded model process while resetting streaming state
-   with a different prompt. It cannot mutate the active generation state.
+- PersonaPlex / Moshi server launch, model IDs, model store paths, download
+  endpoint, recipes, runtime slots, and UI entries.
+- Voice-to-Chat / Voice-to-Agent transcript routing, local live ASR for routing,
+  voice context prompt construction, background routing preferences, target
+  destination selection, active agent binding from voice, and spoken agent
+  approval forwarding.
+- The shared voice/chat/agent coordinator integration. Chat and Agent keep their
+  own conversation/persistence behavior; Voice is a direct duplex model surface.
 
-   Platform TTS was removed: PersonaPlex is the only audible voice and the
-   background answer remains authoritative in chat. Voice setup exposes five
-   experiments: leave the stream continuous; reconnect with a direct result and
-   replay the triggering utterance; reconnect with a service-role `Information:`
-   prompt and replay; perform the same service-role experiment after a full
-   process restart; or reconnect with service information but no replay as a
-   control. Replay uses the exact utterance associated with the background turn,
-   is paced in realtime, and bypasses capture callbacks so it cannot submit a
-   duplicate turn.
-
-   Transcription and background routing are independently selectable. Short
-   speech boost lowers the accepted Silero-confirmed floor from 200 ms to
-   100 ms, places silence before and after the clip, and retries an empty short
-   result on the other ASR interface when both are installed. The background
-   selector compares the original Always behavior with an entirely local Auto
-   heuristic and an Explicit-only mode. Auto leaves short social and
-   conversational turns with PersonaPlex, but still routes files, tools,
-   workspace work, current facts, and active-task follow-ups.
-
-   A second timing selector controls the old PersonaPlex stream while that
-   background path runs. **Let PersonaPlex respond** is the natural control.
-   **Mute when background work is detected** uses speculative pause transcripts
-   as an early, reversible audio-only decision and confirms it on the final
-   transcript. **Mute while every turn is routed** closes the output gate at
-   sustained speech, before transcription, then reopens it for local / empty
-   turns or only after the old stream has stopped and its replacement is ready.
-
-3. **Renewal and reconnection have different costs.** A daemon voice session is
-   a spawned Python server, and `SessionManager` allows exactly one. Ordinary
-   experiment reconnects replace only the browser stream and keep that server
-   loaded. Duration/context renewal and the explicit full-restart experiment use
-   end-session → create-session and pay model load time. Neither path touches
-   agent state.
-
-4. **Agent sessions are not conversations.** `agent_sessions` has a workspace,
-   permission mode, and its own transcript; it is deliberately separate from the
-   chat graph. Rather than merging them, a conversation now records which agent
-   session it is bound to, and the coordinator mirrors authoritative agent
-   output into the conversation as `assistant_agent` messages.
-
-Two smaller notes: the coordinator lives in the renderer because that is the
-only process holding all three edges (audio devices, the agent IPC bridge, and
-the chat API), and the long-running agent run itself lives in the worker
-process, so a renderer reload loses UI state but not the task.
-
-## Added and modified
-
-Added:
-
-- `crates/brazierd/src/db.rs` — migration 8: message `source` / `correlation_id`
-  / `status` / `metadata_json`, conversation `agent_session_id` / `summary`.
-- `apps/desktop/src/renderer/src/session/types.ts` — shared conversation,
-  message, event, response-ownership, and voice-context types.
-- `session/eventLog.ts` — event bus with idempotency.
-- `session/coordinator.ts` — the session coordinator.
-- `session/interruption.ts` — utterance classification.
-- `session/voiceContext.ts` — bounded `VoiceContext` builder and summarizer.
-- `session/config.ts` — integration configuration and defaults.
-- `session/adapters.ts` — the three adapter interfaces.
-- `session/agentAdapter.ts`, `session/chatAdapter.ts`, `session/voiceAdapter.ts`
-  — implementations over the existing APIs.
-- `session/useSessionCoordinator.ts` — React binding.
-- `session/*.test.ts` — coordinator, interruption, voice-context, and
-  integration-flow tests.
-
-Modified:
-
-- `crates/brazierd/src/types.rs`, `api.rs` — carry the new message and
-  conversation fields; `PATCH /api/v1/conversations/{id}` and
-  `PATCH /api/v1/conversations/{id}/messages/{messageId}`.
-- `renderer/src/api.ts`, `types.ts` — the new fields and endpoints.
-- `renderer/src/audio/voiceStream.ts` — capture tap for the transcript source.
-- `components/VoiceMode.tsx`, `App.tsx` — shared-conversation voice mode.
-
-## Staged checklist
-
-- [x] **Phase 1 — shared conversation plumbing.** Normalized message model,
-      correlation IDs, source attribution, one submission path for voice and
-      text, conversation ↔ agent-session association.
-- [x] **Phase 2 — agent-to-voice delivery.** Authoritative responses are stored
-      once in chat. PersonaPlex stays continuous; it is not reseeded with the
-      background result.
-- [x] **Phase 3 — interruptions and cancellation.** Separate
-      `cancel_voice_output` / `cancel_current_response` / `cancel_agent_task`,
-      utterance classification, queued follow-ups, superseded responses,
-      correlation-scoped cancellation.
-- [x] **Phase 4 — bounded context and renewal.** `VoiceContext` builder,
-      compact summaries, session thresholds, renewal that leaves the agent
-      session untouched.
-- [x] **Phase 5 — hardening.** Event deduplication, error-state handling,
-      structured diagnostics, configuration controls, integration tests.
-- [x] **Phase 6 — neural VAD.** PersonaPlex is the only audible voice. Bundled
-      Silero VAD v5 runs on the existing capture stream with an energy fallback.
-- [x] **Phase 7 — local fast path and short-speech recovery.** Auto / Always /
-      Explicit background routing can keep lightweight turns entirely inside
-      PersonaPlex without adding another classifier model. Short speech is
-      recovered by retaining Silero-confirmed 100 ms turns, padding ASR audio,
-      and retrying an empty result on an alternate installed recognizer.
-- [x] **Phase 8 — mute-on-route.** A speculative or final transcript that
-      routes to chat or the agent silences PersonaPlex. Local and empty turns
-      reopen the stream. The background answer stays in chat.
+Legacy Electron/Swift clients that only speak the removed Moshi binary protocol
+are rejected by the voice session API with a clear `openai-realtime-duplex`
+client requirement.

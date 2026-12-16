@@ -372,8 +372,7 @@ impl Desktop {
                 let id = text(&m["id"]);
                 let usable = match key {
                     "default_voice_model" => {
-                        id.starts_with("personaplex:")
-                            || id.starts_with("vllm-omni:")
+                        id.starts_with("vllm-omni:")
                             || id.starts_with("fish-mlx:")
                             || entries(&m["operations"])
                                 .iter()
@@ -806,7 +805,7 @@ impl Desktop {
                     section_card(cx)
                         .child(heading("Voice & transcription"))
                         .child(caption(
-                            "The default voice model and persona are used when no model is selected in Voice. Realtime voice requires a vLLM-Omni or PersonaPlex runtime.",
+                            "The default voice model and persona are used when no model is selected in Voice. Realtime voice requires a vLLM-Omni or Fish MLX runtime.",
                             cx,
                         ))
                         .child(

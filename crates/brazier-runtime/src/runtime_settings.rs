@@ -160,11 +160,11 @@ pub struct RuntimeSettings {
     /// explicit `Some(false)` turns voice off even on voice-featured builds.
     #[serde(default)]
     pub voice_enabled: Option<bool>,
-    /// Absolute path of an activated voice Python interpreter (`vllm-omni`,
-    /// `personaplex`, or `personaplex-mlx`).
+    /// Absolute path of an activated voice Python interpreter (`vllm-omni`
+    /// or `fish-mlx`).
     #[serde(default)]
     pub voice_python: Option<String>,
-    /// Preferred voice model id (`vllm-omni:…`, `personaplex:…`) or absolute path.
+    /// Preferred voice model id (`vllm-omni:…` or `fish-mlx:…`).
     #[serde(default)]
     pub default_voice_model: Option<String>,
     /// Default persona text prompt for realtime voice sessions.
@@ -421,10 +421,10 @@ impl RuntimeSettings {
         match category {
             "image" => set(&mut self.default_image_gen_model, model_id),
             "video" => set(&mut self.default_video_gen_model, model_id),
-            // The recognizer (whisper) is not the speaking model; only a
-            // PersonaPlex snapshot can be the default voice model.
+            // Only a native-tool duplex voice model can be the default; a
+            // whisper recognizer is not the speaking model.
             "voice" => {
-                if model_id.starts_with("personaplex:") {
+                if model_id.starts_with("vllm-omni:") || model_id.starts_with("fish-mlx:") {
                     set(&mut self.default_voice_model, model_id)
                 } else {
                     false
@@ -477,6 +477,14 @@ pub fn load(data_dir: &Path) -> RuntimeSettings {
             if !settings.generated_images_opt_in_applied {
                 settings.show_generated_images_to_model = false;
                 settings.generated_images_opt_in_applied = true;
+            }
+            // Removed engines may linger in persisted settings. Ignore the
+            // stale pointer rather than failing or trying to launch them.
+            if settings.default_voice_model.as_deref().is_some_and(|id| {
+                id.starts_with("personaplex:") || id.starts_with("personaplex-mlx:")
+            }) {
+                tracing::warn!("discarding a default_voice_model for removed PersonaPlex support");
+                settings.default_voice_model = None;
             }
             settings
         }
@@ -574,16 +582,14 @@ mod tests {
         assert!(bogus.validate().is_err());
     }
 
-    /// Reproduces a real poisoned settings file: activating the PersonaPlex MLX
-    /// runtime stored its virtualenv interpreter as the llama-server override,
-    /// and every chat request then ran `python -m <model>.gguf`.
+    /// Reproduces a real poisoned settings file: an earlier build stored a
+    /// voice virtualenv interpreter as the llama-server override, and every
+    /// chat request then ran `python -m <model>.gguf`.
     #[tokio::test]
     async fn load_discards_an_override_that_is_not_llama_server() {
         let dir = tempfile::tempdir().unwrap();
         let settings = RuntimeSettings {
-            binary_override: Some(
-                "/data/engines/personaplex-mlx/builds/main-1/venv/bin/python".into(),
-            ),
+            binary_override: Some("/data/engines/vllm-omni/builds/main-1/venv/bin/python".into()),
             ..RuntimeSettings::default()
         };
         save(dir.path(), &settings).await.unwrap();
@@ -604,6 +610,19 @@ mod tests {
             load(dir.path()).binary_override.as_deref(),
             Some("/opt/homebrew/bin/llama-server")
         );
+    }
+
+    #[tokio::test]
+    async fn load_ignores_a_saved_personaplex_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = RuntimeSettings {
+            default_voice_model: Some("personaplex:nvidia/personaplex-7b-v1".into()),
+            voice_python: Some("/data/engines/personaplex-mlx/venv/bin/python".into()),
+            ..RuntimeSettings::default()
+        };
+        save(dir.path(), &settings).await.unwrap();
+        let loaded = load(dir.path());
+        assert!(loaded.default_voice_model.is_none());
     }
 
     #[test]
@@ -649,16 +668,29 @@ mod tests {
             Some("sdcpp-video:acme/wan")
         );
 
-        assert!(settings.set_recommended_default("voice", "personaplex:kyutai/moshi"));
+        assert!(
+            settings.set_recommended_default("voice", "vllm-omni:fishaudio/realtime1-mini-thinker")
+        );
         assert_eq!(
             settings.default_voice_model.as_deref(),
-            Some("personaplex:kyutai/moshi")
+            Some("vllm-omni:fishaudio/realtime1-mini-thinker")
         );
-        // A whisper recognizer never becomes the default voice model.
+        // Removed PersonaPlex ids and whisper recognizers never become the default.
+        assert!(!settings.set_recommended_default("voice", "personaplex:nvidia/personaplex-7b-v1"));
         assert!(!settings.set_recommended_default("voice", "whisper:base"));
         assert_eq!(
             settings.default_voice_model.as_deref(),
-            Some("personaplex:kyutai/moshi")
+            Some("vllm-omni:fishaudio/realtime1-mini-thinker")
+        );
+        assert!(
+            settings.set_recommended_default(
+                "voice",
+                "fish-mlx:pratikgx/realtime1-mini-thinker-mlx-4bit"
+            )
+        );
+        assert_eq!(
+            settings.default_voice_model.as_deref(),
+            Some("fish-mlx:pratikgx/realtime1-mini-thinker-mlx-4bit")
         );
 
         // Chat and agent share one model: the same install is a no-op, and a

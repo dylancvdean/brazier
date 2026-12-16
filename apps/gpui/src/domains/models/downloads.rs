@@ -327,7 +327,6 @@ pub(crate) fn resolve_completed_job_model(job: &Value, models: &[Value]) -> Opti
         format!("gguf:{repo_id}/{filename}"),
         format!("mlx:{repo_id}"),
         format!("mlx-vlm:{repo_id}"),
-        format!("personaplex:{repo_id}"),
         format!("vllm-omni:{repo_id}"),
         format!("fish-mlx:{repo_id}"),
         format!("sdcpp-image:{repo_id}"),

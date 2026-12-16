@@ -483,27 +483,5 @@
         }
       ]
     }
-  ],
-  "voice": {
-    "label": "PersonaPlex",
-    "summary": "PersonaPlex speaks and listens on smaller GPUs and Apple Silicon; a small recogniser transcribes what you say.",
-    "models": [
-      {
-        "id": "personaplex",
-        "label": "PersonaPlex",
-        "kind": "personaplex",
-        "repo_id": "nvidia/personaplex-7b-v1",
-        "gated": true,
-        "summary": "Full-duplex speech in and speech out. Requires accepting the model license on Hugging Face."
-      },
-      {
-        "id": "whisper-base-en",
-        "label": "Whisper base",
-        "kind": "whisper",
-        "repo_id": "ggerganov/whisper.cpp",
-        "filename": "ggml-base.en.bin",
-        "summary": "Transcribes your spoken turns, which PersonaPlex does not report on its own."
-      }
-    ]
-  }
+  ]
 }

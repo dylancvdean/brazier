@@ -22,10 +22,10 @@ public enum TranscriptionEvent: Equatable, Sendable {
 
 extension BrazierClient {
     public func startVoice(model: String, persona: String, voice: String) async throws -> VoiceSession {
-        var body: [String: JSONValue] = [:]
+        var body: [String: JSONValue] = ["supported_protocols": .array([.string("openai-realtime-duplex")])]
         if !model.isEmpty { body["model_id"] = .string(model) }
         if !persona.isEmpty { body["persona_text"] = .string(persona) }
-        if !voice.isEmpty { body["voice_prompt_path"] = .string(voice) }
+        _ = voice
         return try await request("/api/v1/voice/sessions", method: "POST", body: .object(body))
     }
 

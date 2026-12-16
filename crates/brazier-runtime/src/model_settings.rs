@@ -20,7 +20,7 @@ pub enum ModelKind {
     Video,
     /// Speech to text: whisper.cpp, WhisperKit, streaming ASR.
     Transcription,
-    /// Realtime speech to speech: PersonaPlex / Moshi.
+    /// Realtime speech to speech: vLLM-Omni / Fish MLX.
     Voice,
 }
 
@@ -47,10 +47,7 @@ pub fn kind_for(model_id: &str) -> ModelKind {
     if model_id.starts_with("whisper:") || model_id.starts_with("streaming-asr:") {
         return ModelKind::Transcription;
     }
-    if model_id.starts_with("personaplex:")
-        || model_id.starts_with("vllm-omni:")
-        || model_id.starts_with("fish-mlx:")
-    {
+    if model_id.starts_with("vllm-omni:") || model_id.starts_with("fish-mlx:") {
         return ModelKind::Voice;
     }
     ModelKind::Text
@@ -301,7 +298,7 @@ pub struct TranscriptionProfile {
     pub extra_args: Vec<String>,
 }
 
-/// Realtime voice settings for a PersonaPlex / Moshi model.
+/// Realtime voice settings for a vLLM-Omni or Fish MLX voice model.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct VoiceProfile {
@@ -973,7 +970,18 @@ mod tests {
         assert_eq!(kind_for("sdcpp-image:flux"), ModelKind::Image);
         assert_eq!(kind_for("sdcpp-video:wan"), ModelKind::Video);
         assert_eq!(kind_for("whisper:base.en"), ModelKind::Transcription);
-        assert_eq!(kind_for("personaplex:kyutai/moshi"), ModelKind::Voice);
+        assert_eq!(
+            kind_for("vllm-omni:fishaudio/realtime1-mini-thinker"),
+            ModelKind::Voice
+        );
+        assert_eq!(
+            kind_for("fish-mlx:pratikgx/realtime1-mini-thinker-mlx-4bit"),
+            ModelKind::Voice
+        );
+        assert_eq!(
+            kind_for("personaplex:nvidia/personaplex-7b-v1"),
+            ModelKind::Text
+        );
     }
 
     /// The kinds are not interchangeable: a scheduler is meaningless to a chat

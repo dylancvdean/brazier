@@ -76,10 +76,7 @@ pub fn path_for_model_id(
     if model_id.starts_with("whisper:") {
         return crate::whisper::path_for_model_id(data_dir, model_id);
     }
-    if model_id.starts_with("personaplex:")
-        || model_id.starts_with("vllm-omni:")
-        || model_id.starts_with("fish-mlx:")
-    {
+    if model_id.starts_with("vllm-omni:") || model_id.starts_with("fish-mlx:") {
         return crate::voice::path_for_model_id(data_dir, model_id);
     }
     anyhow::bail!("unknown local model id: {model_id}");
@@ -346,7 +343,7 @@ pub fn mlx_download_destination(
 /// Path safety for a file inside a snapshot: relative, no traversal, no
 /// extension rule.
 ///
-/// Snapshot stores (MLX, PersonaPlex, streaming ASR) keep configs, tokenizers,
+/// Snapshot stores (MLX, voice, streaming ASR) keep configs, tokenizers,
 /// and `.safetensors`, so this is the check they need. [`validate_filename`] is
 /// the GGUF store's, and using it on a snapshot rejects every file in it.
 pub fn validate_relative_path(path: &str) -> anyhow::Result<()> {
@@ -1118,8 +1115,6 @@ pub fn looks_like_native_audio_model(model_key: &str, config_text: Option<&str>)
         "audio-flamingo",
         "gamaudio",
         "vita-audio",
-        "moshi",
-        "kyutai",
     ];
     if NEEDLES.iter().any(|needle| lower.contains(needle)) {
         return true;
@@ -2011,20 +2006,15 @@ pub fn delete_model(
         prune_empty_parents(path.parent(), &crate::whisper::whisper_root(data_dir));
         return Ok(path);
     }
-    if model_id.starts_with("personaplex:")
-        || model_id.starts_with("vllm-omni:")
-        || model_id.starts_with("fish-mlx:")
-    {
+    if model_id.starts_with("vllm-omni:") || model_id.starts_with("fish-mlx:") {
         let path = crate::voice::path_for_model_id(data_dir, model_id)?;
         anyhow::ensure!(path.is_dir(), "model directory not found for {model_id}");
         std::fs::remove_dir_all(&path)
             .map_err(|error| anyhow::anyhow!("delete {}: {error}", path.display()))?;
         let root = if model_id.starts_with("vllm-omni:") {
             crate::voice::vllm_omni_models_root(data_dir)
-        } else if model_id.starts_with("fish-mlx:") {
-            crate::voice::fish_mlx_models_root(data_dir)
         } else {
-            crate::voice::models_root(data_dir)
+            crate::voice::fish_mlx_models_root(data_dir)
         };
         prune_empty_parents(path.parent(), &root);
         return Ok(path);
@@ -2512,16 +2502,22 @@ mod tests {
     }
 
     #[test]
-    fn deletes_personaplex_snapshot_directory() {
+    fn deletes_voice_snapshot_directory() {
         let dir = tempdir().unwrap();
-        let path = crate::voice::models_root(dir.path()).join("nvidia/personaplex-7b-v1");
+        let path = crate::voice::vllm_omni_models_root(dir.path())
+            .join("fishaudio/realtime1-mini-thinker");
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join("config.json"), b"{}").unwrap();
         std::fs::write(path.join("model.safetensors"), b"weights").unwrap();
-        let removed =
-            delete_model(dir.path(), "personaplex:nvidia/personaplex-7b-v1", &[]).unwrap();
+        let removed = delete_model(
+            dir.path(),
+            "vllm-omni:fishaudio/realtime1-mini-thinker",
+            &[],
+        )
+        .unwrap();
         assert_eq!(removed, path);
         assert!(!path.exists());
+        assert!(delete_model(dir.path(), "personaplex:nvidia/personaplex-7b-v1", &[]).is_err());
     }
 
     #[test]

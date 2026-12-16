@@ -1,19 +1,12 @@
-//! Full-duplex realtime voice transport supporting vLLM-Omni (Fish Realtime1-Mini
-//! over `/v1/realtime?duplex=1` with native tool calling) and PersonaPlex (Moshi
-//! over Opus/Ogg). Keep device streams on their owning thread and bound both audio
-//! queues so a slow host can't accumulate seconds of lag.
+//! Direct full-duplex realtime voice transport for native-tool models
+//! (vLLM-Omni and the experimental Fish MLX server) over the OpenAI Realtime
+//! duplex WebSocket protocol. Keep device streams on their owning thread and
+//! bound both audio queues so a slow host can't accumulate seconds of lag.
 use crate::{
     daemon::{Daemon, checked},
     domains::voice::{
-        asr::{
-            AsrAttempt, TaskScope, TranscriptGate, TranscriptSource, TranscriptVerdict,
-            live_asr_attempts,
-        },
         capture::{SpeechCapture, append_frames_pcm_16k},
-        config::{AsrAvailability, VoiceConfig, VoiceSessionTarget, load_persisted},
-        requests::{TranscriptionStreamEvent, stream_wav_transcription, transcribe_wav_batch},
-        routing::should_route_voice_to_background,
-        segmenter::{CapturedUtterance, SegmentEvent},
+        segmenter::SegmentEvent,
         types::{LiveSessionConfig, VoiceEvent, VoiceJob, VoicePhase},
         vad::{AudioFrame, FRAME, RATE, append_pcm_16k, rms, wav_from_pcm_16k},
     },
@@ -26,16 +19,12 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use futures::{SinkExt, StreamExt, channel::mpsc::UnboundedSender};
-use ogg::{
-    reading::{BasePacketReader, PageParser},
-    writing::{PacketWriteEndInfo::EndPage, PacketWriter},
-};
 use reqwest::Method;
 use serde_json::{Value, json};
 use std::{
     sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -61,10 +50,6 @@ enum TalkOutcome {
     Renew,
 }
 
-fn lock_gate(gate: &Arc<Mutex<TranscriptGate>>) -> MutexGuard<'_, TranscriptGate> {
-    gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 /// Local speech activity, barge-in and qualification timing for a live session.
 struct CaptureVad {
     capture: SpeechCapture,
@@ -77,7 +62,6 @@ struct CaptureVad {
 
 struct CaptureFrame {
     barge_in: Option<f64>,
-    utterance: Option<CapturedUtterance>,
     fallback_error: Option<String>,
 }
 
@@ -118,7 +102,6 @@ impl CaptureVad {
             );
         }
         let mut barge_in = None;
-        let mut utterance = None;
         for event in events {
             match event {
                 SegmentEvent::SpeechStarted { started_at, .. } => {
@@ -133,14 +116,12 @@ impl CaptureVad {
                 SegmentEvent::SustainedSpeech { .. } => {}
                 SegmentEvent::Utterance(value) => {
                     self.last_utterance_closed = Some(value.closed_at);
-                    utterance = Some(value);
                 }
                 SegmentEvent::Discarded { .. } => {}
             }
         }
         CaptureFrame {
             barge_in,
-            utterance,
             fallback_error,
         }
     }
@@ -176,7 +157,7 @@ impl CaptureVad {
         now: Instant,
         events: &UnboundedSender<Event>,
         playback: &PlaybackState,
-    ) -> Option<CapturedUtterance> {
+    ) {
         let captured = self.frame(frame, input, output, now);
         if let Some(error) = captured.fallback_error {
             let _ = events.unbounded_send(Event::Voice(VoiceEvent::Notice(format!(
@@ -189,7 +170,6 @@ impl CaptureVad {
             let _ = events.unbounded_send(Event::Voice(VoiceEvent::InterruptLatency(latency)));
         }
         self.emit_capture(events, now);
-        captured.utterance
     }
 
     fn flush(&mut self, now: Instant) {
@@ -197,244 +177,9 @@ impl CaptureVad {
     }
 }
 
-fn wav_from_utterance(utterance: &CapturedUtterance, pad_for_asr: bool) -> Vec<u8> {
-    let mut pcm = Vec::new();
-    append_frames_pcm_16k(&mut pcm, &utterance.frames, utterance.sample_rate);
-    if !pad_for_asr {
-        return wav_from_pcm_16k(&pcm);
-    }
-    let audio_ms = (pcm.len() as f64 / 2.0 / 16_000.0) * 1_000.0;
-    let leading_ms: f64 = if audio_ms <= 2_000.0 { 250.0 } else { 0.0 };
-    let trailing_ms: f64 = 1_000.0;
-    let leading_bytes = ((16_000.0_f64 * leading_ms / 1_000.0).round() as usize) * 2;
-    let trailing_bytes = ((16_000.0_f64 * trailing_ms / 1_000.0).round() as usize) * 2;
-    let mut padded = Vec::with_capacity(leading_bytes + pcm.len() + trailing_bytes);
-    padded.resize(leading_bytes, 0);
-    padded.extend_from_slice(&pcm);
-    padded.resize(padded.len() + trailing_bytes, 0);
-    wav_from_pcm_16k(&padded)
-}
-
-fn partial_should_route(config: &VoiceConfig, text: &str) -> bool {
-    match config.voice_session_target {
-        VoiceSessionTarget::Neither => false,
-        VoiceSessionTarget::Agent => true,
-        VoiceSessionTarget::Chat => {
-            should_route_voice_to_background(text, config.voice_background_routing, false)
-        }
-    }
-}
-
-/// Per-utterance live transcription runner for both realtime voice engines.
-struct LiveAsr {
-    api: Daemon,
-    events: UnboundedSender<Event>,
-    playback: PlaybackState,
-    gate: Arc<Mutex<TranscriptGate>>,
-    config: VoiceConfig,
-    availability: AsrAvailability,
-    tasks: TaskScope,
-    in_flight: Arc<AtomicUsize>,
-}
-
-struct InFlightGuard(Arc<AtomicUsize>);
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-struct SpeculativeMuteGuard(PlaybackState);
-
-impl Drop for SpeculativeMuteGuard {
-    fn drop(&mut self) {
-        self.0.speculate_mute(false);
-    }
-}
-
-impl LiveAsr {
-    fn new(
-        api: &Daemon,
-        events: &UnboundedSender<Event>,
-        playback: PlaybackState,
-        gate: Arc<Mutex<TranscriptGate>>,
-        config: VoiceConfig,
-        availability: AsrAvailability,
-    ) -> Self {
-        Self {
-            api: api.background_client(),
-            events: events.clone(),
-            playback,
-            gate,
-            config,
-            availability,
-            tasks: TaskScope::new(),
-            in_flight: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-
-    fn enabled(&self) -> bool {
-        self.availability.any()
-    }
-
-    fn in_flight(&self) -> usize {
-        self.in_flight.load(Ordering::SeqCst)
-    }
-
-    fn reap_finished(&mut self) {
-        self.tasks.reap_finished();
-    }
-
-    fn submit_utterance(&mut self, utterance: CapturedUtterance) {
-        if !self.enabled() {
-            return;
-        }
-        let wav = wav_from_utterance(&utterance, true);
-        if wav.len() <= 44 {
-            return;
-        }
-        let api = self.api.background_client();
-        let events = self.events.clone();
-        let playback = self.playback.clone();
-        let gate = self.gate.clone();
-        let config = self.config.clone();
-        let availability = self.availability;
-        let closed_at = utterance.closed_at;
-        self.in_flight.fetch_add(1, Ordering::SeqCst);
-        let guard = InFlightGuard(self.in_flight.clone());
-        self.tasks.spawn(async move {
-            let _guard = guard;
-            run_live_utterance_asr(
-                api,
-                wav,
-                closed_at,
-                config,
-                availability,
-                events,
-                playback,
-                gate,
-            )
-            .await;
-        });
-    }
-
-    async fn cancel_all(&mut self) {
-        self.tasks.cancel_all().await;
-        self.playback.speculate_mute(false);
-    }
-
-    async fn shutdown(&mut self) {
-        self.tasks.shutdown().await;
-        self.playback.speculate_mute(false);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_live_utterance_asr(
-    api: Daemon,
-    wav: Vec<u8>,
-    closed_at: Instant,
-    config: VoiceConfig,
-    availability: AsrAvailability,
-    events: UnboundedSender<Event>,
-    playback: PlaybackState,
-    gate: Arc<Mutex<TranscriptGate>>,
-) {
-    let _speculative_guard = SpeculativeMuteGuard(playback.clone());
-    let mut final_text: Option<String> = None;
-    let mut last_error: Option<String> = None;
-    let mut last_partial = String::new();
-    let attempts = live_asr_attempts(config.asr_preference, availability);
-    for attempt in attempts {
-        match attempt {
-            AsrAttempt::Streaming => {
-                let mut partial = String::new();
-                let result =
-                    stream_wav_transcription(
-                        &api,
-                        &wav,
-                        Some("streaming-asr"),
-                        |event| match event {
-                            TranscriptionStreamEvent::Delta(delta) => {
-                                partial.push_str(&delta);
-                                let trimmed = partial.trim();
-                                if trimmed.is_empty() {
-                                    return;
-                                }
-                                let echo = lock_gate(&gate).is_echo(trimmed);
-                                if echo {
-                                    return;
-                                }
-                                if partial_should_route(&config, trimmed) {
-                                    playback.speculate_mute(true);
-                                }
-                                if partial != last_partial {
-                                    last_partial = partial.clone();
-                                    let _ = events.unbounded_send(Event::Voice(
-                                        VoiceEvent::UserTranscriptPartial(trimmed.to_owned()),
-                                    ));
-                                }
-                            }
-                            TranscriptionStreamEvent::Status(message) => {
-                                let _ = events.unbounded_send(Event::Status(message));
-                            }
-                            TranscriptionStreamEvent::Done { .. } => {}
-                        },
-                    )
-                    .await;
-                match result {
-                    Ok(text) if !text.trim().is_empty() => {
-                        final_text = Some(text);
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(error) => last_error = Some(error.to_string()),
-                }
-            }
-            AsrAttempt::Whisper => {
-                match transcribe_wav_batch(&api, &wav, Some("whisper.cpp")).await {
-                    Ok(text) if !text.trim().is_empty() => {
-                        final_text = Some(text);
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(error) => last_error = Some(error.to_string()),
-                }
-            }
-        }
-    }
-    let now = Instant::now();
-    let mut emitted = false;
-    let had_final = final_text.is_some();
-    if let Some(text) = final_text {
-        let verdict = lock_gate(&gate).accept_user_transcript(&text, TranscriptSource::Local, now);
-        if verdict == TranscriptVerdict::Accept {
-            let wait = now.saturating_duration_since(closed_at).as_secs_f64() * 1_000.0;
-            let _ = events.unbounded_send(Event::Voice(VoiceEvent::TranscriptWait(wait)));
-            let _ = events.unbounded_send(Event::Voice(VoiceEvent::UserTranscript(
-                text.trim().to_owned(),
-            )));
-            emitted = true;
-        }
-    }
-    let _ = events.unbounded_send(Event::Voice(VoiceEvent::UserTranscriptPartial(
-        String::new(),
-    )));
-    if !emitted
-        && !had_final
-        && let Some(error) = last_error
-    {
-        let _ = events.unbounded_send(Event::Voice(VoiceEvent::Notice(format!(
-            "Could not transcribe what you said: {error}"
-        ))));
-    }
-}
-
 #[derive(Clone)]
 struct PlaybackState {
     muted: Arc<AtomicBool>,
-    speculative_mute: Arc<AtomicBool>,
     interrupt: Arc<AtomicBool>,
     level_bits: Arc<AtomicU32>,
 }
@@ -443,7 +188,6 @@ impl PlaybackState {
     fn new() -> Self {
         Self {
             muted: Arc::new(AtomicBool::new(false)),
-            speculative_mute: Arc::new(AtomicBool::new(false)),
             interrupt: Arc::new(AtomicBool::new(false)),
             level_bits: Arc::new(AtomicU32::new(0)),
         }
@@ -458,17 +202,7 @@ impl PlaybackState {
     }
 
     fn silenced(&self) -> bool {
-        self.muted.load(Ordering::Relaxed) || self.speculative_mute.load(Ordering::Relaxed)
-    }
-
-    fn speculate_mute(&self, mute: bool) {
-        if mute {
-            if !self.speculative_mute.swap(true, Ordering::Relaxed) {
-                self.interrupt_now();
-            }
-        } else {
-            self.speculative_mute.store(false, Ordering::Relaxed);
-        }
+        self.muted.load(Ordering::Relaxed)
     }
 
     fn interrupt_now(&self) {
@@ -645,108 +379,17 @@ async fn start_audio_engine() -> Result<AudioEngine> {
     })
 }
 
-struct Outgoing {
-    writer: PacketWriter<'static, Vec<u8>>,
-    encoder: opus::Encoder,
-    time: u64,
-}
-impl Outgoing {
-    fn new() -> Result<Self> {
-        let mut writer = PacketWriter::new(vec![]);
-        writer.write_packet(
-            &b"OpusHead\x01\x01\0\0\x80\xbb\0\0\0\0\0"[..],
-            1,
-            EndPage,
-            0,
-        )?;
-        writer.write_packet(&b"OpusTags\x07\0\0\0brazier\0\0\0\0"[..], 1, EndPage, 0)?;
-        let mut encoder = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip)?;
-        encoder.set_bitrate(opus::Bitrate::Bits(32000))?;
-        Ok(Self {
-            writer,
-            encoder,
-            time: 0,
-        })
-    }
-    fn take(&mut self) -> Message {
-        let mut bytes = vec![1];
-        bytes.append(self.writer.inner_mut());
-        Message::Binary(bytes.into())
-    }
-    fn encode(&mut self, input: &AudioFrame) -> Result<Message> {
-        let packet = self.encoder.encode_vec_float(input, 1275)?;
-        self.time += FRAME as u64;
-        self.writer.write_packet(packet, 1, EndPage, self.time)?;
-        Ok(self.take())
-    }
-}
-
-struct Incoming {
-    pending: Vec<u8>,
-    reader: BasePacketReader,
-    decoder: opus::Decoder,
-    partial: usize,
-}
-impl Incoming {
-    fn new() -> Result<Self> {
-        Ok(Self {
-            pending: vec![],
-            reader: BasePacketReader::new(),
-            decoder: opus::Decoder::new(RATE, opus::Channels::Mono)?,
-            partial: 0,
-        })
-    }
-    fn push(&mut self, bytes: &[u8], output: Option<&Sender<Vec<f32>>>) -> Result<()> {
-        ensure!(
-            self.pending.len() + bytes.len() <= 1024 * 1024,
-            "Voice frame too large"
-        );
-        self.pending.extend_from_slice(bytes);
-        while self.pending.len() >= 27 {
-            let (mut parser, n) = PageParser::new(self.pending[..27].try_into()?)?;
-            let start = 27 + n;
-            if self.pending.len() < start {
-                break;
-            }
-            let end = start + parser.parse_segments(self.pending[27..start].to_vec());
-            if self.pending.len() < end {
-                break;
-            }
-            self.partial += end;
-            ensure!(self.partial <= 1024 * 1024, "Oversize Ogg packet");
-            self.reader
-                .push_page(parser.parse_packet_data(self.pending[start..end].to_vec())?)?;
-            self.pending.drain(..end);
-            while let Some(packet) = self.reader.read_packet() {
-                self.partial = 0;
-                if packet.data.starts_with(b"OpusHead") || packet.data.starts_with(b"OpusTags") {
-                    continue;
-                }
-                let mut pcm = vec![0.; 5760];
-                let count = self.decoder.decode_float(&packet.data, &mut pcm, false)?;
-                pcm.truncate(count);
-                if let Some(tx) = output {
-                    let _ = tx.try_send(pcm);
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 async fn connect(
     api: &Daemon,
     session: &Value,
-    prompt: &str,
     path: &str,
-    include_moshi_prompts: bool,
 ) -> Result<WebSocketStream<reqwest::Upgraded>> {
     ensure!(session["ws_url"] == path, "Unexpected voice stream path");
     let ticket = session["ws_protocol"]
         .as_str()
         .context("Missing session ticket")?;
     let key = generate_key();
-    let mut req = api
+    let req = api
         .request(Method::GET, path)
         .version(reqwest::Version::HTTP_11)
         .header("connection", "Upgrade")
@@ -754,18 +397,6 @@ async fn connect(
         .header("sec-websocket-version", "13")
         .header("sec-websocket-key", &key)
         .header("sec-websocket-protocol", ticket);
-    if include_moshi_prompts {
-        req = req.query(&[
-            (
-                "text_prompt",
-                session["persona_text"].as_str().unwrap_or(prompt),
-            ),
-            (
-                "voice_prompt",
-                session["voice_prompt"].as_str().unwrap_or("NATF2.pt"),
-            ),
-        ]);
-    }
     let response = req.send().await.map_err(reqwest::Error::without_url)?;
     let headers = response.headers();
     ensure!(
@@ -883,13 +514,8 @@ async fn talk_vllm_omni(
     events: &UnboundedSender<Event>,
     jobs: &mut UnboundedReceiver<Job>,
     deadline: Option<Instant>,
-    voice_config: &VoiceConfig,
-    availability: AsrAvailability,
 ) -> Result<TalkOutcome> {
-    let connecting = tokio::time::timeout(
-        Duration::from_secs(60),
-        connect(api, session, persona, path, false),
-    );
+    let connecting = tokio::time::timeout(Duration::from_secs(60), connect(api, session, path));
     tokio::pin!(connecting);
     let mut ws = loop {
         tokio::select! {
@@ -915,15 +541,6 @@ async fn talk_vllm_omni(
     let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Live)));
 
     let (tool_tx, mut tool_rx) = mpsc::unbounded_channel::<CompletedToolCall>();
-    let gate = Arc::new(Mutex::new(TranscriptGate::new()));
-    let mut live_asr = LiveAsr::new(
-        api,
-        events,
-        audio.playback_state.clone(),
-        gate.clone(),
-        voice_config.clone(),
-        availability,
-    );
     let mut pcm_16k_buf = Vec::with_capacity(VLLM_OMNI_PCM_CHUNK_BYTES * 2);
     let mut last_level_emit = Instant::now();
     let mut capture = CaptureVad::new();
@@ -938,13 +555,11 @@ async fn talk_vllm_omni(
                     audio.mute.store(muted, Ordering::Relaxed);
                     if muted {
                         capture.flush(Instant::now());
-                        live_asr.cancel_all().await;
                     }
                 }
                 Some(Job::Voice(VoiceJob::StopSpeaking(stop))) => {
                     audio.playback_state.muted.store(stop, Ordering::Relaxed);
                     if stop {
-                        audio.playback_state.speculate_mute(false);
                         audio.playback_state.interrupt_now();
                     }
                 }
@@ -965,17 +580,14 @@ async fn talk_vllm_omni(
                 let frame = frame.context("Microphone disconnected")?;
                 let now = Instant::now();
                 let input_level = rms(&frame);
-                if let Some(utterance) = capture.process_frame(
+                capture.process_frame(
                     &frame,
                     input_level,
                     audio.playback_state.level(),
                     now,
                     events,
                     &audio.playback_state,
-                ) {
-                    live_asr.submit_utterance(utterance);
-                }
-                live_asr.reap_finished();
+                );
                 append_pcm_16k(&mut pcm_16k_buf, &frame);
                 while pcm_16k_buf.len() >= VLLM_OMNI_PCM_CHUNK_BYTES {
                     let chunk: Vec<u8> = pcm_16k_buf.drain(..VLLM_OMNI_PCM_CHUNK_BYTES).collect();
@@ -1043,36 +655,20 @@ async fn talk_vllm_omni(
                             if let Some(delta) = payload["delta"].as_str()
                                 && !delta.is_empty()
                             {
-                                lock_gate(&gate).push_model_text(delta);
                                 let _ = events.unbounded_send(Event::VoiceText(delta.to_owned()));
                             }
                         }
                         Some("conversation.item.input_audio_transcription.completed") => {
                             if let Some(transcript) = payload["transcript"].as_str() {
                                 let now = Instant::now();
-                                let prefer_local = live_asr.enabled()
-                                    && (live_asr.in_flight() > 0
-                                        || lock_gate(&gate).has_recent_user_transcript(
-                                            now,
-                                            Duration::from_secs(10),
-                                        ));
-                                if !prefer_local {
-                                    let verdict = lock_gate(&gate).accept_user_transcript(
-                                        transcript,
-                                        TranscriptSource::Backend,
-                                        now,
-                                    );
-                                    if verdict == TranscriptVerdict::Accept {
-                                        if let Some(wait) = capture.take_transcript_wait(now) {
-                                            let _ = events.unbounded_send(Event::Voice(
-                                                VoiceEvent::TranscriptWait(wait),
-                                            ));
-                                        }
-                                        let _ = events.unbounded_send(Event::Voice(
-                                            VoiceEvent::UserTranscript(transcript.to_owned()),
-                                        ));
-                                    }
+                                if let Some(wait) = capture.take_transcript_wait(now) {
+                                    let _ = events.unbounded_send(Event::Voice(
+                                        VoiceEvent::TranscriptWait(wait),
+                                    ));
                                 }
+                                let _ = events.unbounded_send(Event::Voice(
+                                    VoiceEvent::UserTranscript(transcript.to_owned()),
+                                ));
                             }
                         }
                         Some("response.function_call_arguments.done") => {
@@ -1151,133 +747,6 @@ async fn talk_vllm_omni(
             }
         }
     };
-    live_asr.shutdown().await;
-    outcome
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn talk_moshi(
-    api: &Daemon,
-    session: &Value,
-    prompt: &str,
-    path: &str,
-    events: &UnboundedSender<Event>,
-    jobs: &mut UnboundedReceiver<Job>,
-    deadline: Option<Instant>,
-    voice_config: &VoiceConfig,
-    availability: AsrAvailability,
-) -> Result<TalkOutcome> {
-    let connecting = tokio::time::timeout(
-        Duration::from_secs(60),
-        connect(api, session, prompt, path, true),
-    );
-    tokio::pin!(connecting);
-    let mut ws = loop {
-        tokio::select! {
-            result = &mut connecting => break result??,
-            job = jobs.recv() => match job {
-                Some(Job::Stop) | None => return Ok(TalkOutcome::Ended),
-                Some(Job::Voice(VoiceJob::StopSpeaking(true))) => return Ok(TalkOutcome::Ended),
-                _ => {}
-            },
-        }
-    };
-    let hello = tokio::time::timeout(Duration::from_secs(60), ws.next())
-        .await?
-        .context("Voice disconnected")??;
-    ensure!(
-        matches!(hello, Message::Binary(b) if b.first() == Some(&0)),
-        "Expected Moshi handshake"
-    );
-    let mut outgoing = Outgoing::new()?;
-    let mut incoming = Incoming::new()?;
-    ws.send(outgoing.take()).await?;
-
-    let mut audio = start_audio_engine().await?;
-    let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Live)));
-
-    let mut last_level_emit = Instant::now();
-    let mut capture = CaptureVad::new();
-    let gate = Arc::new(Mutex::new(TranscriptGate::new()));
-    let mut live_asr = LiveAsr::new(
-        api,
-        events,
-        audio.playback_state.clone(),
-        gate.clone(),
-        voice_config.clone(),
-        availability,
-    );
-    let outcome: Result<TalkOutcome> = loop {
-        tokio::select! {
-            job = jobs.recv() => match job {
-                Some(Job::Mute(muted)) => {
-                    audio.mute.store(muted, Ordering::Relaxed);
-                    if muted {
-                        capture.flush(Instant::now());
-                        live_asr.cancel_all().await;
-                    }
-                }
-                Some(Job::Voice(VoiceJob::StopSpeaking(stop))) => {
-                    audio.playback_state.muted.store(stop, Ordering::Relaxed);
-                    if stop {
-                        audio.playback_state.speculate_mute(false);
-                        audio.playback_state.interrupt_now();
-                    }
-                }
-                _ => break Ok(TalkOutcome::Ended),
-            },
-            _ = async {
-                match deadline {
-                    Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
-                break Ok(TalkOutcome::Renew);
-            }
-            frame = audio.frames.recv() => {
-                let frame = frame.context("Microphone disconnected")?;
-                let now = Instant::now();
-                let input_level = rms(&frame);
-                if let Some(utterance) = capture.process_frame(
-                    &frame,
-                    input_level,
-                    audio.playback_state.level(),
-                    now,
-                    events,
-                    &audio.playback_state,
-                ) {
-                    live_asr.submit_utterance(utterance);
-                }
-                live_asr.reap_finished();
-                ws.send(outgoing.encode(&frame)?).await?;
-                if last_level_emit.elapsed() >= Duration::from_millis(60) {
-                    last_level_emit = now;
-                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::Levels {
-                        input: input_level,
-                        output: audio.playback_state.level(),
-                        playback_muted: audio.playback_state.muted.load(Ordering::Relaxed),
-                    }));
-                }
-            }
-            msg = ws.next() => match msg.context("Voice disconnected")?? {
-                Message::Binary(b) => match b.first() {
-                    Some(1) => {
-                        let play = !audio.playback_state.silenced();
-                        incoming.push(&b[1..], play.then_some(&audio.speaker))?;
-                    }
-                    Some(2) => {
-                        let chunk = String::from_utf8_lossy(&b[1..]).into_owned();
-                        lock_gate(&gate).push_model_text(&chunk);
-                        events.unbounded_send(Event::VoiceText(chunk))?;
-                    }
-                    _ => {}
-                },
-                Message::Close(_) => break Ok(TalkOutcome::Ended),
-                _ => {}
-            }
-        }
-    };
-    live_asr.shutdown().await;
     outcome
 }
 
@@ -1287,29 +756,15 @@ pub async fn run(
     events: &UnboundedSender<Event>,
     jobs: &mut UnboundedReceiver<Job>,
 ) -> Result<()> {
-    let voice_config = load_persisted(&api.preference_scope());
-    let capabilities = match checked(
-        api.request(Method::GET, "/api/v1/capabilities")
-            .timeout(Duration::from_secs(10)),
-    )
-    .await
-    {
-        Ok(response) => response.json::<Value>().await.unwrap_or(Value::Null),
-        Err(_) => Value::Null,
-    };
-    let availability = AsrAvailability::from_capabilities(&capabilities);
     let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Starting)));
     let mut body = json!({
-        "supported_protocols": ["openai-realtime-duplex", "moshi-binary"],
+        "supported_protocols": ["openai-realtime-duplex"],
     });
     if !config.voice_model.is_empty() {
         body["model_id"] = json!(config.voice_model);
     }
     if !config.persona.is_empty() {
         body["persona_text"] = json!(config.persona);
-    }
-    if !config.speaker.is_empty() {
-        body["voice_prompt_path"] = json!(config.speaker);
     }
     let base_path = "/api/v1/voice/sessions";
     let mut renewal_count = 0u32;
@@ -1359,6 +814,14 @@ pub async fn run(
             wire_protocol: wire_protocol.clone(),
             native_tools,
         }));
+        if wire_protocol != "openai-realtime-duplex" {
+            let _ = checked(
+                api.request(Method::DELETE, &path)
+                    .timeout(Duration::from_secs(10)),
+            )
+            .await;
+            bail!("Unsupported voice wire protocol: {wire_protocol}");
+        }
 
         let resolved_persona = if config.persona.trim().is_empty() {
             text(&session["persona_text"])
@@ -1367,34 +830,17 @@ pub async fn run(
         };
         let deadline = (config.max_duration_ms > 0)
             .then(|| Instant::now() + Duration::from_millis(config.max_duration_ms));
-        let outcome = if wire_protocol == "openai-realtime-duplex" {
-            talk_vllm_omni(
-                api,
-                &id,
-                &session,
-                &resolved_persona,
-                &stream_path,
-                events,
-                jobs,
-                deadline,
-                &voice_config,
-                availability,
-            )
-            .await
-        } else {
-            talk_moshi(
-                api,
-                &session,
-                &resolved_persona,
-                &stream_path,
-                events,
-                jobs,
-                deadline,
-                &voice_config,
-                availability,
-            )
-            .await
-        };
+        let outcome = talk_vllm_omni(
+            api,
+            &id,
+            &session,
+            &resolved_persona,
+            &stream_path,
+            events,
+            jobs,
+            deadline,
+        )
+        .await;
         let cleanup = checked(
             api.request(Method::DELETE, &path)
                 .timeout(Duration::from_secs(10)),
@@ -1408,7 +854,7 @@ pub async fn run(
                         "Voice session cleanup failed: {error:#}"
                     ))));
                 }
-                let _ = events.unbounded_send(Event::Voice(VoiceEvent::RouteStatus(format!(
+                let _ = events.unbounded_send(Event::Voice(VoiceEvent::Status(format!(
                     "Renewing voice session (#{renewal_count})…"
                 ))));
                 let _ =
@@ -1555,55 +1001,6 @@ mod tests {
         assert_eq!(&bytes[24..28], &16000u32.to_le_bytes());
         assert_eq!(&bytes[40..44], &640u32.to_le_bytes());
         assert_eq!(&bytes[44..46], &i16::MAX.to_le_bytes());
-    }
-
-    #[test]
-    fn fragmented_ogg_round_trip() -> Result<()> {
-        let mut encoder = Outgoing::new()?;
-        let mut decoder = Incoming::new()?;
-        let (tx, mut rx) = mpsc::channel(4);
-        for msg in [
-            encoder.take(),
-            encoder.encode(&[0.05; FRAME])?,
-            encoder.encode(&[0.0; FRAME])?,
-        ] {
-            let Message::Binary(b) = msg else {
-                unreachable!()
-            };
-            assert_eq!(b[0], 1);
-            for chunk in b[1..].chunks(17) {
-                decoder.push(chunk, Some(&tx))?;
-            }
-        }
-        assert_eq!(rx.try_recv()?.len(), FRAME);
-        assert_eq!(rx.try_recv()?.len(), FRAME);
-        assert!(rx.try_recv().is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn muted_playback_still_decodes_codec_state() -> Result<()> {
-        let mut encoder = Outgoing::new()?;
-        let mut decoder = Incoming::new()?;
-        let (tx, mut rx) = mpsc::channel(4);
-        let h = encoder.take();
-        let f1 = encoder.encode(&[0.05; FRAME])?;
-        let f2 = encoder.encode(&[0.02; FRAME])?;
-        let Message::Binary(hb) = h else {
-            unreachable!()
-        };
-        let Message::Binary(b1) = f1 else {
-            unreachable!()
-        };
-        let Message::Binary(b2) = f2 else {
-            unreachable!()
-        };
-        decoder.push(&hb[1..], None)?;
-        decoder.push(&b1[1..], None)?;
-        assert!(rx.try_recv().is_err());
-        decoder.push(&b2[1..], Some(&tx))?;
-        assert_eq!(rx.try_recv()?.len(), FRAME);
-        Ok(())
     }
 
     #[test]

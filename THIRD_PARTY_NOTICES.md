@@ -62,6 +62,7 @@ Brazier. They carry their own licenses:
 
 - `llama.cpp`, `whisper.cpp`, `stable-diffusion.cpp` — MIT
 - `mlx-lm`, `mlx-vlm` — MIT
-- NVIDIA PersonaPlex and Nemotron ASR checkpoints — NVIDIA model licenses
+- NVIDIA Nemotron ASR checkpoints — NVIDIA model licenses
+- Fish Audio Realtime1-Mini / S2-Pro checkpoints — Fish Audio Community License v1.1 and Research License
 - `ffmpeg` — system-provided; LGPL-2.1 or GPL-2.0 depending on the build
 - `bubblewrap` (Linux sandbox) — LGPL-2.0; system-provided

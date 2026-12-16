@@ -10,7 +10,7 @@ use super::{
 use crate::{
     daemon::{Daemon, checked},
     session::{Event, Job, TranscriptTarget, text},
-    workspace::{Action, Page, get, post, segment},
+    workspace::{Action, Page, get},
 };
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
@@ -24,11 +24,10 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
     if !matches!(page, Page::Voice) {
         return Ok(Value::Null);
     }
-    let (caps, runtimes, settings, agents) = tokio::join!(
+    let (caps, runtimes, settings) = tokio::join!(
         get(api, "/api/v1/capabilities"),
         get(api, "/api/v1/runtimes"),
         get(api, "/api/v1/runtime/settings"),
-        api.list("/api/v1/agent/sessions"),
     );
     let mut payload = caps?;
     if let Value::Object(map) = &mut payload {
@@ -37,9 +36,6 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
         }
         if let Ok(v) = settings {
             map.insert("_voice_settings".into(), v);
-        }
-        if let Ok(v) = agents {
-            map.insert("_voice_agent_sessions".into(), json!(v));
         }
     }
     Ok(payload)
@@ -178,14 +174,6 @@ async fn transcribe_wav_with(
             }
         }
     }
-}
-
-pub(crate) async fn transcribe_wav_batch(
-    api: &Daemon,
-    wav: &[u8],
-    engine: Option<&str>,
-) -> Result<String> {
-    request_transcription(api, wav, engine).await
 }
 
 async fn request_transcription(
@@ -334,60 +322,5 @@ async fn transcribe_streaming_wav(
         }
         TranscriptionStreamEvent::Done { .. } => {}
     })
-    .await
-}
-
-// --- Routed voice turns (live Agent destination) ---------------------------
-
-/// Submit a spoken turn to a bound agent session through the real agent run
-/// path. Refuses while another run occupies the session instead of queueing
-/// silently.
-pub async fn submit_agent_prompt(api: &Daemon, session: &str, prompt: &str) -> Result<Value> {
-    let prompt = prompt.trim();
-    ensure!(!prompt.is_empty(), "No speech to send");
-    let run = uuid::Uuid::new_v4();
-    crate::domains::agents::requests::try_followup(api, session, run, prompt)
-        .await?
-        .context("The agent is already working. Wait for it to finish before sending another voice turn.")
-}
-
-/// Answer an agent tool approval from the voice panel card.
-pub async fn decide_agent_approval(
-    api: &Daemon,
-    session: &str,
-    run: &str,
-    approval: &Value,
-    allow: bool,
-) -> Result<()> {
-    let approval_id = segment(approval["id"].as_str().context("Missing approval")?)?;
-    let path = format!(
-        "{}/{}/runs/{}/approvals/{approval_id}",
-        crate::workspace::AGENTS,
-        segment(session)?,
-        segment(run)?
-    );
-    post(
-        api,
-        &path,
-        json!({
-            "decision": if allow { "approve" } else { "deny" },
-            "scope": "once",
-            "expected_execution_location": approval["execution_location"],
-        }),
-    )
-    .await
-}
-
-pub async fn cancel_agent_run(api: &Daemon, session: &str, run: &str) -> Result<()> {
-    post(
-        api,
-        &format!(
-            "{}/{}/runs/{}/cancel",
-            crate::workspace::AGENTS,
-            segment(session)?,
-            segment(run)?
-        ),
-        json!({}),
-    )
     .await
 }

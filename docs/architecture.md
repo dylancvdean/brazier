@@ -104,11 +104,12 @@ collapse them into a single Audio badge meaning.
    milliseconds it took, which is how a machine with both interfaces installed
    answers which one it should use.
 
-4. **Realtime voice / PersonaPlex-class** — Full-duplex speech-to-speech with
-   persona control over the Moshi WebSocket protocol (NVIDIA PersonaPlex
-   primary flavor). Dedicated Voice workspace mode and
-   `/api/v1/voice/sessions` — not file-attach chat. Apple Silicon Moshi/MLX
-   is a planned follow-on.
+4. **Realtime voice — native-tool duplex models** — Full-duplex
+   speech-to-speech over the OpenAI Realtime duplex protocol
+   (`/v1/realtime?duplex=1`) via vLLM-Omni (Fish Realtime1-Mini) or the
+   experimental Fish MLX worker. The model itself calls host tools natively.
+   Dedicated Voice workspace mode and `/api/v1/voice/sessions` — not file-attach
+   chat. PersonaPlex/Moshi support and LLM/ASR orchestration were removed.
 
 **Remote servers.** A configured OpenAI-compatible endpoint is a fourth source
 of chat models beside llama.cpp, MLX, and the local catalogue. Connections are
@@ -186,99 +187,27 @@ builds safe: compilers and Python build backends execute code from the selected
 fork. The UI must show the complete plan and an untrusted-native-code warning
 for every non-whitelisted origin before execution.
 
-## Shared conversation: chat, voice, and the agent
+## Chat, voice, and the agent
 
-Chat, Voice, and Agent mode can work on one conversation instead of three. A
-session coordinator (`apps/desktop/src/renderer/src/session/`) sits between them
-and owns the rules; the three subsystems keep their own responsibilities and are
-reached only through adapters.
+Chat and Agent remain daemon-persisted surfaces. Voice is a direct full-duplex
+multimodal surface that speaks the OpenAI Realtime duplex protocol to
+vLLM-Omni (Fish Realtime1-Mini) or the experimental Fish MLX worker. It does
+not route transcripts to Chat or Agent, build voice context prompts, bind agent
+sessions, or forward spoken agent approvals; those PersonaPlex-era orchestration
+paths were removed.
 
-The conversation is the daemon's existing message graph — there is no second
-store. A message now records the surface that produced it (`source`), the turn
-it belongs to (`correlation_id`), and what became of it (`status`: `partial`,
-`final`, `cancelled`, `superseded`, `failed`). A conversation records which
-agent session its turns go to, plus the compact summary a voice session is
-seeded with.
+A live voice session carries persona instructions and allowed host tool
+definitions in `session.update`. When the model emits a native function call,
+the client executes it through `POST /api/v1/voice/sessions/{id}/tools/execute`;
+the daemon runs only enabled tools and returns the output to the model. Model
+speech and user transcripts are shown in the Voice pane and are not stored as
+chat answers.
 
-Ownership is explicit, never inferred from timing. A typed turn goes to the
-agent when a session is bound to the conversation and to chat otherwise; a
-spoken turn goes wherever Voice mode is pointed, and each destination there
-names exactly one place, so it is always answerable which model replied and
-where the next turn will land. PersonaPlex owns nothing. It may acknowledge,
-but it never decides a tool result, a completion, or a fact. Its own generated text is treated as untrusted model
-output: shown in the voice pane, never stored as an answer, never parsed as a
-command.
-
-Voice is a workspace mode like Agent and Generate: it takes the whole surface,
-renders the shared conversation itself, and has no text box. Speech already has
-a chosen destination, so a second input alongside it would be a second,
-unlabelled one.
-
-Pointing speech at the agent is marked experimental in the interface, and the
-warning is not decoration. A misheard word reaches a subsystem that edits files
-and runs commands, and the transcript still passes through both speech detection
-and recognition. Silero VAD is materially more selective than a loudness gate,
-but the words the agent acts on remain the least reliable input in the
-application. The permission layer still judges every call, and held calls
-receive the explicit confirmation described below.
-
-A tool call the permission broker holds during a spoken turn is shown before it
-runs — what it will do and whether it is inside the sandbox — and the next
-utterance may answer it. Only an unmistakable yes allows it; anything qualified
-leaves the call held, because the request came from a microphone and a
-recogniser, and mishearing a refusal as consent runs a command that cannot be
-taken back. Decisions are one-shot, recorded in the conversation, and equally
-available as buttons.
-
-Three cancellations stay separate, because they are different decisions:
-stopping the audio, dropping the current answer, and abandoning the agent task.
-Talking over the assistant does the first only — a long task survives a
-barge-in — unless the user explicitly asks for cancellation.
-
-Two things the plan for this needs are not in the Moshi protocol, and the voice
-adapter supplies them:
-
-- **User transcripts.** The socket's text frames are the model's own speech, so
-  the user's words come from segmenting the captured microphone stream and
-  transcribing each utterance through a resident streaming-ASR session. Once
-  VAD opens an utterance, its pre-roll and every following 20 ms frame flow over
-  a chunked PCM upload while an independent authenticated SSE request delivers
-  word increments. The Python worker's feature generator blocks for new audio
-  instead of reopening a WAV for each snapshot. Decoder-flush silence is sent
-  through that same session at close, so the silence window is now 500 ms
-  rather than 700 ms. The complete-file endpoint remains the recovery path if a
-  live session fails or an empty short word needs the alternate recognizer.
-
-  Bundled Silero VAD v5 normally decides what is speech. Its stateful 16 kHz
-  windows are aligned back to the original capture frames and run locally
-  through ONNX Runtime Web. The earlier adaptive energy gate remains as an echo
-  guard and as a recoverable fallback when model initialization fails. The
-  active detector and its current reading are shown in the voice pane, because a
-  session that has stopped hearing you should be able to say why. Silero-confirmed
-  100 ms bursts are retained rather than discarded, ASR receives deterministic
-  leading and trailing silence, and an empty clip is tried once on the other
-  installed recognizer.
-- **Routing without another router model.** PersonaPlex has already heard every
-  utterance. A local lexical gate decides whether the transcript also needs the
-  selected chat or agent model: Always preserves the original behavior, Auto
-  keeps short conversational turns with PersonaPlex while routing workspace,
-  tool, current-fact, and active-task language, and Explicit requires a concrete
-  work cue. Skipped turns invoke and record nothing; the voice pane reports the
-  decision so the classifier can be tuned from real sessions.
-- **Mute while background work runs.** PersonaPlex is the only audible voice;
-  platform TTS is not used. A speculative or final transcript that routes to
-  chat or the agent silences the live stream. Local and empty turns reopen it.
-  The background answer remains authoritative in chat; PersonaPlex is not
-  reseeded with it.
-
-Voice-session renewal (duration, context size, a runtime restart) replaces the
-PersonaPlex process at a safe conversational boundary and re-seeds it from the
-bounded summary. The conversation and the agent session are untouched, and the
-agent run lives in the daemon, so voice failing or restarting never
-loses the task.
-
-See [voice-agent-integration.md](voice-agent-integration.md) for the component
-map and the mismatches this design had to resolve.
+Voice capture still uses bundled Silero VAD v5 (with an energy fallback) on the
+microphone stream for barge-in detection, echo protection, and hardware
+qualification metrics. Dictation and WAV transcription are separate paths over
+the batch/streaming ASR endpoints. See
+[voice-agent-integration.md](voice-agent-integration.md) for the component map.
 
 ## Agent mode
 

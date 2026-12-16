@@ -8,8 +8,6 @@ export type BuildEngine =
   | 'whisper.cpp'
   | 'streaming-asr'
   | 'stable-diffusion.cpp'
-  | 'personaplex'
-  | 'personaplex-mlx'
   | 'whisperkit'
 
 export function sourceRuntimeId(engine: BuildEngine, buildId: string): string {

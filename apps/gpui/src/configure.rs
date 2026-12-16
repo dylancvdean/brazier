@@ -14,12 +14,7 @@ type Field = (&'static str, Kind, Entity<InputState>);
 
 fn schema(model: &str) -> (&'static str, &'static str, &'static str, &'static str) {
     match model.split(':').next().unwrap_or_default() {
-        "personaplex" | "vllm-omni" | "fish-mlx" => (
-            "voice",
-            "quantization",
-            "",
-            "persona_text voice_id voice_prompt_path extra_args",
-        ),
+        "vllm-omni" | "fish-mlx" => ("voice", "", "", "persona_text extra_args"),
         "streaming-asr" => ("transcription", "lookahead", "", "extra_args"),
         "whisper" => (
             "transcription",
@@ -129,7 +124,6 @@ fn select_options(key: &str) -> Option<&'static [&'static str]> {
             "simple",
         ],
         "rng" => &["std_default", "cuda"],
-        "quantization" => &["4", "8", "16"],
         "params_backend" => &["cpu", "disk"],
         _ => return None,
     })
@@ -395,7 +389,6 @@ impl InheritedDefaults {
             "skip_layers" => "e.g. 7,8,9".to_owned(),
             "extra_args" => "--some-flag value".to_owned(),
             "language" => "auto".to_owned(),
-            "voice_id" => "NATF2".to_owned(),
             _ => "Inherit".to_owned(),
         }
     }
@@ -447,7 +440,6 @@ impl InheritedDefaults {
                 self.kv_cache_type_v.as_deref().unwrap_or("f16")
             ),
             "mirostat" => "Default · off".to_owned(),
-            "quantization" => "Default · 4-bit".to_owned(),
             "params_backend" => match &self.params_backend {
                 Some(value) => format!("Default · {value}"),
                 None => "Default".to_owned(),
@@ -927,8 +919,6 @@ pub const ENGINES: &[(&str, &str, &str)] = &[
     ("vllm", "vllm-project/vllm", "main"),
     ("vllm-omni", "vllm-project/vllm-omni", "main"),
     ("fish-mlx", "ml-explore/mlx-lm", "bundled"),
-    ("personaplex", "NVIDIA/personaplex", "main"),
-    ("personaplex-mlx", "mu-hashmi/personaplex-mlx", "main"),
     ("streaming-asr", "huggingface/transformers", "bundled"),
     ("whisperkit", "argmaxinc/argmax-oss-swift", "main"),
 ];
@@ -1019,31 +1009,6 @@ impl Build {
 }
 
 impl Desktop {
-    fn choose_voice_clip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let pick = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: None,
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = pick.await
-                && let Some(path) = paths.first()
-            {
-                let _ = this.update_in(cx, |view, window, cx| {
-                    view.editor.set_field_value(
-                        "voice_prompt_path",
-                        &path.display().to_string(),
-                        window,
-                        cx,
-                    );
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
     fn choose_control_net_image(
         &mut self,
         index: usize,
@@ -1355,73 +1320,6 @@ impl Desktop {
                     .child(type_choices),
             );
         }
-        if id.starts_with("personaplex:")
-            || id.starts_with("vllm-omni:")
-            || id.starts_with("fish-mlx:")
-        {
-            let local = self
-                .queue_client
-                .as_ref()
-                .is_none_or(|client| client.api().is_local());
-            let clip = editor
-                .field_value("voice_prompt_path", cx)
-                .unwrap_or_default();
-            body = body.child(
-                section_card(cx)
-                    .child(heading("Reference voice clip"))
-                    .child(caption(
-                        if clip.is_empty() {
-                            "No reference clip selected. A clip clones its voice and takes precedence over the built-in voice id.".to_owned()
-                        } else {
-                            format!("Reference clip: {clip}")
-                        },
-                        cx,
-                    ))
-                    .when(local, |card| {
-                        card.child(
-                            row()
-                                .gap_2()
-                                .child(
-                                    control(
-                                        "choose-voice-clip",
-                                        if clip.is_empty() {
-                                            "Choose clip…"
-                                        } else {
-                                            "Change clip…"
-                                        },
-                                        false,
-                                        cx,
-                                    )
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.choose_voice_clip(window, cx);
-                                    })),
-                                )
-                                .when(!clip.is_empty(), |row| {
-                                    row.child(
-                                        control("clear-voice-clip", "Clear", false, cx)
-                                            .disabled(self.busy)
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                view.editor.set_field_value(
-                                                    "voice_prompt_path",
-                                                    "",
-                                                    window,
-                                                    cx,
-                                                );
-                                                cx.notify();
-                                            })),
-                                    )
-                                }),
-                        )
-                    })
-                    .when(!local, |card| {
-                        card.child(caption(
-                            "Local file picking is unavailable on a remote host; enter a path on that host below.",
-                            cx,
-                        ))
-                    }),
-            );
-        }
         body = body.children(editor.rows(208., self.busy, cx));
         let engines: &[&str] = if id.starts_with("gguf") {
             &["llama.cpp"]
@@ -1482,7 +1380,7 @@ fn profile_group(key: &str) -> &'static str {
         | "capability_computer_use" => "Capabilities",
         "max_subagents" | "subagent_model" | "parallel_subagents" => "Agent",
         "system_prompt" | "chat_template" | "negative_prompt" | "initial_prompt"
-        | "persona_text" | "voice_id" | "voice_prompt_path" => "Prompts and conditioning",
+        | "persona_text" => "Prompts and conditioning",
         "context_size" | "max_tokens" | "batch_size" | "ubatch_size" | "gpu_layers"
         | "gpu_memory_gib" | "ram_memory_gib" | "max_vram" | "threads" | "main_gpu"
         | "tensor_split" | "split_mode" | "kv_cache_type_k" | "kv_cache_type_v"
@@ -1640,9 +1538,6 @@ fn profile_field_label(key: &str) -> String {
         "no_fallback" => "No fallback".to_owned(),
         "suppress_nst" => "Suppress non-speech".to_owned(),
         "persona_text" => "Persona".to_owned(),
-        "voice_id" => "Built-in voice".to_owned(),
-        "voice_prompt_path" => "Reference clip".to_owned(),
-        "quantization" => "Quantisation".to_owned(),
         _ => key.replace('_', " "),
     }
 }

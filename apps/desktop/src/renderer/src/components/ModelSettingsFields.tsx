@@ -1771,88 +1771,25 @@ function TranscriptionFields(
 }
 
 function VoiceFields(props: SectionProps<VoiceProfile>): React.JSX.Element {
-  const connectionProfile = useConnectionProfile()
   const { profile, onChange } = props
   const set = <K extends keyof VoiceProfile>(key: K, value: VoiceProfile[K]): void =>
     onChange({ ...profile, [key]: value })
 
-  async function chooseClip(): Promise<void> {
-    if (connectionProfile.kind === 'remote') return
-    props.onError(null)
-    try {
-      const path = await window.brazier.selectFile('Choose a reference voice clip', [
-        { name: 'Audio', extensions: ['wav', 'mp3', 'flac', 'ogg', 'm4a'] }
-      ])
-      if (path) set('voice_prompt_path', path)
-    } catch (cause) {
-      props.onError(errorText(cause))
-    }
-  }
-
   return (
     <>
-      <FieldGroup title="Persona and voice" open>
+      <FieldGroup title="Persona" open>
         <TextField
           label="Persona"
           multiline
-          hint="How this model is told to behave when a session starts."
+          hint="Instructions sent to the native-tool duplex voice model when a session starts."
           value={profile.persona_text}
           onChange={(value) => set('persona_text', value)}
-        />
-        <TextField
-          label="Built-in voice"
-          placeholder="NATF2"
-          hint="The voice id the model speaks in when no clip is given."
-          value={profile.voice_id}
-          onChange={(value) => set('voice_id', value)}
-        />
-        <label className="model-field">
-          <span>Reference clip</span>
-          <div className="model-field-actions">
-            <button
-              type="button"
-              className="chip-button subtle"
-              disabled={connectionProfile.kind === 'remote'}
-              title={connectionProfile.kind === 'remote' ? `${daemonPathLabel(connectionProfile)}; local file picking is unavailable.` : undefined}
-              onClick={() => void chooseClip()}
-            >
-              <FolderOpen size={12} />
-              {profile.voice_prompt_path ? 'Change clip…' : 'Choose clip…'}
-            </button>
-            {profile.voice_prompt_path ? (
-              <button
-                type="button"
-                className="chip-button subtle"
-                onClick={() => set('voice_prompt_path', null)}
-              >
-                <X size={12} /> Clear
-              </button>
-            ) : null}
-          </div>
-          <small>
-            {profile.voice_prompt_path
-              ? `${profile.voice_prompt_path} · ${daemonPathLabel(connectionProfile)}`
-              : connectionProfile.kind === 'remote'
-                ? `Reference clips must already exist on ${connectionProfile.name}; local picking is disabled.`
-                : 'A clip clones its voice, and takes precedence over the id above.'}
-          </small>
-        </label>
-      </FieldGroup>
-
-      <FieldGroup title="Loading">
-        <SelectField
-          label="Quantisation"
-          hint="Weight precision in bits. 4 is the on-device default; 8 costs memory for fidelity."
-          options={['4', '8', '16']}
-          defaultLabel="Default · 4-bit"
-          value={profile.quantization == null ? null : String(profile.quantization)}
-          onChange={(value) => set('quantization', value == null ? null : Number(value))}
         />
       </FieldGroup>
 
       <FieldGroup title="Engine arguments" summary="Escape hatch">
         <ExtraArgsField
-          engine="the PersonaPlex server"
+          engine="the vLLM-Omni or Fish MLX voice server"
           value={profile.extra_args}
           onChange={(value) => set('extra_args', value)}
         />

@@ -187,7 +187,7 @@ pub async fn prepare_messages(
                     next_parts.push(left_out_notice("audio", name));
                 } else {
                     anyhow::bail!(
-                        "No audio-attachment path is available. Either select a native-audio chat model (audio_input=native), or enable batch ASR by building whisper.cpp and downloading a Whisper model. Realtime Voice is separate: it uses a PersonaPlex runtime and model."
+                        "No audio-attachment path is available. Either select a native-audio chat model (audio_input=native), or enable batch ASR by building whisper.cpp and downloading a Whisper model. Realtime Voice is separate: it uses a vLLM-Omni or Fish MLX voice runtime and model."
                     );
                 }
             } else if mime.starts_with("video/") {

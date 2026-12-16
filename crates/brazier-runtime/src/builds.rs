@@ -611,14 +611,6 @@ fn install_python_env(venv: &Path, engine: &str) -> anyhow::Result<PathBuf> {
         );
         return Ok(python);
     }
-    if engine == crate::voice::ENGINE || engine == crate::voice::ENGINE_MLX {
-        anyhow::ensure!(
-            crate::voice::python_appears_runnable(&python),
-            "Python environment at {} failed an import check for PersonaPlex (Moshi or MLX)",
-            python.display()
-        );
-        return Ok(python);
-    }
     if engine == crate::vllm::ENGINE {
         anyhow::ensure!(
             crate::vllm::python_appears_runnable(&python),

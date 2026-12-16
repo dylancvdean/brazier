@@ -957,8 +957,6 @@ pub const DISCOVER_ENGINES: &[(&str, &str)] = &[
     ("vllm-omni", "vLLM-Omni Voice"),
     #[cfg(voice_enabled)]
     ("fish-mlx", "Fish MLX Voice (Experimental)"),
-    #[cfg(voice_enabled)]
-    ("personaplex", "PersonaPlex Voice"),
 ];
 
 pub struct ManageState {

@@ -1,7 +1,7 @@
 # Brazier
 
 Brazier is an MIT-licensed desktop client and local API for running open weight AI
-models. It features LLMs with llama.cpp, mlx-lm, mlx-vlm, and vLLM backends; image and video models with stable-diffusion.cpp (and tool integration for LLMs to call them); bidirectional voice with PersonaPlex, and a sandboxed built-in agent and computer-use harness.
+models. It features LLMs with llama.cpp, mlx-lm, mlx-vlm, and vLLM backends; image and video models with stable-diffusion.cpp (and tool integration for LLMs to call them); direct native-tool duplex voice with Fish Realtime1-Mini (vLLM-Omni / Fish MLX), and a sandboxed built-in agent and computer-use harness.
 
 <p align="center">
   <img src="assets/chat-screenshot.png" alt="Brazier chat workspace" width="49%" />
@@ -22,8 +22,8 @@ models. It features LLMs with llama.cpp, mlx-lm, mlx-vlm, and vLLM backends; ima
 | Platforms | 🟨 Beta candidates for macOS Apple Silicon, Linux x64, and Windows x64; Windows packaging is experimental |
 | Desktop app | GPUI is the default for development and upcoming desktop packages. The earlier Electron and separate SwiftUI clients remain available. |
 | Customization | ✅ Manage → Customization toggles workspace modes and app update preferences |
-| Engines | ✅ llama.cpp, MLX-LM/VLM, stable-diffusion.cpp, whisper.cpp, WhisperKit, Nemotron ASR, PersonaPlex, and remote OpenAI-compatible servers |
-| Custom engine builds | ✅ Build llama.cpp, MLX, whisper.cpp, stable-diffusion.cpp, and PersonaPlex forks from a repository URL on supported platforms |
+| Engines | ✅ llama.cpp, MLX-LM/VLM, stable-diffusion.cpp, whisper.cpp, WhisperKit, Nemotron ASR, vLLM-Omni / Fish MLX realtime voice, and remote OpenAI-compatible servers |
+| Custom engine builds | ✅ Build llama.cpp, MLX, vLLM-Omni, Fish MLX, whisper.cpp, and stable-diffusion.cpp forks from a repository URL on supported platforms |
 | Runtime management | ✅ Managed installs, source builds, system runtime discovery, activation, logs, and removal |
 | Model discovery | 🟨 Hardware-sized recommendations and Hugging Face search |
 | Chat | ✅ Persistent branching conversations, search, attachments, cancellation, run history, and import/export |
@@ -36,7 +36,7 @@ models. It features LLMs with llama.cpp, mlx-lm, mlx-vlm, and vLLM backends; ima
 | Media generation | 🟨 Curated image/video models and managed runtimes; backend reliability varies and AMD APU Vulkan support is experimental |
 | Speech recognition | ✅ whisper.cpp, WhisperKit, and Nemotron streaming ASR |
 | Multi-GPU | 🟨 Manual llama.cpp GPU splits are supported; automatic and cross-engine placement are not |
-| Voice | 🟨 PersonaPlex bidirectional voice and shared chat/agent conversations work; hardware VAD/latency qualification is an optional regression signal |
+| Voice | 🟨 Native-tool duplex voice via Fish Realtime1-Mini (vLLM-Omni / Fish MLX) with direct host tool calls; dictation and batch/streaming transcription are separate; hardware VAD/latency qualification is an optional regression signal |
 
 In Manage → Runtimes, llama.cpp and whisper.cpp offer a **Release channel**
 selector. **Stable** follows upstream's stable release; **Nightly** selects the
@@ -49,7 +49,7 @@ managed runtime. stable-diffusion.cpp follows its upstream rolling release strea
 ### GPUI desktop
 
 The default development client lives in [apps/gpui](apps/gpui). With Rust 1.100
-and the platform build tools installed, build the client, daemon and safety helper together. Linux builds also need ALSA and Opus development headers.
+and the platform build tools installed, build the client, daemon and safety helper together. Linux builds also need ALSA development headers.
 
 ```sh
 cargo build --locked -p brazier -p brazierd -p brazier-safety --features brazierd/voice
