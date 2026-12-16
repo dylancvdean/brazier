@@ -1362,6 +1362,7 @@ pub(crate) fn progress_event_label(event: &Value) -> String {
 }
 
 impl Desktop {
+    #[allow(dead_code)]
     fn spawn_progress_stream<F>(
         &mut self,
         path: String,

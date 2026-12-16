@@ -564,6 +564,7 @@ impl VoiceState {
     }
 }
 
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VoiceFix {
     OpenSettings,
@@ -1470,9 +1471,9 @@ impl Desktop {
             && self.voice.phase == VoicePhase::Idle
             && !self.voice_live;
         let copied = self.copy_feedback_is_copied("copy-voice-error");
-        let details = if error.details.trim().is_empty() {
-            None
-        } else if error.details.trim() == error.message.trim() {
+        let details = if error.details.trim().is_empty()
+            || error.details.trim() == error.message.trim()
+        {
             None
         } else {
             Some(error.details.clone())

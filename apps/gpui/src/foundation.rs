@@ -524,11 +524,6 @@ impl CopyFeedback {
 /// Platform-aware shortcut label: macOS uses `⌘`/`⇧` symbols, Windows and
 /// Linux spell out `Ctrl+` and `Shift+`.
 pub fn shortcut_label(key: &str, shift: bool) -> String {
-    let key = match key {
-        "," => ",",
-        "." => ".",
-        other => other,
-    };
     #[cfg(target_os = "macos")]
     {
         if shift {
@@ -629,10 +624,10 @@ fn status_code_and_detail(text: &str) -> Option<(u16, String)> {
         // Consume the reason phrase (for example `Unauthorized`) and any
         // following `· server message` text.
         let mut rest = text[i + 4..].trim();
-        if let Some((reason, detail)) = rest.split_once(" · ") {
-            if reason.split_whitespace().count() <= 3 {
-                rest = detail.trim();
-            }
+        if let Some((reason, detail)) = rest.split_once(" · ")
+            && reason.split_whitespace().count() <= 3
+        {
+            rest = detail.trim();
         }
         return Some((code, rest.to_owned()));
     }
@@ -884,7 +879,7 @@ mod tests {
         assert!(!confirm.expire(start + Duration::from_secs(1)));
         assert!(confirm.expire(start + InlineConfirm::TIMEOUT));
         assert!(!confirm.take("chat-1"));
-        assert!(confirm.suppress_repeat(false) == false);
+        assert!(!confirm.suppress_repeat(false));
         confirm.arm("chat-1");
         assert!(confirm.suppress_repeat(true));
     }

@@ -50,6 +50,7 @@ impl Section {
 
 pub enum PendingLeave {
     Entry(shell::Entry),
+    #[allow(dead_code)]
     Job(Box<Job>),
 }
 
@@ -406,17 +407,18 @@ impl Form {
         if raw.is_empty() && !matches!(kind, Kind::Required(_)) {
             return None;
         }
-        if key == "id" && self.inputs.contains_key("base_url") && !raw.is_empty() {
-            if raw.chars().count() > 64
+        if key == "id"
+            && self.inputs.contains_key("base_url")
+            && !raw.is_empty()
+            && (raw.chars().count() > 64
                 || !raw
                     .chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
-            {
-                return Some(
-                    "Connection IDs may only contain letters, digits, - and _ (up to 64 characters)."
-                        .into(),
-                );
-            }
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
+        {
+            return Some(
+                "Connection IDs may only contain letters, digits, - and _ (up to 64 characters)."
+                    .into(),
+            );
         }
         if key == "base_url"
             && !raw.is_empty()
@@ -940,11 +942,9 @@ impl Desktop {
                         .on_click(cx.listener(move |v, _, w, cx| {
                             let pending = v.settings.pending.take();
                             v.settings = Form::open(section, &v.panel, w, cx);
-                            v.settings.tab = if section == Automations {
-                                v.settings.tab.max(0)
-                            } else {
-                                0
-                            };
+                            if section != Automations {
+                                v.settings.tab = 0;
+                            }
                             if let Some(pending) = pending {
                                 v.run_pending_leave(pending, w, cx);
                             }

@@ -117,6 +117,7 @@ pub enum Action {
     #[cfg(voice_enabled)]
     Snapshot(String, String),
     Bundle(String),
+    #[allow(dead_code)]
     Build(Value),
     CancelBuild(String),
     Profile(String, Value, Value),
@@ -137,6 +138,7 @@ pub enum Action {
     RenameHost(String),
     ResetHostName,
     MemoryQuery(Value),
+    #[allow(dead_code)]
     Search(String, &'static str),
     FindKnowledge(String),
     InstallArchive(&'static str, String),
@@ -148,6 +150,7 @@ pub enum Action {
     AgentPermission(String, &'static str),
     EditMemory(String, String),
     DeleteMemory(String),
+    #[allow(dead_code)]
     FindMemory(String),
     MemoryPreference(Value),
     Decide(String, String, Value, bool, &'static str, Option<String>),
@@ -168,6 +171,7 @@ pub enum Action {
     Download(String, String),
     Transfer(String, String),
     Runtime(String, bool),
+    #[allow(dead_code)]
     Install(String),
     Load(String),
     Unload,

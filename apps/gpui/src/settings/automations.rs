@@ -456,6 +456,7 @@ pub(super) enum Record {
 }
 
 impl Record {
+    #[allow(dead_code)]
     pub(super) fn save_label(self, create: bool) -> &'static str {
         match (self, create) {
             (Self::Job, true) => "Create Task",

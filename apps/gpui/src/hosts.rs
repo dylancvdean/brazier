@@ -516,11 +516,9 @@ impl Desktop {
             .health
             .get(&active_key)
             .and_then(|health| health.boot_id.clone());
-        if let Some(health) = self.hosts.health.get_mut(&active_key).map(|health| {
+        if let Some(health) = self.hosts.health.get_mut(&active_key) {
             health.state = HostState::Probing;
             health.raw_error = None;
-        }) {
-            let _ = health;
         } else {
             self.hosts.health.insert(
                 active_key.clone(),
@@ -1125,11 +1123,8 @@ impl Desktop {
                 }
             }));
             let content = button_el.into_any_element();
-            if hosts_picker || option.profile.is_none() {
-                rows = rows.child(self.host_context_menu(option.clone(), content, cx));
-            } else {
+            if let Some(profile) = (!hosts_picker).then_some(option.profile.as_ref()).flatten() {
                 let i = option.index.saturating_sub(2);
-                let profile = option.profile.as_ref().expect("profile");
                 let action = self.profile_actions(i, profile, option.selected, cx);
                 rows = rows.child(
                     row()
@@ -1143,6 +1138,8 @@ impl Desktop {
                         )))
                         .child(action),
                 );
+            } else {
+                rows = rows.child(self.host_context_menu(option.clone(), content, cx));
             }
         }
         column()
@@ -1427,7 +1424,7 @@ impl Desktop {
         } else {
             sidebar + 10.
         };
-        let max_height = (viewport.height.as_f32() - 70.).max(180.) as f32;
+        let max_height = (viewport.height.as_f32() - 70.).max(180.);
         card(cx, radius::CARD)
             .id("hosts-popover")
             .absolute()

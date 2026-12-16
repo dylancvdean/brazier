@@ -33,13 +33,12 @@ mod windows_acl {
             ACCESS_ALLOWED_ACE, ACL,
             Authorization::{
                 ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
-                SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+                SDDL_REVISION_1, SE_FILE_OBJECT,
             },
             CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
-            GetSecurityDescriptorControl, GetSecurityDescriptorDacl, INHERITED_ACE, IsValidSid,
-            OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-            PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
-            WinCreatorOwnerRightsSid,
+            GetSecurityDescriptorControl, INHERITED_ACE, IsValidSid, OWNER_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+            SECURITY_MAX_SID_SIZE, WinCreatorOwnerRightsSid,
         },
         Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL},
         System::SystemServices::ACCESS_ALLOWED_ACE_TYPE,
@@ -223,6 +222,10 @@ mod windows_acl {
 
     #[cfg(test)]
     pub(super) fn set_acl_for_test(path: &Path, sddl: &str) -> anyhow::Result<()> {
+        use windows_sys::Win32::Security::{
+            Authorization::SetNamedSecurityInfoW, GetSecurityDescriptorDacl,
+            PROTECTED_DACL_SECURITY_INFORMATION,
+        };
         let descriptor = descriptor_from_sddl(sddl)?;
         let mut present = 0;
         let mut defaulted = 0;

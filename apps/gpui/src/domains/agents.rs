@@ -185,7 +185,7 @@ impl Desktop {
         let handle = self.runtime.spawn(async move {
             let path = format!(
                 "{AGENTS}/{}/cancel",
-                crate::workspace::segment(&stop_id).map_err(anyhow::Error::from)?
+                crate::workspace::segment(&stop_id)?
             );
             let response = crate::daemon::checked(
                 api.request(reqwest::Method::POST, &path)

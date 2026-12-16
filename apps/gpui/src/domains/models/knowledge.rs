@@ -83,9 +83,7 @@ fn archive_groups<'a>(
 ) -> Vec<(String, Vec<&'a Value>)> {
     let preferred: Vec<(String, String)> = entries(categories)
         .iter()
-        .filter_map(|entry| {
-            Some((text(&entry["key"]), text(&entry["label"])))
-        })
+        .map(|entry| (text(&entry["key"]), text(&entry["label"])))
         .collect();
     let mut groups: Vec<(String, String, Vec<&'a Value>)> = Vec::new();
     for archive in archives {
@@ -748,14 +746,14 @@ mod tests {
     #[test]
     fn archive_groups_by_language_or_category_and_computes_updates() {
         let categories = json!([{"key":"books","label":"Books"}]);
-        let archives = vec![
+        let archives = [
             json!({"id":"a","category":"books","title":"A"}),
             json!({"id":"b","category":"other","title":"B"}),
         ];
         let groups = archive_groups("kiwix", &categories, archives.iter().collect());
         assert_eq!(groups[0].0, "Books");
         assert_eq!(groups[0].1.len(), 1);
-        let wiki = vec![
+        let wiki = [
             json!({"id":"w1","language":"fr","language_name":"French"}),
             json!({"id":"w2","language":"en","language_name":"English"}),
         ];

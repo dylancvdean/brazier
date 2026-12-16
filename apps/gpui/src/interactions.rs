@@ -541,7 +541,7 @@ async fn chat_settings_edit_host_defaults_instead_of_per_chat_overrides(cx: &mut
 
 #[gpui_kit::test]
 async fn chat_send_shows_optimistic_message_and_restores_failed_draft(cx: &mut TestAppContext) {
-    let mut requests = in_workspace(cx, |view, requests, w, cx| {
+    let mut requests = in_workspace(cx, |view, _requests, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Chat;
             v.chat = "chat".into();
@@ -632,6 +632,7 @@ async fn chat_attachment_chips_validate_inline_and_offer_transcription(cx: &mut 
     let huge = dir.path().join("huge.bin");
     std::fs::OpenOptions::new()
         .create(true)
+        .truncate(true)
         .write(true)
         .open(&huge)
         .unwrap()
@@ -1717,6 +1718,11 @@ async fn generation_history_selection_previews_without_touching_parameters_then_
         assert!(!view.read(cx).generation.is_video_mode());
         assert!(requests.try_recv().is_err());
         // Reuse settings copies parameters, model, seed and switches modality.
+        w.scroll(
+            "generate",
+            gpui::ScrollDelta::Lines(gpui::point(0., -100.)),
+            cx,
+        );
         w.click("reuse-gen", cx);
         assert_eq!(view.read(cx).fields.generate.read(cx).value(), "reused prompt");
         assert_eq!(
@@ -2521,7 +2527,7 @@ async fn dictation_records_continuously_and_shows_level_and_time_limit(cx: &mut 
 #[gpui_kit::test]
 async fn dictation_and_wav_errors_are_actionable_in_the_banner(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
-        view.update(cx, |v, cx| {
+        view.update(cx, |v, _cx| {
             v.page = Page::Chat;
             v.start(Job::Work(Command::Dictate(
                 crate::session::TranscriptTarget::Chat,
@@ -5087,6 +5093,7 @@ async fn sidebar_new_chat_and_incognito_controls_are_available(cx: &mut TestAppC
     })
     .await;
 }
+#[gpui_kit::test]
 async fn configure_unsaved_changes_require_confirmation_before_leaving(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {

@@ -362,13 +362,12 @@ impl RunSummary {
                         "status": "running",
                     }));
                 }
-                if matches!(tool, "bash" | "shell_run" | "shell_start") {
-                    if let Some(command) = event["args"]["command"].as_str()
-                        && !command.is_empty()
-                        && !self.commands_run.iter().any(|prior| prior == command)
-                    {
-                        self.commands_run.push(command.to_owned());
-                    }
+                if matches!(tool, "bash" | "shell_run" | "shell_start")
+                    && let Some(command) = event["args"]["command"].as_str()
+                    && !command.is_empty()
+                    && !self.commands_run.iter().any(|prior| prior == command)
+                {
+                    self.commands_run.push(command.to_owned());
                 }
             }
             "approval-required" => {

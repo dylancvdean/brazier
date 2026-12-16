@@ -176,7 +176,7 @@ pub fn attach(
                     let handled = handle
                         .update(cx, |_, window, cx| {
                             if let Some(view) = quit_view.upgrade() {
-                                let _ = view.update(cx, |view, cx| {
+                                view.update(cx, |view, cx| {
                                     if view.has_unsaved_edits(cx) {
                                         view.request_quit(window, cx);
                                     } else {

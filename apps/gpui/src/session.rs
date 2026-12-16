@@ -2166,7 +2166,7 @@ async fn execute_concurrent(api: Daemon, job: Job, events: &Events) -> Result<()
     match job {
         Job::Poll(_) | Job::CloseComputer(..) | Job::Turn(..) | Job::StopTurn(_) => Ok(()),
         Job::Refresh => refresh(&api, events).await,
-        Job::Search(q) => search_conversations(&api, &events, q).await,
+        Job::Search(q) => search_conversations(&api, events, q).await,
         Job::Open(id) => open(&api, events, &id).await,
         Job::Sync(id) => {
             refresh(&api, events).await?;

@@ -126,6 +126,11 @@ pub fn chromium_available() -> bool {
     false
 }
 
+/// Unsupported platforms have no managed Chromium executable.
+pub fn chromium_executable() -> Option<String> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,6 +138,7 @@ mod tests {
     #[tokio::test]
     async fn unsupported_driver_is_fail_closed() {
         assert!(!chromium_available());
+        assert!(chromium_executable().is_none());
         let registry = BrowserSessionRegistry::new();
         let error = registry
             .open(ComputerViewport::default())

@@ -907,15 +907,13 @@ fn is_word_prefix(haystack: &str, prefix: &str) -> bool {
         return true;
     }
     let chars: Vec<char> = haystack.chars().collect();
-    let mut char_index = 0usize;
-    for (byte_index, _) in haystack.char_indices() {
+    for (char_index, (byte_index, _)) in haystack.char_indices().enumerate() {
         if char_index > 0
             && is_word_boundary(&chars, char_index)
             && haystack[byte_index..].starts_with(prefix)
         {
             return true;
         }
-        char_index += 1;
     }
     false
 }

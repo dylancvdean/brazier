@@ -172,7 +172,7 @@ impl Form {
             let hash = text(&torrent["hash"]);
             let server: std::collections::BTreeSet<String> = entries(&torrent["selected"])
                 .iter()
-                .map(|path| text(path))
+                .map(text)
                 .collect();
             if self.file_edits.get(&hash).is_some_and(|local| *local == server) {
                 self.file_edits.remove(&hash);
@@ -410,7 +410,7 @@ impl Desktop {
                 .collect::<Vec<_>>();
             let server_selected: std::collections::BTreeSet<String> = entries(&torrent["selected"])
                 .iter()
-                .map(|path| text(path))
+                .map(text)
                 .collect();
             let selected = pirate_form
                 .file_edits

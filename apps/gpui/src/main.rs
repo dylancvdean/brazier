@@ -56,6 +56,7 @@ enum PendingNav {
     Page(Page),
     Entry(shell::Entry),
     Quit,
+    #[allow(dead_code)]
     Job(Box<Job>),
     DismissInference,
     HostJob(Box<Job>),
@@ -4839,27 +4840,26 @@ impl Desktop {
                 if data.get("hardware").is_some_and(Value::is_object) {
                     self.hardware = data["hardware"].clone();
                 }
-                if page == Page::Preferences(settings::Section::Engine) {
-                    if self.picker == Some(Picker::Settings)
-                        && (self.chat_settings.saving || self.chat_settings.pending_patch.is_some())
+                if page == Page::Preferences(settings::Section::Engine)
+                    && self.picker == Some(Picker::Settings)
+                    && (self.chat_settings.saving || self.chat_settings.pending_patch.is_some())
+                {
+                    let saved = self.chat_settings.pending_patch.take();
+                    if let (Some(form), Some(Value::Object(saved))) =
+                        (self.chat_settings.form.as_mut(), saved)
                     {
-                        let saved = self.chat_settings.pending_patch.take();
-                        if let (Some(form), Some(Value::Object(saved))) =
-                            (self.chat_settings.form.as_mut(), saved)
-                        {
-                            form.acknowledge(&saved);
-                        }
-                        self.chat_settings.source = inference::inference_source(&data);
-                        self.chat_settings.saving = false;
-                        self.chat_settings.error = None;
-                        self.chat_settings.feedback = Some(if notice.is_empty() {
-                            "Host defaults saved".into()
-                        } else {
-                            notice
-                        });
-                        cx.notify();
-                        return;
+                        form.acknowledge(&saved);
                     }
+                    self.chat_settings.source = inference::inference_source(&data);
+                    self.chat_settings.saving = false;
+                    self.chat_settings.error = None;
+                    self.chat_settings.feedback = Some(if notice.is_empty() {
+                        "Host defaults saved".into()
+                    } else {
+                        notice
+                    });
+                    cx.notify();
+                    return;
                 }
                 if page == Page::Modes {
                     self.set_modes(data.clone(), cx);
@@ -6453,10 +6453,13 @@ impl Render for Desktop {
                 }
             }))
             .on_action(cx.listener(Self::execute))
-            .on_action(cx.listener(|view, _: &shell::Quit, window, cx| {
-                view.request_quit(window, cx);
-            }))
             .child(backdrop(cx));
+        #[cfg(target_os = "macos")]
+        {
+            root = root.on_action(cx.listener(|view, _: &shell::Quit, window, cx| {
+                view.request_quit(window, cx);
+            }));
+        }
         if !cfg!(target_os = "macos")
             && let Some(menu_bar) = self.menu_bar.clone()
         {

@@ -375,9 +375,7 @@ impl Desktop {
             settings = json!({});
         }
         settings["welcome_done"] = json!(true);
-        if cfg!(test) {
-            self.appearance = settings;
-        } else if settings::appearance::save(&settings).is_ok() {
+        if cfg!(test) || settings::appearance::save(&settings).is_ok() {
             self.appearance = settings;
         }
         if show_downloads {
