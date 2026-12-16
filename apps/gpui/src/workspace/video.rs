@@ -102,6 +102,97 @@ pub(crate) fn executable(name: &str) -> PathBuf {
     name.into()
 }
 
+/// Availability of the external media binaries used for previews, probes and
+/// playback. Generated video can always be saved, but playback needs these.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VideoTools {
+    pub ffmpeg: bool,
+    pub ffprobe: bool,
+    pub ffplay: bool,
+}
+
+impl VideoTools {
+    pub(crate) fn preview_ready(self) -> bool {
+        self.ffmpeg
+    }
+
+    pub(crate) fn embedded_ready(self) -> bool {
+        self.ffmpeg && self.ffprobe
+    }
+
+    pub(crate) fn external_ready(self) -> bool {
+        self.ffplay
+    }
+
+    pub(crate) fn missing_message(self) -> Option<String> {
+        let mut missing = Vec::new();
+        if !self.ffmpeg {
+            missing.push("FFmpeg");
+        }
+        if !self.ffprobe {
+            missing.push("FFprobe");
+        }
+        if !self.ffplay {
+            missing.push("FFplay");
+        }
+        if missing.is_empty() {
+            return None;
+        }
+        let install = if cfg!(target_os = "macos") {
+            "Install with Homebrew: brew install ffmpeg"
+        } else if cfg!(target_os = "windows") {
+            "Install FFmpeg from ffmpeg.org and add its bin folder to PATH"
+        } else {
+            "Install FFmpeg with your package manager, for example: sudo apt install ffmpeg"
+        };
+        Some(format!(
+            "{} unavailable. {install}, then reopen or refresh Generate. You can still save the original video.",
+            missing.join(", ")
+        ))
+    }
+
+    pub(crate) fn preview_hint(self) -> Option<String> {
+        if self.ffmpeg {
+            None
+        } else {
+            Some(
+                "Video previews need FFmpeg. Install it with Homebrew (brew install ffmpeg) or your package manager, then refresh Generate. You can still save or open the original externally."
+                    .into(),
+            )
+        }
+    }
+}
+
+fn path_has_binary(name: &str) -> bool {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return true;
+            }
+            #[cfg(target_os = "windows")]
+            if dir.join(format!("{name}.exe")).is_file() {
+                return true;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        if Path::new(dir).join(name).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn detect_tools() -> VideoTools {
+    VideoTools {
+        ffmpeg: path_has_binary("ffmpeg"),
+        ffprobe: path_has_binary("ffprobe"),
+        ffplay: path_has_binary("ffplay"),
+    }
+}
+
 pub(crate) fn demuxer(ext: &str) -> Result<&'static str> {
     Ok(match ext {
         "mp4" => "mov",
@@ -238,6 +329,10 @@ pub(crate) fn ffplay(source: &VideoSource, at: f64) -> Command {
         .arg(source.path())
         .stdout(Stdio::null());
     player
+}
+
+pub(crate) fn open_external(source: VideoSource) -> Result<()> {
+    external(source, 0.)
 }
 
 fn external(source: VideoSource, at: f64) -> Result<()> {
@@ -981,6 +1076,21 @@ impl Render for VideoPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_video_tools_report_actionable_guidance() {
+        let none = VideoTools::default();
+        assert!(none.missing_message().unwrap().contains("FFmpeg"));
+        assert!(none.missing_message().unwrap().contains("brew install ffmpeg")
+            || none.missing_message().unwrap().contains("package manager")
+            || none.missing_message().unwrap().contains("ffmpeg.org"));
+        let full = VideoTools { ffmpeg: true, ffprobe: true, ffplay: true };
+        assert!(full.missing_message().is_none());
+        assert!(full.preview_hint().is_none());
+        let no_probe = VideoTools { ffmpeg: true, ffprobe: false, ffplay: true };
+        assert!(no_probe.missing_message().unwrap().contains("FFprobe"));
+        assert!(no_probe.embedded_ready() == false);
+    }
 
     #[gpui_kit::test]
     async fn failed_external_launch_keeps_embedded_controls_ready(

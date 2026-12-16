@@ -967,6 +967,41 @@ impl Desktop {
             cx.notify();
             return;
         }
+        if self.generation.delete_target.is_some() && key.key == "escape" {
+            self.cancel_delete_generation(window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if self.page == Page::Generate && self.generation.fullscreen_image {
+            if key.key == "escape" {
+                self.close_generation_inspector(window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+            if matches!(key.key.as_str(), "+" | "=" | "add") {
+                self.generation.zoom_by(1.25);
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if matches!(key.key.as_str(), "-" | "_" | "subtract") {
+                self.generation.zoom_by(1. / 1.25);
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if key.key == "0" {
+                self.generation.reset_inspector();
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
         if !cfg!(target_os = "macos")
             && key.key == "q"
             && key.modifiers.control
@@ -1019,6 +1054,9 @@ impl Desktop {
             && !key.modifiers.shift
             && !key.modifiers.alt
             && self.after_discard.is_none()
+            && (self.page != Page::Generate
+                || key.modifiers.control
+                || key.modifiers.platform)
             && self.submit_focused(window, cx)
         {
             // Consume before the editor inserts a newline or emits another submit.
@@ -1041,6 +1079,12 @@ impl Desktop {
         {
             if key.key == "enter" && !key.modifiers.shift && self.page == Page::Chat {
                 self.send(window, cx);
+            } else if key.key == "enter"
+                && !key.modifiers.shift
+                && !key.modifiers.alt
+                && self.page == Page::Generate
+            {
+                self.submit_generation(cx);
             } else if let Some(entry) = shortcut(&key.key, key.modifiers.shift) {
                 self.execute(&entry, window, cx);
             } else {

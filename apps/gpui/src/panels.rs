@@ -54,7 +54,7 @@ impl Fields {
         let generate = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(4)
-                .submit_on_enter(true)
+                .submit_on_enter(false)
                 .placeholder("Describe the scene")
         });
         cx.subscribe(&generate, |_, _, _: &InputEvent, cx| cx.notify())
