@@ -4745,6 +4745,12 @@ async fn computer_setup(
             { "id": "prompted-json", "label": "Prompted JSON", "dialects": ["prompted-json"] },
         ],
         "os_permissions": os_permissions,
+        "browser": {
+            "available": crate::computer_browser::chromium_available(),
+            "executable": crate::computer_browser::chromium_executable(),
+            "requirement": "Computer Use drives an isolated Chromium-family browser (Chromium or Google Chrome). Install Chromium or Google Chrome, or set BRAZIER_CHROMIUM_PATH to a working executable.",
+            "env": "BRAZIER_CHROMIUM_PATH",
+        },
         "local_control": auth.owner,
         "preferences": {
             "action_settle_delay_ms": computer_settle_delay(stored_preference.as_ref()),
@@ -17550,6 +17556,8 @@ mod tests {
         assert!(setup["recipes"].as_array().is_some_and(|r| !r.is_empty()));
         assert!(setup["adapters"].is_array());
         assert!(setup["os_permissions"].is_object());
+        assert!(setup["browser"]["available"].is_boolean());
+        assert!(setup["browser"]["requirement"].as_str().is_some_and(|text| text.contains("Chromium")));
 
         let (status, session) = json_request(
             &app,

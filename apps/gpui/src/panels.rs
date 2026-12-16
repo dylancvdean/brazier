@@ -1,4 +1,5 @@
 use super::*;
+use crate::ember::ContextMenuExt;
 use workspace::Action as A;
 
 pub(crate) fn transfer_ops(job: &Value) -> &'static [&'static str] {
@@ -38,6 +39,7 @@ pub struct Fields {
     pub(crate) zot: Entity<InputState>,
     pub(crate) desktop: Entity<InputState>,
     pub(crate) browser: Entity<InputState>,
+    pub(crate) computer_search: Entity<InputState>,
     pub(super) agent: Entity<TextareaState>,
     pub(crate) agent_note: Entity<InputState>,
     pub(super) generate: Entity<TextareaState>,
@@ -88,6 +90,11 @@ impl Fields {
         });
         cx.subscribe(&persona, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
+        let computer_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search computer sessions")
+        });
+        cx.subscribe(&computer_search, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
         let mut field =
             |label: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(label));
         Self {
@@ -99,6 +106,7 @@ impl Fields {
             zot,
             desktop: field("Task for this computer"),
             browser: field("What should the browser do?"),
+            computer_search,
             agent,
             agent_note: field("Optional note for the agent (shown when you deny)…"),
             memory_search: field("Search memories"),
@@ -191,6 +199,43 @@ pub(crate) fn form(
         )
 }
 
+/// Filter Computer sessions by title, target, model, status and localized or
+/// raw updated timestamp. Space-separated terms must all match.
+pub(crate) fn computer_session_matches(item: &Value, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    let model = text(&item["model_id"]);
+    let updated = text(&item["updated_at"]);
+    let running = item["status"] == "running" || item["running"] == true;
+    let status = text(&item["status"]);
+    let haystack = [
+        text(&item["title"]),
+        text(&item["id"]),
+        text(&item["target"]),
+        if item["target"] == "desktop" {
+            "desktop".to_owned()
+        } else {
+            "browser".to_owned()
+        },
+        model.clone(),
+        crate::ember::model_name(&model),
+        if running {
+            "running active".to_owned()
+        } else if status.is_empty() {
+            "idle stopped".to_owned()
+        } else {
+            status
+        },
+        updated.clone(),
+        crate::ember::humanize_timestamp(&updated),
+    ]
+    .join(" ")
+    .to_lowercase();
+    query.split_whitespace().all(|term| haystack.contains(term))
+}
+
 impl Desktop {
     pub fn workspace_history(&self, cx: &Context<Self>) -> Stateful<Div> {
         if self.page == Page::Generate {
@@ -205,13 +250,22 @@ impl Desktop {
         } else {
             "Zots"
         };
+        let computer_query = if computer_page {
+            self.fields.computer_search.read(cx).value().trim().to_lowercase()
+        } else {
+            String::new()
+        };
+        let all_computer_sessions = entries(&self.panel["sessions"]);
         let items: Vec<&Value> = if agent_page {
             self.agent_sessions
                 .iter()
                 .filter(|session| session["runtime_metadata"]["kind"] != "subagent")
                 .collect()
         } else if computer_page {
-            entries(&self.panel["sessions"]).iter().collect()
+            all_computer_sessions
+                .iter()
+                .filter(|item| computer_session_matches(item, &computer_query))
+                .collect()
         } else {
             entries(&self.panel["agents"]).iter().collect()
         };
@@ -252,8 +306,28 @@ impl Desktop {
                         )
                     }),
             );
+        let mut area = column().id("computer-history-area").flex_1().min_h_0();
+        if computer_page {
+            area = area.child(
+                div()
+                    .px(px(space::SM + space::HAIR))
+                    .pt(px(space::SM + space::HAIR))
+                    .child(
+                        crate::ember::field(&self.fields.computer_search, cx)
+                            .small()
+                            .text_size(px(type_scale::LABEL))
+                            .min_h(px(27.))
+                            .prefix(
+                                Icon::new(Glyph::Search)
+                                    .with_size(px(13.))
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .cleanable(true),
+                    ),
+            );
+        }
         if self.page == Page::Zots {
-            return list.child(self.zots_sidebar_list(cx));
+            return area.child(list.child(self.zots_sidebar_list(cx)));
         }
         if items.is_empty() {
             list = list.child(
@@ -265,6 +339,8 @@ impl Desktop {
                     .child(caption(
                         if agent_page {
                             "No tasks yet."
+                        } else if computer_page && !computer_query.is_empty() {
+                            "No matching sessions."
                         } else if computer_page {
                             "No computer sessions yet."
                         } else {
@@ -275,6 +351,8 @@ impl Desktop {
                     .child(caption(
                         if agent_page {
                             "Start a task to see it here."
+                        } else if computer_page && !computer_query.is_empty() {
+                            "Search by title, target, model, status or date."
                         } else if computer_page {
                             "Start a browser or desktop session."
                         } else {
@@ -283,7 +361,7 @@ impl Desktop {
                         cx,
                     )),
             );
-            return list;
+            return area.child(list);
         }
         for (i, item) in items.iter().enumerate() {
             let id = text(&item["id"]);
@@ -336,9 +414,13 @@ impl Desktop {
             } else if computer_page {
                 let target = text(&item["target"]);
                 let running = item["status"] == "running" || item["running"] == true;
+                let model = text(&item["model_id"]);
+                let updated = text(&item["updated_at"]);
                 let mut parts = Vec::new();
                 if running {
                     parts.push("Running".to_owned());
+                } else if !text(&item["status"]).is_empty() {
+                    parts.push(text(&item["status"]));
                 }
                 if !target.is_empty() {
                     parts.push(if target == "desktop" {
@@ -346,6 +428,13 @@ impl Desktop {
                     } else {
                         "Browser".into()
                     });
+                }
+                if !model.is_empty() {
+                    parts.push(crate::ember::model_name(&model));
+                }
+                let date = crate::ember::humanize_timestamp(&updated);
+                if !date.is_empty() {
+                    parts.push(date);
                 }
                 parts.join(" · ")
             } else {
@@ -365,63 +454,113 @@ impl Desktop {
             } else {
                 Glyph::Bot
             };
-            list = list.child(
-                crate::ember::button(("history-item", i))
-                    .ghost()
-                    .cursor_pointer()
-                    .w_full()
-                    .h(px(if detail.is_empty() { ember::size::LIST_ROW } else { ember::size::HISTORY_ROW }))
-                    .px(px(8.))
-                    .rounded(px(radius::CONTROL))
-                    .when(active, |b| {
-                        b.bg(cx.theme().accent).text_color(cx.theme().primary)
-                    })
-                    .toggled(active)
-                    .tooltip(label.clone())
-                    .accessibility_label(label.clone())
-                    .child(
-                        row()
-                            .w_full()
-                            .gap_2()
-                            .min_w_0()
-                            .child(Icon::new(icon).small().text_color(if active {
-                                cx.theme().primary
-                            } else {
-                                cx.theme().muted_foreground
-                            }))
-                            .child(
-                                column()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(1.))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .font_weight(if active {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .truncate()
-                                            .child(label),
+            let sidebar_running = computer_page && (item["status"] == "running" || item["running"] == true);
+            let row_button = crate::ember::button(("history-item", i))
+                .ghost()
+                .cursor_pointer()
+                .w_full()
+                .h(px(if detail.is_empty() { ember::size::LIST_ROW } else { ember::size::HISTORY_ROW }))
+                .px(px(8.))
+                .rounded(px(radius::CONTROL))
+                .when(active, |b| {
+                    b.bg(cx.theme().accent).text_color(cx.theme().primary)
+                })
+                .toggled(active)
+                .tooltip(label.clone())
+                .accessibility_label(label.clone())
+                .child(
+                    row()
+                        .w_full()
+                        .gap_2()
+                        .min_w_0()
+                        .child(Icon::new(icon).small().text_color(if active {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().muted_foreground
+                        }))
+                        .when(sidebar_running, |r| {
+                            r.child(
+                                div()
+                                    .id(("sidebar-running", i))
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(cx.theme().info)
+                                    .aria_label("Running"),
+                            )
+                        })
+                        .child(
+                            column()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(1.))
+                                .child(
+                                    crate::ember::ellipsis(
+                                        ("history-title", i),
+                                        label.clone(),
+                                        cx,
                                     )
-                                    .when(!detail.is_empty(), |d| {
-                                        d.child(
-                                            ember::ellipsis(("history-detail", i), detail.clone(), cx)
-                                                .text_size(px(type_scale::CAPTION))
-                                                .text_color(cx.theme().muted_foreground)
-                                                .line_height(relative(1.4)),
-                                        )
+                                    .text_size(px(13.))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
                                     }),
-                            ),
-                    )
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.start(Job::Work(action.clone()));
-                        cx.notify()
-                    })),
-            );
+                                )
+                                .when(!detail.is_empty(), |d| {
+                                    d.child(
+                                        ember::ellipsis(("history-detail", i), detail.clone(), cx)
+                                            .text_size(px(type_scale::CAPTION))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .line_height(relative(1.4)),
+                                    )
+                                }),
+                        ),
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.start(Job::Work(action.clone()));
+                    cx.notify()
+                }));
+            let row_item = if computer_page {
+                let menu_open = id.clone();
+                let menu_delete = id.clone();
+                let weak = cx.weak_entity();
+                let weak_open = weak.clone();
+                let weak_delete = weak.clone();
+                row_button
+                    .context_menu(move |menu, _, _| {
+                        let open = menu_open.clone();
+                        let delete = menu_delete.clone();
+                        let weak_open = weak_open.clone();
+                        let weak_delete = weak_delete.clone();
+                        menu.item(crate::ember::PopupMenuItem::new("Open session").on_click(
+                            move |_, _, cx| {
+                                let open = open.clone();
+                                let _ = weak_open.update(cx, |v, cx| {
+                                    v.start(Job::Work(A::Visit(Page::Steps(open.clone()))));
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .separator()
+                        .item(
+                            crate::ember::PopupMenuItem::new("Delete session")
+                                .danger()
+                                .on_click(move |_, window, cx| {
+                                    let delete = delete.clone();
+                                    let _ = weak_delete.update(cx, |v, cx| {
+                                        v.open_delete_computer_confirm(delete.clone(), window, cx);
+                                    });
+                                }),
+                        )
+                    })
+                    .into_any_element()
+            } else {
+                row_button.into_any_element()
+            };
+            list = list.child(row_item);
         }
-        list
+        area.child(list)
     }
 
     pub(crate) fn workspace_scroll(&self) -> Stateful<Div> {

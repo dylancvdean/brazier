@@ -26,10 +26,19 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
             {
                 data["input_guard"] = serde_json::to_value(input_guard::status().await)?;
             }
+            data["setup"] = get(api, "/api/v1/computer/setup")
+                .await
+                .unwrap_or(Value::Null);
             data
         }
         Page::Steps(id) => {
             let mut data = browser::history(api, id).await?;
+            data["setup"] = get(api, "/api/v1/computer/setup")
+                .await
+                .unwrap_or(Value::Null);
+            if let Ok(mut sessions) = get(api, COMPUTER).await {
+                data["sessions"] = sessions["sessions"].take();
+            }
             if data["session"]["target"] == "desktop"
                 && super::chat_hook::can_use_desktop_target(api.is_local(), cfg!(windows))
                 && let Ok(permissions) = get(api, "/api/v1/computer/permissions").await
@@ -60,6 +69,55 @@ pub(crate) async fn execute(
         Permissions => {
             checked(api.local_request("/api/v1/computer/permissions")?).await?;
             Page::Computer
+        }
+        RequestComputerOsPermissions => {
+            checked(api.local_request("/api/v1/computer/permissions")?).await?;
+            *notice = "Requested OS permissions. Approve Brazier in the system prompt or settings, then check again.".into();
+            Page::Preferences(crate::settings::Section::Computer)
+        }
+        ComputerSetupInstall(entry) => {
+            let body = crate::domains::models::requests::setup("computer_use", &entry)?;
+            checked(
+                api.request(Method::POST, "/api/v1/recommendations/setups")
+                    .json(&body),
+            )
+            .await?;
+            *notice = "Computer Use vision model setup queued. Progress and controls are below.".into();
+            Page::Preferences(crate::settings::Section::Computer)
+        }
+        ComputerSetupCancel(id) => {
+            let id = segment(&id)?.to_owned();
+            checked(
+                api.request(
+                    Method::POST,
+                    &format!("/api/v1/recommendations/setups/{id}/cancel"),
+                ),
+            )
+            .await?;
+            *notice = "Computer Use setup cancelled. Completed downloads were kept.".into();
+            Page::Preferences(crate::settings::Section::Computer)
+        }
+        ComputerTransfer(job, op) => {
+            anyhow::ensure!(
+                matches!(op.as_str(), "pause" | "resume" | "cancel" | "dismiss"),
+                "Invalid setup action"
+            );
+            post(
+                api,
+                &format!("/api/v1/models/download/{op}"),
+                json!({"job_id": job}),
+            )
+            .await?;
+            *notice = format!(
+                "Computer Use setup {} requested",
+                match op.as_str() {
+                    "pause" => "pause",
+                    "resume" => "resume",
+                    "cancel" => "cancellation",
+                    _ => "dismissal",
+                }
+            );
+            Page::Preferences(crate::settings::Section::Computer)
         }
         RevokeDesktop => {
             checked(api.local_request("/api/v1/computer/desktop-authority/revoke-all")?).await?;
@@ -119,7 +177,18 @@ pub(crate) async fn execute(
                     .as_str()
                     .context("Missing approval")?,
             )?;
-            let body = json!({"approve":approve,"expected_execution_location":pending["execution_location"]});
+            let verified = pending["execution_location"]["kind"]
+                .as_str()
+                .is_some_and(|kind| !kind.trim().is_empty())
+                && pending["legacy_missing_location"] != true;
+            anyhow::ensure!(
+                !approve || verified,
+                "This legacy approval has no verified execution location and cannot be approved. Deny it instead."
+            );
+            let mut body = json!({"approve":approve});
+            if verified {
+                body["expected_execution_location"] = pending["execution_location"].clone();
+            }
             let response = checked(
                 api.request(
                     Method::POST,

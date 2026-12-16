@@ -1015,6 +1015,9 @@ impl Desktop {
                         },
                         cx,
                     ));
+                body = body
+                    .child(self.computer_setup_card(cx))
+                    .child(self.computer_permissions_card(cx));
                 body.child(
                     section_card(cx)
                         .child(heading("Chat and agent computer use"))
@@ -1060,5 +1063,500 @@ impl Desktop {
             }
             _ => body,
         }
+    }
+
+    fn computer_setup_card(&self, cx: &Context<Self>) -> Div {
+        let setup = &self.panel["setup"];
+        if !setup.is_object() {
+            return section_card(cx)
+                .child(heading("Vision model and browser"))
+                .child(caption(
+                    "Computer Use setup details are not available yet. Refresh to check the recommended vision model and Chromium browser.",
+                    cx,
+                ))
+                .child(task(
+                    "computer-setup-refresh",
+                    "Check setup",
+                    Command::Visit(Page::Preferences(Section::Computer)),
+                    cx,
+                ));
+        }
+        let browser = &setup["browser"];
+        let browser_available = browser["available"].as_bool();
+        let executable = text(&browser["executable"]);
+        let requirement = text(&browser["requirement"]);
+        let browser_tone = if browser_available == Some(true) {
+            crate::ember::Tone::Success
+        } else {
+            crate::ember::Tone::Warning
+        };
+        let mut card = section_card(cx)
+            .child(heading("Vision model and browser"))
+            .child(caption(
+                "Computer Use needs a vision model and a Chromium-family browser. Fara1.5 is Microsoft Research's native computer-use agent family; OpenAI-compatible vision models can also be used with their adapter.",
+                cx,
+            ))
+            .child(
+                row().flex_wrap().gap(px(space::SM))
+                    .flex_wrap()
+                    .gap_2()
+                    .child(crate::ember::badge(
+                        match browser_available {
+                            Some(true) => "Chromium detected",
+                            Some(false) => "Chromium missing",
+                            None => "Browser status unknown",
+                        },
+                        browser_tone,
+                        cx,
+                    ))
+                    .when(!executable.is_empty(), |t| {
+                        t.child(caption(format!("Detected: {executable}"), cx))
+                    }),
+            );
+        if browser_available == Some(false) {
+            let message = if requirement.is_empty() {
+                "Browser Computer Use requires a Chromium-family browser (Chromium or Google Chrome).".to_owned()
+            } else {
+                requirement
+            };
+            card = card
+                .child(
+                    crate::ember::notice_kind(message, crate::ember::NoticeKind::Warning, cx)
+                        .mx_0(),
+                )
+                .child(hint(
+                    "Install Chromium or Google Chrome from your package manager or the vendor, or set BRAZIER_CHROMIUM_PATH to a Chromium executable, then choose Check again. Browser sessions use an isolated browser profile.",
+                    cx,
+                ));
+        } else if browser_available == Some(true) {
+            card = card.child(hint(
+                "Chromium-family browser ready for isolated browser sessions. Desktop sessions use the OS permissions below.",
+                cx,
+            ));
+        }
+
+        let recommended = &setup["recommended"];
+        let installed_models = entries(&setup["installed_models"]);
+        let repo = text(&recommended["repo_id"]).to_lowercase();
+        let recommended_installed = !repo.is_empty()
+            && installed_models.iter().any(|model| {
+                let id = text(&model["id"]).to_lowercase();
+                id.contains(&repo)
+                    || text(&model["repo_id"]).to_lowercase() == repo
+                    || (model["capabilities"]["computer_use"] == true
+                        && id.contains("fara"))
+            });
+        let setups = entries(&self.panel["setups"]);
+        let computer_setups: Vec<&Value> = setups
+            .iter()
+            .filter(|setup| {
+                entries(&setup["categories"])
+                    .iter()
+                    .any(|category| category == "computer_use")
+            })
+            .collect();
+        let setup_active = computer_setups
+            .iter()
+            .any(|setup| setup["can_cancel"] == true);
+
+        if recommended.is_object() {
+            let label = if text(&recommended["label"]).is_empty() {
+                "Recommended vision model".to_owned()
+            } else {
+                text(&recommended["label"])
+            };
+            let summary = text(&recommended["summary"]);
+            let quant = text(&recommended["quant"]);
+            let bytes = recommended["bytes"].as_u64().unwrap_or(0);
+            let mut recommendation = column()
+                .gap(px(space::XS))
+                .p(px(space::MD))
+                .rounded(px(radius::GROUP))
+                .bg(cx.theme().muted.opacity(0.45))
+                .child(crate::ember::section_label(
+                    "Recommended for this host",
+                    cx,
+                ))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(label.clone()),
+                );
+            if !summary.is_empty() {
+                recommendation = recommendation.child(hint(summary, cx));
+            }
+            let mut details = Vec::new();
+            if !quant.is_empty() {
+                details.push(quant);
+            }
+            if bytes > 0 {
+                details.push(crate::domains::models::downloads::format_bytes(bytes));
+            }
+            if !details.is_empty() {
+                recommendation = recommendation.child(caption(details.join(" · "), cx));
+            }
+            recommendation = recommendation.child(
+                task(
+                    "computer-setup-install",
+                    if recommended_installed {
+                        "Installed".to_owned()
+                    } else if setup_active {
+                        "Setup in progress".to_owned()
+                    } else {
+                        format!("Install {label}")
+                    },
+                    Command::ComputerSetupInstall(recommended.clone()),
+                    cx,
+                )
+                .primary()
+                .disabled(self.busy || recommended_installed || setup_active),
+            );
+            card = card.child(recommendation);
+        }
+        if !installed_models.is_empty() {
+            card = card.child(caption(
+                format!(
+                    "Computer-use vision models installed on this host: {}",
+                    installed_models
+                        .iter()
+                        .map(|model| crate::ember::model_name(&text(&model["id"])))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                cx,
+            ));
+        }
+
+        if !computer_setups.is_empty() {
+            let mut list = column()
+                .gap(px(space::SM))
+                .child(crate::ember::section_label("Setup progress", cx));
+            for (index, setup) in computer_setups.iter().enumerate() {
+                let id = text(&setup["id"]);
+                let title = text(&setup["title"]);
+                let status = text(&setup["status"]);
+                let percent = setup["progress"]["percent"].as_f64().unwrap_or(0.).clamp(0., 100.);
+                let completed = setup["progress"]["completed"].as_u64().unwrap_or(0);
+                let total = setup["progress"]["total"].as_u64().unwrap_or(0);
+                let current = text(&setup["progress"]["current_step"]);
+                let error = text(&setup["error"]);
+                let tone = if status == "completed" {
+                    crate::ember::Tone::Success
+                } else if matches!(status.as_str(), "failed" | "cancelled") {
+                    crate::ember::Tone::Danger
+                } else if matches!(status.as_str(), "paused" | "pending") {
+                    crate::ember::Tone::Warning
+                } else {
+                    crate::ember::Tone::Info
+                };
+                let mut item = column()
+                    .gap(px(space::XS))
+                    .p(px(space::MD))
+                    .rounded(px(radius::GROUP))
+                    .bg(cx.theme().muted.opacity(0.45))
+                    .child(
+                        row().flex_wrap().gap(px(space::SM))
+                            .justify_between()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(if title.is_empty() { "Computer Use setup".to_owned() } else { title }),
+                            )
+                            .child(crate::ember::badge(status.clone(), tone, cx)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(cx.theme().border)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative((percent / 100.) as f32))
+                                    .rounded_full()
+                                    .bg(cx.theme().primary),
+                            ),
+                    )
+                    .child(caption(
+                        format!(
+                            "{completed} of {total} steps · {:.0}%{}",
+                            percent,
+                            if current.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · {current}")
+                            }
+                        ),
+                        cx,
+                    ));
+                if !error.is_empty() {
+                    item = item.child(caption(error, cx).text_color(cx.theme().danger));
+                }
+                let mut controls = row().flex_wrap().gap(px(space::SM));
+                if setup["can_cancel"] == true {
+                    controls = controls.child(
+                        task(
+                            ("computer-setup-cancel", index),
+                            "Cancel setup",
+                            Command::ComputerSetupCancel(id.clone()),
+                            cx,
+                        )
+                        .danger()
+                        .disabled(self.busy),
+                    );
+                }
+                item = item.child(controls);
+                for (step_index, step) in entries(&setup["steps"]).iter().enumerate() {
+                    let job_id = text(&step["job_id"]);
+                    let status = text(&step["status"]);
+                    let label = text(&step["label"]);
+                    let mut row = row().flex_wrap().gap(px(space::SM))
+                        .justify_between()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(caption(label, cx))
+                        .child(crate::ember::badge(
+                            status.clone(),
+                            crate::ember::Tone::from_status(&status),
+                            cx,
+                        ));
+                    if !job_id.is_empty() {
+                        if matches!(status.as_str(), "paused" | "failed" | "cancelled" | "canceled") {
+                            row = row.child(
+                                task(
+                                    format!("computer-setup-resume-{index}-{step_index}"),
+                                    if status == "paused" { "Resume" } else { "Retry" },
+                                    Command::ComputerTransfer(job_id.clone(), "resume".to_owned()),
+                                    cx,
+                                )
+                                .disabled(self.busy),
+                            );
+                        } else if matches!(status.as_str(), "pending" | "downloading" | "running" | "queued") {
+                            row = row.child(
+                                task(
+                                    format!("computer-setup-pause-{index}-{step_index}"),
+                                    "Pause",
+                                    Command::ComputerTransfer(job_id.clone(), "pause".to_owned()),
+                                    cx,
+                                )
+                                .disabled(self.busy),
+                            );
+                        }
+                    }
+                    item = item.child(row);
+                }
+                list = list.child(item);
+            }
+            card = card.child(list);
+        } else {
+            card = card.child(caption(
+                "No vision model setup has been started. Install the recommended model above; progress, pause, resume and cancel controls appear here.",
+                cx,
+            ));
+        }
+
+        let recipes = entries(&setup["recipes"]);
+        if !recipes.is_empty() {
+            let mut section = column()
+                .gap(px(space::SM))
+                .pt(px(space::SM))
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(crate::ember::section_label("Fara1.5 recipes", cx));
+            for (index, recipe) in recipes.iter().enumerate() {
+                let id = text(&recipe["id"]);
+                let label = text(&recipe["label"]);
+                let params = text(&recipe["parameters"]);
+                let hf = text(&recipe["hf_id"]);
+                let summary = text(&recipe["summary"]);
+                let command = entries(&recipe["vllm_serve"]["command"])
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let mut item = column()
+                    .gap(px(space::XS))
+                    .p(px(space::SM))
+                    .rounded(px(radius::GROUP))
+                    .bg(cx.theme().muted.opacity(0.35))
+                    .child(
+                        row().flex_wrap().gap(px(space::SM))
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(label),
+                            )
+                            .when(!params.is_empty(), |t| t.child(caption(params, cx)))
+                            .when(!hf.is_empty(), |t| {
+                                t.child(caption(hf, cx))
+                            }),
+                    );
+                if !summary.is_empty() {
+                    item = item.child(caption(summary, cx));
+                }
+                if !command.is_empty() {
+                    item = item
+                        .child(hint(format!("Serve with vLLM: {command}"), cx))
+                        .child(
+                            row().flex_wrap().gap(px(space::SM)).child(crate::ember::copy_button(
+                                ("copy-fara-recipe", index),
+                                format!("fara-recipe-{id}"),
+                                "Copy vLLM command",
+                                command,
+                                self.copy_feedback_is_copied(&format!("fara-recipe-{id}")),
+                                cx,
+                            )),
+                        );
+                }
+                section = section.child(item);
+            }
+            section = section.child(
+                row().flex_wrap().gap(px(space::SM))
+                    .flex_wrap()
+                    .child(task(
+                        "computer-setup-remote",
+                        "Remote Models",
+                        Command::Visit(Page::Preferences(Section::Remote)),
+                        cx,
+                    ))
+                    .child(task(
+                        "computer-setup-runtimes",
+                        "Runtimes",
+                        Command::Visit(Page::Runtimes),
+                        cx,
+                    )),
+            );
+            card = card.child(section);
+        }
+        card.child(
+            row().flex_wrap().gap(px(space::SM))
+                .flex_wrap()
+                .child(task(
+                    "computer-setup-check",
+                    "Check again",
+                    Command::Visit(Page::Preferences(Section::Computer)),
+                    cx,
+                ))
+                .child(task(
+                    "computer-setup-open-workspace",
+                    "Open Computer Use",
+                    Command::Visit(Page::Computer),
+                    cx,
+                )),
+        )
+    }
+
+    fn computer_permissions_card(&self, cx: &Context<Self>) -> Div {
+        let setup = &self.panel["setup"];
+        let permissions = &setup["os_permissions"];
+        if !permissions.is_object() {
+            return section_card(cx)
+                .child(heading("Desktop OS permissions"))
+                .child(caption(
+                    "OS permission status is reported by the local daemon host. Connect to this computer or refresh to check screen capture and input injection access.",
+                    cx,
+                ));
+        }
+        let screen = text(&permissions["screen_capture"]);
+        let input = text(&permissions["input_injection"]);
+        let platform = text(&permissions["platform"]);
+        let display_server = text(&permissions["display_server"]);
+        let detail = text(&permissions["detail"]);
+        let settings_hint = text(&permissions["settings_hint"]);
+        let tone = |state: &str| {
+            if state == "granted" {
+                crate::ember::Tone::Success
+            } else if matches!(state, "denied" | "missing") {
+                crate::ember::Tone::Warning
+            } else {
+                crate::ember::Tone::Neutral
+            }
+        };
+        let mut card = section_card(cx)
+            .child(heading("Desktop OS permissions"))
+            .child(caption(
+                "Screen capture and input injection must be granted before a desktop Computer Use task can run or continue.",
+                cx,
+            ))
+            .when(!platform.is_empty() || !display_server.is_empty(), |d| {
+                d.child(caption(
+                    [platform.clone(), display_server]
+                        .into_iter()
+                        .filter(|value| !value.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                    cx,
+                ))
+            })
+            .child(
+                row().flex_wrap().gap(px(space::SM))
+                    .flex_wrap()
+                    .gap_2()
+                    .child(crate::ember::badge(
+                        format!("Screen capture · {screen}"),
+                        tone(&screen),
+                        cx,
+                    ))
+                    .child(crate::ember::badge(
+                        format!("Input injection · {input}"),
+                        tone(&input),
+                        cx,
+                    )),
+            );
+        if !detail.is_empty() {
+            card = card.child(caption(detail, cx));
+        }
+        if !settings_hint.is_empty() {
+            card = card.child(hint(settings_hint, cx));
+        }
+        if platform == "macos" {
+            card = card.child(crate::domains::computer::mac_settings_links(cx));
+        } else if platform == "linux" {
+            card = card.child(hint(
+                "Linux: X11 needs no extra grant in the logged-in session. Wayland uses the desktop portal and may need the Input Guard keyboard safety fallback on the Computer Use page.",
+                cx,
+            ));
+        }
+        let local_control = setup["local_control"] == true;
+        if !local_control {
+            card = card.child(hint(
+                "Desktop control must be authorized on the local daemon host. Remote connections can run browser sessions.",
+                cx,
+            ));
+        }
+        card.child(
+            row().flex_wrap().gap(px(space::SM))
+                .when(local_control, |t| {
+                    t.child(
+                        task(
+                            "settings-request-computer-permissions",
+                            "Request OS permissions",
+                            Command::RequestComputerOsPermissions,
+                            cx,
+                        )
+                        .disabled(self.busy),
+                    )
+                })
+                .child(
+                    task(
+                        "settings-check-computer-permissions",
+                        "Check again",
+                        Command::Visit(Page::Preferences(Section::Computer)),
+                        cx,
+                    )
+                    .disabled(self.busy),
+                )
+                .child(task(
+                    "settings-open-computer",
+                    "Open Computer Use",
+                    Command::Visit(Page::Computer),
+                    cx,
+                )),
+        )
     }
 }

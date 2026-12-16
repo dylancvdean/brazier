@@ -86,6 +86,8 @@ register_domains! {
             Action::ResumeDesktop(..), Action::StartBrowser(..), Action::SetComputerPermission(..),
             Action::BrowserTask(..), Action::Suggest(..),
             Action::RefreshPreview(..), Action::Submit(..), Action::Review(..),
-            Action::StopComputer(_), Action::DeleteComputer(_), Action::SetupInputGuard]
+            Action::StopComputer(_), Action::DeleteComputer(_), Action::SetupInputGuard,
+            Action::RequestComputerOsPermissions, Action::ComputerSetupInstall(..),
+            Action::ComputerSetupCancel(_), Action::ComputerTransfer(..)]
     },
 }

@@ -55,6 +55,15 @@ pub(crate) async fn load(api: &Daemon, section: Section) -> Result<Value> {
                 .await
                 .unwrap_or_else(|_| json!({}));
         }
+        Computer => {
+            data["setup"] = get(api, "/api/v1/computer/setup")
+                .await
+                .unwrap_or(Value::Null);
+            data["setups"] = json!(api
+                .list("/api/v1/recommendations/setups")
+                .await
+                .unwrap_or_default());
+        }
         Mcp => data["catalog"] = get(api, "/api/v1/tools").await.unwrap_or_default()["data"].take(),
         Agent => {
             data["catalog"] = get(api, "/api/v1/agent/tools").await?["data"].take();

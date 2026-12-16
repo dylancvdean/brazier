@@ -957,6 +957,11 @@ pub fn chromium_available() -> bool {
     find_chromium(None).is_some()
 }
 
+/// Executable name or path discovered for Chromium-family browser sessions.
+pub fn chromium_executable() -> Option<String> {
+    find_chromium(None)
+}
+
 fn find_chromium(configured: Option<&str>) -> Option<String> {
     configured
         .map(str::to_owned)

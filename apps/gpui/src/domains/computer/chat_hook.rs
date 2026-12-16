@@ -373,9 +373,16 @@ pub(crate) async fn create_session(api: &Daemon, model: &str, target: &str) -> R
 pub(crate) async fn review(api: &Daemon, pending: &Value, approve: bool) -> Result<Value> {
     let id = segment(pending["approval_id"].as_str().context("Missing approval ID")?)?;
     let location = &pending["execution_location"];
-    ensure!(location["kind"].is_string(), "Missing approval location");
-    let mut resolved = post(api, &format!("/api/v1/computer/approvals/{id}"),
-        json!({"approve":approve,"expected_execution_location":location})).await?;
+    let verified = location["kind"].as_str().is_some_and(|kind| !kind.trim().is_empty());
+    ensure!(
+        !approve || verified,
+        "This legacy approval has no verified execution location and cannot be approved."
+    );
+    let mut body = json!({"approve":approve});
+    if verified {
+        body["expected_execution_location"] = location.clone();
+    }
+    let mut resolved = post(api, &format!("/api/v1/computer/approvals/{id}"), body).await?;
     Ok(resolved["result"].take())
 }
 

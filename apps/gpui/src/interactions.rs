@@ -2359,3 +2359,177 @@ async fn fatal_session_panel_offers_retry_and_ui_restart(cx: &mut TestAppContext
     })
     .await;
 }
+
+#[gpui_kit::test]
+async fn computer_sidebar_filters_sessions_and_deletes_with_shared_confirmation(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Computer;
+            v.panel = json!({
+                "local_control": true,
+                "permissions": {"screen_capture":"granted","input_injection":"granted","platform":"linux"},
+                "input_guard": {"supported": false},
+                "setup": {"browser": {"available": true}},
+                "sessions": [
+                    {"id":"browser-session","title":"Open pricing","target":"browser","model_id":"vision","permission_mode":"ask","running":false,"updated_at":"2026-12-15T15:42:00Z"},
+                    {"id":"desktop-session","title":"File taxes","target":"desktop","model_id":"fara","permission_mode":"ask","running":true,"updated_at":"2026-12-14T09:00:00Z"}
+                ]
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("history-item", 0usize)).is_some());
+        assert!(w.try_find(("history-item", 1usize)).is_some());
+
+        view.update(cx, |v, cx| {
+            v.fields
+                .computer_search
+                .update(cx, |input, cx| input.set_value("desktop running", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("history-item", 0usize)).is_some());
+        assert!(w.try_find(("history-item", 1usize)).is_none());
+        let item = json!({"title":"File taxes","target":"desktop","model_id":"fara","running":true,"updated_at":"2026-12-14T09:00:00Z"});
+        assert!(crate::panels::computer_session_matches(&item, "fara running"));
+        assert!(crate::panels::computer_session_matches(&item, "desktop 2026"));
+        assert!(!crate::panels::computer_session_matches(&item, "browser"));
+
+        view.update(cx, |v, cx| {
+            v.fields
+                .computer_search
+                .update(cx, |input, cx| input.set_value("pricing", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("history-item", 0usize)).is_some());
+
+        view.update(cx, |v, cx| {
+            v.fields
+                .computer_search
+                .update(cx, |input, cx| input.set_value("", w, cx));
+            v.computer.open_delete_confirm("browser-session".into(), w, cx);
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("computer-delete-confirm").is_some());
+        w.click("computer-delete-confirm", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("computer-delete-confirm").is_none());
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::DeleteComputer(id))) if id == "browser-session"
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn computer_legacy_approval_disables_approve_and_keeps_deny(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Steps("browser".into());
+            v.panel = json!({
+                "session": {"id":"browser","title":"Legacy","target":"browser","model_id":"vision","permission_mode":"ask"},
+                "steps": [{"role":"user","content":"Do the task"}],
+                "memories": [],
+                "setup": {"browser":{"available":true}},
+                "pending": {
+                    "needs_approval": true,
+                    "approval_id": "legacy-approval",
+                    "execution_location": null,
+                    "legacy_missing_location": true
+                },
+                "proposal": {"type":"left_click","x":10,"y":20}
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("approve").is_none());
+        assert!(w.try_find("deny").is_some());
+        w.click("deny", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Review(id, pending, false)))
+                if id == "browser" && pending["approval_id"] == "legacy-approval"
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn computer_empty_state_links_to_setup_and_browser_guidance(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Computer;
+            v.models.clear();
+            v.panel = json!({
+                "local_control": true,
+                "permissions": {"screen_capture":"granted","input_injection":"granted","platform":"linux"},
+                "input_guard": {"supported": false},
+                "sessions": [],
+                "setup": {
+                    "browser": {"available": false, "requirement": "Install Chromium"},
+                    "recommended": {"id":"fara1.5-4b-gguf","label":"Fara1.5 4B","repo_id":"bartowski/Fara1.5-4B-GGUF"},
+                    "installed_models": []
+                }
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("computer-setup-model").is_some());
+        assert!(w.try_find("computer-install-recommended").is_some());
+        assert!(w.try_find("computer-browser-setup").is_some());
+        w.click("computer-setup-model", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Visit(Page::Preferences(
+                crate::settings::Section::Computer
+            ))))
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn computer_auto_step_cap_is_per_task_and_rearms_after_new_task(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, _w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Steps("browser".into());
+            let mut steps = vec![json!({"role":"user","content":"Open the page"})];
+            for index in 0..24 {
+                steps.push(json!({
+                    "role":"tool",
+                    "action":{"type":"left_click","x":index,"y":index},
+                    "result":{"status":"ok"}
+                }));
+            }
+            v.panel = json!({
+                "session": {"id":"browser","target":"browser","status":"active"},
+                "steps": steps,
+                "pending": null,
+                "proposal": null
+            });
+            v.computer.auto_loop = true;
+            v.computer.auto_session = Some("browser".into());
+            v.computer.auto_armed = true;
+            v.advance_computer_auto(cx);
+            assert!(requests.try_recv().is_err());
+            assert!(v.computer.auto_session.is_none());
+            assert!(v.notice.contains("24-step limit"));
+
+            v.panel["steps"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"role":"user","content":"Check the footer"}));
+            v.computer.auto_armed = true;
+            v.advance_computer_auto(cx);
+        });
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Suggest(id, _))) if id == "browser"
+        ));
+    })
+    .await;
+}

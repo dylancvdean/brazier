@@ -606,6 +606,9 @@ impl Desktop {
         }
         if let Some((proposal, _)) = &self.chat_computer_proposal {
             let host = self.host_name();
+            let location_verified = proposal.location["kind"]
+                .as_str()
+                .is_some_and(|kind| !kind.trim().is_empty());
             thread = thread.child(
                 card(cx, radius::GROUP)
                     .w_full()
@@ -646,7 +649,19 @@ impl Desktop {
                                 },
                                 cx,
                             ))
-                            .child(super::computer::execution_location(&proposal.location, host, cx))
+                            .when(location_verified, |card| {
+                                card.child(super::computer::execution_location(&proposal.location, host, cx))
+                            })
+                            .when(!location_verified, |card| {
+                                card.child(
+                                    crate::ember::notice_kind(
+                                        "This legacy approval has no verified execution location. Allow buttons are disabled; deny it and ask again in a new turn.",
+                                        crate::ember::NoticeKind::Error,
+                                        cx,
+                                    )
+                                    .mx_0(),
+                                )
+                            })
                             .child(super::computer::format_computer_action(&proposal.action, cx))
                             .when(proposal.restore_browser, |card| {
                                 card.child(caption("The browser restarted. Allow a new screenshot so Brazier can re-plan without replaying the old action.", cx))
@@ -656,9 +671,13 @@ impl Desktop {
                                     (ChatComputerDecision::Deny, "Deny"),
                                     (ChatComputerDecision::Once, "Allow once"),
                                     (ChatComputerDecision::Session, "Allow for this session"),
-                                ].into_iter().map(|(decision, label)| {
+                                ].into_iter().map(move |(decision, label)| {
                                     control(label, label, decision == ChatComputerDecision::Once, cx)
+                                        .disabled(!location_verified && decision != ChatComputerDecision::Deny)
                                         .on_click(cx.listener(move |v, _, _, cx| {
+                                            if !location_verified && decision != ChatComputerDecision::Deny {
+                                                return;
+                                            }
                                             if let Some((_, answer)) = v.chat_computer_proposal.take() {
                                                 let _ = answer.send(decision);
                                             }

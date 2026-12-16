@@ -865,6 +865,7 @@ impl Desktop {
                                 Poll::Models
                             }
                             Page::Generate => Poll::Generation,
+                            Page::Computer | Page::Steps(_) | Page::Control => Poll::Computer,
                             _ if active_downloads => Poll::Downloads,
                             _ => return,
                         };
@@ -1560,6 +1561,7 @@ impl Desktop {
         if let Some((_, _, abort)) = self.computer_stream.take() {
             abort.abort();
         }
+        self.computer.live_thought = None;
     }
 
     pub(crate) fn follow_computer_preview(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -2509,6 +2511,29 @@ impl Desktop {
                     cx.notify();
                 }
             }
+            Event::ComputerThought(session, thought) => {
+                let current = match &self.page {
+                    Page::Steps(id) => Some(id.as_str()),
+                    Page::Control => self.panel["session"]["id"].as_str(),
+                    _ => None,
+                };
+                if current != Some(session.as_str()) {
+                    return;
+                }
+                self.computer.live_thought = thought.map(|text| (session, text));
+                cx.notify();
+            }
+            Event::ComputerSessions(sessions) => {
+                if !matches!(self.page, Page::Computer | Page::Steps(_) | Page::Control) {
+                    return;
+                }
+                if self.panel.is_null() {
+                    self.panel = json!({"sessions": sessions});
+                } else if self.panel.is_object() {
+                    self.panel["sessions"] = json!(sessions);
+                }
+                cx.notify();
+            }
             Event::GenerationActivity(data) => {
                 let was_active = self.generation.active.is_object();
                 self.generation.active = data["active"].clone();
@@ -3158,8 +3183,30 @@ impl Desktop {
                         }
                     }
                 }
+                let previous_computer_sessions = if self.page == Page::Control {
+                    self.panel["sessions"].clone()
+                } else {
+                    Value::Null
+                };
                 if !preserve_discover_panel {
+                    let mut data = data;
+                    if self.page == Page::Control
+                        && data["sessions"].is_null()
+                        && !previous_computer_sessions.is_null()
+                    {
+                        data["sessions"] = previous_computer_sessions;
+                    }
                     self.panel = data;
+                }
+                if let Some((live_session, _)) = &self.computer.live_thought {
+                    let current = match &self.page {
+                        Page::Steps(id) => Some(id.as_str()),
+                        Page::Control => self.panel["session"]["id"].as_str(),
+                        _ => None,
+                    };
+                    if current == Some(live_session.as_str()) {
+                        self.computer.live_thought = None;
+                    }
                 }
                 self.notice = notice;
                 if self.page == Page::Tools {
@@ -3990,6 +4037,9 @@ impl Render for Desktop {
             root = root.child(preview);
         }
         if let Some(modal) = self.updater.install_modal(cx) {
+            root = root.child(modal);
+        }
+        if let Some(modal) = self.computer.delete_modal(cx) {
             root = root.child(modal);
         }
         root

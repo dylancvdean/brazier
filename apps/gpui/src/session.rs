@@ -87,6 +87,7 @@ pub enum Poll {
     Downloads,
     Devices,
     Generation,
+    Computer,
 }
 
 /// Operation category used by the root event loop to track concurrent work
@@ -186,6 +187,10 @@ impl Job {
                 | A::Permissions
                 | A::RevokeDesktop
                 | A::SetupInputGuard
+                | A::RequestComputerOsPermissions
+                | A::ComputerSetupInstall(..)
+                | A::ComputerSetupCancel(_)
+                | A::ComputerTransfer(..)
                 | A::SetComputerPermission(..) => JobKind::Desktop,
                 A::Voice(crate::domains::voice::types::VoiceAction::Start(_)) => JobKind::Voice,
                 A::Voice(_) => JobKind::Voice,
@@ -243,6 +248,10 @@ fn action_key(action: &crate::workspace::Action) -> String {
         A::Voice(_) => "voice".into(),
         A::Dictate(_) | A::Transcribe(_) => "dictate".into(),
         A::Desktop(..) => "desktop".into(),
+        A::ComputerSetupInstall(..) => "computer-setup-install".into(),
+        A::ComputerSetupCancel(_) => "computer-setup-cancel".into(),
+        A::ComputerTransfer(..) => "computer-setup-transfer".into(),
+        A::RequestComputerOsPermissions => "computer-permissions".into(),
         A::Preview(_) => "preview".into(),
         A::PlayVideo(_) => "video".into(),
         A::Run(id, _) => format!("agent-run:{id}"),
@@ -324,6 +333,8 @@ pub enum Event {
     AgentSnapshot(String, Value),
     AgentEvent(u64, String, String, Value),
     ComputerFrame(u64, String, String),
+    ComputerThought(String, Option<String>),
+    ComputerSessions(Vec<Value>),
     Polled(Option<String>),
     Removed(String),
     Delta(String),
@@ -2206,6 +2217,12 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                         Ok(())
                     }
                     Poll::Chat(id) => sync(host, &events, &id).await,
+                    Poll::Computer => {
+                        let data = crate::workspace::get(host, COMPUTER).await?;
+                        let sessions = data["sessions"].as_array().cloned().unwrap_or_default();
+                        events.unbounded_send(Event::ComputerSessions(sessions))?;
+                        Ok(())
+                    }
                     Poll::Models => refresh(host, &events).await,
                     Poll::Generation => {
                         let data = crate::workspace::get(host, "/api/v1/generate/active").await?;
