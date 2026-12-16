@@ -446,7 +446,13 @@ fn setting_row(
         .justify_between()
         .flex_wrap()
         .child(setting_label(label, help, cx))
-        .child(row().flex_shrink_0().max_w_full().justify_end().child(control))
+        .child(
+            row()
+                .flex_shrink_0()
+                .max_w_full()
+                .justify_end()
+                .child(control),
+        )
 }
 
 fn setting_label(label: impl Into<SharedString>, help: Option<&'static str>, cx: &App) -> Div {
@@ -468,7 +474,9 @@ fn divided(item: Div, first: &mut bool, cx: &App) -> Div {
     let item = if *first {
         item
     } else {
-        item.pt(px(space::MD)).border_t_1().border_color(cx.theme().border)
+        item.pt(px(space::MD))
+            .border_t_1()
+            .border_color(cx.theme().border)
     };
     *first = false;
     item
@@ -633,12 +641,7 @@ impl Desktop {
                     }
                     if key == "id" && form.editing.as_ref().is_some_and(Value::is_object) {
                         content = content.child(divided(
-                            setting_row(
-                                label,
-                                None,
-                                caption(text(&form.original[key]), cx),
-                                cx,
-                            ),
+                            setting_row(label, None, caption(text(&form.original[key]), cx), cx),
                             &mut first,
                             cx,
                         ));
@@ -676,7 +679,10 @@ impl Desktop {
                     let mut item = column().gap(px(space::SM)).child(setting_row(
                         label,
                         schema::help(key),
-                        div().w(px(if wide { 280. } else { 160. })).max_w_full().child(input),
+                        div()
+                            .w(px(if wide { 280. } else { 160. }))
+                            .max_w_full()
+                            .child(input),
                         cx,
                     ));
                     let error = if key == "server_port" && form.draft["enabled"] != true {
