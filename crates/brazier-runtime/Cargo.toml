@@ -40,6 +40,7 @@ zip = { version = "4.3", default-features = false, features = ["deflate"] }
 zstd = "0.13"
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Graphics_Dxgi", "Win32_System_SystemInformation"] }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security_Authorization",

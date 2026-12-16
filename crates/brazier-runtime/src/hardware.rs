@@ -270,17 +270,14 @@ fn memory_bytes() -> Option<u64> {
     }
     #[cfg(target_os = "windows")]
     {
-        // No Windows API crate is linked, so this asks the OS the way the rest
-        // of the module shells out for GPU facts.
-        let output = run_first_line(
-            "powershell",
-            &[
-                "-NoProfile",
-                "-Command",
-                "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory",
-            ],
-        )?;
-        output.trim().parse().ok()
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: status is writable and dwLength describes the full structure.
+        unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
+        Some(status.ullTotalPhys)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
@@ -321,6 +318,41 @@ fn run_all_lines(program: &str, args: &[&str]) -> Option<Vec<String>> {
             .filter(|line| !line.is_empty())
             .map(ToOwned::to_owned)
             .collect(),
+    )
+}
+
+#[cfg(any(windows, test))]
+fn windows_vram(adapters: impl IntoIterator<Item = u64>) -> (Option<u64>, Option<u64>) {
+    // Ignore small firmware reservations on integrated adapters in hybrid PCs.
+    let mut largest = None;
+    let mut total = 0u64;
+    for bytes in adapters {
+        if bytes >= MIN_DEDICATED_VRAM_BYTES {
+            largest = largest.max(Some(bytes));
+            total = total.saturating_add(bytes);
+        }
+    }
+    (largest, largest.map(|_| total))
+}
+
+#[cfg(windows)]
+fn dxgi_vram() -> (Option<u64>, Option<u64>) {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+    };
+
+    // SAFETY: the factory owns the enumerated interfaces for the duration of
+    // each call. The bindings manage the output pointers and COM references.
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return (None, None);
+    };
+    windows_vram(
+        (0..)
+            .map_while(|index| unsafe { factory.EnumAdapters1(index) }.ok())
+            .filter_map(|adapter| unsafe { adapter.GetDesc1() }.ok())
+            .filter(|desc| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+            // SharedSystemMemory is host RAM, even on discrete GPUs.
+            .map(|desc| desc.DedicatedVideoMemory as u64),
     )
 }
 
@@ -384,6 +416,11 @@ fn vram_bytes() -> (Option<u64>, Option<u64>) {
             return (Some(best), Some(total));
         }
     }
+    #[cfg(windows)]
+    {
+        dxgi_vram()
+    }
+    #[cfg(not(windows))]
     (None, None)
 }
 
@@ -735,6 +772,59 @@ mod tests {
         assert_eq!(usable_model_memory_bytes(vram, system), vram);
         assert_eq!(usable_model_memory_bytes(None, system), system);
         assert_eq!(usable_model_memory_bytes(None, None), None);
+    }
+
+    #[test]
+    fn windows_vulkan_sizes_recommendations_and_offload_for_one_card() {
+        let gib = 1u64 << 30;
+        let (vram, total) = windows_vram([gib / 2, 16 * gib, 8 * gib]);
+        assert_eq!(total, Some(24 * gib));
+        let ram = Some(128 * gib);
+        let hardware = HardwareInfo {
+            os: "windows",
+            architecture: "x86_64",
+            logical_cpus: 8,
+            memory_bytes: ram,
+            vram_bytes: vram,
+            total_vram_bytes: total,
+            gpu_offload_memory_bytes: vram,
+            usable_model_memory_bytes: usable_model_memory_bytes(vram, ram),
+            gpu: None,
+            gpu_arch: None,
+            amd_apu: false,
+            intel_igpu: false,
+            targets: Vec::new(),
+            recommended_target: RuntimeTarget::Vulkan,
+        };
+        let budget = recommendation_memory_bytes(&hardware).unwrap();
+        assert_eq!(budget, 16 * gib);
+        let catalog = crate::recommendations::catalog(tempfile::tempdir().unwrap().path());
+        assert_eq!(catalog.tier_for(budget).unwrap().min_gb, 16);
+        assert_eq!(windows_vram([0, gib / 2]), (None, None));
+
+        // A dense 8 GiB model fits with the automatic 25% headroom.
+        let model = crate::placement::PlacementSummary {
+            readable: true,
+            total_bytes: 8 * gib,
+            layers: vec![
+                crate::placement::LayerBytes {
+                    non_expert_bytes: gib / 4,
+                    expert_bytes: 0,
+                };
+                32
+            ],
+            ..Default::default()
+        };
+        let plan = crate::placement::plan_placement(
+            &model,
+            &hardware,
+            &Default::default(),
+            None,
+            RuntimeTarget::Vulkan,
+        )
+        .unwrap();
+        assert_eq!(plan.gpu_layers, -1);
+        assert_eq!(plan.gpu_bytes, Some(model.total_bytes));
     }
 
     #[test]
