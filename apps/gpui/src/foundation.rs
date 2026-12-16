@@ -143,6 +143,16 @@ pub fn now_unix_secs() -> i64 {
     Utc::now().timestamp()
 }
 
+/// Localized clock time (for example `3:42 PM`) for a Unix timestamp.
+pub fn format_clock_local_secs(secs: i64) -> String {
+    use chrono::Timelike;
+    Local
+        .timestamp_opt(secs, 0)
+        .single()
+        .map(|dt| clock(dt.hour(), dt.minute()))
+        .unwrap_or_else(|| "—".into())
+}
+
 // ── Numeric fields ─────────────────────────────────────────────────────────
 
 fn format_number(value: f64, integer: bool) -> String {
@@ -580,6 +590,214 @@ pub fn contrast_ink_rgb(background: u32) -> u32 {
     }
 }
 
+// ── Human-readable errors ─────────────────────────────────────────────────
+
+fn status_code_and_detail(text: &str) -> Option<(u16, String)> {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len().saturating_sub(3) {
+        if !bytes[i].is_ascii_digit() {
+            continue;
+        }
+        if i > 0 && (bytes[i - 1].is_ascii_digit() || bytes[i - 1] == b':') {
+            continue;
+        }
+        let code = &text[i..i + 3];
+        if !code.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if bytes.get(i + 3) != Some(&b' ') {
+            continue;
+        }
+        let Some(code) = code.parse::<u16>().ok().filter(|c| (400..600).contains(c)) else {
+            continue;
+        };
+        // Consume the reason phrase (for example `Unauthorized`) and any
+        // following `· server message` text.
+        let mut rest = text[i + 4..].trim();
+        if let Some((reason, detail)) = rest.split_once(" · ") {
+            if reason.split_whitespace().count() <= 3 {
+                rest = detail.trim();
+            }
+        }
+        return Some((code, rest.to_owned()));
+    }
+    None
+}
+
+/// Rewrite transport, HTTP and anyhow-chain errors into a useful sentence.
+/// Callers should keep the raw error available for copying or expanding.
+pub fn humanize_error(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let text = raw.replace("\r\n", "\n");
+    let lower_full = text.to_lowercase();
+    if let Some((prefix, suffix)) = text.split_once(" · ") {
+        let prefix = prefix.trim();
+        let suffix = suffix.trim();
+        if prefix.starts_with(|c: char| c.is_ascii_uppercase())
+            && !prefix.contains("http")
+            && !prefix.contains("error sending")
+        {
+            let friendly = humanize_error(suffix);
+            return if friendly == suffix {
+                format!("{prefix} · {suffix}")
+            } else {
+                format!("{prefix} · {friendly}")
+            };
+        }
+    }
+    if lower_full.contains("different identity")
+        || lower_full.contains("identity_changed")
+        || lower_full.contains("unexpected host identity")
+    {
+        return "The host at this address has a different identity than the saved connection. Verify it is the host you meant to reach before connecting again.".into();
+    }
+    if let Some((code, detail)) = status_code_and_detail(&text) {
+        let detail = detail
+            .rsplit(" · ")
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .trim_end_matches('.');
+        let detail = if matches!(
+            detail,
+            "Bad Request"
+                | "Unauthorized"
+                | "Payment Required"
+                | "Forbidden"
+                | "Not Found"
+                | "Method Not Allowed"
+                | "Conflict"
+                | "Request Timeout"
+                | "Too Many Requests"
+                | "Internal Server Error"
+                | "Bad Gateway"
+                | "Service Unavailable"
+                | "Gateway Timeout"
+        ) {
+            ""
+        } else {
+            detail
+        };
+        return match code {
+            401 | 403 => {
+                "Your access to this host was rejected. Check the API key or pair this device again."
+                    .into()
+            }
+            404 => {
+                if detail.is_empty() {
+                    "The host could not find what was requested.".into()
+                } else {
+                    format!("The host could not find it: {detail}.")
+                }
+            }
+            409 => {
+                if detail.is_empty() {
+                    "The host reported a conflict with the current state.".into()
+                } else {
+                    format!("The host could not apply that change: {detail}.")
+                }
+            }
+            429 => "The host is limiting requests right now. Wait a moment and try again.".into(),
+            408 | 504 => {
+                "The host took too long to respond. Check the connection and try again.".into()
+            }
+            500..=599 => {
+                if detail.is_empty() {
+                    "The host ran into an internal problem. Try again or check its logs.".into()
+                } else {
+                    format!("The host ran into a problem: {detail}.")
+                }
+            }
+            _ => {
+                if detail.is_empty() {
+                    format!("The host rejected the request (HTTP {code}).")
+                } else {
+                    format!("The host rejected the request: {detail}.")
+                }
+            }
+        };
+    }
+    if lower_full.contains("connection refused")
+        || lower_full.contains("tcp connect error")
+        || lower_full.contains("actively refused")
+    {
+        return "Could not connect to the host. Make sure Brazier is running on it and the address is reachable.".into();
+    }
+    if lower_full.contains("dns error")
+        || lower_full.contains("failed to lookup address")
+        || lower_full.contains("name or service not known")
+        || lower_full.contains("nodename nor servname")
+    {
+        return "Could not find that host. Check the address and your network connection.".into();
+    }
+    if lower_full.contains("timed out")
+        || lower_full.contains("timeout")
+        || lower_full.contains("deadline has elapsed")
+    {
+        return "The host took too long to respond. Check the connection and try again.".into();
+    }
+    if lower_full.contains("certificate")
+        || lower_full.contains("tls")
+        || lower_full.contains("handshake failure")
+    {
+        return "The secure connection to this host could not be verified. Check its certificate fingerprint or address.".into();
+    }
+    if lower_full.contains("error sending request")
+        || lower_full.contains("network is unreachable")
+        || lower_full.contains("no route to host")
+        || lower_full.contains("connection reset")
+        || lower_full.contains("broken pipe")
+        || lower_full.contains("connect error")
+        || lower_full.contains("host unavailable")
+    {
+        return "Could not reach the host. Check your network connection and that the host is running.".into();
+    }
+    if lower_full.contains("caused by:") {
+        let cleaned: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.eq_ignore_ascii_case("caused by:"))
+            .map(|line| line.strip_prefix("Caused by:").unwrap_or(line).trim())
+            .collect();
+        if let Some(first) = cleaned.first() {
+            return humanize_error(first);
+        }
+    }
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(&text);
+    if first.contains("http://") || first.contains("https://") || first.starts_with("error ") {
+        return "Could not reach the host. Check your network connection and try again.".into();
+    }
+    if first == text {
+        text
+    } else {
+        first.to_owned()
+    }
+}
+
+/// Humanize an [`anyhow::Error`] including its context chain.
+pub fn humanize_anyhow(error: &anyhow::Error) -> String {
+    humanize_error(&format!("{error:#}"))
+}
+
+/// Split a raw error into a friendly summary and, when the raw text carries
+/// more detail, the original text for copying or expanding.
+pub fn error_summary_and_details(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), None);
+    }
+    let summary = humanize_error(trimmed);
+    let details = (summary != trimmed).then(|| raw.to_owned());
+    (summary, details)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -600,6 +818,7 @@ mod tests {
         assert_eq!(format_elapsed(Duration::from_secs(125)), "2m 5s");
         assert_eq!(format_elapsed(Duration::from_secs(3900)), "1h 5m");
         assert_eq!(format_elapsed_secs(90), "1m 30s");
+        assert!(format_clock_local_secs(0).contains("PM") || format_clock_local_secs(0).contains("AM"));
         assert_eq!(relative_time(100, 100), "just now");
         assert_eq!(relative_time(100, 400), "5m ago");
         assert_eq!(relative_time(500, 100), "in 6m");
@@ -673,6 +892,34 @@ mod tests {
         assert_eq!(contrast_ink_rgb(0xffffff), 0x111111);
         assert_eq!(contrast_ink_rgb(0xff8a3d), 0x111111);
         assert!(relative_luminance(0xffffff) > relative_luminance(0x000000));
+    }
+
+    #[test]
+    fn errors_are_humanized_but_keep_meaningful_context() {
+        assert_eq!(
+            humanize_error("error sending request for url (https://example.org/api/v1/daemon/info)"),
+            "Could not reach the host. Check your network connection and that the host is running."
+        );
+        assert!(humanize_error("tcp connect error: Connection refused (os error 61)")
+            .contains("Could not connect to the host"));
+        assert!(humanize_error("dns error: failed to lookup address information")
+            .contains("Could not find that host"));
+        assert!(humanize_error("operation timed out").contains("too long to respond"));
+        assert!(humanize_error("401 Unauthorized · invalid api key")
+            .contains("access to this host was rejected"));
+        assert!(humanize_error("404 Not Found · The daemon could not find it")
+            .contains("could not find"));
+        assert!(humanize_error("502 Bad Gateway").contains("internal problem"));
+        assert!(humanize_error("The host at this address has a different identity than the saved connection.")
+            .contains("different identity"));
+        assert_eq!(
+            humanize_error("Could not save preferences · error sending request for url (https://x)"),
+            "Could not save preferences · Could not reach the host. Check your network connection and that the host is running."
+        );
+        assert_eq!(
+            humanize_error("Chat stream failed: llama-server crashed\nstderr details"),
+            "Chat stream failed: llama-server crashed"
+        );
     }
 
     #[test]

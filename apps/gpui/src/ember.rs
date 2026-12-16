@@ -12,7 +12,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use std::rc::Rc;
 
 pub use crate::foundation::*;
-pub use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+pub use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 
 pub mod type_scale {
     pub const CAPTION: f32 = 11.;
@@ -1099,6 +1099,12 @@ pub(crate) fn notice_kind_for_text(text: &str) -> NoticeKind {
         "interrupted",
         "no microphone",
         "no speech",
+        "rejected",
+        "took too long",
+        "internal problem",
+        "could not find",
+        "could not connect",
+        "could not reach",
     ]
     .iter()
     .any(|needle| lower.contains(needle))

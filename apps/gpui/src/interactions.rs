@@ -2,7 +2,8 @@
 use super::{Command, Desktop, Event, Job, Page, Picker, pairing::Profile, shell::Entry};
 use crate::workspace::browser::Adapter;
 use gpui_kit::{
-    App, AppContext, Entity, Focusable, TestAppContext, Window, WindowOptions, test::TestWindowExt,
+    App, AppContext, Entity, Focusable, TestAppContext, Window, WindowOptions,
+    test::TestWindowExt,
 };
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -284,6 +285,7 @@ async fn quick_switch_preserves_the_workspace(cx: &mut TestAppContext) {
         assert!(view.read(cx).draft.read(cx).focus_handle(cx).is_focused(w));
         assert_eq!(view.read(cx).draft.read(cx).value().as_ref(), "draft\nline");
         w.click("host", cx);
+        w.render_frame(cx);
         w.click(("host-option", 0usize), cx);
         assert!(view.read(cx).picker.is_none());
         assert!(requests.try_recv().is_err());
@@ -2356,6 +2358,254 @@ async fn fatal_session_panel_offers_retry_and_ui_restart(cx: &mut TestAppContext
         w.render_frame(cx);
         assert!(view.read(cx).fatal.is_none());
         assert!(view.read(cx).page == Page::Chat);
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn command_palette_groups_scores_models_and_conversations(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let model_id = "gguf:org/repo/model-Q4.gguf";
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.chats = vec![
+                json!({"id":"hidden","title":"Agent session","agent_session_id":"agent-1"}),
+                json!({"id":"blank","title":"  "}),
+                json!({"id":"saved","title":"Saved chat"}),
+            ];
+            v.models = vec![json!({
+                "id": model_id,
+                "engine": "llama.cpp",
+                "capabilities": {"tools": true}
+            })];
+            v.model = model_id.into();
+            v.residency = json!({"model_id": model_id});
+            v.show_picker(Picker::Commands, w, cx);
+        });
+        w.render_frame(cx);
+        let entries = view.read(cx).palette_entries(cx);
+        assert!(entries.len() <= 40);
+        assert!(entries.iter().any(|entry| entry.label == "New Chat"));
+        assert!(entries
+            .iter()
+            .all(|entry| !matches!(&entry.entry, Entry::Chat(id) if id == "hidden")));
+        assert!(entries.iter().any(|entry| entry.label == "Untitled chat"));
+        assert!(entries.iter().any(|entry| entry.label == "Saved chat"));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.label == "model-Q4" && entry.active));
+        let orders: Vec<u8> = entries
+            .iter()
+            .map(|entry| entry.group.order())
+            .collect();
+        assert!(orders.windows(2).all(|pair| pair[0] <= pair[1]));
+        // Model display names and raw IDs are both searchable.
+        view.update(cx, |v, cx| {
+            v.filter
+                .update(cx, |input, cx| input.set_value("model-Q4", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let entries = view.read(cx).palette_entries(cx);
+        let model_index = entries
+            .iter()
+            .position(|entry| matches!(entry.entry, Entry::Model(_)))
+            .expect("model entry");
+        assert_eq!(entries[model_index].label, "model-Q4");
+        assert_eq!(entries[model_index].id_text.as_deref(), Some(model_id));
+        assert!(w.try_find(("model-settings", model_index)).is_some());
+        // Shift+Enter opens the model's secondary configure action.
+        w.press("shift-enter", cx);
+        assert!(view.read(cx).picker == Some(Picker::Inference));
+        assert_eq!(view.read(cx).inference.as_ref().unwrap().model, model_id);
+        assert!(requests.try_recv().is_err());
+        w.press("escape", cx);
+        assert!(view.read(cx).picker.is_none());
+
+        // Manage/Settings concept keywords rank pages such as Engine/Web Search.
+        view.update(cx, |v, cx| {
+            v.show_picker(Picker::Commands, w, cx);
+            v.filter
+                .update(cx, |input, cx| input.set_value("vram", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let entries = view.read(cx).palette_entries(cx);
+        assert!(entries
+            .iter()
+            .any(|entry| entry.label == "Engine" || entry.label == "Runtimes"));
+        view.update(cx, |v, cx| {
+            v.filter
+                .update(cx, |input, cx| input.set_value("cors", w, cx));
+            cx.notify();
+        });
+        let entries = view.read(cx).palette_entries(cx);
+        assert!(entries
+            .iter()
+            .any(|entry| entry.label == "OpenAI Server" || entry.label == "Web Search"));
+
+        // Selecting a model records a recent entry and executes its command.
+        view.update(cx, |v, cx| {
+            v.filter
+                .update(cx, |input, cx| input.set_value("model-Q4", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let entries = view.read(cx).palette_entries(cx);
+        let index = entries
+            .iter()
+            .position(|entry| matches!(entry.entry, Entry::Model(_)))
+            .unwrap();
+        w.click(("entry", index), cx);
+        // Selecting the already-active model needs no reload but still closes
+        // the palette and records a recent entry.
+        assert!(requests.try_recv().is_err());
+        assert!(view.read(cx).picker.is_none());
+        assert!(view.read(cx).model_is_explicit);
+        assert!(view
+            .read(cx)
+            .palette_recents
+            .iter()
+            .any(|key| key == &format!("model:{model_id}")));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn manage_filter_hides_admin_entries_and_errors_are_humanized(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        let index_of = |page: Page| {
+            crate::shell::MANAGE
+                .iter()
+                .position(|(_, _, candidate)| *candidate == page)
+                .unwrap()
+        };
+        let users = index_of(Page::Users);
+        let devices = index_of(Page::Devices);
+        let models = index_of(Page::Models);
+        let web = index_of(Page::Preferences(crate::settings::Section::Web));
+        let server = index_of(Page::Preferences(crate::settings::Section::Server));
+        view.update(cx, |v, cx| {
+            v.hosts.access = json!({
+                "access": {
+                    "can_administer_users": false,
+                    "can_manage": false,
+                    "role": "member"
+                }
+            });
+            v.page = Page::Models;
+            v.manage_page = Page::Models;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("manage", models)).is_some());
+        assert!(w.try_find(("manage", users)).is_none());
+        assert!(w.try_find(("manage", devices)).is_none());
+        let visible = view.read(cx).manage_visible_indices("");
+        assert!(!visible.contains(&users));
+        assert!(!visible.contains(&devices));
+        assert!(visible.contains(&models));
+        let cors = view.read(cx).manage_visible_indices("cors");
+        assert!(cors.contains(&web));
+        assert!(cors.contains(&server));
+        view.update(cx, |v, cx| {
+            v.manage_filter
+                .update(cx, |input, cx| input.set_value("cors", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("manage", web)).is_some());
+        assert!(w.try_find(("manage", models)).is_none());
+        // Hiding the sidebar stays allowed while viewing a Manage page.
+        w.click("sidebar", cx);
+        assert!(!view.read(cx).sidebar_visible);
+        assert!(view.read(cx).page == Page::Models);
+
+        let raw = "error sending request for url (https://lab.example/api/v1/models)";
+        view.update(cx, |v, cx| {
+            v.status = raw.into();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("status-details-toggle").is_some());
+        w.click("status-details-toggle", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("status-details").is_some());
+        w.click("copy-status-details", cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(raw.to_owned())
+        );
+        assert_eq!(view.read(cx).window_title_applied, "Model Library — Brazier");
+        view.update(cx, |v, _| {
+            v.status.clear();
+            v.page = Page::Chat;
+            v.chat = "saved".into();
+            v.chats = vec![json!({"id":"saved","title":"Saved chat"})];
+        });
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).window_title_applied, "Saved chat — Brazier");
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn host_selector_shows_health_and_navigates_with_arrow_keys(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        w.click("host", cx);
+        view.update(cx, |v, cx| {
+            v.hosts.health.insert(
+                crate::hosts::local_health_key(),
+                crate::hosts::HostHealth::from_payload(&json!({
+                    "status": "connected",
+                    "version": "1.4.0",
+                    "uptime_ms": 60_000,
+                    "restarted": true,
+                    "daemon": {"instance_id": "local", "display_name": "This Mac"},
+                    "user": {"name": "Ana", "role": "admin"},
+                    "access": {
+                        "can_manage": true,
+                        "can_use_agent": true,
+                        "can_use_computer": false,
+                        "role": "admin",
+                        "allowed_scopes": ["inference", "management", "agent"],
+                        "warnings": []
+                    },
+                    "advice": "The host restarted since this session connected."
+                })),
+            );
+            v.hosts.access = json!({
+                "can_manage": true,
+                "can_use_agent": true,
+                "can_use_computer": false,
+                "allowed_scopes": ["inference", "management", "agent"]
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("test-active-host").is_some());
+        assert!(w.try_find("host-open-agent-settings").is_some());
+        assert!(w.try_find("host-open-computer-settings").is_some());
+        w.press("down", cx);
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).hosts.selected, 1);
+        w.press("enter", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Reconnect(id))) if id == "lab"
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn sidebar_new_chat_and_incognito_controls_are_available(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("new").is_some());
+        assert!(w.try_find("new-incognito").is_some());
+        w.click("new-incognito", cx);
+        assert!(view.read(cx).options.private);
     })
     .await;
 }
