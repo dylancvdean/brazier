@@ -26,6 +26,29 @@ use brazier_protocol::types::{
     Conversation, CreateMessage, Message, Role, UpdateConversation, UpdateMessage,
 };
 
+fn snippet_around(text: &str, needle_lower: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_lowercase();
+    let byte_index = lower.find(needle_lower).unwrap_or(0);
+    // Convert the lowercase byte index back to a char boundary in the original.
+    let char_index = lower[..byte_index.min(lower.len())].chars().count();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let start = char_index.saturating_sub(48);
+    let end = (char_index + needle_lower.chars().count() + 96).min(chars.len());
+    let mut snippet: String = chars[start..end].iter().collect();
+    snippet = snippet.replace(['\n', '\r', '\t'], " ");
+    if start > 0 {
+        snippet.insert_str(0, "…");
+    }
+    if end < chars.len() {
+        snippet.push('…');
+    }
+    snippet
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RunSnapshot {
     pub id: String,
@@ -72,6 +95,17 @@ pub struct ConversationExport {
     pub blobs: Vec<ExportBlob>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run_snapshots: Vec<RunSnapshot>,
+}
+
+/// One message that matched a conversation content search, with enough
+/// context for a result list without downloading the whole transcript.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationSearchMatch {
+    pub conversation_id: String,
+    pub message_id: String,
+    pub role: String,
+    pub snippet: String,
+    pub created_at: String,
 }
 
 /// Every legal status edge for a download job. Each status write in this
@@ -294,6 +328,20 @@ impl TryFrom<MessageRow> for Message {
             "tool" => Role::Tool,
             value => anyhow::bail!("unknown message role {value}"),
         };
+        let metadata: Option<Value> = row
+            .metadata_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?;
+        let reasoning = metadata
+            .as_ref()
+            .and_then(|value| {
+                value
+                    .get("reasoning_content")
+                    .or_else(|| value.get("reasoning"))
+            })
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         Ok(Self {
             id: row.id,
             conversation_id: row.conversation_id,
@@ -310,11 +358,8 @@ impl TryFrom<MessageRow> for Message {
             source: row.source,
             correlation_id: row.correlation_id,
             status: row.status,
-            metadata: row
-                .metadata_json
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()?,
+            metadata,
+            reasoning,
             created_at: row.created_at,
         })
     }
@@ -1259,6 +1304,44 @@ impl Database {
             tx.commit().await?;
         }
 
+        if version < 25 {
+            // Remember where each memory came from so list/search can show and
+            // filter by origin without guessing from the nullable source ids.
+            let mut tx = self.pool.begin().await?;
+            let existing: Vec<String> =
+                sqlx::query_scalar("SELECT name FROM pragma_table_info('memories')")
+                    .fetch_all(&mut *tx)
+                    .await?;
+            if !existing.iter().any(|name| name == "source") {
+                sqlx::query(
+                    "ALTER TABLE memories ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'",
+                )
+                .execute(&mut *tx)
+                .await?;
+                let has_conversation = existing.iter().any(|name| name == "source_conversation_id");
+                let has_message = existing.iter().any(|name| name == "source_message_id");
+                let condition = match (has_conversation, has_message) {
+                    (true, true) => {
+                        "source_conversation_id IS NOT NULL OR source_message_id IS NOT NULL"
+                    }
+                    (true, false) => "source_conversation_id IS NOT NULL",
+                    (false, true) => "source_message_id IS NOT NULL",
+                    (false, false) => "",
+                };
+                if !condition.is_empty() {
+                    sqlx::query(&format!(
+                        "UPDATE memories SET source = 'conversation' WHERE {condition}"
+                    ))
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+            sqlx::query("INSERT OR IGNORE INTO schema_migrations(version) VALUES (25)")
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
+
         Ok(())
     }
 
@@ -1312,6 +1395,50 @@ impl Database {
         .bind(user_id)
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    /// Matching message snippets for a content search, newest first.
+    pub(crate) async fn search_conversation_matches_of(
+        &self,
+        user_id: &str,
+        query: &str,
+        limit: i64,
+    ) -> anyhow::Result<Vec<ConversationSearchMatch>> {
+        let raw = query.trim();
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        let quoted = serde_json::to_string(raw)?;
+        let in_json = format!("%{}%", Self::escape_like(&quoted[1..quoted.len() - 1]));
+        let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+            r#"SELECT m.conversation_id, m.id, m.role, m.content_json, m.created_at
+               FROM messages m
+               JOIN conversations c ON c.id = m.conversation_id
+               WHERE c.user_id = ?1
+                 AND m.content_json LIKE ?2 ESCAPE '\'
+               ORDER BY m.created_at DESC, m.rowid DESC
+               LIMIT ?3"#,
+        )
+        .bind(user_id)
+        .bind(&in_json)
+        .bind(limit.clamp(1, 200))
+        .fetch_all(&self.pool)
+        .await?;
+        let needle = raw.to_lowercase();
+        let mut matches = Vec::with_capacity(rows.len());
+        for (conversation_id, message_id, role, content_json, created_at) in rows {
+            let content: Value = serde_json::from_str(&content_json).unwrap_or(Value::Null);
+            let text = brazier_protocol::types::text_from_content(&content);
+            let snippet = snippet_around(&text, &needle);
+            matches.push(ConversationSearchMatch {
+                conversation_id,
+                message_id,
+                role,
+                snippet,
+                created_at,
+            });
+        }
+        Ok(matches)
     }
 
     #[cfg(test)]

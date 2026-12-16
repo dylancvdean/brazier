@@ -89,7 +89,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/v1/automations/jobs", get(list_jobs).post(create_job))
         .route(
             "/api/v1/automations/jobs/{job_id}",
-            patch(update_job).delete(delete_job),
+            get(get_job).patch(update_job).delete(delete_job),
         )
         .route("/api/v1/automations/jobs/{job_id}/run", post(run_job))
         .route("/api/v1/automations/dream/run", post(run_dream))
@@ -134,9 +134,92 @@ fn require_admin(auth: &AuthContext) -> ApiResult<()> {
     Ok(())
 }
 
+/// Host-derived local timezone name and UTC offset in minutes. Uses the OS
+/// `date` command so the daemon does not need a new dependency; falls back to
+/// UTC when unavailable.
+pub(super) fn system_timezone_info() -> (String, i32) {
+    if let Ok(output) = std::process::Command::new("date").args(["+%Z|%z"]).output()
+        && output.status.success()
+    {
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let raw = raw.trim();
+        if let Some((name, offset)) = raw.split_once('|') {
+            let sign = if offset.starts_with('-') { -1 } else { 1 };
+            let digits: String = offset.chars().filter(|c| c.is_ascii_digit()).collect();
+            if digits.len() == 4 {
+                let hours: i32 = digits[..2].parse().unwrap_or(0);
+                let minutes: i32 = digits[2..].parse().unwrap_or(0);
+                let total = sign * (hours * 60 + minutes);
+                let name = if name.trim().is_empty() {
+                    format_utc_offset(total)
+                } else {
+                    name.trim().to_owned()
+                };
+                return (name, total);
+            }
+        }
+    }
+    if cfg!(windows)
+        && let Ok(output) = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "[System.TimeZoneInfo]::Local.BaseUtcOffset.TotalMinutes",
+            ])
+            .output()
+        && output.status.success()
+        && let Ok(minutes) = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<i32>()
+    {
+        return (format_utc_offset(minutes), minutes);
+    }
+    ("UTC".to_owned(), 0)
+}
+
+pub(super) fn format_utc_offset(minutes: i32) -> String {
+    let sign = if minutes < 0 { '-' } else { '+' };
+    let absolute = minutes.abs();
+    format!("UTC{sign}{:02}:{:02}", absolute / 60, absolute % 60)
+}
+
+fn civil_timestamp_local(epoch_ms: i64, offset_minutes: i32) -> String {
+    let total_seconds = epoch_ms.div_euclid(1000) + i64::from(offset_minutes) * 60;
+    let days = total_seconds.div_euclid(86_400);
+    let seconds_of_day = total_seconds.rem_euclid(86_400);
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_position = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_position + 2) / 5 + 1;
+    let month = if month_position < 10 {
+        month_position + 3
+    } else {
+        month_position - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        seconds_of_day / 3_600,
+        (seconds_of_day % 3_600) / 60
+    )
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OverviewQuery {
+    activity_limit: Option<i64>,
+    activity_offset: Option<i64>,
+    dream_limit: Option<i64>,
+    dream_offset: Option<i64>,
+}
+
 async fn overview(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    Query(query): Query<OverviewQuery>,
 ) -> ApiResult<Json<AutomationsOverview>> {
     let identity = state
         .db
@@ -190,14 +273,18 @@ async fn overview(
         .pending_dream_request(&auth.user_id)
         .await
         .map_err(ApiError::internal)?;
-    let dream_history = state
+    let dream_limit = query.dream_limit.unwrap_or(20).clamp(1, 100);
+    let dream_offset = query.dream_offset.unwrap_or(0).max(0);
+    let (dream_history, dream_history_total) = state
         .db
-        .list_dream_runs(&auth.user_id, 20)
+        .list_dream_runs_page(&auth.user_id, dream_limit, dream_offset)
         .await
         .map_err(ApiError::internal)?;
-    let activity = state
+    let activity_limit = query.activity_limit.unwrap_or(40).clamp(1, 200);
+    let activity_offset = query.activity_offset.unwrap_or(0).max(0);
+    let (activity, activity_total) = state
         .db
-        .list_automation_activity(&auth.user_id, 40)
+        .list_automation_activity_page(&auth.user_id, activity_limit, activity_offset)
         .await
         .map_err(ApiError::internal)?;
     let usage_today = state
@@ -211,12 +298,20 @@ async fn overview(
         .await
         .map_err(ApiError::internal)?;
     let host_resources = worker::probe_host_resources(&state, &settings).await;
+    let (system_timezone, system_utc_offset_minutes) = system_timezone_info();
+    let dream_last_success_ms = settings.dream_last_success_ms;
+    let dream_last_attempt_ms = settings.dream_last_attempt_ms;
 
     Ok(Json(AutomationsOverview {
         host_name: identity.display_name,
         host_instance_id: identity.instance_id,
         daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
         settings,
+        system_timezone: system_timezone.clone(),
+        system_utc_offset_minutes,
+        system_utc_offset: format_utc_offset(system_utc_offset_minutes),
+        dream_last_success_ms,
+        dream_last_attempt_ms,
         host_resources: Some(host_resources),
         memory_preference,
         access,
@@ -230,14 +325,36 @@ async fn overview(
         usage_today,
         unread_counts,
         default_dream_prompt: brazier_protocol::automations::DEFAULT_DREAM_PROMPT.to_owned(),
+        activity_total,
+        dream_history_total,
+        activity_offset,
+        activity_limit,
+        dream_history_offset: dream_offset,
+        dream_history_limit: dream_limit,
     }))
 }
 
 async fn update_settings(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
-    Json(patch): Json<UpdateAutomationSettings>,
+    Json(mut patch): Json<UpdateAutomationSettings>,
 ) -> ApiResult<Json<AutomationSettings>> {
+    // Enabling a time window without naming a zone uses the host's local time.
+    // Explicit timezone/offset values sent by a client are preserved.
+    let timezone_missing = patch
+        .timezone
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .is_none();
+    if (patch.window_start_hour.is_some() || patch.window_end_hour.is_some())
+        && timezone_missing
+        && patch.utc_offset_minutes.is_none()
+    {
+        let (timezone, offset) = system_timezone_info();
+        patch.timezone = Some(timezone);
+        patch.utc_offset_minutes = Some(offset);
+    }
     let saved = state
         .db
         .update_automation_settings(&auth.user_id, patch)
@@ -524,31 +641,181 @@ async fn steer_goal(
     Ok(Json(updated))
 }
 
+fn activity_json(activity: AutomationActivity) -> Value {
+    let mut value = serde_json::to_value(&activity).unwrap_or_else(|_| json!({}));
+    value["summary_text"] = json!(activity.summary);
+    value["result"] = json!(
+        activity
+            .detail
+            .clone()
+            .unwrap_or_else(|| activity.summary.clone())
+    );
+    value
+}
+
 async fn run_goal(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path(goal_id): Path<String>,
-) -> ApiResult<Json<AutomationActivity>> {
+) -> ApiResult<Json<Value>> {
     let activity = worker::run_goal_now(&state, &auth.user_id, &goal_id, None)
         .await
         .map_err(map_store_error)?;
-    Ok(Json(activity))
+    Ok(Json(activity_json(activity)))
 }
 
 // ---------------------------------------------------------------------------
 // Scheduled jobs
 // ---------------------------------------------------------------------------
 
+fn schedule_summary(job: &ScheduledJob, utc_offset_minutes: i32) -> String {
+    match job.schedule_kind.as_str() {
+        "once" => job
+            .run_at_ms
+            .map(|ms| format!("Once at {}", civil_timestamp_local(ms, utc_offset_minutes)))
+            .unwrap_or_else(|| "Once".to_owned()),
+        "interval" => format!("Every {} minutes", job.interval_minutes.unwrap_or(60)),
+        _ => format!(
+            "Daily at {:02}:{:02} ({})",
+            job.daily_hour.unwrap_or(9),
+            job.daily_minute.unwrap_or(0),
+            format_utc_offset(utc_offset_minutes)
+        ),
+    }
+}
+
+async fn job_json(
+    state: &AppState,
+    auth: &AuthContext,
+    settings: &AutomationSettings,
+    agents: &HashMap<String, PersistentAgent>,
+    job: &ScheduledJob,
+) -> Value {
+    let mut value = serde_json::to_value(job).unwrap_or_else(|_| json!({}));
+    let agent = job.agent_id.as_deref().and_then(|id| agents.get(id));
+    let effective_model = job
+        .model
+        .clone()
+        .or_else(|| agent.and_then(|agent| agent.model.clone()));
+    let effective_tools = if job.allowed_tools.is_empty() {
+        agent
+            .map(|agent| agent.allowed_tools.clone())
+            .unwrap_or_default()
+    } else {
+        job.allowed_tools.clone()
+    };
+    let owner_name = state
+        .db
+        .get_user(&auth.user_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|user| user.name)
+        .unwrap_or_else(|| auth.user_id.clone());
+    let next_run_local = job
+        .next_run_at_ms
+        .map(|ms| civil_timestamp_local(ms, settings.utc_offset_minutes));
+    value["owner"] = json!({
+        "user_id": auth.user_id,
+        "name": owner_name,
+    });
+    value["owner_id"] = json!(auth.user_id);
+    value["zot"] = json!(agent.map(|agent| json!({
+        "id": agent.id,
+        "name": agent.name,
+        "status": agent.status,
+        "is_primary": agent.is_primary,
+        "model": agent.model,
+    })));
+    value["agent_name"] = json!(agent.map(|agent| json!(agent.name)));
+    value["effective_model"] = json!(effective_model);
+    value["effective_tools"] = json!(effective_tools);
+    value["tool_count"] = json!(effective_tools.len());
+    value["schedule_summary"] = json!(schedule_summary(job, settings.utc_offset_minutes));
+    value["next_run_at_local"] = json!(next_run_local);
+    value["can_run_now"] = json!(true);
+    value
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct JobListQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
 async fn list_jobs(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    Query(query): Query<JobListQuery>,
 ) -> ApiResult<Json<Value>> {
     let jobs = state
         .db
         .list_scheduled_jobs(&auth.user_id)
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(json!({ "data": jobs })))
+    let settings = state
+        .db
+        .automation_settings(&auth.user_id)
+        .await
+        .map_err(ApiError::internal)?;
+    let agents: HashMap<String, PersistentAgent> = state
+        .db
+        .list_persistent_agents(&auth.user_id)
+        .await
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .map(|agent| (agent.id.clone(), agent))
+        .collect();
+    let total = jobs.len();
+    let offset = query.offset.unwrap_or(0).max(0) as usize;
+    let limit = query
+        .limit
+        .unwrap_or(jobs.len().max(1) as i64)
+        .clamp(1, 500) as usize;
+    let mut data = Vec::new();
+    for job in jobs.iter().skip(offset).take(limit) {
+        data.push(job_json(&state, &auth, &settings, &agents, job).await);
+    }
+    let next_offset = offset.saturating_add(data.len());
+    Ok(Json(json!({
+        "data": data,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": next_offset < total,
+    })))
+}
+
+async fn get_job(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(job_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let job = state
+        .db
+        .get_scheduled_job(&auth.user_id, &job_id)
+        .await
+        .map_err(map_store_error)?;
+    let settings = state
+        .db
+        .automation_settings(&auth.user_id)
+        .await
+        .map_err(ApiError::internal)?;
+    let agents: HashMap<String, PersistentAgent> = state
+        .db
+        .list_persistent_agents(&auth.user_id)
+        .await
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .map(|agent| (agent.id.clone(), agent))
+        .collect();
+    Ok(Json(json!({
+        "job": job_json(&state, &auth, &settings, &agents, &job).await,
+        "settings": {
+            "timezone": settings.timezone,
+            "utc_offset_minutes": settings.utc_offset_minutes,
+        },
+    })))
 }
 
 async fn create_job(
@@ -600,36 +867,59 @@ async fn run_job(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path(job_id): Path<String>,
-) -> ApiResult<Json<AutomationActivity>> {
+) -> ApiResult<Json<Value>> {
     let activity = worker::run_job_now(&state, &auth.user_id, &job_id, true)
         .await
         .map_err(map_store_error)?;
-    Ok(Json(activity))
+    Ok(Json(activity_json(activity)))
 }
 
 // ---------------------------------------------------------------------------
 // Daemon dreaming controls & history
 // ---------------------------------------------------------------------------
 
+fn dream_json(mut record: DreamRunRecord, utc_offset_minutes: i32) -> Value {
+    let local = civil_timestamp_local(record.created_at_ms, utc_offset_minutes);
+    let summary = format!(
+        "Dreaming: {} added, {} updated, {} removed.",
+        record.created_count, record.updated_count, record.deleted_count
+    );
+    let mut value = serde_json::to_value(&record).unwrap_or_else(|_| json!({}));
+    value["local_created_at"] = json!(local);
+    value["summary"] = json!(summary);
+    let _ = &mut record;
+    value
+}
+
 async fn run_dream(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
-) -> ApiResult<Json<DreamRunRecord>> {
+) -> ApiResult<Json<Value>> {
     let record = worker::run_dream_now(&state, &auth.user_id, true)
         .await
         .map_err(map_store_error)?;
-    Ok(Json(record))
+    let settings = state
+        .db
+        .automation_settings(&auth.user_id)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(dream_json(record, settings.utc_offset_minutes)))
 }
 
 async fn approve_dream(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
-) -> ApiResult<Json<DreamRunRecord>> {
+) -> ApiResult<Json<Value>> {
     let _ = state.db.clear_pending_dream_request(&auth.user_id).await;
     let record = worker::run_dream_now(&state, &auth.user_id, true)
         .await
         .map_err(map_store_error)?;
-    Ok(Json(record))
+    let settings = state
+        .db
+        .automation_settings(&auth.user_id)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(dream_json(record, settings.utc_offset_minutes)))
 }
 
 async fn decline_dream(
@@ -644,29 +934,63 @@ async fn decline_dream(
     Ok(Json(json!({ "declined": true })))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct PageQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
 async fn dream_history(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    Query(query): Query<PageQuery>,
 ) -> ApiResult<Json<Value>> {
+    let limit = query.limit.unwrap_or(30).clamp(1, 100);
+    let offset = query.offset.unwrap_or(0).max(0);
     let history = state
         .db
-        .list_dream_runs(&auth.user_id, 30)
+        .list_dream_runs_page(&auth.user_id, limit, offset)
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(json!({ "data": history })))
+    let settings = state
+        .db
+        .automation_settings(&auth.user_id)
+        .await
+        .map_err(ApiError::internal)?;
+    let data: Vec<Value> = history
+        .0
+        .into_iter()
+        .map(|record| dream_json(record, settings.utc_offset_minutes))
+        .collect();
+    Ok(Json(json!({
+        "data": data,
+        "total": history.1,
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset.saturating_add(limit) < history.1,
+        "dream_last_success_ms": settings.dream_last_success_ms,
+        "dream_last_attempt_ms": settings.dream_last_attempt_ms,
+    })))
 }
 
 async fn revert_dream_run(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path(run_id): Path<String>,
-) -> ApiResult<Json<DreamRunRecord>> {
+) -> ApiResult<Json<Value>> {
     let reverted = state
         .db
         .revert_dream_run_tx(&auth.user_id, &run_id)
         .await
         .map_err(map_store_error)?;
-    Ok(Json(reverted))
+    let settings = state
+        .db
+        .automation_settings(&auth.user_id)
+        .await
+        .map_err(ApiError::internal)?;
+    let mut value = dream_json(reverted, settings.utc_offset_minutes);
+    value["summary"] = json!("Reverted the dream run; its memory changes were undone.");
+    Ok(Json(value))
 }
 
 // ---------------------------------------------------------------------------
@@ -676,13 +1000,22 @@ async fn revert_dream_run(
 async fn list_activity(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    Query(query): Query<PageQuery>,
 ) -> ApiResult<Json<Value>> {
-    let activity = state
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let offset = query.offset.unwrap_or(0).max(0);
+    let (activity, total) = state
         .db
-        .list_automation_activity(&auth.user_id, 50)
+        .list_automation_activity_page(&auth.user_id, limit, offset)
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(json!({ "data": activity })))
+    Ok(Json(json!({
+        "data": activity,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset.saturating_add(limit) < total,
+    })))
 }
 
 async fn cancel_activity(
@@ -694,7 +1027,15 @@ async fn cancel_activity(
         .automations
         .cancel_activity(&auth.user_id, &activity_id)
         .await;
-    Ok(Json(json!({ "cancelled": cancelled })))
+    Ok(Json(json!({
+        "activity_id": activity_id,
+        "cancelled": cancelled,
+        "summary": if cancelled {
+            "Cancelled the running automation. Its activity will be marked cancelled."
+        } else {
+            "That automation is not currently running."
+        },
+    })))
 }
 
 // ---------------------------------------------------------------------------
@@ -704,6 +1045,7 @@ async fn cancel_activity(
 #[derive(Debug, Deserialize)]
 struct MessageListQuery {
     limit: Option<i64>,
+    offset: Option<i64>,
 }
 
 async fn list_agent_messages(
@@ -712,12 +1054,20 @@ async fn list_agent_messages(
     Path(agent_id): Path<String>,
     Query(query): Query<MessageListQuery>,
 ) -> ApiResult<Json<Value>> {
-    let messages = state
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0).max(0);
+    let (messages, total) = state
         .db
-        .list_zot_messages(&auth.user_id, &agent_id, query.limit.unwrap_or(100))
+        .list_zot_messages_page(&auth.user_id, &agent_id, limit, offset)
         .await
         .map_err(map_store_error)?;
-    Ok(Json(json!({ "data": messages })))
+    Ok(Json(json!({
+        "data": messages,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset.saturating_add(limit) < total,
+    })))
 }
 
 async fn send_agent_message(

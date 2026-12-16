@@ -210,6 +210,62 @@ impl Bundle {
         })
     }
 
+    /// Swap every component that offers the named variant (for example a
+    /// smaller quant or a compact decoder) for that variant. A non-in-place
+    /// choice gets its own install id and key suffix, matching the clients.
+    pub fn with_variant(&self, label: Option<&str>) -> anyhow::Result<Self> {
+        let Some(wanted) = label.map(str::trim).filter(|label| !label.is_empty()) else {
+            return Ok(self.clone());
+        };
+        let mut resolved = self.clone();
+        let mut picked = Vec::new();
+        let mut matched = false;
+        for component in &mut resolved.components {
+            let Some(variant) = component
+                .variants
+                .iter()
+                .find(|variant| variant.label == wanted)
+                .cloned()
+            else {
+                continue;
+            };
+            matched = true;
+            if !variant.in_place {
+                picked.push(variant.label.clone());
+            }
+            if let Some(repo_id) = variant.repo_id.clone().filter(|repo| !repo.is_empty()) {
+                component.repo_id = repo_id;
+            }
+            if let Some(flag) = variant.flag.clone() {
+                component.flag = Some(flag);
+            }
+            component.path = variant.path.clone();
+            if variant.approx_bytes.is_some() {
+                component.approx_bytes = variant.approx_bytes;
+            }
+        }
+        anyhow::ensure!(matched, "bundle `{}` has no variant `{wanted}`", self.id);
+        if !picked.is_empty() {
+            let slug: String = {
+                let mut slug = String::new();
+                for ch in picked.join("-").to_lowercase().chars() {
+                    if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+                        slug.push(ch);
+                    } else if !slug.is_empty() && !slug.ends_with('-') {
+                        slug.push('-');
+                    }
+                }
+                while slug.ends_with('-') {
+                    slug.pop();
+                }
+                slug
+            };
+            resolved.id = format!("{}-{slug}", self.id);
+            resolved.key = format!("{}-{slug}", self.key);
+        }
+        Ok(resolved)
+    }
+
     pub fn approx_bytes(&self) -> Option<u64> {
         self.components.iter().try_fold(0_u64, |total, component| {
             component

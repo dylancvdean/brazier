@@ -307,31 +307,110 @@ pub(crate) struct RunSummary {
     files_changed: Vec<String>,
     commands_run: Vec<String>,
     tool_calls: usize,
+    tool_call_list: Vec<Value>,
     failures: Vec<String>,
     host_actions: Vec<String>,
     approvals_requested: usize,
     approvals_auto_approved: usize,
+    approvals: Vec<Value>,
     text: String,
 }
 
 impl RunSummary {
+    fn tool_entry_mut(&mut self, event: &Value) -> Option<&mut Value> {
+        let call_id = event["toolCallId"].as_str();
+        let tool = event["tool"].as_str();
+        self.tool_call_list.iter_mut().rev().find(|entry| {
+            (call_id.is_some() && entry["id"] == call_id.unwrap_or_default())
+                || (call_id.is_none()
+                    && tool.is_some()
+                    && entry["tool"] == tool.unwrap_or_default()
+                    && entry["status"] == "running")
+        })
+    }
+
     pub fn observe(&mut self, kind: &str, event: &Value) {
         let tool = event["tool"].as_str().unwrap_or_default();
         match kind {
-            "tool-call-proposed" => self.tool_calls += 1,
-            "approval-required" => self.approvals_requested += 1,
-            "approval-reviewed" if event["phase"] == "approved" => {
-                self.approvals_auto_approved += 1
+            "tool-call-proposed" => {
+                self.tool_calls += 1;
+                self.tool_call_list.push(json!({
+                    "id": event["toolCallId"],
+                    "tool": tool,
+                    "args": event["args"],
+                    "environment": event["environment"],
+                    "status": "proposed",
+                }));
             }
-            "tool-started" if matches!(tool, "bash" | "shell_run" | "shell_start") => {
-                if let Some(command) = event["args"]["command"].as_str()
-                    && !command.is_empty()
-                    && !self.commands_run.iter().any(|prior| prior == command)
-                {
-                    self.commands_run.push(command.to_owned());
+            "tool-started" => {
+                if let Some(entry) = self.tool_entry_mut(event) {
+                    entry["status"] = json!("running");
+                    if event["toolCallId"].is_string() {
+                        entry["id"] = event["toolCallId"].clone();
+                    }
+                    entry["tool"] = json!(tool);
+                    if event["environment"].is_string() {
+                        entry["environment"] = event["environment"].clone();
+                    }
+                } else if !tool.is_empty() {
+                    self.tool_calls += 1;
+                    self.tool_call_list.push(json!({
+                        "id": event["toolCallId"],
+                        "tool": tool,
+                        "args": event["args"],
+                        "environment": event["environment"],
+                        "status": "running",
+                    }));
+                }
+                if matches!(tool, "bash" | "shell_run" | "shell_start") {
+                    if let Some(command) = event["args"]["command"].as_str()
+                        && !command.is_empty()
+                        && !self.commands_run.iter().any(|prior| prior == command)
+                    {
+                        self.commands_run.push(command.to_owned());
+                    }
                 }
             }
+            "approval-required" => {
+                self.approvals_requested += 1;
+                self.approvals.push(json!({
+                    "approval_id": event["approval"]["id"],
+                    "tool_call_id": event["toolCallId"],
+                    "tool": event["approval"]["tool"],
+                    "status": "pending",
+                    "decision": "pending",
+                    "auto_approved": false,
+                }));
+            }
+            "approval-reviewed" => {
+                if event["phase"] == "approved" {
+                    self.approvals_auto_approved += 1;
+                }
+                self.approvals.push(json!({
+                    "approval_id": event["approvalId"],
+                    "tool_call_id": event["toolCallId"],
+                    "phase": event["phase"],
+                    "decision": event["decision"],
+                    "auto_approved": event["autoApproved"] == true || event["phase"] == "approved",
+                    "reason": event["reason"],
+                }));
+            }
+            "approval-resolved" => {
+                self.approvals.push(json!({
+                    "approval_id": event["approvalId"],
+                    "tool_call_id": event["toolCallId"],
+                    "status": event["status"],
+                    "decision": event["status"],
+                    "decided_by": event["decidedBy"],
+                }));
+            }
             "tool-completed" => {
+                if let Some(entry) = self.tool_entry_mut(event) {
+                    entry["status"] = json!("completed");
+                    if event["changedPaths"].is_array() {
+                        entry["changed_paths"] = event["changedPaths"].clone();
+                    }
+                }
                 for path in event["changedPaths"]
                     .as_array()
                     .into_iter()
@@ -347,6 +426,11 @@ impl RunSummary {
                 }
             }
             "tool-failed" => {
+                if let Some(entry) = self.tool_entry_mut(event) {
+                    entry["status"] = json!("failed");
+                    entry["error"] = event["error"].clone();
+                    entry["denied"] = event["denied"].clone();
+                }
                 let error = if event["denied"] == true {
                     "refused"
                 } else {
@@ -408,6 +492,22 @@ impl RunSummary {
         }
         self.text = parts.join(" · ");
         self
+    }
+
+    /// Structured payload folded into the durable `run-completed` event.
+    pub fn event_fields(&self) -> Value {
+        json!({
+            "summary": self.text,
+            "tool_call_count": self.tool_calls,
+            "tool_calls": self.tool_call_list,
+            "files_changed": self.files_changed,
+            "commands_run": self.commands_run,
+            "approvals_requested": self.approvals_requested,
+            "approvals_auto_approved": self.approvals_auto_approved,
+            "approvals": self.approvals,
+            "host_actions": self.host_actions,
+            "failures": self.failures,
+        })
     }
 }
 
@@ -527,5 +627,54 @@ mod tests {
         assert_eq!(summary.files_changed, ["a"]);
         assert_eq!(summary.host_actions, ["write (host)", "write (host)"]);
         assert_eq!(summary.failures, ["read: refused"]);
+        let finished = summary.finish();
+        let fields = finished.event_fields();
+        assert_eq!(fields["tool_call_count"], 1);
+        assert_eq!(fields["files_changed"], json!(["a"]));
+        assert_eq!(fields["commands_run"], json!(["ls"]));
+        assert_eq!(fields["host_actions"].as_array().unwrap().len(), 2);
+        assert_eq!(fields["failures"], json!(["read: refused"]));
+        assert!(
+            fields["summary"]
+                .as_str()
+                .unwrap()
+                .contains("Changed 1 file")
+        );
+    }
+
+    #[test]
+    fn summary_tracks_tool_calls_and_auto_approvals() {
+        let mut summary = RunSummary::default();
+        summary.observe(
+            "tool-call-proposed",
+            &json!({"toolCallId":"c1","tool":"bash","args":{"command":"ls"},"environment":"sandbox"}),
+        );
+        summary.observe(
+            "tool-started",
+            &json!({"toolCallId":"c1","tool":"bash","args":{"command":"ls"},"environment":"sandbox"}),
+        );
+        summary.observe(
+            "approval-required",
+            &json!({"toolCallId":"c1","approval":{"id":"a1","tool":"bash"}}),
+        );
+        summary.observe(
+            "approval-reviewed",
+            &json!({"toolCallId":"c1","approvalId":"a1","phase":"approved","decision":"auto_approved","autoApproved":true,"reason":"safe"}),
+        );
+        summary.observe(
+            "approval-resolved",
+            &json!({"toolCallId":"c1","approvalId":"a1","status":"approved","decidedBy":"model-review"}),
+        );
+        summary.observe(
+            "tool-completed",
+            &json!({"toolCallId":"c1","tool":"bash","environment":"host","changedPaths":["x"]}),
+        );
+        let fields = summary.finish().event_fields();
+        assert_eq!(fields["tool_call_count"], 1);
+        assert_eq!(fields["tool_calls"][0]["status"], "completed");
+        assert_eq!(fields["approvals_requested"], 1);
+        assert_eq!(fields["approvals_auto_approved"], 1);
+        assert_eq!(fields["approvals"][1]["auto_approved"], true);
+        assert_eq!(fields["approvals"][1]["reason"], "safe");
     }
 }

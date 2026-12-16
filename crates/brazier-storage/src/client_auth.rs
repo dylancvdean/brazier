@@ -182,8 +182,15 @@ fn normalized_scopes(scopes: &[ClientScope]) -> anyhow::Result<Vec<ClientScope>>
 
 pub fn valid_client_name(name: &str) -> anyhow::Result<String> {
     let name = name.trim();
-    anyhow::ensure!(!name.is_empty(), "client name must not be empty");
-    anyhow::ensure!(name.chars().count() <= 80, "client name is too long");
+    anyhow::ensure!(
+        !name.is_empty(),
+        "client name must be 1–80 characters (got an empty name)"
+    );
+    let count = name.chars().count();
+    anyhow::ensure!(
+        count <= 80,
+        "client name must be 1–80 characters (got {count})"
+    );
     anyhow::ensure!(
         !name.chars().any(char::is_control),
         "client name contains control characters"
@@ -314,6 +321,31 @@ impl Database {
             .bind(name)
             .execute(&self.pool)
             .await?;
+        self.daemon_identity(None).await
+    }
+
+    /// Replace the host's non-custom base label (normally the computer name
+    /// passed by the launcher) and clear any custom name.
+    pub async fn reset_daemon_display_name(
+        &self,
+        base_name: Option<&str>,
+    ) -> anyhow::Result<DaemonIdentity> {
+        let base = base_name.map(valid_client_name).transpose()?;
+        self.daemon_identity(None).await?;
+        if let Some(base) = base {
+            sqlx::query(
+                "UPDATE daemon_identity SET display_name = ?, custom_display_name = NULL WHERE singleton = 1",
+            )
+            .bind(base)
+            .execute(&self.pool)
+            .await?;
+        } else {
+            sqlx::query(
+                "UPDATE daemon_identity SET custom_display_name = NULL WHERE singleton = 1",
+            )
+            .execute(&self.pool)
+            .await?;
+        }
         self.daemon_identity(None).await
     }
 
@@ -694,6 +726,15 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn client_name_validation_explains_length_bounds() {
+        let empty = valid_client_name("   ").unwrap_err().to_string();
+        assert!(empty.contains("1–80"), "{empty}");
+        let long = valid_client_name(&"x".repeat(81)).unwrap_err().to_string();
+        assert!(long.contains("1–80") && long.contains("81"), "{long}");
+        assert_eq!(valid_client_name("  Studio Mac  ").unwrap(), "Studio Mac");
     }
 
     #[tokio::test]

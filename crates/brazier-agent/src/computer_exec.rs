@@ -449,6 +449,57 @@ impl ComputerBroker {
         Ok(steps)
     }
 
+    /// Replace or edit the session's remembered facts (the `memorize` action
+    /// appends to the same list).
+    pub async fn set_memories(
+        &self,
+        session_id: &str,
+        memories: Vec<String>,
+    ) -> Result<Vec<String>> {
+        let cleaned: Vec<String> = memories
+            .into_iter()
+            .map(|fact| fact.trim().to_owned())
+            .filter(|fact| !fact.is_empty())
+            .fold(Vec::new(), |mut acc, fact| {
+                if !acc.contains(&fact) && acc.len() < 200 {
+                    acc.push(fact);
+                }
+                acc
+            });
+        {
+            let mut sessions = self.sessions.lock().await;
+            let session = sessions
+                .get_mut(session_id)
+                .with_context(|| format!("unknown computer session {session_id}"))?;
+            session.record.memories = cleaned.clone();
+            session.record.updated_at = now_stamp();
+        }
+        self.persist().await?;
+        Ok(cleaned)
+    }
+
+    pub async fn add_memory(&self, session_id: &str, fact: &str) -> Result<Vec<String>> {
+        let fact = fact.trim();
+        anyhow::ensure!(!fact.is_empty(), "memory fact must not be empty");
+        let mut sessions = self.sessions.lock().await;
+        let session = sessions
+            .get_mut(session_id)
+            .with_context(|| format!("unknown computer session {session_id}"))?;
+        if !session
+            .record
+            .memories
+            .iter()
+            .any(|existing| existing == fact)
+        {
+            session.record.memories.push(fact.to_owned());
+        }
+        session.record.updated_at = now_stamp();
+        let memories = session.record.memories.clone();
+        drop(sessions);
+        self.persist().await?;
+        Ok(memories)
+    }
+
     /// Only narrative/user/model steps should use this. Tool results are
     /// recorded by `execute`, including denied and refused actions.
     pub async fn append_step(

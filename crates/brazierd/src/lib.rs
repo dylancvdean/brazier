@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod active_requests;
 mod agent_harness;
 pub mod api;

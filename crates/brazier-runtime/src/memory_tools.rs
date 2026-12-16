@@ -129,6 +129,7 @@ async fn run(memory: &MemoryTools, name: &str, arguments: &str) -> anyhow::Resul
                     kind: Some("fact".to_owned()),
                     pinned: None,
                     tags,
+                    source: Some("conversation".to_owned()),
                     source_conversation_id: memory.turn.source_conversation_id.clone(),
                     source_message_id: memory.turn.source_message_id.clone(),
                 })

@@ -22,6 +22,9 @@ pub struct GenerationBlob {
     pub sha256: String,
     pub mime_type: String,
     pub size_bytes: u64,
+    /// The name the generated file was stored under, for download/export UIs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -90,6 +93,7 @@ pub fn record(
             sha256: blob.sha256.clone(),
             mime_type: blob.mime_type.clone(),
             size_bytes: blob.size_bytes,
+            original_name: blob.original_name.clone(),
         },
         metadata: metadata.clone(),
     };
@@ -223,6 +227,7 @@ mod tests {
                 sha256: "d".repeat(64),
                 mime_type: "image/png".to_owned(),
                 size_bytes: 1,
+                original_name: None,
             },
             metadata: json!({}),
         };

@@ -3404,6 +3404,7 @@ mod tests {
                 kind: None,
                 pinned: Some(true),
                 tags: None,
+                source: None,
                 source_conversation_id: None,
                 source_message_id: None,
             })
@@ -3416,6 +3417,7 @@ mod tests {
                 kind: None,
                 pinned: Some(false),
                 tags: None,
+                source: None,
                 source_conversation_id: None,
                 source_message_id: None,
             })
@@ -3434,6 +3436,7 @@ mod tests {
                 kind: None,
                 pinned: Some(false),
                 tags: None,
+                source: None,
                 source_conversation_id: None,
                 source_message_id: None,
             })
@@ -3508,6 +3511,7 @@ mod tests {
                     kind: None,
                     pinned: None,
                     tags: None,
+                    source: None,
                 },
             )
             .await

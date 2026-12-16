@@ -115,6 +115,8 @@ async fn finalize_direct_download(
 pub struct ApiError {
     status: StatusCode,
     message: String,
+    code: Option<String>,
+    details: Option<Value>,
     fork_hints: Option<Vec<RuntimeForkHint>>,
 }
 
@@ -123,6 +125,8 @@ impl ApiError {
         Self {
             status: StatusCode::BAD_REQUEST,
             message: error.to_string(),
+            code: None,
+            details: None,
             fork_hints: None,
         }
     }
@@ -131,6 +135,8 @@ impl ApiError {
         Self {
             status: StatusCode::NOT_FOUND,
             message: error.to_string(),
+            code: None,
+            details: None,
             fork_hints: None,
         }
     }
@@ -139,6 +145,8 @@ impl ApiError {
         Self {
             status: StatusCode::CONFLICT,
             message: error.to_string(),
+            code: None,
+            details: None,
             fork_hints: None,
         }
     }
@@ -147,6 +155,8 @@ impl ApiError {
         Self {
             status: StatusCode::FORBIDDEN,
             message: error.to_string(),
+            code: None,
+            details: None,
             fork_hints: None,
         }
     }
@@ -156,6 +166,8 @@ impl ApiError {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "The request could not be completed.".to_owned(),
+            code: None,
+            details: None,
             fork_hints: None,
         }
     }
@@ -172,6 +184,8 @@ impl ApiError {
         Self {
             status: StatusCode::UNPROCESSABLE_ENTITY,
             message,
+            code: None,
+            details: None,
             fork_hints: None,
         }
     }
@@ -181,6 +195,8 @@ impl ApiError {
         Self {
             status: StatusCode::CONFLICT,
             message: error.to_string(),
+            code: None,
+            details: None,
             fork_hints: None,
         }
     }
@@ -190,7 +206,24 @@ impl ApiError {
         Self {
             status: StatusCode::UNPROCESSABLE_ENTITY,
             message,
+            code: Some("model_load_failed".to_owned()),
+            details: None,
             fork_hints: (!fork_hints.is_empty()).then_some(fork_hints),
+        }
+    }
+
+    fn coded(
+        status: StatusCode,
+        code: impl Into<String>,
+        error: impl ToString,
+        details: Value,
+    ) -> Self {
+        Self {
+            status,
+            message: error.to_string(),
+            code: Some(code.into()),
+            details: Some(details),
+            fork_hints: None,
         }
     }
 
@@ -214,7 +247,14 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let mut body = json!({ "error": { "message": self.message } });
+        let mut error = json!({ "message": self.message });
+        if let Some(code) = self.code {
+            error["code"] = json!(code);
+        }
+        if let Some(details) = self.details {
+            error["details"] = details;
+        }
+        let mut body = json!({ "error": error });
         if let Some(fork_hints) = self.fork_hints {
             body["brazier"] = json!({ "fork_hints": fork_hints });
         }
@@ -307,6 +347,7 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             axum::routing::put(pirateface::settings),
         )
         .route("/api/v1/daemon/info", get(daemon_info))
+        .route("/api/v1/daemon/ping", get(daemon_ping))
         .route("/api/v1/daemon/name", axum::routing::put(rename_daemon))
         .route(
             "/api/v1/daemon/remote-access",
@@ -323,11 +364,16 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             "/api/v1/auth/clients",
             get(list_api_clients).post(create_app_key),
         )
+        .route("/api/v1/auth/session", get(auth_session))
         .route("/api/v1/auth/clients/{id}", delete(revoke_api_client))
         .route("/api/v1/auth/users", get(list_users).post(create_user))
         .route(
             "/api/v1/auth/users/{id}",
             axum::routing::patch(update_user).delete(delete_user),
+        )
+        .route(
+            "/api/v1/auth/users/{id}/devices",
+            axum::routing::delete(revoke_user_devices).post(revoke_user_devices),
         )
         .route("/api/v1/capabilities", get(capabilities))
         .route("/api/v1/support/bundle", get(support_bundle))
@@ -335,6 +381,7 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             "/api/v1/conversations",
             get(list_conversations).post(create_conversation),
         )
+        .route("/api/v1/conversations/search", get(search_conversations))
         .route(
             "/api/v1/conversations/{id}",
             get(get_conversation)
@@ -407,6 +454,10 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             get(list_hf_access_requests).post(add_hf_access_request),
         )
         .route(
+            "/api/v1/huggingface/access/check",
+            post(check_hf_access_request),
+        )
+        .route(
             "/api/v1/huggingface/access/{*repo_path}",
             delete(remove_hf_access_request),
         )
@@ -471,6 +522,10 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             get(runtime_settings).put(update_runtime_settings),
         )
         .route(
+            "/api/v1/runtime/settings/brave-key",
+            delete(clear_brave_search_key),
+        )
+        .route(
             "/api/v1/preferences/welcome",
             get(welcome_preference).put(update_welcome_preference),
         )
@@ -521,6 +576,16 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             get(computer_stream),
         )
         .route(
+            "/api/v1/computer/sessions/{id}/history",
+            get(get_computer_history),
+        )
+        .route(
+            "/api/v1/computer/sessions/{id}/memories",
+            get(list_computer_memories)
+                .put(update_computer_memories)
+                .delete(clear_computer_memories),
+        )
+        .route(
             "/api/v1/computer/sessions/{id}/stop",
             post(stop_computer_session),
         )
@@ -538,6 +603,7 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             post(decide_computer_approval),
         )
         .route("/api/v1/computer/parse-fara", post(parse_fara_output))
+        .route("/api/v1/computer/setup", get(computer_setup))
         .route("/api/v1/hardware", get(hardware))
         .route(
             "/api/v1/toolchain",
@@ -767,6 +833,10 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             get(list_recommendation_setups).post(start_recommendation_setup),
         )
         .route(
+            "/api/v1/recommendations/setups/{id}",
+            get(get_recommendation_setup),
+        )
+        .route(
             "/api/v1/recommendations/setups/{id}/cancel",
             post(cancel_recommendation_setup),
         )
@@ -931,7 +1001,13 @@ fn auth_requirement(path: &str) -> Option<AuthRequirement> {
     {
         return Some(AuthRequirement::Public);
     }
-    if matches!(path, "/api/v1/daemon/info" | "/api/v1/models/prepare") {
+    if matches!(
+        path,
+        "/api/v1/daemon/info"
+            | "/api/v1/daemon/ping"
+            | "/api/v1/models/prepare"
+            | "/api/v1/auth/session"
+    ) {
         return Some(AuthRequirement::Authenticated);
     }
     if path == "/api/v1/automations/access"
@@ -1082,20 +1158,46 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
         None
     };
     let Some((context, paired_device)) = context else {
+        let (code, message, advice) = if supplied.is_some() {
+            (
+                "access_revoked",
+                "This device key is not valid on this host, or it has been revoked.",
+                "Ask the host to pair this device again, or select a valid connection profile.",
+            )
+        } else {
+            (
+                "authentication_required",
+                "A valid API key is required.",
+                "Add the host's API key or pair this device.",
+            )
+        };
         return (
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": { "message": "A valid API key is required." } })),
+            Json(json!({
+                "error": {
+                    "code": code,
+                    "message": message,
+                    "advice": advice,
+                }
+            })),
         )
             .into_response();
     };
     if let AuthRequirement::Scoped(scope) = requirement
         && !context.has_scope(scope)
     {
+        let allowed: Vec<&str> = context.scopes.iter().map(|scope| scope.as_str()).collect();
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
                 "error": {
-                    "message": format!("This client does not have the {} scope.", scope.as_str())
+                    "code": "forbidden_scope",
+                    "message": format!("This client does not have the {} scope.", scope.as_str()),
+                    "advice": "Ask the host for an invite that includes this scope, or use the host's desktop app.",
+                    "details": {
+                        "required_scope": scope.as_str(),
+                        "allowed_scopes": allowed,
+                    }
                 }
             })),
         )
@@ -1107,7 +1209,8 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
             Json(json!({
                 "error": {
                     "code": "remote_computer_use_off",
-                    "message": "Remote computer use is off for your user on this host. Its owner can turn it on under Users."
+                    "message": "Remote computer use is off for your user on this host. Its owner can turn it on under Users.",
+                    "advice": "Ask the host owner to allow remote computer use for your user."
                 }
             })),
         )
@@ -1210,6 +1313,233 @@ fn pairing_warnings(
     }
 }
 
+fn scope_names(scopes: &[crate::client_auth::ClientScope]) -> Vec<&'static str> {
+    scopes.iter().map(|scope| scope.as_str()).collect()
+}
+
+fn scope_description(scope: crate::client_auth::ClientScope) -> &'static str {
+    match scope {
+        crate::client_auth::ClientScope::Inference => {
+            "Chat, voice, generate, memories and conversations for this user."
+        }
+        crate::client_auth::ClientScope::Management => {
+            "Manage this host's models, runtimes, settings and devices."
+        }
+        crate::client_auth::ClientScope::Agent => {
+            "Run Agent mode and Computer Use on this host, including host files and commands."
+        }
+    }
+}
+
+/// What a device with these scopes will be able to see and do on this host.
+fn pairing_data_scope(
+    user: &crate::users::User,
+    scopes: &[crate::client_auth::ClientScope],
+) -> Value {
+    let scopes: Vec<Value> = scopes
+        .iter()
+        .map(|scope| {
+            json!({
+                "scope": scope.as_str(),
+                "summary": scope_description(*scope),
+            })
+        })
+        .collect();
+    json!({
+        "user_id": user.id,
+        "user_name": user.name,
+        "role": user.role,
+        "private_to_user": true,
+        "shares_user_data_with_other_devices": true,
+        "includes_user_data": true,
+        "can_read_other_users_data": false,
+        "host_computer_access": !user.is_admin()
+            && scopes.iter().any(|entry| entry["scope"] == "agent"),
+        "summary": format!(
+            "This device belongs to {} and sees that user's conversations, memories, generations and agent sessions on this host — not other users' data.",
+            user.name
+        ),
+        "scopes": scopes,
+    })
+}
+
+/// A best-effort preview of how another device might reach this host's network
+/// listener, so an invite screen can warn before the invite is shared.
+async fn preview_reachability() -> Value {
+    let (listener_available, status) = match crate::remote_access::controller() {
+        Some(controller) => (true, Some(controller.status().await)),
+        None => (false, None),
+    };
+    let listening = status.as_ref().is_some_and(|status| status.listening);
+    let port = status
+        .as_ref()
+        .and_then(|status| status.port)
+        .unwrap_or(crate::remote_access::DEFAULT_PORT);
+    let certificate_sha256 = status
+        .as_ref()
+        .and_then(|status| status.tls_certificate_sha256.clone());
+    let addresses: Vec<Value> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|interface| !interface.is_loopback() && interface.is_oper_up())
+        .filter_map(|interface| match interface.ip() {
+            std::net::IpAddr::V4(ip) => Some((ip, interface.name)),
+            _ => None,
+        })
+        .filter(|(ip, _)| ip.is_private() || ip.octets()[0] == 100)
+        .map(|(ip, name)| {
+            let octets = ip.octets();
+            let scope = if octets[0] == 100 && (64..=127).contains(&octets[1]) {
+                "tailscale"
+            } else if name.to_ascii_lowercase().starts_with("tailscale") {
+                "tailscale"
+            } else {
+                "lan"
+            };
+            json!({
+                "address": ip.to_string(),
+                "scope": scope,
+                "interface": name,
+                "url": (listening || listener_available)
+                    .then(|| format!("https://{ip}:{port}")),
+            })
+        })
+        .collect();
+    let has_lan = addresses.iter().any(|entry| entry["scope"] == "lan");
+    let has_tailscale = addresses.iter().any(|entry| entry["scope"] == "tailscale");
+    let advice = if !listener_available {
+        "This daemon was not started by the desktop app, so it cannot open the remote-access listener itself. Use a trusted HTTPS proxy or launch with remote access before sharing this invite."
+    } else if !listening {
+        "Remote access is not listening right now. Enable it on the host before another device tries to claim this invite."
+    } else if !has_lan && !has_tailscale {
+        "No LAN or Tailscale address was detected. Another device may need a tunnel or forwarded address to reach this host."
+    } else {
+        "Use an advertised HTTPS address and confirm the host's certificate fingerprint / identity when the other device joins."
+    };
+    json!({
+        "listener_available": listener_available,
+        "listening": listening,
+        "port": port,
+        "tls_certificate_sha256": certificate_sha256,
+        "addresses": addresses,
+        "has_lan_address": has_lan,
+        "has_tailscale_address": has_tailscale,
+        "advice": advice,
+    })
+}
+
+async fn host_access_json(
+    state: &AppState,
+    auth: &AuthContext,
+    user: &crate::users::User,
+) -> Value {
+    let client = if let Some(id) = auth.client_id.as_deref() {
+        state.db.api_client(id).await.ok().flatten()
+    } else {
+        None
+    };
+    let device_kind = if auth.owner {
+        "bootstrap"
+    } else if client.as_ref().is_some_and(|client| client.is_app_key()) {
+        "app_key"
+    } else {
+        "device"
+    };
+    let scopes = if auth.owner {
+        vec![
+            crate::client_auth::ClientScope::Inference,
+            crate::client_auth::ClientScope::Management,
+            crate::client_auth::ClientScope::Agent,
+        ]
+    } else {
+        auth.scopes.clone()
+    };
+    let allowed_scopes = scope_names(&scopes);
+    let can_manage = auth.has_scope(crate::client_auth::ClientScope::Management);
+    let can_use_agent = auth.has_scope(crate::client_auth::ClientScope::Agent);
+    let mut warnings: Vec<Value> = Vec::new();
+    if !user.is_admin() && user.agent_allowed && can_use_agent {
+        warnings.push(json!({ "code": "agent_host_access", "message": AGENT_ACCESS_WARNING }));
+    }
+    if !can_manage {
+        warnings.push(json!({
+            "code": "management_restricted",
+            "message": "This device can chat and use allowed data, but cannot manage host settings, runtimes or devices.",
+        }));
+    }
+    if user.is_admin() && !auth.owner && !can_manage {
+        warnings.push(json!({
+            "code": "admin_scope_missing",
+            "message": "This user is the host owner, but this device was not granted the management scope.",
+        }));
+    }
+    json!({
+        "can_manage": can_manage,
+        "can_administer_users": auth.admin,
+        "can_use_agent": can_use_agent,
+        "can_use_computer": auth.computer_use && can_use_agent,
+        "owner": auth.owner,
+        "admin": auth.admin,
+        "role": user.role,
+        "allowed_scopes": allowed_scopes,
+        "scopes": allowed_scopes,
+        "membership": {
+            "user_id": user.id,
+            "user_name": user.name,
+            "role": user.role,
+            "is_admin": user.is_admin(),
+            "is_member": !user.is_admin(),
+            "agent_allowed": user.is_admin() || user.agent_allowed,
+            "remote_computer_use": user.remote_computer_use,
+        },
+        "device": {
+            "id": auth.client_id,
+            "name": auth.client_name,
+            "kind": device_kind,
+            "is_paired_device": auth.client_id.is_some() && device_kind == "device",
+            "is_bootstrap": auth.owner,
+            "scopes": allowed_scopes,
+        },
+        "principal": {
+            "kind": device_kind,
+            "id": auth.client_id.as_deref().unwrap_or("owner"),
+            "name": auth.client_name,
+            "user_id": user.id,
+            "user_name": user.name,
+            "owner": auth.owner,
+        },
+        "data_scope": {
+            "user_id": user.id,
+            "user_name": user.name,
+            "private_to_user": true,
+            "shares_with_other_devices": true,
+            "description": format!(
+                "Data shown to this device belongs to {} on this host: conversations, memories, generations, blobs, computer sessions and (when allowed) agent sessions.",
+                user.name
+            ),
+        },
+        "warnings": warnings,
+    })
+}
+
+fn host_computer_name() -> String {
+    let from_command = std::process::Command::new("hostname")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .filter(|name| !name.is_empty());
+    from_command
+        .or_else(|| {
+            std::env::var("COMPUTERNAME")
+                .ok()
+                .or_else(|| std::env::var("HOSTNAME").ok())
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty())
+        })
+        .unwrap_or_else(|| "Brazier daemon".to_owned())
+}
+
 fn require_admin(auth: &AuthContext) -> ApiResult<()> {
     if auth.admin {
         Ok(())
@@ -1230,9 +1560,18 @@ async fn user_or_not_found(state: &AppState, id: &str) -> ApiResult<crate::users
 }
 
 static DAEMON_BOOT_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static DAEMON_STARTED_AT_MS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
 
 pub(crate) fn daemon_boot_id() -> &'static str {
     DAEMON_BOOT_ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
+}
+
+pub(crate) fn daemon_started_at_ms() -> i64 {
+    *DAEMON_STARTED_AT_MS.get_or_init(brazier_storage::automation_store::now_ms)
+}
+
+fn daemon_uptime_ms() -> i64 {
+    brazier_storage::automation_store::now_ms().saturating_sub(daemon_started_at_ms())
 }
 
 /// Unauthenticated liveness probe. Loopback callers also get the build version,
@@ -1316,11 +1655,15 @@ async fn create_pairing_request(
         )
         .await
         .map_err(ApiError::bad_request)?;
+    let reachability = preview_reachability().await;
     Ok(pairing_response(json!({
         "pairing": created.request,
         "code": created.code,
         "user": user_json(&user),
+        "data_scope": pairing_data_scope(&user, &created.request.scopes),
         "warnings": pairing_warnings(&user, &created.request.scopes),
+        "preview_reachability": reachability,
+        "previewReachability": reachability,
     })))
 }
 
@@ -1417,6 +1760,7 @@ async fn preview_pairing_request(
         .map_err(ApiError::internal)?;
     // Enough for the receiving device to say "Joining <host> as <user>".
     let user = user_or_not_found(&state, &pairing.user_id).await?;
+    let reachability = preview_reachability().await;
     Ok(pairing_response(json!({
         "pairing": pairing,
         "daemon": {
@@ -1428,7 +1772,10 @@ async fn preview_pairing_request(
             "name": user.name,
             "role": user.role,
         },
+        "data_scope": pairing_data_scope(&user, &pairing.scopes),
         "warnings": pairing_warnings(&user, &pairing.scopes),
+        "preview_reachability": reachability,
+        "previewReachability": reachability,
     })))
 }
 
@@ -1654,6 +2001,47 @@ async fn update_user(
     Ok(Json(user_response(&user)))
 }
 
+/// Revoke every device paired to one user without deleting their data.
+async fn revoke_user_devices(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    if !auth.admin && auth.user_id != id {
+        return Err(ApiError::forbidden(
+            "Only the host's owner can revoke another user's devices.",
+        ));
+    }
+    let _ = user_or_not_found(&state, &id).await?;
+    let clients = state
+        .db
+        .list_api_clients()
+        .await
+        .map_err(ApiError::internal)?;
+    let mut revoked = Vec::new();
+    for client in clients
+        .into_iter()
+        .filter(|client| client.user_id == id && client.revoked_at.is_none())
+    {
+        if state
+            .db
+            .revoke_api_client(&client.id)
+            .await
+            .map_err(ApiError::internal)?
+        {
+            revoked.push(client.id);
+        }
+    }
+    if !revoked.is_empty() {
+        crate::disconnect_revoked_clients(&state.client_requests, &state.runtime, &revoked).await;
+    }
+    Ok(Json(json!({
+        "user_id": id,
+        "revoked": revoked.len(),
+        "device_ids": revoked,
+    })))
+}
+
 /// Remove a member: their devices stop working at once, and their
 /// conversations, memories, generations, agent sessions and files they alone
 /// held are deleted. Nothing of theirs is shown to the owner on the way.
@@ -1763,7 +2151,20 @@ async fn delete_user(
 struct SetRemoteAccess {
     enabled: bool,
     #[serde(default)]
-    port: Option<u16>,
+    port: Option<i64>,
+}
+
+fn validate_port_value(port: Option<i64>, context: &str) -> ApiResult<Option<u16>> {
+    match port {
+        None => Ok(None),
+        Some(value) if (1..=65535).contains(&value) => Ok(Some(value as u16)),
+        Some(value) => Err(ApiError::coded(
+            StatusCode::BAD_REQUEST,
+            "invalid_port",
+            format!("{context}: port must be a whole number between 1 and 65535 (got {value})."),
+            json!({ "field": "port", "min": 1, "max": 65535, "got": value }),
+        )),
+    }
 }
 
 /// Whether other devices can reach this daemon for pairing.
@@ -1801,16 +2202,20 @@ async fn remote_access_status(
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum LocalApi {
-    Server(crate::remote_access::OpenAiServer),
-    Legacy(LegacyLocalApi),
+#[serde(deny_unknown_fields)]
+struct LegacyLocalApi {
+    port: Option<i64>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LegacyLocalApi {
-    port: Option<u16>,
+struct ServerLocalApiWire {
+    enabled: bool,
+    localhost_only: bool,
+    require_api_key: bool,
+    port: i64,
+    #[serde(default)]
+    allow_insecure_remote: bool,
 }
 
 async fn set_local_api(
@@ -1818,16 +2223,43 @@ async fn set_local_api(
     Extension(auth): Extension<AuthContext>,
     client: ClientAddr,
     headers: HeaderMap,
-    Json(body): Json<LocalApi>,
+    Json(body): Json<Value>,
 ) -> ApiResult<StatusCode> {
     require_local_control(&state, &auth, &headers, client_is_loopback(&client))?;
-    let controller = crate::remote_access::controller()
-        .ok_or_else(|| ApiError::conflict("local API requires the desktop daemon"))?;
-    match body {
-        LocalApi::Server(settings) => controller.configure_server(&state.db, settings).await,
-        LocalApi::Legacy(body) => controller.set_loopback(&state.db, body.port).await,
+    let looks_like_server = body.as_object().is_some_and(|map| {
+        map.contains_key("enabled")
+            || map.contains_key("localhost_only")
+            || map.contains_key("require_api_key")
+            || map.contains_key("allow_insecure_remote")
+    });
+    if looks_like_server {
+        let wire: ServerLocalApiWire =
+            serde_json::from_value(body).map_err(ApiError::bad_request)?;
+        let port = validate_port_value(Some(wire.port), "Local API settings")?
+            .expect("some port validated");
+        let controller = crate::remote_access::controller()
+            .ok_or_else(|| ApiError::conflict("local API requires the desktop daemon"))?;
+        let settings = crate::remote_access::OpenAiServer {
+            enabled: wire.enabled,
+            localhost_only: wire.localhost_only,
+            require_api_key: wire.require_api_key,
+            port,
+            allow_insecure_remote: wire.allow_insecure_remote,
+        };
+        controller
+            .configure_server(&state.db, settings)
+            .await
+            .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
+    } else {
+        let legacy: LegacyLocalApi = serde_json::from_value(body).map_err(ApiError::bad_request)?;
+        let port = validate_port_value(legacy.port, "Local API settings")?;
+        let controller = crate::remote_access::controller()
+            .ok_or_else(|| ApiError::conflict("local API requires the desktop daemon"))?;
+        controller
+            .set_loopback(&state.db, port)
+            .await
+            .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
     }
-    .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1840,11 +2272,12 @@ async fn set_remote_access(
     Json(body): Json<SetRemoteAccess>,
 ) -> ApiResult<Json<Value>> {
     require_local_control(&state, &auth, &headers, client_is_loopback(&client))?;
+    let port = validate_port_value(body.port, "Remote access")?;
     let controller = crate::remote_access::controller().ok_or_else(|| {
         ApiError::conflict("this daemon's network listener is managed by how it was launched")
     })?;
     let status = if body.enabled {
-        controller.enable_from_connections(body.port).await
+        controller.enable_from_connections(port).await
     } else {
         controller.disable_from_connections(&state.db).await
     }
@@ -1883,10 +2316,13 @@ async fn daemon_info(
         .await
         .map_err(ApiError::internal)?;
     let user = user_or_not_found(&state, &auth.user_id).await?;
+    let access = host_access_json(&state, &auth, &user).await;
     Ok(Json(json!({
         "product": "brazier",
         "version": env!("CARGO_PKG_VERSION"),
         "boot_id": daemon_boot_id(),
+        "started_at_ms": daemon_started_at_ms(),
+        "uptime_ms": daemon_uptime_ms(),
         // Minor 1: users (`user` below, `/api/v1/auth/users`, per-user data).
         "management_api": crate::service::ManagementApiVersion::CURRENT,
         "openai_api": { "chat_completions": "/v1/chat/completions", "responses": "/v1/responses" },
@@ -1894,6 +2330,7 @@ async fn daemon_info(
             "instance_id": identity.instance_id,
             "display_name": identity.display_name,
             "custom_name": identity.custom_name,
+            "computer_name": host_computer_name(),
             "platform": std::env::consts::OS,
             "architecture": std::env::consts::ARCH,
         },
@@ -1906,6 +2343,117 @@ async fn daemon_info(
         // Who this device is on this host. Conversations, memories and the
         // rest of the private data it sees are this user's.
         "user": user_json(&user),
+        "access": access,
+        "can_manage": access["can_manage"],
+        "role": access["role"],
+        "allowed_scopes": access["allowed_scopes"],
+        "warnings": access["warnings"],
+    })))
+}
+
+/// The caller's effective host access and identity, for shells that want one
+/// endpoint instead of merging daemon info, capabilities and user records.
+async fn auth_session(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    let identity = state
+        .db
+        .daemon_identity(None)
+        .await
+        .map_err(ApiError::internal)?;
+    let user = user_or_not_found(&state, &auth.user_id).await?;
+    let access = host_access_json(&state, &auth, &user).await;
+    Ok(Json(json!({
+        "authenticated": true,
+        "product": "brazier",
+        "version": env!("CARGO_PKG_VERSION"),
+        "boot_id": daemon_boot_id(),
+        "started_at_ms": daemon_started_at_ms(),
+        "uptime_ms": daemon_uptime_ms(),
+        "management_api": crate::service::ManagementApiVersion::CURRENT,
+        "daemon": {
+            "instance_id": identity.instance_id,
+            "display_name": identity.display_name,
+            "custom_name": identity.custom_name,
+            "computer_name": host_computer_name(),
+        },
+        "user": user_json(&user),
+        "client": {
+            "id": auth.client_id,
+            "name": auth.client_name,
+            "scopes": auth.scopes,
+            "owner": auth.owner,
+        },
+        "access": access,
+        "can_manage": access["can_manage"],
+        "role": access["role"],
+        "allowed_scopes": access["allowed_scopes"],
+        "warnings": access["warnings"],
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct PingQuery {
+    expected_instance_id: Option<String>,
+    expected_boot_id: Option<String>,
+}
+
+/// Authenticated health/identity probe for a connection profile. A revoked key
+/// or a missing scope fails in auth middleware with a stable `code`; a changed
+/// host identity is reported here as `identity_changed`.
+async fn daemon_ping(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(query): Query<PingQuery>,
+) -> ApiResult<Json<Value>> {
+    let identity = state
+        .db
+        .daemon_identity(None)
+        .await
+        .map_err(ApiError::internal)?;
+    if let Some(expected) = query.expected_instance_id.as_deref()
+        && expected != identity.instance_id
+    {
+        return Err(ApiError::coded(
+            StatusCode::CONFLICT,
+            "identity_changed",
+            "The host at this address has a different identity than the saved connection.",
+            json!({
+                "expected_instance_id": expected,
+                "instance_id": identity.instance_id,
+                "display_name": identity.display_name,
+                "advice": "Verify this is the host you meant to reach before pairing again or trusting its data.",
+            }),
+        ));
+    }
+    let user = user_or_not_found(&state, &auth.user_id).await?;
+    let access = host_access_json(&state, &auth, &user).await;
+    let restarted = query
+        .expected_boot_id
+        .as_deref()
+        .is_some_and(|expected| expected != daemon_boot_id());
+    Ok(Json(json!({
+        "status": "connected",
+        "reachable": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "boot_id": daemon_boot_id(),
+        "started_at_ms": daemon_started_at_ms(),
+        "uptime_ms": daemon_uptime_ms(),
+        "restarted": restarted,
+        "advice": if restarted {
+            Some("The host restarted since this session connected. Active agent runs and voice/generation jobs may have been interrupted.")
+        } else {
+            None
+        },
+        "daemon": {
+            "instance_id": identity.instance_id,
+            "display_name": identity.display_name,
+            "custom_name": identity.custom_name,
+            "computer_name": host_computer_name(),
+        },
+        "user": user_json(&user),
+        "access": access,
     })))
 }
 
@@ -1914,6 +2462,9 @@ struct RenameDaemonRequest {
     /// `null` or blank goes back to the name the host is started with.
     #[serde(default)]
     name: Option<String>,
+    /// Explicitly reset the base label to this computer's hostname.
+    #[serde(default)]
+    reset_to_computer_name: Option<bool>,
 }
 
 /// The name other devices see for this host. Sessions already running keep
@@ -1929,19 +2480,48 @@ async fn rename_daemon(
         .as_deref()
         .map(str::trim)
         .filter(|name| !name.is_empty());
-    let identity = state
-        .db
-        .set_daemon_display_name(name)
-        .await
-        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let computer_name = host_computer_name();
+    let identity = if let Some(name) = name {
+        state
+            .db
+            .set_daemon_display_name(Some(name))
+            .await
+            .map_err(|error| ApiError::bad_request(error.to_string()))?
+    } else {
+        let current = state
+            .db
+            .daemon_identity(None)
+            .await
+            .map_err(ApiError::internal)?;
+        if request.reset_to_computer_name == Some(true) || current.display_name == "Brazier daemon"
+        {
+            state
+                .db
+                .reset_daemon_display_name(Some(&computer_name))
+                .await
+                .map_err(|error| ApiError::bad_request(error.to_string()))?
+        } else {
+            state
+                .db
+                .set_daemon_display_name(None)
+                .await
+                .map_err(|error| ApiError::bad_request(error.to_string()))?
+        }
+    };
     Ok(Json(json!({
         "instance_id": identity.instance_id,
         "display_name": identity.display_name,
         "custom_name": identity.custom_name,
+        "computer_name": computer_name,
     })))
 }
 
-async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+async fn capabilities(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    let user = user_or_not_found(&state, &auth.user_id).await?;
+    let access = host_access_json(&state, &auth, &user).await;
     let models = state.runtime.models().await.map_err(ApiError::internal)?;
     let settings = state.runtime.settings().await;
     let features_pipeline = media::detect_pipeline_features(
@@ -1989,8 +2569,19 @@ async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     Ok(Json(json!({
         "schema_version": 1,
         "models": models,
+        "access": access,
+        "can_manage": access["can_manage"],
+        "role": access["role"],
+        "allowed_scopes": access["allowed_scopes"],
+        "warnings": access["warnings"],
         "features": {
             "conversation_branches": true,
+            "recommendation_setups": true,
+            "generation_history_delete": true,
+            "memory_metadata": true,
+            "automation_pagination": true,
+            "agent_event_summary": true,
+            "runtime_update_details": true,
             "hugging_face_search": true,
             "model_download": true,
             "llama_cpp_engine": true,
@@ -2086,7 +2677,84 @@ async fn list_conversations(
         .list_conversations(query.q.as_deref())
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(json!({ "data": conversations })))
+    let query_text = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
+    let Some(query_text) = query_text else {
+        return Ok(Json(json!({ "data": conversations })));
+    };
+    let matches = auth
+        .store(&state)
+        .search_conversation_matches(query_text, 80)
+        .await
+        .map_err(ApiError::internal)?;
+    let mut by_conversation: HashMap<String, Vec<Value>> = HashMap::new();
+    for hit in &matches {
+        by_conversation
+            .entry(hit.conversation_id.clone())
+            .or_default()
+            .push(json!(hit));
+    }
+    let data: Vec<Value> = conversations
+        .into_iter()
+        .map(|conversation| {
+            let id = conversation.id.clone();
+            let mut value = serde_json::to_value(&conversation).unwrap_or_else(|_| json!({}));
+            value["matches"] = json!(by_conversation.get(&id).cloned().unwrap_or_default());
+            value
+        })
+        .collect();
+    Ok(Json(json!({ "data": data, "matches": matches })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ConversationSearchQuery {
+    q: String,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+/// Conversation content search returning matched message snippets and ids.
+async fn search_conversations(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(query): Query<ConversationSearchQuery>,
+) -> ApiResult<Json<Value>> {
+    let q = query.q.trim();
+    if q.is_empty() {
+        return Ok(Json(json!({ "query": q, "data": [], "matches": [] })));
+    }
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let conversations = auth
+        .store(&state)
+        .list_conversations(Some(q))
+        .await
+        .map_err(ApiError::internal)?;
+    let matches = auth
+        .store(&state)
+        .search_conversation_matches(q, limit)
+        .await
+        .map_err(ApiError::internal)?;
+    let mut by_conversation: HashMap<String, Vec<Value>> = HashMap::new();
+    for hit in &matches {
+        by_conversation
+            .entry(hit.conversation_id.clone())
+            .or_default()
+            .push(json!(hit));
+    }
+    let data: Vec<Value> = conversations
+        .into_iter()
+        .map(|conversation| {
+            let id = conversation.id.clone();
+            let hits = by_conversation.remove(&id).unwrap_or_default();
+            let mut value = serde_json::to_value(&conversation).unwrap_or_else(|_| json!({}));
+            value["matches"] = json!(hits);
+            value
+        })
+        .collect();
+    Ok(Json(json!({
+        "query": q,
+        "data": data,
+        "matches": matches,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2190,10 +2858,17 @@ async fn delete_conversation(
     Ok(Json(json!({ "deleted": true })))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct MessagePageQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
 async fn list_messages(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
+    Query(query): Query<MessagePageQuery>,
 ) -> ApiResult<Json<Value>> {
     owned_conversation(&state, &auth, &id).await?;
     let messages = auth
@@ -2201,7 +2876,18 @@ async fn list_messages(
         .list_messages(&id)
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(json!({ "data": messages })))
+    let total = messages.len();
+    let offset = query.offset.unwrap_or(0);
+    let limit = query.limit.unwrap_or(total).max(1);
+    let data: Vec<_> = messages.into_iter().skip(offset).take(limit).collect();
+    let next_offset = offset.saturating_add(data.len());
+    Ok(Json(json!({
+        "data": data,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": next_offset < total,
+    })))
 }
 
 /// Held for reading while an upload or a message makes a file its own, and for
@@ -2440,8 +3126,14 @@ async fn list_run_snapshots(
 struct MemoryListQuery {
     /// Keyword search; absent or empty lists the most recent memories.
     q: Option<String>,
+    kind: Option<String>,
+    tag: Option<String>,
+    source: Option<String>,
+    pinned: Option<bool>,
     #[serde(default = "default_memory_limit")]
     limit: i64,
+    #[serde(default)]
+    offset: i64,
 }
 
 fn default_memory_limit() -> i64 {
@@ -2453,12 +3145,27 @@ async fn list_memories(
     Extension(auth): Extension<AuthContext>,
     Query(query): Query<MemoryListQuery>,
 ) -> ApiResult<Json<Value>> {
-    let memories = auth
+    let limit = query.limit.clamp(1, 200);
+    let offset = query.offset.max(0);
+    let filter = brazier_storage::memory_store::MemoryFilter {
+        query: query.q.clone(),
+        kind: query.kind.clone(),
+        tag: query.tag.clone(),
+        source: query.source.clone(),
+        pinned: query.pinned,
+    };
+    let (memories, total) = auth
         .store(&state)
-        .search_memories(query.q.as_deref(), query.limit)
+        .list_memories_page(&filter, limit, offset)
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(json!({ "data": memories })))
+    Ok(Json(json!({
+        "data": memories,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset.saturating_add(limit) < total,
+    })))
 }
 
 async fn list_memories_for_conversation(
@@ -2946,20 +3653,101 @@ pub fn spawn_hf_access_checker(
 /// The settings queue as it stands right now: what was requested, what the last
 /// check found, and whether the two-hour check budget has run out. This only
 /// reads persisted state — the daemon's background task does the checking.
+fn hf_access_request_json(request: &crate::hf_access::AccessRequest) -> Value {
+    let expired = crate::hf_access::expired(request);
+    let status = if request.granted {
+        "granted"
+    } else if expired {
+        "expired"
+    } else {
+        "pending"
+    };
+    json!({
+        "repo_id": request.repo_id,
+        "requested_at": request.requested_at,
+        "last_checked_at": request.last_checked_at,
+        "checks": request.checks,
+        "checks_left": crate::hf_access::MAX_CHECKS.saturating_sub(request.checks),
+        "granted": request.granted,
+        "expired": expired,
+        "status": status,
+        "waiting": !request.granted && !expired,
+    })
+}
+
+fn hf_access_state_for(requests: &[crate::hf_access::AccessRequest], repo_id: &str) -> Value {
+    match requests.iter().find(|request| request.repo_id == repo_id) {
+        Some(request) => hf_access_request_json(request),
+        None => json!({
+            "repo_id": repo_id,
+            "status": "not_requested",
+            "granted": false,
+            "expired": false,
+            "waiting": false,
+        }),
+    }
+}
+
 async fn list_hf_access_requests(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let requests = crate::hf_access::load(&state.data_dir);
-    let mut data = Vec::new();
-    for request in &requests {
-        data.push(json!({
-            "repo_id": request.repo_id,
-            "requested_at": request.requested_at,
-            "checks": request.checks,
-            "checks_left": crate::hf_access::MAX_CHECKS.saturating_sub(request.checks),
-            "granted": request.granted,
-            "expired": crate::hf_access::expired(request),
-        }));
-    }
+    let data: Vec<Value> = requests.iter().map(hf_access_request_json).collect();
     Ok(Json(json!({ "data": data })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckHfAccessRequest {
+    #[serde(default)]
+    repo_id: Option<String>,
+}
+
+/// Immediately re-check one (or every) pending gated-model access request with
+/// the saved Hugging Face token, without waiting for the background timer.
+async fn check_hf_access_request(
+    State(state): State<AppState>,
+    Json(body): Json<CheckHfAccessRequest>,
+) -> ApiResult<Json<Value>> {
+    if let Some(repo_id) = body.repo_id.as_deref() {
+        crate::models_store::validate_repo_id(repo_id).map_err(ApiError::bad_request)?;
+    }
+    let mut requests = crate::hf_access::load(&state.data_dir);
+    if let Some(repo_id) = body.repo_id.as_deref()
+        && requests.iter().all(|item| item.repo_id != repo_id)
+    {
+        return Err(ApiError::not_found(format!(
+            "no access request recorded for `{repo_id}`"
+        )));
+    }
+    let now = crate::hf_access::now_seconds();
+    let mut checked = 0usize;
+    for request in &mut requests {
+        if let Some(repo_id) = body.repo_id.as_deref()
+            && request.repo_id != repo_id
+        {
+            continue;
+        }
+        if crate::hf_access::expired(request) {
+            continue;
+        }
+        request.granted =
+            crate::hf_access::access_granted(&state.http, &state.data_dir, &request.repo_id).await;
+        request.checks = request.checks.saturating_add(1);
+        request.last_checked_at = now;
+        checked += 1;
+    }
+    if checked > 0 {
+        crate::hf_access::save(&state.data_dir, &requests)
+            .await
+            .map_err(ApiError::internal)?;
+    }
+    let data: Vec<Value> = match body.repo_id.as_deref() {
+        Some(repo_id) => requests
+            .iter()
+            .filter(|request| request.repo_id == repo_id)
+            .map(hf_access_request_json)
+            .collect(),
+        None => requests.iter().map(hf_access_request_json).collect(),
+    };
+    Ok(Json(json!({ "data": data, "checked": checked })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -3072,6 +3860,41 @@ async fn test_remote_connection(
     }
 }
 
+fn fit_json(memory_bytes: Option<u64>, required_bytes: Option<u64>) -> Value {
+    match (memory_bytes, required_bytes) {
+        (Some(memory), Some(required)) if required > 0 => {
+            let level = if required <= memory.saturating_mul(85) / 100 {
+                "fits"
+            } else if required <= memory {
+                "tight"
+            } else {
+                "too_large"
+            };
+            json!({
+                "level": level,
+                "fits": level != "too_large",
+                "tight": level == "tight",
+                "memory_bytes": memory,
+                "required_bytes": required,
+                "utilization": (required as f64 / memory as f64),
+                "note": match level {
+                    "fits" => "Leaves headroom for context and the KV cache.",
+                    "tight" => "May fit only with a short context window.",
+                    _ => "Larger than the host's usable model memory.",
+                },
+            })
+        }
+        _ => json!({
+            "level": "unknown",
+            "fits": null,
+            "tight": false,
+            "memory_bytes": memory_bytes,
+            "required_bytes": required_bytes,
+            "note": "The repository did not publish a size estimate, or this host did not report its memory.",
+        }),
+    }
+}
+
 async fn search_hugging_face(
     State(state): State<AppState>,
     Query(query): Query<SearchQuery>,
@@ -3079,7 +3902,48 @@ async fn search_hugging_face(
     let models = hf::search(&state.http, &state.data_dir, query)
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(json!({ "data": models })))
+    let hardware = crate::hardware::detect();
+    let memory_bytes = crate::hardware::recommendation_memory_bytes(&hardware);
+    let requests = crate::hf_access::load(&state.data_dir);
+    let data: Vec<Value> = models
+        .into_iter()
+        .map(|model| {
+            let mut value = serde_json::to_value(&model).unwrap_or_else(|_| json!({}));
+            let required = model
+                .estimated_memory_bytes
+                .or(model.size_bytes)
+                .or_else(|| model.parameter_count.and_then(|count| count.checked_mul(2)));
+            value["estimated_memory_bytes"] = json!(required);
+            value["fit"] = fit_json(memory_bytes, required);
+            let access = if model.gated {
+                hf_access_state_for(&requests, &model.id)
+            } else {
+                json!({
+                    "repo_id": model.id,
+                    "status": "not_required",
+                    "granted": true,
+                    "expired": false,
+                    "waiting": false,
+                })
+            };
+            value["access"] = access.clone();
+            value["gated_status"] = access["status"].clone();
+            value
+        })
+        .collect();
+    Ok(Json(json!({
+        "data": data,
+        "hardware": {
+            "memory_bytes": memory_bytes,
+            "usable_model_memory_bytes": hardware.usable_model_memory_bytes,
+            "vram_bytes": hardware.vram_bytes,
+            "gpu_offload_memory_bytes": hardware.gpu_offload_memory_bytes,
+            "os": hardware.os,
+            "architecture": hardware.architecture,
+        },
+        "memory_bytes": memory_bytes,
+        "access_requests": requests.iter().map(hf_access_request_json).collect::<Vec<_>>(),
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -3123,12 +3987,37 @@ async fn list_hub_files(
         } else {
             (None, None)
         };
+    let hardware = crate::hardware::detect();
+    let memory_bytes = crate::hardware::recommendation_memory_bytes(&hardware);
+    let requests = crate::hf_access::load(&state.data_dir);
+    let access = hf_access_state_for(&requests, &repo_id);
+    let data: Vec<Value> = files
+        .iter()
+        .map(|file| {
+            let mut value = serde_json::to_value(file).unwrap_or_else(|_| json!({}));
+            value["fit"] = fit_json(memory_bytes, file.size);
+            value["fits"] = value["fit"]["fits"].clone();
+            value["fit_level"] = value["fit"]["level"].clone();
+            value
+        })
+        .collect();
     Ok(Json(json!({
         "repo_id": repo_id,
-        "data": files,
+        "data": data,
         "preferred_filename": preferred,
         "projector_filename": projector_filename,
-        "draft_filename": draft_filename
+        "draft_filename": draft_filename,
+        "memory_bytes": memory_bytes,
+        "usable_model_memory_bytes": hardware.usable_model_memory_bytes,
+        "hardware": {
+            "memory_bytes": memory_bytes,
+            "usable_model_memory_bytes": hardware.usable_model_memory_bytes,
+            "vram_bytes": hardware.vram_bytes,
+            "gpu_offload_memory_bytes": hardware.gpu_offload_memory_bytes,
+            "os": hardware.os,
+            "architecture": hardware.architecture,
+        },
+        "access": access,
     })))
 }
 
@@ -3476,6 +4365,22 @@ async fn runtime_settings(State(state): State<AppState>) -> Json<Value> {
     Json(json!(settings))
 }
 
+/// Clear the saved Brave Search API key without replacing any other runtime
+/// settings. The response never includes the key itself.
+async fn clear_brave_search_key(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let mut settings = state.runtime.settings().await;
+    settings.brave_api_key = None;
+    let saved = state
+        .runtime
+        .update_settings(settings)
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(json!({
+        "cleared": true,
+        "key_saved": saved.brave_api_key.is_some(),
+    })))
+}
+
 const WELCOME_PREFERENCE_KEY: &str = "welcome";
 
 #[derive(Debug, Deserialize)]
@@ -3796,6 +4701,56 @@ fn computer_screenshots_kept(value: Option<&Value>) -> u32 {
             u64::from(MIN_SCREENSHOTS_KEPT),
             u64::from(MAX_SCREENSHOTS_KEPT),
         ) as u32
+}
+
+const COMPUTER_USE_RECIPES_JSON: &str = include_str!("../../../model-recipes/computer-use.json");
+
+/// Setup payload for the Computer workspace: built-in Fara/computer-use model
+/// recipes plus this host's recommended computer-use model and capabilities.
+async fn computer_setup(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    let recipes: Value = serde_json::from_str(COMPUTER_USE_RECIPES_JSON)
+        .map_err(|error| ApiError::internal(error))?;
+    let Json(recommendations) = model_recommendations(State(state.clone())).await?;
+    let installed_models: Vec<Value> = state
+        .runtime
+        .models()
+        .await
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .filter(|model| model.capabilities.computer_use)
+        .map(|model| serde_json::to_value(model).unwrap_or_else(|_| json!({})))
+        .collect();
+    let os_permissions = state.computer_broker.os_permissions();
+    let stored_preference = state
+        .db
+        .application_preference(COMPUTER_PREFERENCE_KEY)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({
+        "recipes": recipes["recipes"],
+        "recommended": recommendations["categories"]["computer_use"],
+        "hardware": recommendations["hardware"],
+        "tier_gb": recommendations["tier_gb"],
+        "installed_models": installed_models,
+        "targets": ["browser", "desktop"],
+        "permission_modes": ["ask", "browser-only", "skip-permissions", "allow-all"],
+        "adapters": [
+            { "id": "auto", "label": "Auto", "dialects": ["fara-xml", "openai-tools", "ui-tars", "prompted-json"] },
+            { "id": "fara", "label": "Fara", "dialects": ["fara-xml"] },
+            { "id": "openai-tools", "label": "OpenAI tools", "dialects": ["openai-tools"] },
+            { "id": "ui-tars", "label": "UI-TARS", "dialects": ["ui-tars"] },
+            { "id": "prompted-json", "label": "Prompted JSON", "dialects": ["prompted-json"] },
+        ],
+        "os_permissions": os_permissions,
+        "local_control": auth.owner,
+        "preferences": {
+            "action_settle_delay_ms": computer_settle_delay(stored_preference.as_ref()),
+            "max_screenshots_kept": computer_screenshots_kept(stored_preference.as_ref()),
+        },
+    })))
 }
 
 async fn computer_preference(State(state): State<AppState>) -> ApiResult<Json<Value>> {
@@ -4427,6 +5382,96 @@ async fn append_computer_step(
     Ok(Json(json!(step)))
 }
 
+async fn get_computer_history(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let session = authorized_computer_session(&state, &auth, &id).await?;
+    let steps = state
+        .computer_broker
+        .list_steps(&id)
+        .await
+        .map_err(ApiError::not_found)?;
+    let pending = state.computer_broker.pending_browser_approval(&id).await;
+    let memories = session.memories.clone();
+    Ok(Json(json!({
+        "session": session,
+        "steps": steps,
+        "pending_browser_approval": pending,
+        "memories": memories,
+        "thought_count": steps.iter().filter(|step| step.thought.is_some()).count(),
+    })))
+}
+
+async fn list_computer_memories(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let session = authorized_computer_session(&state, &auth, &id).await?;
+    Ok(Json(json!({
+        "session_id": id,
+        "data": session.memories,
+        "memories": session.memories,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ComputerMemoriesUpdate {
+    #[serde(default)]
+    memories: Option<Vec<String>>,
+    #[serde(default)]
+    memory: Option<String>,
+}
+
+async fn update_computer_memories(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+    Json(body): Json<ComputerMemoriesUpdate>,
+) -> ApiResult<Json<Value>> {
+    authorized_computer_session(&state, &auth, &id).await?;
+    let memories = if let Some(memories) = body.memories {
+        state
+            .computer_broker
+            .set_memories(&id, memories)
+            .await
+            .map_err(ApiError::bad_request)?
+    } else if let Some(fact) = body.memory {
+        state
+            .computer_broker
+            .add_memory(&id, &fact)
+            .await
+            .map_err(ApiError::bad_request)?
+    } else {
+        return Err(ApiError::bad_request(
+            "Supply either `memories` (replace all) or `memory` (append one fact).",
+        ));
+    };
+    Ok(Json(json!({
+        "session_id": id,
+        "data": memories,
+        "memories": memories,
+    })))
+}
+
+async fn clear_computer_memories(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    authorized_computer_session(&state, &auth, &id).await?;
+    state
+        .computer_broker
+        .set_memories(&id, Vec::new())
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(
+        json!({ "session_id": id, "deleted": true, "memories": [] }),
+    ))
+}
+
 async fn computer_screenshot(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -4713,7 +5758,32 @@ async fn check_runtime_updates(State(state): State<AppState>) -> ApiResult<Json<
     let updates = tokio::task::spawn_blocking(move || runtimes::check_source_updates(&data_dir))
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(json!({ "data": updates })))
+    let total = updates.len();
+    let available = updates
+        .iter()
+        .filter(|update| update.update_available)
+        .count();
+    let pinned = updates.iter().filter(|update| update.pinned).count();
+    let failed = updates
+        .iter()
+        .filter(|update| update.error.is_some())
+        .count();
+    let up_to_date = updates.iter().filter(|update| update.up_to_date).count();
+    Ok(Json(json!({
+        "data": updates,
+        // Older GPUI builds read `updates`; keep both aliases.
+        "updates": updates,
+        "summary": {
+            "total": total,
+            "update_available": available,
+            "updates_available": available,
+            "up_to_date": up_to_date,
+            "pinned": pinned,
+            "errors": failed,
+            "all_up_to_date": available == 0 && failed == 0,
+        },
+        "checked_at_ms": brazier_storage::automation_store::now_ms(),
+    })))
 }
 
 async fn activate_runtime(
@@ -5431,6 +6501,19 @@ async fn resolve_recommended_repo(
 /// What to install on this machine, and whether any of it has changed.
 async fn model_recommendations(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let hardware = crate::hardware::detect();
+    let hardware_info = json!({
+        "os": hardware.os,
+        "architecture": hardware.architecture,
+        "logical_cpus": hardware.logical_cpus,
+        "memory_bytes": hardware.memory_bytes,
+        "vram_bytes": hardware.vram_bytes,
+        "total_vram_bytes": hardware.total_vram_bytes,
+        "gpu_offload_memory_bytes": hardware.gpu_offload_memory_bytes,
+        "usable_model_memory_bytes": hardware.usable_model_memory_bytes,
+        "gpu": hardware.gpu,
+        "gpu_arch": hardware.gpu_arch,
+        "recommended_memory_bytes": crate::hardware::recommendation_memory_bytes(&hardware),
+    });
     let catalog = recommendations::catalog(&state.data_dir);
     let recorded = recommendations::load_state(&state.data_dir);
     let has_token = crate::hf_auth::token_configured(&state.data_dir);
@@ -5473,6 +6556,8 @@ async fn model_recommendations(State(state): State<AppState>) -> ApiResult<Json<
         return Ok(Json(json!({
             "memory_bytes": null,
             "tier_gb": null,
+            "tier": null,
+            "hardware": hardware_info,
             "reason": "This machine did not report how much memory it has, so nothing can be recommended by size.",
             "categories": {},
             "voice": voice,
@@ -5484,6 +6569,8 @@ async fn model_recommendations(State(state): State<AppState>) -> ApiResult<Json<
         return Ok(Json(json!({
             "memory_bytes": memory,
             "tier_gb": null,
+            "tier": null,
+            "hardware": hardware_info,
             "reason": format!(
                 "{} GB is below the smallest tier Brazier has a recommendation for.",
                 memory / (1024 * 1024 * 1024)
@@ -5594,16 +6681,35 @@ async fn model_recommendations(State(state): State<AppState>) -> ApiResult<Json<
     }
 
     let swaps = recommendations::pending_swaps(&catalog, &recorded, tier);
+    let memory_source = if hardware.integrated_gpu() {
+        "system"
+    } else if hardware
+        .gpu_offload_memory_bytes
+        .or(hardware.vram_bytes)
+        .is_some()
+    {
+        "vram"
+    } else {
+        "system"
+    };
     Ok(Json(json!({
         "memory_bytes": memory,
-        "memory_source": if hardware.integrated_gpu() {
-            "system"
-        } else if hardware.gpu_offload_memory_bytes.or(hardware.vram_bytes).is_some() {
-            "vram"
-        } else {
-            "system"
-        },
+        "memory_source": memory_source,
         "tier_gb": tier.min_gb,
+        "tier": {
+            "min_gb": tier.min_gb,
+            "memory_bytes": memory,
+            "memory_source": memory_source,
+            "categories": {
+                "text": tier.text.as_ref().map(|entry| entry.label.clone()),
+                "agent": recommendations::resolved_agent(tier).map(|entry| entry.label.clone())
+                    .or_else(|| tier.text.as_ref().map(|entry| entry.label.clone())),
+                "computer_use": tier.computer_use.as_ref().map(|entry| entry.label.clone()),
+                "image": tier.image.as_ref().map(|entry| entry.label.clone()),
+                "video": tier.video.as_ref().map(|entry| entry.label.clone()),
+            },
+        },
+        "hardware": hardware_info,
         "categories": categories,
         "agent_options": agent_options,
         "voice": voice,
@@ -5617,10 +6723,23 @@ async fn recommendation_state(State(state): State<AppState>) -> Json<Value> {
 }
 
 #[derive(Debug, Deserialize)]
+struct SetupBundleInstall {
+    bundle_id: String,
+    #[serde(default)]
+    variant: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct StartRecommendationSetupRequest {
     recommendation_id: String,
     categories: Vec<String>,
     works: Vec<crate::download_queue::QueuedWork>,
+    #[serde(default)]
+    bundles: Vec<SetupBundleInstall>,
     required_bytes: u64,
     #[serde(default)]
     build: Option<builds::BuildRequest>,
@@ -5684,6 +6803,96 @@ fn available_disk_bytes(path: &std::path::Path) -> anyhow::Result<u64> {
     }
 }
 
+fn recommendation_label(data_dir: &std::path::Path, id: &str) -> Option<String> {
+    let catalog = recommendations::catalog(data_dir);
+    for tier in &catalog.tiers {
+        if let Some(entry) = tier.text.as_ref()
+            && entry.id == id
+        {
+            return Some(entry.label.clone());
+        }
+        if let Some(entry) = tier.agent.as_ref()
+            && entry.id == id
+        {
+            return Some(entry.label.clone());
+        }
+        if let Some(entry) = tier.agent_options.iter().find(|entry| entry.id == id) {
+            return Some(entry.label.clone());
+        }
+        if let Some(entry) = tier.computer_use.as_ref()
+            && entry.id == id
+        {
+            return Some(entry.label.clone());
+        }
+        for entry in [tier.image.as_ref(), tier.video.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if entry.id == id {
+                return Some(entry.label.clone());
+            }
+            if let Some(part) = entry.parts.iter().find(|part| part.label == id) {
+                return Some(part.label.clone());
+            }
+        }
+    }
+    if let Some(voice) = catalog.voice.as_ref() {
+        if let Some(model) = voice.models.iter().find(|model| model.id == id) {
+            return Some(model.label.clone());
+        }
+    }
+    for tier in &catalog.voice_tiers {
+        if tier.id == id {
+            return Some(tier.label.clone().unwrap_or_else(|| tier.id.clone()));
+        }
+        if let Some(model) = tier.models.iter().find(|model| model.id == id) {
+            return Some(model.label.clone());
+        }
+    }
+    None
+}
+
+/// Add UI-facing name and progress fields without changing the persisted shape.
+fn setup_json(data_dir: &std::path::Path, setup: &recommendations::RecommendationSetup) -> Value {
+    let mut value = serde_json::to_value(setup).unwrap_or_else(|_| json!({}));
+    let title = recommendation_label(data_dir, &setup.recommendation_id)
+        .unwrap_or_else(|| setup.recommendation_id.clone());
+    let total = setup.steps.len();
+    let completed = setup
+        .steps
+        .iter()
+        .filter(|step| step.status == "completed")
+        .count();
+    let current = setup
+        .steps
+        .iter()
+        .find(|step| matches!(step.status.as_str(), "running" | "pending"))
+        .map(|step| step.label.clone());
+    let percent = if total == 0 {
+        if matches!(setup.status.as_str(), "completed" | "failed" | "cancelled") {
+            100.0
+        } else {
+            0.0
+        }
+    } else {
+        (completed as f64 / total as f64) * 100.0
+    };
+    value["title"] = json!(title);
+    value["name"] = json!(title);
+    value["progress"] = json!({
+        "completed": completed,
+        "total": total,
+        "percent": percent,
+        "current_step": current,
+        "done": !matches!(setup.status.as_str(), "pending" | "running" | "paused"),
+    });
+    value["can_cancel"] = json!(matches!(
+        setup.status.as_str(),
+        "pending" | "running" | "paused"
+    ));
+    value
+}
+
 /// Serializes every read-modify-write of the recommendation state file, so a
 /// setup started while another request is saving progress is not overwritten.
 static RECOMMENDATION_STATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -5697,7 +6906,7 @@ async fn start_recommendation_setup(
     if request.categories.is_empty() {
         return Err(ApiError::bad_request("choose at least one category"));
     }
-    if request.works.is_empty() {
+    if request.works.is_empty() && request.bundles.is_empty() {
         return Err(ApiError::bad_request("setup has no installable work"));
     }
     if let Some(build) = request.build.as_ref()
@@ -5709,6 +6918,37 @@ async fn start_recommendation_setup(
                 .unwrap_or(crate::runtime_settings::RuntimeTarget::Cpu),
         )
         .map_err(ApiError::bad_request)?;
+    }
+    let mut setup_works = request.works.clone();
+    let mut setup_labels: Vec<Option<String>> = vec![None; setup_works.len()];
+    for bundle_request in &request.bundles {
+        let bundle = sdcpp_catalog::find(&state.data_dir, &bundle_request.bundle_id)
+            .ok_or_else(|| {
+                ApiError::bad_request(format!(
+                    "unknown model bundle `{}`",
+                    bundle_request.bundle_id
+                ))
+            })?
+            .with_variant(bundle_request.variant.as_deref())
+            .map_err(ApiError::bad_request)?;
+        ensure_license_consent(&state, &bundle)
+            .await
+            .map_err(ApiError::bad_request)?;
+        let label = bundle_request
+            .label
+            .clone()
+            .filter(|label| !label.trim().is_empty())
+            .or_else(|| {
+                bundle_request
+                    .role
+                    .as_deref()
+                    .filter(|role| !role.trim().is_empty())
+                    .map(|role| format!("{} · {}", bundle.label, role))
+            });
+        setup_labels.push(label);
+        setup_works.push(crate::download_queue::QueuedWork::SdcppBundle(Box::new(
+            bundle,
+        )));
     }
     let required_bytes = request.required_bytes.saturating_add(
         request
@@ -5731,19 +6971,24 @@ async fn start_recommendation_setup(
             && setup.categories == request.categories
             && matches!(setup.status.as_str(), "pending" | "running" | "paused")
     }) {
-        return Ok(Json(json!({ "setup": existing, "existing": true })));
+        return Ok(Json(json!({
+            "setup": setup_json(&state.data_dir, existing),
+            "existing": true
+        })));
     }
     let now = epoch_seconds();
-    let mut steps: Vec<_> = request
-        .works
+    let mut steps: Vec<_> = setup_works
         .iter()
-        .map(|work| recommendations::RecommendationSetupStep {
-            label: work.label(),
-            kind: work.kind().to_owned(),
-            payload: serde_json::to_value(work).unwrap_or(Value::Null),
-            job_id: None,
-            status: "pending".to_owned(),
-        })
+        .zip(setup_labels.iter())
+        .map(
+            |(work, custom_label)| recommendations::RecommendationSetupStep {
+                label: custom_label.clone().unwrap_or_else(|| work.label()),
+                kind: work.kind().to_owned(),
+                payload: serde_json::to_value(work).unwrap_or(Value::Null),
+                job_id: None,
+                status: "pending".to_owned(),
+            },
+        )
         .collect();
     if let Some(build) = &request.build {
         steps.push(recommendations::RecommendationSetupStep {
@@ -5764,7 +7009,12 @@ async fn start_recommendation_setup(
         created_at: now.clone(),
         updated_at: now,
     };
-    for (step, work) in setup.steps.iter_mut().zip(request.works) {
+    for (step, work) in setup
+        .steps
+        .iter_mut()
+        .filter(|step| step.kind != "runtime-build")
+        .zip(setup_works)
+    {
         let payload = serde_json::to_string(&work).map_err(ApiError::internal)?;
         let job = state
             .db
@@ -5794,7 +7044,10 @@ async fn start_recommendation_setup(
     recommendations::save_state(&state.data_dir, &recorded)
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(json!({ "setup": setup, "existing": false })))
+    Ok(Json(json!({
+        "setup": setup_json(&state.data_dir, &setup),
+        "existing": false
+    })))
 }
 
 /// The model id a completed recommendation setup installed, taken from its
@@ -5815,6 +7068,12 @@ fn installed_model_id_for_setup(setup: &recommendations::RecommendationSetup) ->
             crate::download_queue::QueuedWork::Gguf(request) if request.engine != "whisper.cpp" => {
                 return Some(format!("gguf:{}/{}", request.repo_id, request.filename));
             }
+            crate::download_queue::QueuedWork::SdcppBundle(bundle) => {
+                return Some(bundle.model_id());
+            }
+            crate::download_queue::QueuedWork::Mlx(snapshot) => {
+                return Some(format!("{}:{}", snapshot.engine, snapshot.repo_id));
+            }
             _ => continue,
         }
     }
@@ -5825,7 +7084,28 @@ fn installed_model_id_for_setup(setup: &recommendations::RecommendationSetup) ->
 async fn list_recommendation_setups(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let setups = advance_recommendation_setups(&state).await?;
     state.invalidate_runtimes_cache().await;
-    Ok(Json(json!({ "data": setups })))
+    let data: Vec<Value> = setups
+        .iter()
+        .map(|setup| setup_json(&state.data_dir, setup))
+        .collect();
+    Ok(Json(json!({
+        "data": data,
+        "active": data.iter().filter(|setup| setup["can_cancel"] == true).count(),
+    })))
+}
+
+/// One persisted setup, reconciled before answering.
+async fn get_recommendation_setup(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let setups = advance_recommendation_setups(&state).await?;
+    state.invalidate_runtimes_cache().await;
+    let setup = setups
+        .iter()
+        .find(|setup| setup.id == id)
+        .ok_or_else(|| ApiError::not_found("no such recommendation setup"))?;
+    Ok(Json(json!({ "setup": setup_json(&state.data_dir, setup) })))
 }
 
 /// How often the daemon moves recommendation setups on by itself.
@@ -6048,7 +7328,16 @@ async fn cancel_recommendation_setup(
     recommendations::save_state(&state.data_dir, &recorded)
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(json!({ "cancelled": id })))
+    let cancelled = recorded
+        .setups
+        .iter()
+        .find(|setup| setup.id == id)
+        .map(|setup| setup_json(&state.data_dir, setup));
+    Ok(Json(json!({
+        "cancelled": id,
+        "setup": cancelled,
+        "summary": "Recommendation setup cancelled; completed downloads were kept.",
+    })))
 }
 
 async fn start_setup_build(state: &AppState, request: builds::BuildRequest) -> ApiResult<String> {
@@ -7176,6 +8465,23 @@ async fn record_generation(
             "negative_prompt".to_owned(),
             json!(negative_prompt.unwrap_or_default()),
         );
+        if !reported.contains_key("model")
+            && let Some(model_id) = reported.get("model_id").cloned()
+        {
+            reported.insert("model".to_owned(), model_id);
+        }
+        if modality == "video" && !reported.contains_key("duration_seconds") {
+            let frames = reported.get("video_frames").and_then(Value::as_u64);
+            let fps = reported.get("fps").and_then(Value::as_u64);
+            if let (Some(frames), Some(fps)) = (frames, fps)
+                && fps > 0
+            {
+                reported.insert(
+                    "duration_seconds".to_owned(),
+                    json!(frames as f64 / fps as f64),
+                );
+            }
+        }
     }
     if !matches!(state.db.get_user(&user_id).await, Ok(Some(_))) {
         return None;
@@ -7194,19 +8500,99 @@ async fn record_generation(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct GenerationHistoryQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+/// Flatten one history entry's engine metadata into the fields a gallery
+/// needs, while keeping the raw `blob` and `metadata` objects intact.
+fn generation_history_json(entry: &generation_log::GenerationEntry) -> Value {
+    let meta = &entry.metadata;
+    let params = [
+        "width",
+        "height",
+        "steps",
+        "seed",
+        "cfg_scale",
+        "guidance",
+        "fps",
+        "video_frames",
+        "duration_seconds",
+        "conditioning",
+        "sampling_method",
+        "schedule",
+        "flow_shift",
+        "model_id",
+        "model",
+    ]
+    .into_iter()
+    .filter_map(|key| {
+        meta.get(key)
+            .filter(|value| !value.is_null())
+            .map(|value| (key.to_owned(), value.clone()))
+    })
+    .collect::<serde_json::Map<_, _>>();
+    let filename = entry.blob.original_name.clone();
+    json!({
+        "id": entry.id,
+        "user_id": entry.user_id,
+        "modality": entry.modality,
+        "created_at": entry.created_at,
+        "created_at_ms": entry.created_at.saturating_mul(1000),
+        "blob": entry.blob,
+        "metadata": entry.metadata,
+        "prompt": meta.get("prompt").and_then(Value::as_str).unwrap_or(""),
+        "negative_prompt": meta.get("negative_prompt").and_then(Value::as_str).unwrap_or(""),
+        "model": meta.get("model").or_else(|| meta.get("model_id")).cloned().unwrap_or(Value::Null),
+        "model_id": meta.get("model_id").or_else(|| meta.get("model")).cloned().unwrap_or(Value::Null),
+        "params": Value::Object(params),
+        "cfg_scale": meta.get("cfg_scale").cloned().unwrap_or(Value::Null),
+        "guidance": meta.get("guidance").cloned().unwrap_or(Value::Null),
+        "fps": meta.get("fps").cloned().unwrap_or(Value::Null),
+        "duration_seconds": meta.get("duration_seconds").cloned().unwrap_or(Value::Null),
+        "filename": filename,
+        "original_filename": filename,
+        "size_bytes": entry.blob.size_bytes,
+        "mime_type": entry.blob.mime_type,
+        "media_type": entry.blob.mime_type,
+        "media_id": entry.blob.sha256,
+        "sha256": entry.blob.sha256,
+        "data_url": format!("/api/v1/blobs/{}", entry.blob.sha256),
+    })
+}
+
 /// What the Generate endpoints have produced for the caller, newest first,
 /// on any of their devices: a phone lists what the desktop made and the other
 /// way round. Media a chat model made with a tool is kept in its conversation.
 async fn list_generation_history(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    Query(query): Query<GenerationHistoryQuery>,
 ) -> ApiResult<Json<Value>> {
     let data_dir = state.data_dir.clone();
     let entries =
         tokio::task::spawn_blocking(move || generation_log::list(&data_dir, &auth.user_id))
             .await
             .map_err(ApiError::internal)?;
-    Ok(Json(json!({ "data": entries })))
+    let total = entries.len();
+    let offset = query.offset.unwrap_or(0);
+    let limit = query.limit.unwrap_or(total).max(1);
+    let data: Vec<Value> = entries
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .map(generation_history_json)
+        .collect();
+    let next_offset = offset.saturating_add(data.len());
+    Ok(Json(json!({
+        "data": data,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": next_offset < total,
+    })))
 }
 
 /// Remove one entry. The blob stays: a conversation may reference it too.
@@ -7977,6 +9363,8 @@ async fn authorize_voice_ticket(
         .ok_or_else(|| ApiError {
             status: StatusCode::UNAUTHORIZED,
             message: "The voice stream ticket is invalid.".to_owned(),
+            code: None,
+            details: None,
             fork_hints: None,
         })?;
     let permit = (holder != "owner").then(|| state.client_requests.register(&holder));
@@ -8018,6 +9406,8 @@ fn voice_owner_revoked() -> ApiError {
     ApiError {
         status: StatusCode::UNAUTHORIZED,
         message: "The voice session owner is no longer authorized.".to_owned(),
+        code: None,
+        details: None,
         fork_hints: None,
     }
 }
@@ -9012,6 +10402,9 @@ async fn queue_sdcpp_install(
             .ok_or_else(|| ApiError::bad_request(format!("unknown model bundle `{id}`")))?,
         (None, None) => return Err(ApiError::bad_request("id or bundle is required")),
     };
+    let bundle = bundle
+        .with_variant(request.variant.as_deref())
+        .map_err(ApiError::bad_request)?;
     ensure_license_consent(&state, &bundle)
         .await
         .map_err(ApiError::bad_request)?;
@@ -9950,6 +11343,10 @@ struct InstallSdcppBundleRequest {
     /// A bundle to install directly, without saving it to the catalog first.
     #[serde(default)]
     bundle: Option<sdcpp_catalog::Bundle>,
+    /// Component variant label (quant size / decoder) to substitute before
+    /// installing, so a recommendation part's variant is honored server-side.
+    #[serde(default)]
+    variant: Option<String>,
 }
 
 async fn install_sdcpp_bundle(
@@ -9972,6 +11369,10 @@ async fn install_sdcpp_bundle(
         (None, None) => {
             return ApiError::bad_request("id or bundle is required").into_response();
         }
+    };
+    let bundle = match bundle.with_variant(request.variant.as_deref()) {
+        Ok(bundle) => bundle,
+        Err(error) => return ApiError::bad_request(error).into_response(),
     };
 
     if let Err(error) = ensure_license_consent(&state, &bundle).await {
@@ -11046,6 +12447,7 @@ async fn responses(
             "object": "response",
             "status": "completed",
             "model": request.model,
+            "reasoning": generation.reasoning,
             "output": [{
                 "id": format!("msg_{}", Uuid::new_v4().simple()),
                 "type": "message",
@@ -11075,7 +12477,15 @@ async fn responses(
                         .event("response.output_text.delta")
                         .data(json!({"type": "response.output_text.delta", "delta": content}).to_string()));
                 }
-                Ok(StreamEvent::Reasoning(_)) => {}
+                Ok(StreamEvent::Reasoning(content)) => {
+                    yield Ok(Event::default()
+                        .event("response.reasoning.delta")
+                        .data(json!({
+                            "type": "response.reasoning.delta",
+                            "delta": content,
+                            "reasoning_content": content
+                        }).to_string()));
+                }
                 Ok(StreamEvent::Tool(invocation)) => {
                     yield Ok(Event::default()
                         .event("response.brazier.tool_call")
@@ -11636,7 +13046,21 @@ async fn agent_worktree_status(
     let status = crate::agent_worktree::inspect_worktree(&info)
         .await
         .map_err(ApiError::bad_request)?;
-    Ok(Json(json!({ "worktree": status })))
+    let running = session.last_run_status.as_str().eq("running")
+        || session.last_run_status == "awaiting-approval";
+    Ok(Json(json!({
+        "worktree": status,
+        "live": {
+            "session_id": session.id,
+            "running": running,
+            "last_run_status": session.last_run_status,
+            "updated_at": session.updated_at,
+            "workspace_path": session.workspace_path,
+            "source_path": info.source_path,
+            "worktree_path": info.path,
+            "branch": info.branch,
+        }
+    })))
 }
 
 /// Copy the task's worktree delta into the source checkout for local testing.
@@ -15683,6 +17107,19 @@ mod tests {
         assert_eq!(entry["metadata"]["prompt"], "a lighthouse");
         assert_eq!(entry["metadata"]["negative_prompt"], "");
         assert_eq!(entry["metadata"]["seed"], 7);
+        assert_eq!(entry["prompt"], "a lighthouse");
+        assert_eq!(entry["negative_prompt"], "");
+        assert_eq!(entry["model"], "sdcpp-image:test");
+        assert_eq!(entry["filename"], "generated.png");
+        assert_eq!(entry["original_filename"], "generated.png");
+        assert_eq!(entry["size_bytes"], blob.size_bytes);
+        assert_eq!(entry["media_type"], "image/png");
+        assert_eq!(entry["media_id"], blob.sha256);
+        assert_eq!(
+            entry["created_at_ms"],
+            entry["created_at"].as_u64().unwrap() * 1000
+        );
+        assert!(entry["params"]["seed"].is_i64());
 
         let delete = |app: Router, id: String| async move {
             app.oneshot(
@@ -15706,6 +17143,470 @@ mod tests {
                 .unwrap()
                 .exists()
         );
+    }
+
+    #[tokio::test]
+    async fn memory_list_filters_tags_paginates_and_updates_metadata() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state);
+
+        let (status, first) = json_request(
+            &app,
+            "POST",
+            "/api/v1/memories",
+            json!({
+                "text": "Prefers dark roast coffee",
+                "kind": "preference",
+                "pinned": true,
+                "tags": ["drinks", "morning"],
+                "source": "conversation"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{first}");
+        assert_eq!(first["kind"], "preference");
+        assert_eq!(first["source"], "conversation");
+        assert_eq!(first["pinned"], true);
+        assert_eq!(first["tags"], json!(["drinks", "morning"]));
+        assert!(first["created_at"].is_string() && first["updated_at"].is_string());
+
+        let (status, _) = json_request(
+            &app,
+            "POST",
+            "/api/v1/memories",
+            json!({
+                "text": "Works on compilers",
+                "kind": "fact",
+                "tags": ["work"]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let (status, filtered) = get_request(
+            &app,
+            "/api/v1/memories?kind=preference&tag=drinks&source=conversation&pinned=true&q=coffee&limit=1&offset=0",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{filtered}");
+        assert_eq!(filtered["total"], 1);
+        assert_eq!(filtered["data"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["has_more"], false);
+        assert_eq!(filtered["data"][0]["text"], "Prefers dark roast coffee");
+
+        // A non-matching query still reports the correct filtered total.
+        let (_, none) = get_request(&app, "/api/v1/memories?q=absent").await;
+        assert_eq!(none["total"], 0);
+        assert_eq!(none["data"], json!([]));
+
+        let id = first["id"].as_str().unwrap();
+        let (status, updated) = json_request(
+            &app,
+            "PATCH",
+            &format!("/api/v1/memories/{id}"),
+            json!({
+                "kind": "fact",
+                "tags": ["drinks", "espresso"],
+                "pinned": false,
+                "source": "manual"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["kind"], "fact");
+        assert_eq!(updated["tags"], json!(["drinks", "espresso"]));
+        assert_eq!(updated["pinned"], false);
+        assert_eq!(updated["source"], "manual");
+
+        let (_, paged) = get_request(&app, "/api/v1/memories?limit=1&offset=1").await;
+        assert_eq!(paged["total"], 2);
+        assert_eq!(paged["data"].as_array().unwrap().len(), 1);
+        assert_eq!(paged["has_more"], false);
+    }
+
+    #[tokio::test]
+    async fn auth_session_access_pairing_scope_ping_and_device_revoke() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let user = state.db.create_user("Ana", false).await.unwrap();
+        let pairing = state
+            .db
+            .create_pairing_request_for(
+                &user.id,
+                "Ana phone",
+                &[crate::client_auth::ClientScope::Inference],
+                300,
+            )
+            .await
+            .unwrap();
+        let claimed = state
+            .db
+            .claim_pairing_request_named(&pairing.request.id, &pairing.code, Some("Ana phone"))
+            .await
+            .unwrap();
+        let app = router(state.clone());
+
+        let (status, session) = get_request(&app, "/api/v1/auth/session").await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        assert_eq!(session["access"]["can_manage"], true);
+        assert_eq!(session["access"]["role"], "admin");
+        assert!(session["access"]["allowed_scopes"].is_array());
+        assert!(session["access"]["membership"].is_object());
+        assert!(session["access"]["device"].is_object());
+        assert!(session["access"]["principal"].is_object());
+        assert_eq!(session["access"]["data_scope"]["private_to_user"], true);
+        assert!(session["daemon"]["computer_name"].is_string());
+        let computer_name = session["daemon"]["computer_name"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let (status, info) = get_request(&app, "/api/v1/daemon/info").await;
+        assert_eq!(status, StatusCode::OK);
+        let instance_id = info["daemon"]["instance_id"].as_str().unwrap();
+        let (status, ping) = get_request(
+            &app,
+            &format!("/api/v1/daemon/ping?expected_instance_id={instance_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{ping}");
+        assert_eq!(ping["status"], "connected");
+        assert_eq!(ping["restarted"], false);
+        assert!(ping["started_at_ms"].is_i64());
+        let (status, mismatch) = get_request(
+            &app,
+            "/api/v1/daemon/ping?expected_instance_id=someone-else",
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{mismatch}");
+        assert_eq!(mismatch["error"]["code"], "identity_changed");
+
+        let (status, created) = json_request(
+            &app,
+            "POST",
+            "/api/v1/auth/pairings",
+            json!({
+                "client_name": "Tablet",
+                "scopes": ["inference"],
+                "user_id": user.id
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        assert!(created["warnings"].is_array());
+        assert!(created["previewReachability"]["advice"].is_string());
+        assert_eq!(created["data_scope"]["user_id"], user.id);
+        assert_eq!(created["data_scope"]["private_to_user"], true);
+        assert_eq!(created["data_scope"]["scopes"][0]["scope"], "inference");
+
+        let (status, renamed) = json_request(
+            &app,
+            "PUT",
+            "/api/v1/daemon/name",
+            json!({ "name": null, "reset_to_computer_name": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{renamed}");
+        assert_eq!(renamed["display_name"], computer_name);
+        assert_eq!(renamed["custom_name"], false);
+
+        let (status, invalid_port) = json_request(
+            &app,
+            "POST",
+            "/api/v1/daemon/local-api",
+            json!({
+                "enabled": true,
+                "localhost_only": true,
+                "require_api_key": true,
+                "port": 70000
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid_port}");
+        assert_eq!(invalid_port["error"]["code"], "invalid_port");
+        assert_eq!(invalid_port["error"]["details"]["max"], 65535);
+
+        let (status, revoked) = json_request(
+            &app,
+            "DELETE",
+            &format!("/api/v1/auth/users/{}/devices", user.id),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{revoked}");
+        assert_eq!(revoked["revoked"], 1);
+        assert_eq!(revoked["device_ids"][0], claimed.client.id);
+    }
+
+    #[tokio::test]
+    async fn conversation_search_snippets_and_message_pagination() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state);
+
+        let (status, conversation) =
+            json_request(&app, "POST", "/api/v1/conversations", json!({})).await;
+        assert_eq!(status, StatusCode::CREATED, "{conversation}");
+        assert_eq!(conversation["title"], "New conversation");
+        let id = conversation["id"].as_str().unwrap();
+        let mut message_ids = Vec::new();
+        for content in ["first message", "the needle is here", "third message"] {
+            let (status, message) = json_request(
+                &app,
+                "POST",
+                &format!("/api/v1/conversations/{id}/messages"),
+                json!({ "role": "user", "content": content, "parent_id": null }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{message}");
+            message_ids.push(message["id"].as_str().unwrap().to_owned());
+        }
+        let (status, updated) = json_request(
+            &app,
+            "PATCH",
+            &format!("/api/v1/conversations/{id}/messages/{}", message_ids[1]),
+            json!({ "metadata": { "reasoning_content": "a private thought" } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["reasoning"], "a private thought");
+
+        let (status, page) = get_request(
+            &app,
+            &format!("/api/v1/conversations/{id}/messages?limit=2&offset=0"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["total"], 3);
+        assert_eq!(page["has_more"], true);
+        assert_eq!(page["data"].as_array().unwrap().len(), 2);
+        assert_eq!(page["data"][1]["reasoning"], "a private thought");
+        let (_, tail) = get_request(
+            &app,
+            &format!("/api/v1/conversations/{id}/messages?limit=2&offset=2"),
+        )
+        .await;
+        assert_eq!(tail["has_more"], false);
+        assert_eq!(tail["data"].as_array().unwrap().len(), 1);
+
+        let (status, found) = get_request(&app, "/api/v1/conversations/search?q=needle").await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(found["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(found["matches"][0]["message_id"], message_ids[1]);
+        assert_eq!(found["matches"][0]["conversation_id"], id);
+        assert!(
+            found["matches"][0]["snippet"]
+                .as_str()
+                .unwrap()
+                .contains("needle")
+        );
+        assert_eq!(found["data"][0]["matches"][0]["message_id"], message_ids[1]);
+
+        let (_, listed) = get_request(&app, "/api/v1/conversations?q=needle").await;
+        assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["data"][0]["id"], id);
+        assert_eq!(listed["data"][0]["matches"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn automation_schedules_context_pagination_timezone_and_once_validation() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state);
+
+        let (status, overview) = get_request(&app, "/api/v1/automations/overview").await;
+        assert_eq!(status, StatusCode::OK, "{overview}");
+        assert!(overview["system_timezone"].is_string());
+        assert!(overview["system_utc_offset_minutes"].is_i64());
+        assert!(overview["system_utc_offset"].is_string());
+        assert!(overview["activity_total"].is_i64());
+        assert!(overview["dream_history_total"].is_i64());
+        let system_timezone = overview["system_timezone"].clone();
+        let system_offset = overview["system_utc_offset_minutes"].clone();
+
+        let (status, job) = json_request(
+            &app,
+            "POST",
+            "/api/v1/automations/jobs",
+            json!({
+                "name": "Daily review",
+                "prompt": "Check things",
+                "schedule_kind": "daily",
+                "daily_hour": 12,
+                "daily_minute": 5,
+                "enabled": false,
+                "allowed_tools": ["web_search"]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{job}");
+        let job_id = job["id"].as_str().unwrap().to_owned();
+
+        let (status, listed) = get_request(&app, "/api/v1/automations/jobs?limit=1&offset=0").await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        assert_eq!(listed["total"], 1);
+        let entry = &listed["data"][0];
+        assert_eq!(entry["owner"]["name"], "Owner");
+        assert_eq!(entry["effective_model"], Value::Null);
+        assert_eq!(entry["effective_tools"], json!(["web_search"]));
+        assert_eq!(entry["tool_count"], 1);
+        assert!(entry["schedule_summary"].is_string());
+        assert!(entry.get("zot").is_some());
+
+        let (status, detail) =
+            get_request(&app, &format!("/api/v1/automations/jobs/{job_id}")).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["job"]["id"], job_id);
+        assert!(detail["settings"]["timezone"].is_string());
+
+        // A one-time schedule needs a future run_at_ms, both on create and update.
+        let (status, missing_once) = json_request(
+            &app,
+            "POST",
+            "/api/v1/automations/jobs",
+            json!({
+                "name": "Once",
+                "prompt": "Do it",
+                "schedule_kind": "once",
+                "enabled": true
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{missing_once}");
+        let future = brazier_storage::automation_store::now_ms() + 3_600_000;
+        let (status, once) = json_request(
+            &app,
+            "POST",
+            "/api/v1/automations/jobs",
+            json!({
+                "name": "Once",
+                "prompt": "Do it",
+                "schedule_kind": "once",
+                "run_at_ms": future,
+                "enabled": true
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{once}");
+        assert_eq!(once["next_run_at_ms"], future);
+        let (status, patched) = json_request(
+            &app,
+            "PATCH",
+            &format!("/api/v1/automations/jobs/{job_id}"),
+            json!({ "schedule_kind": "once" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{patched}");
+
+        let (status, updated) = json_request(
+            &app,
+            "PUT",
+            "/api/v1/automations/settings",
+            json!({ "window_start_hour": 9, "window_end_hour": 17 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["timezone"], system_timezone);
+        assert_eq!(updated["utc_offset_minutes"], system_offset);
+
+        let (status, explicit) = json_request(
+            &app,
+            "PUT",
+            "/api/v1/automations/settings",
+            json!({ "timezone": "Custom/Zone", "utc_offset_minutes": 90 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{explicit}");
+        assert_eq!(explicit["timezone"], "Custom/Zone");
+        assert_eq!(explicit["utc_offset_minutes"], 90);
+
+        let (status, activity) =
+            get_request(&app, "/api/v1/automations/activity?limit=1&offset=0").await;
+        assert_eq!(status, StatusCode::OK, "{activity}");
+        assert!(activity["total"].is_i64());
+        let (status, dreams) =
+            get_request(&app, "/api/v1/automations/dream/history?limit=1&offset=0").await;
+        assert_eq!(status, StatusCode::OK, "{dreams}");
+        assert!(dreams["total"].is_i64());
+        assert!(dreams.get("dream_last_success_ms").is_some());
+    }
+
+    #[tokio::test]
+    async fn runtimes_update_check_and_computer_setup_and_memories() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state);
+
+        let (status, updates) =
+            json_request(&app, "POST", "/api/v1/runtimes/check-updates", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{updates}");
+        assert!(updates["data"].is_array());
+        assert_eq!(updates["updates"], updates["data"]);
+        assert!(updates["summary"]["total"].is_number());
+
+        let (status, setup) = get_request(&app, "/api/v1/computer/setup").await;
+        assert_eq!(status, StatusCode::OK, "{setup}");
+        assert!(setup["recipes"].as_array().is_some_and(|r| !r.is_empty()));
+        assert!(setup["adapters"].is_array());
+        assert!(setup["os_permissions"].is_object());
+
+        let (status, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/computer/sessions",
+            json!({ "title": "Memory test", "target": "desktop" }),
+        )
+        .await;
+        if status == StatusCode::BAD_REQUEST && cfg!(windows) {
+            return;
+        }
+        assert_eq!(status, StatusCode::OK, "{session}");
+        let id = session["id"].as_str().unwrap();
+        let (status, saved) = json_request(
+            &app,
+            "PUT",
+            &format!("/api/v1/computer/sessions/{id}/memories"),
+            json!({ "memories": ["fact one", "fact two", "fact one"] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["memories"], json!(["fact one", "fact two"]));
+
+        let (_, listed) =
+            get_request(&app, &format!("/api/v1/computer/sessions/{id}/memories")).await;
+        assert_eq!(listed["memories"], json!(["fact one", "fact two"]));
+
+        let (status, history) =
+            get_request(&app, &format!("/api/v1/computer/sessions/{id}/history")).await;
+        assert_eq!(status, StatusCode::OK, "{history}");
+        assert_eq!(history["memories"], json!(["fact one", "fact two"]));
+        assert!(history["steps"].is_array());
+
+        let (status, cleared) = json_request(
+            &app,
+            "DELETE",
+            &format!("/api/v1/computer/sessions/{id}/memories"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{cleared}");
+        assert_eq!(cleared["memories"], json!([]));
+    }
+
+    #[test]
+    fn fit_json_reports_fit_levels_and_unknown() {
+        let fits = fit_json(Some(16_000_000_000), Some(8_000_000_000));
+        assert_eq!(fits["level"], "fits");
+        assert_eq!(fits["fits"], true);
+        let tight = fit_json(Some(16_000_000_000), Some(15_000_000_000));
+        assert_eq!(tight["level"], "tight");
+        assert_eq!(tight["tight"], true);
+        let too_large = fit_json(Some(16_000_000_000), Some(20_000_000_000));
+        assert_eq!(too_large["level"], "too_large");
+        assert_eq!(too_large["fits"], false);
+        let unknown = fit_json(None, Some(1));
+        assert_eq!(unknown["level"], "unknown");
     }
 
     async fn get_request(app: &Router, uri: &str) -> (StatusCode, Value) {

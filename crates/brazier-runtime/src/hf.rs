@@ -14,6 +14,133 @@ pub struct SearchQuery {
     pub limit: Option<usize>,
 }
 
+/// Capabilities inferred from a Hub repository's tags for Discover filters and
+/// badges. These are hints, not a substitute for reading model metadata.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct HubCapabilities {
+    pub input_modalities: Vec<String>,
+    pub output_modalities: Vec<String>,
+    pub tools: bool,
+    pub reasoning: bool,
+    pub vision: bool,
+    pub audio: bool,
+    pub image_generation: bool,
+    pub video_generation: bool,
+    pub tasks: Vec<String>,
+    pub compatible_engines: Vec<String>,
+}
+
+fn infer_hub_capabilities(tags: &[String]) -> HubCapabilities {
+    let lower: Vec<String> = tags.iter().map(|tag| tag.to_ascii_lowercase()).collect();
+    let has = |needles: &[&str]| {
+        lower.iter().any(|tag| {
+            needles
+                .iter()
+                .any(|needle| tag == needle || tag.contains(needle))
+        })
+    };
+    let vision = has(&[
+        "image-text-to-text",
+        "image-to-text",
+        "multimodal",
+        "vision",
+        "vlm",
+        "llava",
+        "pixtral",
+        "computer-use",
+    ]);
+    let audio = has(&["audio", "speech", "whisper", "asr", "text-to-speech", "tts"]);
+    let video = has(&[
+        "text-to-video",
+        "image-to-video",
+        "video-generation",
+        "wan",
+        "ltx",
+    ]);
+    let image_generation = has(&[
+        "text-to-image",
+        "image-to-image",
+        "diffusers",
+        "stable-diffusion",
+        "flux",
+        "sdxl",
+    ]);
+    let tools = has(&[
+        "tool-use",
+        "tool_use",
+        "function-calling",
+        "function_calling",
+        "tool-calling",
+        "tool_calling",
+        "agent",
+    ]);
+    let reasoning = has(&["reasoning", "thinking", "chain-of-thought", "cot", "grpo"]);
+    let mut input_modalities = vec!["text".to_owned()];
+    if vision {
+        input_modalities.push("image".to_owned());
+    }
+    if audio {
+        input_modalities.push("audio".to_owned());
+    }
+    if video {
+        input_modalities.push("video".to_owned());
+    }
+    let mut output_modalities = vec!["text".to_owned()];
+    if image_generation {
+        output_modalities.push("image".to_owned());
+    }
+    if video {
+        output_modalities.push("video".to_owned());
+    }
+    if audio && has(&["text-to-speech", "tts", "audio-to-audio"]) {
+        output_modalities.push("audio".to_owned());
+    }
+    let tasks: Vec<String> = lower
+        .iter()
+        .filter(|tag| {
+            tag.as_str().contains("-to-")
+                || matches!(
+                    tag.as_str(),
+                    "text-generation"
+                        | "text-classification"
+                        | "automatic-speech-recognition"
+                        | "text-to-speech"
+                        | "image-classification"
+                )
+        })
+        .cloned()
+        .collect();
+    let engines = [
+        "llama.cpp",
+        "mlx-lm",
+        "mlx-vlm",
+        "stable-diffusion.cpp",
+        "whisper.cpp",
+        "streaming-asr",
+        "personaplex",
+        "vllm",
+        "vllm-omni",
+        "fish-mlx",
+    ];
+    let compatible_engines = engines
+        .iter()
+        .filter(|engine| compatible(tags, engine))
+        .map(|engine| (*engine).to_owned())
+        .collect();
+    HubCapabilities {
+        input_modalities,
+        output_modalities,
+        tools,
+        reasoning,
+        vision,
+        audio,
+        image_generation,
+        video_generation: video,
+        tasks,
+        compatible_engines,
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct HubModel {
     pub id: String,
@@ -25,6 +152,16 @@ pub struct HubModel {
     pub gated: bool,
     pub score: f64,
     pub preferred_quantizer: bool,
+    #[serde(default)]
+    pub pipeline_tag: Option<String>,
+    #[serde(default)]
+    pub parameter_count: Option<u64>,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub estimated_memory_bytes: Option<u64>,
+    #[serde(default)]
+    pub capabilities: HubCapabilities,
 }
 
 fn tag_matches(tag: &str, needle: &str) -> bool {
@@ -230,6 +367,26 @@ pub async fn search(
             }
             let downloads = value.get("downloads").and_then(Value::as_u64).unwrap_or(0);
             let likes = value.get("likes").and_then(Value::as_u64).unwrap_or(0);
+            let parameter_count = value
+                .pointer("/safetensors/total")
+                .and_then(Value::as_u64)
+                .or_else(|| value.get("totalParameters").and_then(Value::as_u64));
+            let sibling_bytes: u64 = value
+                .get("siblings")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|sibling| sibling.get("size").and_then(Value::as_u64))
+                .sum();
+            let size_bytes = value
+                .get("usedStorage")
+                .and_then(Value::as_u64)
+                .or_else(|| (sibling_bytes > 0).then_some(sibling_bytes));
+            // Prefer the repo's storage size; when only parameter count is
+            // available assume 16-bit weights as a rough planning estimate.
+            let estimated_memory_bytes =
+                size_bytes.or_else(|| parameter_count.and_then(|count| count.checked_mul(2)));
+            let capabilities = infer_hub_capabilities(&tags);
             let preferred_quantizer = author.eq_ignore_ascii_case("unsloth")
                 || id.to_ascii_lowercase().contains("unsloth");
             let score = (downloads as f64 + 1.0).ln()
@@ -250,6 +407,14 @@ pub async fn search(
                     .is_some_and(|gated| gated == true || gated.as_str().is_some()),
                 score,
                 preferred_quantizer,
+                pipeline_tag: value
+                    .get("pipeline_tag")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                parameter_count,
+                size_bytes,
+                estimated_memory_bytes,
+                capabilities,
             })
         })
         .collect::<Vec<_>>();
@@ -886,5 +1051,24 @@ mod tests {
             lfs_sha256(&serde_json::json!({ "lfs": { "oid": "git-sha-is-not-enough" } })),
             None
         );
+    }
+
+    #[test]
+    fn infers_capabilities_from_hub_tags() {
+        let caps = infer_hub_capabilities(&[
+            "gguf".into(),
+            "image-text-to-text".into(),
+            "tool-use".into(),
+            "reasoning".into(),
+        ]);
+        assert!(caps.vision);
+        assert!(caps.tools);
+        assert!(caps.reasoning);
+        assert!(caps.input_modalities.contains(&"image".to_owned()));
+        assert!(caps.compatible_engines.contains(&"llama.cpp".to_owned()));
+
+        let video = infer_hub_capabilities(&["diffusers".into(), "text-to-video".into()]);
+        assert!(video.video_generation);
+        assert!(video.output_modalities.contains(&"video".to_owned()));
     }
 }

@@ -475,7 +475,11 @@ pub struct AutomationActivity {
     pub tokens_used: Option<i64>,
     pub elapsed_ms: Option<i64>,
     pub created_at: String,
+    #[serde(default)]
+    pub created_at_ms: i64,
     pub finished_at: Option<String>,
+    #[serde(default)]
+    pub finished_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -504,7 +508,13 @@ pub struct DreamRunRecord {
     pub memory_revision_after: i64,
     pub source_cursor_ms: i64,
     pub created_at: String,
+    /// Creation time as Unix epoch milliseconds, so clients can render it in
+    /// local time without parsing SQLite's UTC timestamp format.
+    #[serde(default)]
+    pub created_at_ms: i64,
     pub reverted_at: Option<String>,
+    #[serde(default)]
+    pub reverted_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -592,6 +602,18 @@ pub struct AutomationsOverview {
     pub host_instance_id: String,
     pub daemon_version: String,
     pub settings: AutomationSettings,
+    /// Host-derived local timezone and UTC offset, so a client can show the
+    /// system-derived values without trusting its own clock.
+    #[serde(default)]
+    pub system_timezone: String,
+    #[serde(default)]
+    pub system_utc_offset_minutes: i32,
+    #[serde(default)]
+    pub system_utc_offset: String,
+    #[serde(default)]
+    pub dream_last_success_ms: Option<i64>,
+    #[serde(default)]
+    pub dream_last_attempt_ms: Option<i64>,
     #[serde(default)]
     pub host_resources: Option<HostResources>,
     pub memory_preference: Value,
@@ -610,6 +632,19 @@ pub struct AutomationsOverview {
     /// Canonical default dreaming prompt so clients share one source of truth.
     #[serde(default)]
     pub default_dream_prompt: String,
+    /// Total activity/dream rows available before overview pagination.
+    #[serde(default)]
+    pub activity_total: i64,
+    #[serde(default)]
+    pub dream_history_total: i64,
+    #[serde(default)]
+    pub activity_offset: i64,
+    #[serde(default)]
+    pub activity_limit: i64,
+    #[serde(default)]
+    pub dream_history_offset: i64,
+    #[serde(default)]
+    pub dream_history_limit: i64,
 }
 
 #[cfg(test)]
