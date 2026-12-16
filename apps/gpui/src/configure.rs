@@ -111,7 +111,9 @@ fn numeric_field(key: &str) -> Option<crate::ember::NumericField> {
         "n_cpu_moe" => NumericField::integer("MoE layers on CPU", 0, 999),
         "repeat_last_n" => NumericField::integer("Repetition window", -1, 1_000_000),
         "seed" => NumericField::integer("Seed", -1, i64::MAX),
-        "gpu_memory_gib" | "ram_memory_gib" => NumericField::decimal("Memory budget", 0., 1_048_576.),
+        "gpu_memory_gib" | "ram_memory_gib" => {
+            NumericField::decimal("Memory budget", 0., 1_048_576.)
+        }
         "width" | "height" => NumericField::integer("Size", 64, 8192),
         "steps" => NumericField::integer("Steps", 1, 500),
         "cfg_scale" => NumericField::decimal("CFG scale", 0., 50.),
@@ -134,11 +136,17 @@ fn numeric_field(key: &str) -> Option<crate::ember::NumericField> {
         "dry_base" => NumericField::decimal("DRY base", 1., 100.),
         "dry_allowed_length" => NumericField::integer("DRY allowed length", 1, 100_000),
         "mtp_draft_tokens" => NumericField::integer("MTP draft tokens", 1, 1024),
-        "rope_freq_base" | "rope_freq_scale" | "yarn_orig_ctx" => NumericField::decimal("RoPE value", 0., 1_000_000.),
+        "rope_freq_base" | "rope_freq_scale" | "yarn_orig_ctx" => {
+            NumericField::decimal("RoPE value", 0., 1_000_000.)
+        }
         "defrag_threshold" => NumericField::decimal("Defrag threshold", 0., 1.),
         "beam_size" | "best_of" => NumericField::integer("Decoding beams", 1, 64),
-        "max_context" | "max_len" | "lookahead" => NumericField::integer("Transcription window", 0, 1_000_000),
-        "word_threshold" | "entropy_threshold" | "logprob_threshold" | "no_speech_threshold" => NumericField::decimal("Threshold", -100., 100.),
+        "max_context" | "max_len" | "lookahead" => {
+            NumericField::integer("Transcription window", 0, 1_000_000)
+        }
+        "word_threshold" | "entropy_threshold" | "logprob_threshold" | "no_speech_threshold" => {
+            NumericField::decimal("Threshold", -100., 100.)
+        }
         _ => return None,
     })
 }
@@ -146,10 +154,14 @@ fn numeric_field(key: &str) -> Option<crate::ember::NumericField> {
 fn profile_field_help(key: &str) -> Option<String> {
     let field = numeric_field(key);
     let text = match key {
-        "gpu_memory_gib" => "Maximum GPU memory this model may use, in GiB. Leave blank to inherit.",
+        "gpu_memory_gib" => {
+            "Maximum GPU memory this model may use, in GiB. Leave blank to inherit."
+        }
         "ram_memory_gib" => "Maximum system RAM this model may use, in GiB.",
         "ssd_streaming" => "Stream layers from disk when the model does not fit in memory.",
-        "context_size" => "Prompt context window in tokens. Must not exceed the model's trained maximum.",
+        "context_size" => {
+            "Prompt context window in tokens. Must not exceed the model's trained maximum."
+        }
         "max_tokens" => "Maximum generated tokens per reply. Blank uses the model default.",
         "temperature" => "Sampling randomness: 0 is deterministic, 2 is most creative. Step 0.05.",
         "top_p" => "Nucleus sampling cutoff from 0 to 1. Lower values are more focused.",
@@ -157,16 +169,22 @@ fn profile_field_help(key: &str) -> Option<String> {
         "min_p" => "Minimum relative probability for sampled tokens (0–1).",
         "typical_p" => "Typical sampling mass cutoff (0–1).",
         "repeat_penalty" => "Penalty applied to recently repeated tokens (1.0 = off).",
-        "repeat_last_n" => "How many recent tokens the repetition penalty considers (-1 = context size).",
+        "repeat_last_n" => {
+            "How many recent tokens the repetition penalty considers (-1 = context size)."
+        }
         "presence_penalty" | "frequency_penalty" => "OpenAI-style token penalty from -2 to 2.",
         "reasoning_budget_tokens" => "Thinking token budget used when reasoning mode is budget.",
-        "gpu_layers" => "Layers offloaded to the GPU. -1 lets llama.cpp choose automatically; 0 keeps weights on CPU.",
+        "gpu_layers" => {
+            "Layers offloaded to the GPU. -1 lets llama.cpp choose automatically; 0 keeps weights on CPU."
+        }
         "threads" => "CPU worker threads (1–4096). Blank inherits the host setting.",
         "batch_size" => "Prompt batch size processed per step (32–8192).",
         "ubatch_size" => "Physical micro-batch size (1–8192).",
         "flash_attention" => "Enable flash attention for lower memory use on supported GPUs.",
         "enable_reasoning" => "Let a reasoning model think before answering.",
-        "drop_reasoning_between_turns" => "Omit earlier thinking from multi-turn context to save tokens.",
+        "drop_reasoning_between_turns" => {
+            "Omit earlier thinking from multi-turn context to save tokens."
+        }
         "max_subagents" => "Most concurrent subagents this model may coordinate (1–16).",
         "width" | "height" => "Generation size in pixels (64–8192).",
         "steps" => "Diffusion sampling steps (1–500). More steps cost more time.",
@@ -177,10 +195,14 @@ fn profile_field_help(key: &str) -> Option<String> {
         "max_vram" => "GPU graph memory budget in GiB (0–1048576).",
         "seed" => "Random seed. -1 chooses a new seed each run.",
         "temperature_whisper" => "Decoding randomness for transcription (0–1).",
-        "beam_size" | "best_of" => "Beam search width (1–64). Higher is slower but can be more accurate.",
+        "beam_size" | "best_of" => {
+            "Beam search width (1–64). Higher is slower but can be more accurate."
+        }
         "language" => "Spoken language code such as en, de, or auto.",
         "translate" => "Translate the transcript to English.",
-        "vae_tiling" | "vae_on_cpu" | "clip_on_cpu" | "diffusion_fa" => "Memory-saving option; leave on Default unless you hit out-of-memory errors.",
+        "vae_tiling" | "vae_on_cpu" | "clip_on_cpu" | "diffusion_fa" => {
+            "Memory-saving option; leave on Default unless you hit out-of-memory errors."
+        }
         "offload_to_cpu" => "Move idle model components to system RAM.",
         "auto_fit" => "Let stable-diffusion.cpp choose placement automatically.",
         "stream_layers" => "Stream weights through VRAM per layer to reduce peak memory.",
@@ -717,11 +739,7 @@ impl Editor {
         }
     }
 
-    pub(crate) fn reset_fields(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Desktop>,
-    ) {
+    pub(crate) fn reset_fields(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
         for (key, _, input) in &self.fields {
             let value = &self.original[*key];
             let display = if value.is_null() {
@@ -740,7 +758,10 @@ impl Editor {
             };
             area.update(cx, |state, cx| state.set_value(display, window, cx));
         }
-        self.loras = self.original["loras"].as_array().cloned().unwrap_or_default();
+        self.loras = self.original["loras"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         self.control_nets = self.original["control_nets"]
             .as_array()
             .cloned()
@@ -891,11 +912,7 @@ impl Editor {
                     }
                     Ok(None) => Value::Null,
                     Err(message) => {
-                        return Err(anyhow::anyhow!(
-                            "{}: {}",
-                            profile_field_label(key),
-                            message
-                        ));
+                        return Err(anyhow::anyhow!("{}: {}", profile_field_label(key), message));
                     }
                 }
             } else {
@@ -1214,7 +1231,10 @@ impl Build {
         window: &mut Window,
         cx: &mut Context<Desktop>,
     ) {
-        if let Some(index) = ENGINES.iter().position(|(candidate, ..)| *candidate == engine) {
+        if let Some(index) = ENGINES
+            .iter()
+            .position(|(candidate, ..)| *candidate == engine)
+        {
             self.choose(index, window, cx);
         }
         self.repo.update(cx, |state, cx| {
@@ -1222,7 +1242,12 @@ impl Build {
         });
         self.revision.update(cx, |state, cx| {
             state.set_value(
-                if revision.is_empty() { "main" } else { revision }.to_owned(),
+                if revision.is_empty() {
+                    "main"
+                } else {
+                    revision
+                }
+                .to_owned(),
                 window,
                 cx,
             )
@@ -1286,11 +1311,8 @@ impl Build {
         let jobs = if jobs_raw.trim().is_empty() {
             None
         } else {
-            let field = crate::ember::NumericField::optional_integer(
-                "Parallel build jobs",
-                1,
-                65535,
-            );
+            let field =
+                crate::ember::NumericField::optional_integer("Parallel build jobs", 1, 65535);
             match field.parse(&jobs_raw) {
                 Ok(Some(value)) => Some(value as u16),
                 Ok(None) => None,
@@ -2485,23 +2507,32 @@ impl Desktop {
                 format!("{target} · Unavailable")
             };
             target_row = target_row.child(
-                control(format!("build-target-{target}"), label, self.build.target == target, cx)
-                    .tooltip(if available {
-                        detail.clone()
-                    } else {
-                        format!("{target} is unavailable on this host: {detail}")
-                    })
-                    .disabled(self.busy || !available)
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.build.target = target;
-                        cx.notify()
-                    })),
+                control(
+                    format!("build-target-{target}"),
+                    label,
+                    self.build.target == target,
+                    cx,
+                )
+                .tooltip(if available {
+                    detail.clone()
+                } else {
+                    format!("{target} is unavailable on this host: {detail}")
+                })
+                .disabled(self.busy || !available)
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.build.target = target;
+                    cx.notify()
+                })),
             );
             if self.build.target == target || !available {
                 target_details = target_details.child(caption(
                     format!(
                         "{target}{} · {}",
-                        if self.build.target == target { " (selected)" } else { "" },
+                        if self.build.target == target {
+                            " (selected)"
+                        } else {
+                            ""
+                        },
                         detail
                     ),
                     cx,
@@ -2536,7 +2567,10 @@ impl Desktop {
                             .aria_label("Parallel build jobs · automatic (1–65535)")
                             .disabled(self.busy),
                     )
-                    .child(caption("Leave blank for automatic (half the available CPU threads).", cx))
+                    .child(caption(
+                        "Leave blank for automatic (half the available CPU threads).",
+                        cx,
+                    ))
                     .child(crate::ember::field_label("Build name (optional)", cx))
                     .child(
                         crate::ember::field(&self.build.name, cx)
@@ -2577,7 +2611,7 @@ impl Desktop {
         } else {
             for (i, tool) in tools.iter().enumerate() {
                 let available = tool["available"] == true;
-                let mut row_div = row()
+                let row_div = row()
                     .gap_2()
                     .flex_wrap()
                     .items_center()
@@ -2603,12 +2637,12 @@ impl Desktop {
                             .text_color(cx.theme().muted_foreground),
                         )
                     });
-                toolchain = toolchain.child(row_div.child(caption(
-                    text(&tool["required_for"]),
-                    cx,
-                )));
+                toolchain =
+                    toolchain.child(row_div.child(caption(text(&tool["required_for"]), cx)));
                 if !available
-                    && let Some(hint) = tool["install_hint"].as_str().filter(|hint| !hint.is_empty())
+                    && let Some(hint) = tool["install_hint"]
+                        .as_str()
+                        .filter(|hint| !hint.is_empty())
                 {
                     toolchain = toolchain.child(caption(format!("Install · {hint}"), cx));
                 }
@@ -2668,10 +2702,15 @@ impl Desktop {
                                 cx.notify();
                             })),
                     )
-                    .child(caption(format!(
-                        "{} · {} · {}",
-                        current_engine, self.build.target, host_platform()
-                    ), cx)),
+                    .child(caption(
+                        format!(
+                            "{} · {} · {}",
+                            current_engine,
+                            self.build.target,
+                            host_platform()
+                        ),
+                        cx,
+                    )),
             );
         if preview_current {
             let plan = &self.panel;
@@ -2692,14 +2731,12 @@ impl Desktop {
                         .filter_map(Value::as_str),
                 )
                 .unwrap_or_default();
-                plan_card = plan_card
-                    .child(caption(text(&command["label"]), cx))
-                    .child(
-                        div()
-                            .font_family("monospace")
-                            .text_size(px(11.5))
-                            .child(format!("{} {args}", text(&command["program"]))),
-                    );
+                plan_card = plan_card.child(caption(text(&command["label"]), cx)).child(
+                    div()
+                        .font_family("monospace")
+                        .text_size(px(11.5))
+                        .child(format!("{} {args}", text(&command["program"]))),
+                );
             }
         }
         if !trusted {
@@ -2724,9 +2761,7 @@ impl Desktop {
                         })),
                 );
         }
-        let can_build = trusted
-            || self.manage.build_trusted
-            ;
+        let can_build = trusted || self.manage.build_trusted;
         plan_card = plan_card.child(
             row()
                 .gap_2()
@@ -2784,27 +2819,28 @@ impl Desktop {
                             .when(self.manage.build_running, |r| {
                                 r.child(crate::ember::spinner(cx))
                             })
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(if self.manage.build_running {
-                                        format!("Building · {phase}")
-                                    } else if self.manage.build_error.is_some() {
-                                        "Build failed".to_owned()
-                                    } else {
-                                        "Build finished".to_owned()
-                                    }),
-                            ),
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(
+                                if self.manage.build_running {
+                                    format!("Building · {phase}")
+                                } else if self.manage.build_error.is_some() {
+                                    "Build failed".to_owned()
+                                } else {
+                                    "Build finished".to_owned()
+                                },
+                            )),
                     )
-                    .when(self.manage.build_running && self.manage.build_id.is_some(), |r| {
-                        r.child(
-                            control("cancel-build-stream", "Cancel build", false, cx)
-                                .danger()
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    v.cancel_build_stream(cx);
-                                })),
-                        )
-                    }),
+                    .when(
+                        self.manage.build_running && self.manage.build_id.is_some(),
+                        |r| {
+                            r.child(
+                                control("cancel-build-stream", "Cancel build", false, cx)
+                                    .danger()
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.cancel_build_stream(cx);
+                                    })),
+                            )
+                        },
+                    ),
             );
             if self.manage.build_running || percent > 0.0 {
                 progress = progress.child(
@@ -2875,10 +2911,10 @@ impl Desktop {
 mod tests {
     use super::{
         Editor, Flag, Number, Value, build_preview_is_current, build_repo_trusted,
-        build_targets_for, capabilities_for_model, convert,
-        inherited_defaults, json, monospace_field, multiline_field, multiline_rows, numeric_field,
-        profile_field_help, profile_field_label, profile_group_id, profile_group_rank,
-        profile_is_empty, schema, uses_integrated_gpu_vulkan_defaults,
+        build_targets_for, capabilities_for_model, convert, inherited_defaults, json,
+        monospace_field, multiline_field, multiline_rows, numeric_field, profile_field_help,
+        profile_field_label, profile_group_id, profile_group_rank, profile_is_empty, schema,
+        uses_integrated_gpu_vulkan_defaults,
     };
 
     #[test]
@@ -3283,7 +3319,11 @@ mod tests {
         assert_eq!(temperature.parse("0.7"), Ok(Some(0.7)));
         let context = numeric_field("context_size").unwrap();
         assert!(context.parse("0").is_err());
-        assert!(profile_field_help("context_size").unwrap().contains("tokens"));
+        assert!(
+            profile_field_help("context_size")
+                .unwrap()
+                .contains("tokens")
+        );
         assert!(profile_field_help("temperature").unwrap().contains("0"));
     }
 
@@ -3304,5 +3344,4 @@ mod tests {
         assert!(build_targets_for("llama.cpp").contains(&"auto"));
         assert!(!build_targets_for("vllm").contains(&"auto"));
     }
-
 }

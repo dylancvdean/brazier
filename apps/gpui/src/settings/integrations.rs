@@ -211,7 +211,12 @@ impl Desktop {
         cx.notify();
     }
 
-    fn test_integration_draft(&mut self, section: Section, existing: Value, cx: &mut Context<Self>) {
+    fn test_integration_draft(
+        &mut self,
+        section: Section,
+        existing: Value,
+        cx: &mut Context<Self>,
+    ) {
         let Some(host) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
@@ -226,7 +231,8 @@ impl Desktop {
         let body = match integration(section, &existing, self.settings.original.clone(), patch) {
             Ok(Some(Change::Integration(_, _, body))) => body,
             Ok(_) => {
-                self.settings.draft_test = Some(json!({"error": "Complete the required fields before testing."}));
+                self.settings.draft_test =
+                    Some(json!({"error": "Complete the required fields before testing."}));
                 cx.notify();
                 return;
             }
@@ -237,7 +243,9 @@ impl Desktop {
             }
         };
         let key = (self.preference_scope.clone(), false, "__draft".to_owned());
-        self.manage.integration_status.insert(key.clone(), (Value::Null, Value::Null));
+        self.manage
+            .integration_status
+            .insert(key.clone(), (Value::Null, Value::Null));
         self.settings.draft_test = Some(Value::Null);
         let work = self.runtime.spawn(async move {
             let response = checked(
@@ -306,9 +314,17 @@ impl Desktop {
             let creating = existing.is_null();
             let mut card = section_card(cx)
                 .child(heading(if creating {
-                    if mcp { "Add MCP server" } else { "Add remote server" }
+                    if mcp {
+                        "Add MCP server"
+                    } else {
+                        "Add remote server"
+                    }
                 } else {
-                    if mcp { "Edit MCP server" } else { "Edit remote server" }
+                    if mcp {
+                        "Edit MCP server"
+                    } else {
+                        "Edit remote server"
+                    }
                 }))
                 .child(self.settings_fields(fields, cx));
             if !mcp {
@@ -363,34 +379,49 @@ impl Desktop {
                     Some(value) => status_text(false, Some(value)),
                     None => "Draft test checks the URL and key without saving.".to_owned(),
                 };
-                card = card.child(
-                    row()
-                        .gap(px(space::SM))
-                        .flex_wrap()
-                        .items_center()
-                        .child(
-                            control("test-draft", test_label, false, cx)
-                                .disabled(self.busy || self.settings.draft_test.as_ref().is_some_and(Value::is_null))
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.test_integration_draft(Remote, existing.clone(), cx);
-                                })),
-                        )
-                        .when(creating, |r| {
-                            r.child(control("strata-defaults", "Use Strata defaults", false, cx)
-                                .on_click(cx.listener(|v, _, w, cx| {
-                                    let mut set = |key: &str, value: &str, cx: &mut Context<Desktop>| {
-                                        if let Some(input) = v.settings.inputs.get(key).cloned() {
-                                            input.update(cx, |state, cx| state.set_value(value, w, cx));
-                                        }
-                                    };
-                                    set("id", "strata", cx);
-                                    set("label", "Strata", cx);
-                                    set("base_url", "http://127.0.0.1:8080/v1", cx);
-                                    cx.notify();
-                                })))
-                        }),
-                )
-                .child(caption(status, cx));
+                card = card
+                    .child(
+                        row()
+                            .gap(px(space::SM))
+                            .flex_wrap()
+                            .items_center()
+                            .child(
+                                control("test-draft", test_label, false, cx)
+                                    .disabled(
+                                        self.busy
+                                            || self
+                                                .settings
+                                                .draft_test
+                                                .as_ref()
+                                                .is_some_and(Value::is_null),
+                                    )
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.test_integration_draft(Remote, existing.clone(), cx);
+                                    })),
+                            )
+                            .when(creating, |r| {
+                                r.child(
+                                    control("strata-defaults", "Use Strata defaults", false, cx)
+                                        .on_click(cx.listener(|v, _, w, cx| {
+                                        let mut set =
+                                            |key: &str, value: &str, cx: &mut Context<Desktop>| {
+                                                if let Some(input) =
+                                                    v.settings.inputs.get(key).cloned()
+                                                {
+                                                    input.update(cx, |state, cx| {
+                                                        state.set_value(value, w, cx)
+                                                    });
+                                                }
+                                            };
+                                        set("id", "strata", cx);
+                                        set("label", "Strata", cx);
+                                        set("base_url", "http://127.0.0.1:8080/v1", cx);
+                                        cx.notify();
+                                    })),
+                                )
+                            }),
+                    )
+                    .child(caption(status, cx));
             }
             return body.child(card);
         }
@@ -479,7 +510,8 @@ impl Desktop {
                         )
                     } else {
                         format!(
-                            "{} · {}", base_url,
+                            "{} · {}",
+                            base_url,
                             if server["has_api_key"] == true {
                                 "API key saved"
                             } else {
@@ -508,16 +540,26 @@ impl Desktop {
             if mcp && !tools.is_empty() {
                 let id_key = id.clone();
                 card = card.child(
-                    control(("mcp-tools-toggle", i), format!("{} cached tools", tools.len()), tools_open, cx)
-                        .icon(if tools_open { Glyph::ChevronDown } else { Glyph::ChevronRight })
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.settings.server_tools_open = if v.settings.server_tools_open.as_deref() == Some(id_key.as_str()) {
+                    control(
+                        ("mcp-tools-toggle", i),
+                        format!("{} cached tools", tools.len()),
+                        tools_open,
+                        cx,
+                    )
+                    .icon(if tools_open {
+                        Glyph::ChevronDown
+                    } else {
+                        Glyph::ChevronRight
+                    })
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.settings.server_tools_open =
+                            if v.settings.server_tools_open.as_deref() == Some(id_key.as_str()) {
                                 None
                             } else {
                                 Some(id_key.clone())
                             };
-                            cx.notify();
-                        })),
+                        cx.notify();
+                    })),
                 );
                 if tools_open {
                     for tool in tools {
@@ -627,9 +669,7 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Change, Kind, Remote, display, integration, json, slug_id, status_text,
-    };
+    use super::{Change, Kind, Remote, display, integration, json, slug_id, status_text};
 
     #[test]
     fn connection_status_reports_empty_model_lists_and_per_server_failures() {

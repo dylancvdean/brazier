@@ -71,7 +71,11 @@ pub fn humanize_timestamp(raw: &str) -> String {
         return format_local_datetime(naive.and_utc().with_timezone(&Local));
     }
     if let Ok(seconds) = raw.parse::<i64>() {
-        let millis = if raw.len() >= 13 { seconds } else { seconds * 1000 };
+        let millis = if raw.len() >= 13 {
+            seconds
+        } else {
+            seconds * 1000
+        };
         return format_datetime_millis(millis);
     }
     raw.to_owned()
@@ -255,11 +259,7 @@ impl NumericField {
 
     pub fn clamp(&self, value: f64) -> f64 {
         let value = value.clamp(self.min, self.max);
-        if self.integer {
-            value.round()
-        } else {
-            value
-        }
+        if self.integer { value.round() } else { value }
     }
 
     /// Strict validation with a user-facing range message.
@@ -377,12 +377,7 @@ pub fn clamp_number(value: f64, min: f64, max: f64) -> f64 {
     value.clamp(min, max)
 }
 
-pub fn parse_bounded_integer(
-    label: &str,
-    raw: &str,
-    min: i64,
-    max: i64,
-) -> Result<i64, String> {
+pub fn parse_bounded_integer(label: &str, raw: &str, min: i64, max: i64) -> Result<i64, String> {
     let field = NumericField::integer(label, min, max);
     match field.parse(raw)? {
         Some(value) => Ok(value as i64),
@@ -390,12 +385,7 @@ pub fn parse_bounded_integer(
     }
 }
 
-pub fn parse_bounded_decimal(
-    label: &str,
-    raw: &str,
-    min: f64,
-    max: f64,
-) -> Result<f64, String> {
+pub fn parse_bounded_decimal(label: &str, raw: &str, min: f64, max: f64) -> Result<f64, String> {
     let field = NumericField::decimal(label, min, max);
     match field.parse(raw)? {
         Some(value) => Ok(value),
@@ -844,7 +834,9 @@ mod tests {
         assert_eq!(format_elapsed(Duration::from_secs(125)), "2m 5s");
         assert_eq!(format_elapsed(Duration::from_secs(3900)), "1h 5m");
         assert_eq!(format_elapsed_secs(90), "1m 30s");
-        assert!(format_clock_local_secs(0).contains("PM") || format_clock_local_secs(0).contains("AM"));
+        assert!(
+            format_clock_local_secs(0).contains("PM") || format_clock_local_secs(0).contains("AM")
+        );
         assert_eq!(relative_time(100, 100), "just now");
         assert_eq!(relative_time(100, 400), "5m ago");
         assert_eq!(relative_time(500, 100), "in 6m");
@@ -871,11 +863,11 @@ mod tests {
         assert_eq!(optional.commit_clamped("200"), Ok(Some(64.)));
         let decimal = NumericField::decimal("Temperature", 0., 2.);
         assert_eq!(decimal.normalize(0.70), "0.7");
-        assert_eq!(decimal.parse("2.5").unwrap_err(), "Temperature must be between 0 and 2.");
         assert_eq!(
-            parse_bounded_integer("Layers", "-1", -1, 999),
-            Ok(-1)
+            decimal.parse("2.5").unwrap_err(),
+            "Temperature must be between 0 and 2."
         );
+        assert_eq!(parse_bounded_integer("Layers", "-1", -1, 999), Ok(-1));
         assert_eq!(parse_bounded_decimal("Top P", "0.9", 0., 1.), Ok(0.9));
     }
 
@@ -913,7 +905,10 @@ mod tests {
     fn middle_truncation_and_contrast_helpers() {
         assert_eq!(middle_truncate("abcdef", 6), "abcdef");
         assert_eq!(middle_truncate("abcdefgh", 5), "ab…gh");
-        assert_eq!(middle_truncate("/Users/dylan/very/long/path/model.gguf", 18), "/Users/dy…del.gguf");
+        assert_eq!(
+            middle_truncate("/Users/dylan/very/long/path/model.gguf", 18),
+            "/Users/dy…del.gguf"
+        );
         assert_eq!(contrast_ink_rgb(0x000000), 0xffffff);
         assert_eq!(contrast_ink_rgb(0xffffff), 0x111111);
         assert_eq!(contrast_ink_rgb(0xff8a3d), 0x111111);
@@ -923,23 +918,39 @@ mod tests {
     #[test]
     fn errors_are_humanized_but_keep_meaningful_context() {
         assert_eq!(
-            humanize_error("error sending request for url (https://example.org/api/v1/daemon/info)"),
+            humanize_error(
+                "error sending request for url (https://example.org/api/v1/daemon/info)"
+            ),
             "Could not reach the host. Check your network connection and that the host is running."
         );
-        assert!(humanize_error("tcp connect error: Connection refused (os error 61)")
-            .contains("Could not connect to the host"));
-        assert!(humanize_error("dns error: failed to lookup address information")
-            .contains("Could not find that host"));
+        assert!(
+            humanize_error("tcp connect error: Connection refused (os error 61)")
+                .contains("Could not connect to the host")
+        );
+        assert!(
+            humanize_error("dns error: failed to lookup address information")
+                .contains("Could not find that host")
+        );
         assert!(humanize_error("operation timed out").contains("too long to respond"));
-        assert!(humanize_error("401 Unauthorized · invalid api key")
-            .contains("access to this host was rejected"));
-        assert!(humanize_error("404 Not Found · The daemon could not find it")
-            .contains("could not find"));
+        assert!(
+            humanize_error("401 Unauthorized · invalid api key")
+                .contains("access to this host was rejected")
+        );
+        assert!(
+            humanize_error("404 Not Found · The daemon could not find it")
+                .contains("could not find")
+        );
         assert!(humanize_error("502 Bad Gateway").contains("internal problem"));
-        assert!(humanize_error("The host at this address has a different identity than the saved connection.")
-            .contains("different identity"));
+        assert!(
+            humanize_error(
+                "The host at this address has a different identity than the saved connection."
+            )
+            .contains("different identity")
+        );
         assert_eq!(
-            humanize_error("Could not save preferences · error sending request for url (https://x)"),
+            humanize_error(
+                "Could not save preferences · error sending request for url (https://x)"
+            ),
             "Could not save preferences · Could not reach the host. Check your network connection and that the host is running."
         );
         assert_eq!(

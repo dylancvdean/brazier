@@ -61,10 +61,11 @@ pub(crate) async fn load(api: &Daemon, section: Section) -> Result<Value> {
             data["setup"] = get(api, "/api/v1/computer/setup")
                 .await
                 .unwrap_or(Value::Null);
-            data["setups"] = json!(api
-                .list("/api/v1/recommendations/setups")
-                .await
-                .unwrap_or_default());
+            data["setups"] = json!(
+                api.list("/api/v1/recommendations/setups")
+                    .await
+                    .unwrap_or_default()
+            );
         }
         Mcp => data["catalog"] = get(api, "/api/v1/tools").await.unwrap_or_default()["data"].take(),
         Agent => {
@@ -242,9 +243,7 @@ fn automation_summary(method: &Method, suffix: &str, value: &Value) -> String {
                     .unwrap_or("Ran goal check")
                     .to_owned();
             }
-            if suffix.starts_with("dream/")
-                && !suffix.ends_with("/revert")
-            {
+            if suffix.starts_with("dream/") && !suffix.ends_with("/revert") {
                 let added = value["created_count"].as_u64().unwrap_or(0);
                 let updated = value["updated_count"].as_u64().unwrap_or(0);
                 let removed = value["deleted_count"].as_u64().unwrap_or(0);

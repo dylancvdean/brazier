@@ -134,7 +134,11 @@ impl Desktop {
         let mut swatches = row().gap_2().flex_wrap();
         for a in ACCENTS {
             let selected = accent == a.id;
-            let swatch_color = if cx.theme().is_dark() { a.dark } else { a.light };
+            let swatch_color = if cx.theme().is_dark() {
+                a.dark
+            } else {
+                a.light
+            };
             let check_ink = ember::contrast_ink_rgb(swatch_color);
             let swatch = div()
                 .flex()

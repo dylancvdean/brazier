@@ -1,5 +1,4 @@
 use super::*;
-use crate::panels::entries;
 use gpui_kit::base::{HandleEdge, resize_handle};
 use gpui_kit::component::FocusTrapElement;
 use gpui_kit::component::TitleBar;
@@ -375,11 +374,7 @@ fn highlighted_snippet(
         .line_height(relative(1.35));
     let tip = snippet.clone();
     if query_lower.is_empty() || lower.len() != snippet.len() {
-        line = line.child(
-            div()
-                .text_color(cx.theme().muted_foreground)
-                .child(snippet),
-        );
+        line = line.child(div().text_color(cx.theme().muted_foreground).child(snippet));
     } else {
         let mut cursor = 0usize;
         while let Some(found) = lower[cursor..].find(&query_lower) {
@@ -430,9 +425,8 @@ pub fn refresh_menus_for(modes: &Value, capabilities: MenuCapabilities, cx: &mut
     #[cfg(not(target_os = "macos"))]
     {
         if cx.has_global::<gpui_kit::component::GlobalState>() {
-            gpui_kit::component::GlobalState::global_mut(cx).set_app_menus(
-                menus.into_iter().map(Menu::owned).collect::<Vec<_>>(),
-            );
+            gpui_kit::component::GlobalState::global_mut(cx)
+                .set_app_menus(menus.into_iter().map(Menu::owned).collect::<Vec<_>>());
         }
     }
 }
@@ -440,7 +434,10 @@ pub fn refresh_menus_for(modes: &Value, capabilities: MenuCapabilities, cx: &mut
 /// Shortcut label for a command palette entry, if it has one.
 pub(crate) fn shortcut_for_entry(entry: &Entry) -> Option<String> {
     if let Entry::Mode(index) = entry {
-        return Some(crate::ember::shortcut_label(&(index + 1).to_string(), false));
+        return Some(crate::ember::shortcut_label(
+            &(index + 1).to_string(),
+            false,
+        ));
     }
     if matches!(entry, Entry::Quit) {
         return Some(crate::ember::shortcut_label("q", false));
@@ -468,7 +465,10 @@ pub(crate) fn remember_manage_page(appearance: &mut Value, page: &Page) {
         Page::Updates => Page::Customization,
         other => other.section(),
     };
-    let Some((label, _, _)) = MANAGE.iter().find(|(_, _, candidate)| *candidate == section) else {
+    let Some((label, _, _)) = MANAGE
+        .iter()
+        .find(|(_, _, candidate)| *candidate == section)
+    else {
         return;
     };
     if !appearance.is_object() {
@@ -635,50 +635,175 @@ fn page_keywords(page: &Page) -> &'static [&'static str] {
         Page::Models => &["models", "library", "loaded", "vram", "gguf", "mlx"],
         Page::Recommendations => &["recommended", "hardware", "vram", "models", "suggestions"],
         Page::Discover => &["download models", "huggingface", "search", "gguf", "mlx"],
-        Page::Runtimes => &["runtimes", "ollama", "llama.cpp", "vllm", "install", "build", "vram"],
+        Page::Runtimes => &[
+            "runtimes",
+            "ollama",
+            "llama.cpp",
+            "vllm",
+            "install",
+            "build",
+            "vram",
+        ],
         Page::Downloads => &["downloads", "queue", "models", "install"],
-        Page::Modes => &["modes", "workspace", "toolbar", "zots", "agent", "generate", "computer"],
-        Page::Preferences(Section::Engine) => {
-            &["engine", "vram", "gpu", "context", "sampling", "temperature", "ollama", "inference"]
-        }
-        Page::Preferences(Section::Chat) => {
-            &["chat", "default model", "memory", "reasoning", "title", "temperature"]
-        }
-        Page::Preferences(Section::Agent) => {
-            &["agent", "tools", "permissions", "worktree", "sandbox", "folder", "ollama"]
-        }
-        Page::Preferences(Section::Computer) => {
-            &["computer use", "computer", "browser", "desktop", "screen", "click", "permission"]
-        }
+        Page::Modes => &[
+            "modes",
+            "workspace",
+            "toolbar",
+            "zots",
+            "agent",
+            "generate",
+            "computer",
+        ],
+        Page::Preferences(Section::Engine) => &[
+            "engine",
+            "vram",
+            "gpu",
+            "context",
+            "sampling",
+            "temperature",
+            "ollama",
+            "inference",
+        ],
+        Page::Preferences(Section::Chat) => &[
+            "chat",
+            "default model",
+            "memory",
+            "reasoning",
+            "title",
+            "temperature",
+        ],
+        Page::Preferences(Section::Agent) => &[
+            "agent",
+            "tools",
+            "permissions",
+            "worktree",
+            "sandbox",
+            "folder",
+            "ollama",
+        ],
+        Page::Preferences(Section::Computer) => &[
+            "computer use",
+            "computer",
+            "browser",
+            "desktop",
+            "screen",
+            "click",
+            "permission",
+        ],
         Page::Preferences(Section::Generate) => &["generate", "image", "video", "media", "sdcpp"],
-        Page::Preferences(Section::Voice) => &["voice", "speech", "microphone", "asr", "transcribe"],
-        Page::Preferences(Section::Automations) => {
-            &["automations", "zot", "schedule", "automation", "dreaming", "background", "cron"]
+        Page::Preferences(Section::Voice) => {
+            &["voice", "speech", "microphone", "asr", "transcribe"]
         }
-        Page::Preferences(Section::Web) => {
-            &["web search", "search", "cors", "duckduckgo", "brave", "searxng", "internet"]
-        }
+        Page::Preferences(Section::Automations) => &[
+            "automations",
+            "zot",
+            "schedule",
+            "automation",
+            "dreaming",
+            "background",
+            "cron",
+        ],
+        Page::Preferences(Section::Web) => &[
+            "web search",
+            "search",
+            "cors",
+            "duckduckgo",
+            "brave",
+            "searxng",
+            "internet",
+        ],
         Page::Preferences(Section::Mcp) => &["mcp", "tools", "servers", "integrations"],
-        Page::Preferences(Section::Remote) => {
-            &["remote models", "remote", "models", "openai", "inference", "api"]
-        }
-        Page::Preferences(Section::Server) => {
-            &["openai server", "openai", "server", "api", "cors", "port", "inference"]
-        }
-        Page::Preferences(Section::Advanced) => {
-            &["advanced", "vram", "gpu", "threads", "cors", "engine", "debug", "experimental"]
-        }
-        Page::Settings => &["conversation options", "chat settings", "temperature", "reasoning", "model"],
-        Page::Tools => &["chat tools", "tools", "memory", "web search", "computer", "functions", "cors"],
+        Page::Preferences(Section::Remote) => &[
+            "remote models",
+            "remote",
+            "models",
+            "openai",
+            "inference",
+            "api",
+        ],
+        Page::Preferences(Section::Server) => &[
+            "openai server",
+            "openai",
+            "server",
+            "api",
+            "cors",
+            "port",
+            "inference",
+        ],
+        Page::Preferences(Section::Advanced) => &[
+            "advanced",
+            "vram",
+            "gpu",
+            "threads",
+            "cors",
+            "engine",
+            "debug",
+            "experimental",
+        ],
+        Page::Settings => &[
+            "conversation options",
+            "chat settings",
+            "temperature",
+            "reasoning",
+            "model",
+        ],
+        Page::Tools => &[
+            "chat tools",
+            "tools",
+            "memory",
+            "web search",
+            "computer",
+            "functions",
+            "cors",
+        ],
         Page::Memories => &["memory", "facts", "recall", "dreaming"],
-        Page::Knowledge => &["knowledge", "archives", "kiwix", "wikipedia", "search", "memory"],
-        Page::Devices => &["pairing", "invite", "devices", "qr", "code", "access", "users"],
-        Page::Users => &["users", "members", "devices", "permissions", "admin", "revoke", "access"],
-        Page::Host => &["connections", "hosts", "connection", "remote", "pair", "switch host"],
-        Page::Customization => {
-            &["customization", "appearance", "theme", "accent", "updates", "titles", "desktop", "settings"]
-        }
-        Page::Support => &["support", "help", "version", "diagnostics", "bundle", "logs", "about"],
+        Page::Knowledge => &[
+            "knowledge",
+            "archives",
+            "kiwix",
+            "wikipedia",
+            "search",
+            "memory",
+        ],
+        Page::Devices => &[
+            "pairing", "invite", "devices", "qr", "code", "access", "users",
+        ],
+        Page::Users => &[
+            "users",
+            "members",
+            "devices",
+            "permissions",
+            "admin",
+            "revoke",
+            "access",
+        ],
+        Page::Host => &[
+            "connections",
+            "hosts",
+            "connection",
+            "remote",
+            "pair",
+            "switch host",
+        ],
+        Page::Customization => &[
+            "customization",
+            "appearance",
+            "theme",
+            "accent",
+            "updates",
+            "titles",
+            "desktop",
+            "settings",
+        ],
+        Page::Support => &[
+            "support",
+            "help",
+            "version",
+            "diagnostics",
+            "bundle",
+            "logs",
+            "about",
+        ],
         _ => &["manage", "settings"],
     }
 }
@@ -854,7 +979,10 @@ pub(crate) fn palette_match_score(
         return Some(score + 2500);
     }
     if label_l.starts_with(&query) {
-        let extra = label_l.chars().count().saturating_sub(query.chars().count()) as i32;
+        let extra = label_l
+            .chars()
+            .count()
+            .saturating_sub(query.chars().count()) as i32;
         score += 720 - extra.min(180);
     } else if is_word_prefix(&label_l, &query) {
         score += 380;
@@ -874,7 +1002,10 @@ pub(crate) fn palette_match_score(
         if label_l == *token {
             consider(1100);
         } else if label_l.starts_with(token) {
-            let extra = label_l.chars().count().saturating_sub(token.chars().count()) as i32;
+            let extra = label_l
+                .chars()
+                .count()
+                .saturating_sub(token.chars().count()) as i32;
             consider(650 - extra.min(120));
         }
         if is_word_prefix(&label_l, token) {
@@ -974,9 +1105,7 @@ impl Desktop {
         if self.busy || self.page == page || !page.available_in_build() {
             return;
         }
-        if matches!(page, Page::Users | Page::Devices)
-            && !access_allows_admin(&self.hosts.access)
-        {
+        if matches!(page, Page::Users | Page::Devices) && !access_allows_admin(&self.hosts.access) {
             self.status = "This device cannot manage users or invite devices on this host.".into();
             return;
         }
@@ -1038,12 +1167,7 @@ impl Desktop {
         }
     }
 
-    fn arm_delete_confirm(
-        &mut self,
-        chat: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn arm_delete_confirm(&mut self, chat: String, window: &mut Window, cx: &mut Context<Self>) {
         self.delete_confirm.arm(chat);
         self.delete_confirm_focus.focus(window, cx);
         cx.spawn(async move |this, cx| {
@@ -1490,7 +1614,14 @@ impl Desktop {
             add(
                 "Manage Connections…",
                 "Switch host or pair a device",
-                &["host", "connection", "remote", "pair", "switch host", "server"],
+                &[
+                    "host",
+                    "connection",
+                    "remote",
+                    "pair",
+                    "switch host",
+                    "server",
+                ],
                 Entry::Connections,
                 PaletteGroup::Actions,
                 false,
@@ -1707,8 +1838,19 @@ impl Desktop {
                     "reasoning",
                 ),
                 (caps["computer_use"] == true, "computer use"),
-                (caps["input_modalities"].as_array().is_some_and(|modalities| modalities.iter().any(|m| m == "image")), "vision image"),
-                (caps["input_modalities"].as_array().is_some_and(|modalities| modalities.iter().any(|m| m == "audio")) || !caps["audio_input"].is_null(), "audio"),
+                (
+                    caps["input_modalities"]
+                        .as_array()
+                        .is_some_and(|modalities| modalities.iter().any(|m| m == "image")),
+                    "vision image",
+                ),
+                (
+                    caps["input_modalities"]
+                        .as_array()
+                        .is_some_and(|modalities| modalities.iter().any(|m| m == "audio"))
+                        || !caps["audio_input"].is_null(),
+                    "audio",
+                ),
             ] {
                 if enabled {
                     keywords.push(word.to_owned());
@@ -1762,12 +1904,7 @@ impl Desktop {
         if !commands && query.trim().is_empty() {
             scored.sort_by_key(|(order, _, _)| *order);
         } else {
-            scored.sort_by(|left, right| {
-                right
-                    .2
-                    .cmp(&left.2)
-                    .then_with(|| left.0.cmp(&right.0))
-            });
+            scored.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
         }
         let conversation_limit = if query.trim().is_empty() { 8 } else { 20 };
         let mut conversations = 0usize;
@@ -2012,11 +2149,12 @@ impl Desktop {
                 }
                 _ => return,
             }
-        } else if self.manage_filter.read(cx).focus_handle(cx).is_focused(window)
-            && matches!(
-                key.key.as_str(),
-                "up" | "down" | "enter" | "escape"
-            )
+        } else if self
+            .manage_filter
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+            && matches!(key.key.as_str(), "up" | "down" | "enter" | "escape")
             && !key.modifiers.control
             && !key.modifiers.platform
             && !key.modifiers.alt
@@ -2060,9 +2198,7 @@ impl Desktop {
             && !key.modifiers.shift
             && !key.modifiers.alt
             && self.after_discard.is_none()
-            && (self.page != Page::Generate
-                || key.modifiers.control
-                || key.modifiers.platform)
+            && (self.page != Page::Generate || key.modifiers.control || key.modifiers.platform)
             && self.submit_focused(window, cx)
         {
             // Consume before the editor inserts a newline or emits another submit.
@@ -2354,9 +2490,7 @@ impl Desktop {
                         if filter.is_empty() {
                             "No models match the current filter.".to_owned()
                         } else {
-                            format!(
-                                "No models match “{filter}”. Try a name, engine or capability."
-                            )
+                            format!("No models match “{filter}”. Try a name, engine or capability.")
                         },
                         cx,
                     ));
@@ -2404,10 +2538,7 @@ impl Desktop {
                 } else {
                     label.clone()
                 };
-                let model = self
-                    .models
-                    .iter()
-                    .find(|model| model["id"] == id.as_str());
+                let model = self.models.iter().find(|model| model["id"] == id.as_str());
                 let size = model.and_then(|model| {
                     model["size_bytes"]
                         .as_u64()
@@ -2453,57 +2584,56 @@ impl Desktop {
                     })
                     .child(Icon::new(Glyph::Box).small().text_color(cx.theme().primary));
                 if models {
-                    model_button = model_button
-                        .child(
-                            column()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(2.))
-                                .child(
-                                    row()
-                                        .gap_2()
-                                        .min_w_0()
-                                        .child(
-                                            crate::ember::ellipsis(
-                                                ("picker-model-name", i),
-                                                model_name(id).to_owned(),
-                                                cx,
-                                            )
-                                            .text_size(px(13.))
-                                            .font_weight(FontWeight::SEMIBOLD),
+                    model_button = model_button.child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        crate::ember::ellipsis(
+                                            ("picker-model-name", i),
+                                            model_name(id).to_owned(),
+                                            cx,
                                         )
-                                        .when_some(size, |r, size| {
-                                            r.child(crate::ember::badge(
-                                                crate::domains::models::downloads::format_bytes(size),
-                                                crate::ember::Tone::Neutral,
-                                                cx,
-                                            ))
-                                        })
-                                        .child(crate::ember::badge(fit_label, fit_tone, cx)),
-                                )
-                                .child(
-                                    row()
-                                        .gap_2()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(11.))
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(detail),
-                                        )
-                                        .when_some(model, |r, model| {
-                                            r.child(crate::observed(
-                                                div()
-                                                    .id(("picker-capability", i))
-                                                    .child(crate::domains::models::hub_capability_icons(
-                                                        &model["capabilities"],
-                                                        cx,
-                                                    )),
-                                            ))
-                                        }),
-                                ),
-                        );
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                                    .when_some(size, |r, size| {
+                                        r.child(crate::ember::badge(
+                                            crate::domains::models::downloads::format_bytes(size),
+                                            crate::ember::Tone::Neutral,
+                                            cx,
+                                        ))
+                                    })
+                                    .child(crate::ember::badge(fit_label, fit_tone, cx)),
+                            )
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(detail),
+                                    )
+                                    .when_some(model, |r, model| {
+                                        r.child(crate::observed(
+                                            div().id(("picker-capability", i)).child(
+                                                crate::domains::models::hub_capability_icons(
+                                                    &model["capabilities"],
+                                                    cx,
+                                                ),
+                                            ),
+                                        ))
+                                    }),
+                            ),
+                    );
                 } else {
                     model_button = model_button.child(
                         column()
@@ -2535,12 +2665,11 @@ impl Desktop {
                         )
                 })
             } else {
-                let mut button =
-                    list_button(("entry", i), label.clone(), highlighted, cx).child(caption(detail.clone(), cx));
+                let mut button = list_button(("entry", i), label.clone(), highlighted, cx)
+                    .child(caption(detail.clone(), cx));
                 if active {
-                    button = button.child(
-                        crate::ember::badge("Active", Tone::Accent, cx).flex_shrink_0(),
-                    );
+                    button = button
+                        .child(crate::ember::badge("Active", Tone::Accent, cx).flex_shrink_0());
                 }
                 button
             };
@@ -2558,11 +2687,7 @@ impl Desktop {
                 }
                 _ => None,
             };
-            let chat_model_row = if models {
-                settings_model.clone()
-            } else {
-                None
-            };
+            let chat_model_row = if models { settings_model.clone() } else { None };
             let residency_loaded_id = text(&self.residency["model_id"]);
             let loading_operation = self.model_operation.is_some();
             let load_controls = chat_model_row.clone().map(|id| {
@@ -2572,7 +2697,8 @@ impl Desktop {
                     .as_ref()
                     .is_some_and(|command| matches!(command, Command::Load(load) if load == &id));
                 if loading_this {
-                    row().gap_1()
+                    row()
+                        .gap_1()
                         .child(crate::ember::spinner(cx))
                         .child(caption("Loading…", cx))
                         .into_any_element()
@@ -2635,7 +2761,12 @@ impl Desktop {
                     ),
                 )
                 .when_some(shortcut, |row, hint| {
-                    row.child(div().flex_shrink_0().px(px(space::XS)).child(Kbd::label(hint)))
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(space::XS))
+                            .child(Kbd::label(hint)),
+                    )
                 })
                 .when_some(load_controls, |row, control_div| {
                     row.child(div().flex_shrink_0().child(control_div))
@@ -2680,102 +2811,109 @@ impl Desktop {
             let weak = cx.weak_entity();
             let has_menu = matches!(&entry, Entry::Model(_) | Entry::Chat(_));
             let row_element: AnyElement = if has_menu {
-                row_item.context_menu(move |menu, _, _| {
-                    let mut menu = menu;
-                    match &menu_entry {
-                        Entry::Model(id) => {
-                            let select = Entry::Model(id.clone());
-                            menu = menu.item(PopupMenuItem::new("Choose Model").on_click({
-                                let weak = weak.clone();
-                                let select = select.clone();
-                                move |_, window, cx| {
-                                    let _ = weak.update(cx, |v, cx| {
-                                        v.execute(&select, window, cx);
-                                    });
+                row_item
+                    .context_menu(move |menu, _, _| {
+                        let mut menu = menu;
+                        match &menu_entry {
+                            Entry::Model(id) => {
+                                let select = Entry::Model(id.clone());
+                                menu = menu.item(PopupMenuItem::new("Choose Model").on_click({
+                                    let weak = weak.clone();
+                                    let select = select.clone();
+                                    move |_, window, cx| {
+                                        let _ = weak.update(cx, |v, cx| {
+                                            v.execute(&select, window, cx);
+                                        });
+                                    }
+                                }));
+                                if !menu_private {
+                                    let configure_id = id.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new("Configure Model Settings…").on_click({
+                                            let weak = weak.clone();
+                                            move |_, window, cx| {
+                                                let _ = weak.update(cx, |v, cx| {
+                                                    if menu_commands
+                                                        && v.picker == Some(Picker::Commands)
+                                                    {
+                                                        v.dismiss_picker(window, cx);
+                                                    }
+                                                    v.open_model_inference(
+                                                        configure_id.clone(),
+                                                        !menu_commands,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        }),
+                                    );
                                 }
-                            }));
-                            if !menu_private {
-                                let configure_id = id.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new("Configure Model Settings…").on_click({
+                                let manage = Entry::Visit(Page::Models);
+                                menu = menu.item(PopupMenuItem::new("Manage Models…").on_click({
+                                    let weak = weak.clone();
+                                    let manage = manage.clone();
+                                    move |_, window, cx| {
+                                        let _ = weak.update(cx, |v, cx| {
+                                            v.execute(&manage, window, cx);
+                                        });
+                                    }
+                                }));
+                            }
+                            Entry::Chat(id) => {
+                                let open = Entry::Chat(id.clone());
+                                menu = menu.item(PopupMenuItem::new("Open Chat").on_click({
+                                    let weak = weak.clone();
+                                    let open = open.clone();
+                                    move |_, window, cx| {
+                                        let _ = weak.update(cx, |v, cx| {
+                                            v.execute(&open, window, cx);
+                                        });
+                                    }
+                                }));
+                                let export_id = id.clone();
+                                menu =
+                                    menu.item(PopupMenuItem::new("Export Chat JSON").on_click({
                                         let weak = weak.clone();
                                         move |_, window, cx| {
+                                            let id = export_id.clone();
                                             let _ = weak.update(cx, |v, cx| {
-                                                if menu_commands
-                                                    && v.picker == Some(Picker::Commands)
-                                                {
+                                                if v.options.private {
+                                                    v.status =
+                                                        "Incognito chats cannot be exported."
+                                                            .into();
+                                                } else {
                                                     v.dismiss_picker(window, cx);
+                                                    v.start(Job::Work(Command::Export(id.clone())));
                                                 }
-                                                v.open_model_inference(
-                                                    configure_id.clone(),
-                                                    !menu_commands,
-                                                    window,
-                                                    cx,
-                                                );
+                                                cx.notify();
                                             });
                                         }
-                                    }),
+                                    }));
+                                let copy_title = menu_label.clone();
+                                let copy_key = format!(
+                                    "palette-chat-title:{}",
+                                    menu_id.as_deref().unwrap_or_default()
                                 );
+                                menu = menu.item(PopupMenuItem::new("Copy Title").on_click({
+                                    let weak = weak.clone();
+                                    move |_, _, cx| {
+                                        let _ = weak.update(cx, |v, cx| {
+                                            v.copy_to_clipboard(
+                                                copy_key.clone(),
+                                                copy_title.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                }));
+                                let _ = &menu_id;
                             }
-                            let manage = Entry::Visit(Page::Models);
-                            menu = menu.item(PopupMenuItem::new("Manage Models…").on_click({
-                                let weak = weak.clone();
-                                let manage = manage.clone();
-                                move |_, window, cx| {
-                                    let _ = weak.update(cx, |v, cx| {
-                                        v.execute(&manage, window, cx);
-                                    });
-                                }
-                            }));
+                            _ => {}
                         }
-                        Entry::Chat(id) => {
-                            let open = Entry::Chat(id.clone());
-                            menu = menu.item(PopupMenuItem::new("Open Chat").on_click({
-                                let weak = weak.clone();
-                                let open = open.clone();
-                                move |_, window, cx| {
-                                    let _ = weak.update(cx, |v, cx| {
-                                        v.execute(&open, window, cx);
-                                    });
-                                }
-                            }));
-                            let export_id = id.clone();
-                            menu = menu.item(PopupMenuItem::new("Export Chat JSON").on_click({
-                                let weak = weak.clone();
-                                move |_, window, cx| {
-                                    let id = export_id.clone();
-                                    let _ = weak.update(cx, |v, cx| {
-                                        if v.options.private {
-                                            v.status = "Incognito chats cannot be exported."
-                                                .into();
-                                        } else {
-                                            v.dismiss_picker(window, cx);
-                                            v.start(Job::Work(Command::Export(id.clone())));
-                                        }
-                                        cx.notify();
-                                    });
-                                }
-                            }));
-                            let copy_title = menu_label.clone();
-                            let copy_key = format!(
-                                "palette-chat-title:{}",
-                                menu_id.as_deref().unwrap_or_default()
-                            );
-                            menu = menu.item(PopupMenuItem::new("Copy Title").on_click({
-                                let weak = weak.clone();
-                                move |_, _, cx| {
-                                    let _ = weak.update(cx, |v, cx| {
-                                        v.copy_to_clipboard(copy_key.clone(), copy_title.clone(), cx);
-                                    });
-                                }
-                            }));
-                            let _ = &menu_id;
-                        }
-                        _ => {}
-                    }
-                    menu
-                })
-                .into_any_element()
+                        menu
+                    })
+                    .into_any_element()
             } else {
                 row_item.into_any_element()
             };
@@ -3167,10 +3305,10 @@ impl Desktop {
                     format!("Manage ({})", ember::shortcut_label(",", false)),
                 )
                 .ghost()
-                    .when(!MODES.contains(&section), |b| {
-                        b.text_color(cx.theme().primary).bg(cx.theme().accent)
-                    })
-                    .on_click(cx.listener(|v, _, w, cx| v.execute(&Entry::Manage, w, cx))),
+                .when(!MODES.contains(&section), |b| {
+                    b.text_color(cx.theme().primary).bg(cx.theme().accent)
+                })
+                .on_click(cx.listener(|v, _, w, cx| v.execute(&Entry::Manage, w, cx))),
             );
         let bar = row()
             .w_full()
@@ -3209,53 +3347,51 @@ impl Desktop {
                         .on_click(cx.listener(|v, _, w, cx| v.execute(&Entry::Sidebar, w, cx))),
                     ),
             )
-            .child(
-                {
-                    let weak = cx.weak_entity();
-                    row()
-                        .id("toolbar-center")
-                        .flex_1()
-                        .min_w_0()
-                        .px(px(space::SM))
-                        .gap(px(space::SM))
-                        .context_menu(move |menu, _, _| {
-                            let mut menu = menu;
-                            for (label, entry) in [
-                                ("New Chat", Entry::New),
-                                ("New Incognito Chat", Entry::Incognito),
-                                ("Toggle Sidebar", Entry::Sidebar),
-                                ("Command Palette…", Entry::Palette),
-                                ("Manage", Entry::Manage),
-                                ("Downloads…", Entry::Downloads),
-                                ("Refresh", Entry::Refresh),
-                            ] {
-                                let entry = entry.clone();
-                                let weak = weak.clone();
-                                menu = menu.item(PopupMenuItem::new(label).on_click(
-                                    move |_, window, cx| {
-                                        let entry = entry.clone();
-                                        let _ = weak.update(cx, |view, cx| {
-                                            view.execute(&entry, window, cx);
-                                        });
-                                    },
-                                ));
-                            }
-                            menu
-                        })
-                        .child(modes)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(FontWeight::BOLD)
-                                .text_size(px(type_scale::HEADING))
-                                .when(!compact, |d| d.child("Brazier")),
-                        )
-                        .when_some(background, |row, indicators| row.child(indicators))
-                        .child(actions)
-                },
-            );
+            .child({
+                let weak = cx.weak_entity();
+                row()
+                    .id("toolbar-center")
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(space::SM))
+                    .gap(px(space::SM))
+                    .context_menu(move |menu, _, _| {
+                        let mut menu = menu;
+                        for (label, entry) in [
+                            ("New Chat", Entry::New),
+                            ("New Incognito Chat", Entry::Incognito),
+                            ("Toggle Sidebar", Entry::Sidebar),
+                            ("Command Palette…", Entry::Palette),
+                            ("Manage", Entry::Manage),
+                            ("Downloads…", Entry::Downloads),
+                            ("Refresh", Entry::Refresh),
+                        ] {
+                            let entry = entry.clone();
+                            let weak = weak.clone();
+                            menu = menu.item(PopupMenuItem::new(label).on_click(
+                                move |_, window, cx| {
+                                    let entry = entry.clone();
+                                    let _ = weak.update(cx, |view, cx| {
+                                        view.execute(&entry, window, cx);
+                                    });
+                                },
+                            ));
+                        }
+                        menu
+                    })
+                    .child(modes)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::BOLD)
+                            .text_size(px(type_scale::HEADING))
+                            .when(!compact, |d| d.child("Brazier")),
+                    )
+                    .when_some(background, |row, indicators| row.child(indicators))
+                    .child(actions)
+            });
         if cfg!(target_os = "macos") {
             TitleBar::new()
                 .pl_0()
@@ -3285,8 +3421,7 @@ impl Desktop {
             .matches
             .as_ref()
             .filter(|(q, _)| !query.is_empty() && *q == query);
-        let searching = !query.is_empty()
-            && (self.searching || content_results.is_none());
+        let searching = !query.is_empty() && (self.searching || content_results.is_none());
         let mut entries: Vec<(Value, Option<String>)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for chat in &self.chats {
@@ -3361,7 +3496,11 @@ impl Desktop {
                     .gap_1()
                     .capture_key_down(cx.listener(|v, event: &KeyDownEvent, window, cx| {
                         let key = &event.keystroke;
-                        if key.key == "enter" && !event.is_held && !key.modifiers.shift && !key.modifiers.alt {
+                        if key.key == "enter"
+                            && !event.is_held
+                            && !key.modifiers.shift
+                            && !key.modifiers.alt
+                        {
                             window.prevent_default();
                             cx.stop_propagation();
                             v.commit_inline_rename(window, cx);
@@ -3425,13 +3564,14 @@ impl Desktop {
                 .when(active, |r| r.bg(cx.theme().accent.opacity(0.55)))
                 .child(div().flex_1().min_w_0().child(title_block));
             if let Some(snippet) = snippet {
-                row_item = row_item.child(
-                    div()
-                        .ml(px(10.))
-                        .mr(px(6.))
-                        .pb(px(3.))
-                        .child(crate::observed(highlighted_snippet(cx, ("chat-snippet", i), snippet.clone(), &raw_query))),
-                );
+                row_item = row_item.child(div().ml(px(10.)).mr(px(6.)).pb(px(3.)).child(
+                    crate::observed(highlighted_snippet(
+                        cx,
+                        ("chat-snippet", i),
+                        snippet.clone(),
+                        &raw_query,
+                    )),
+                ));
             }
             let armed = self.delete_confirm.is_armed_for(&id);
             if armed && !self.busy {
@@ -3447,53 +3587,53 @@ impl Desktop {
                             })),
                     )
                     .child(
-                        control(("chat-del-cancel", i), "Cancel", false, cx).on_click(
-                            cx.listener(|v, _, _, cx| {
+                        control(("chat-del-cancel", i), "Cancel", false, cx).on_click(cx.listener(
+                            |v, _, _, cx| {
                                 v.delete_confirm.disarm();
                                 cx.notify();
-                            }),
-                        ),
+                            },
+                        )),
                     );
             } else if !self.busy && !renaming {
-                let actions = row().gap_0().child(
-                    icon_button(("chat-rename", i), Glyph::Pencil, "Rename chat")
-                        .ghost()
-                        .size(px(ember::size::ICON_TARGET))
-                        .text_color(cx.theme().muted_foreground)
-                        .on_click(cx.listener(move |v, _, window, cx| {
-                            v.start_inline_rename(
-                                rename_id.clone(),
-                                rename_title_action.clone(),
-                                window,
-                                cx,
-                            );
-                        })),
-                )
-                .child(
-                    icon_button(("chat-export", i), Glyph::Download, "Export chat JSON")
-                        .ghost()
-                        .size(px(ember::size::ICON_TARGET))
-                        .text_color(cx.theme().muted_foreground)
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.delete_confirm.disarm();
-                            v.export_chat(export_id.clone(), cx);
-                        })),
-                )
-                .child(
-                    icon_button(("chat-del", i), Glyph::Trash, "Delete chat")
-                        .ghost()
-                        .size(px(ember::size::ICON_TARGET))
-                        .text_color(cx.theme().muted_foreground)
-                        .on_click(cx.listener(move |v, _, window, cx| {
-                            v.arm_delete_confirm(del_id.clone(), window, cx);
-                        })),
-                );
+                let actions = row()
+                    .gap_0()
+                    .child(
+                        icon_button(("chat-rename", i), Glyph::Pencil, "Rename chat")
+                            .ghost()
+                            .size(px(ember::size::ICON_TARGET))
+                            .text_color(cx.theme().muted_foreground)
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                v.start_inline_rename(
+                                    rename_id.clone(),
+                                    rename_title_action.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        icon_button(("chat-export", i), Glyph::Download, "Export chat JSON")
+                            .ghost()
+                            .size(px(ember::size::ICON_TARGET))
+                            .text_color(cx.theme().muted_foreground)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.delete_confirm.disarm();
+                                v.export_chat(export_id.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        icon_button(("chat-del", i), Glyph::Trash, "Delete chat")
+                            .ghost()
+                            .size(px(ember::size::ICON_TARGET))
+                            .text_color(cx.theme().muted_foreground)
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                v.arm_delete_confirm(del_id.clone(), window, cx);
+                            })),
+                    );
                 row_item = row_item.child(
                     div()
                         .opacity(0.0)
-                        .group_hover(format!("chat-history-hover-{i}"), |style| {
-                            style.opacity(1.)
-                        })
+                        .group_hover(format!("chat-history-hover-{i}"), |style| style.opacity(1.))
                         .child(actions),
                 );
             }
@@ -3526,20 +3666,24 @@ impl Desktop {
                         });
                     }
                 }))
-                .item(PopupMenuItem::new("Rename chat").on_click(move |_, window, cx| {
-                    let rename = rename.clone();
-                    let rename_title = rename_title.clone();
-                    let _ = weak_rename.update(cx, |v, cx| {
-                        v.start_inline_rename(rename.clone(), rename_title.clone(), window, cx);
-                    });
-                }))
-                .item(PopupMenuItem::new("Export chat JSON").on_click(move |_, _, cx| {
-                    let export = export.clone();
-                    let _ = weak_export.update(cx, |v, cx| {
-                        v.delete_confirm.disarm();
-                        v.export_chat(export.clone(), cx);
-                    });
-                }))
+                .item(
+                    PopupMenuItem::new("Rename chat").on_click(move |_, window, cx| {
+                        let rename = rename.clone();
+                        let rename_title = rename_title.clone();
+                        let _ = weak_rename.update(cx, |v, cx| {
+                            v.start_inline_rename(rename.clone(), rename_title.clone(), window, cx);
+                        });
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new("Export chat JSON").on_click(move |_, _, cx| {
+                        let export = export.clone();
+                        let _ = weak_export.update(cx, |v, cx| {
+                            v.delete_confirm.disarm();
+                            v.export_chat(export.clone(), cx);
+                        });
+                    }),
+                )
                 .separator()
                 .item(
                     PopupMenuItem::new("Delete chat")
@@ -3738,9 +3882,8 @@ impl Desktop {
                             .gap_1()
                             .child(caption(error.clone(), cx).text_color(cx.theme().danger))
                             .child(
-                                control("run-history-retry", "Retry", false, cx).on_click(
-                                    cx.listener(|v, _, _, cx| v.refresh_run_history(cx)),
-                                ),
+                                control("run-history-retry", "Retry", false, cx)
+                                    .on_click(cx.listener(|v, _, _, cx| v.refresh_run_history(cx))),
                             ),
                     );
                 } else if history.loading && history.runs.is_empty() {
@@ -3805,9 +3948,7 @@ impl Desktop {
                                             cx,
                                         )),
                                 )
-                                .when(!created.is_empty(), |d| {
-                                    d.child(caption(created, cx))
-                                })
+                                .when(!created.is_empty(), |d| d.child(caption(created, cx)))
                                 .when(!error.is_empty(), |d| {
                                     d.child(
                                         crate::ember::clamped_text(
@@ -3845,9 +3986,7 @@ impl Desktop {
         let query = self.manage_filter.read(cx).value().to_string();
         let visible = self.manage_visible_indices(&query);
         let section = self.visible_section();
-        let selected_pos = self
-            .manage_selected
-            .min(visible.len().saturating_sub(1));
+        let selected_pos = self.manage_selected.min(visible.len().saturating_sub(1));
         let roving_visible = self.manage_selected > 0 || !query.trim().is_empty();
         let mut nav = column()
             .id("manage-list")
@@ -3857,7 +3996,6 @@ impl Desktop {
             .px(px(space::MD))
             .pb(px(space::SM))
             .gap(px(space::HAIR));
-        let section = self.visible_section();
         let mut last_group: Option<&'static str> = None;
         for (position, index) in visible.iter().copied().enumerate() {
             let Some((label, glyph, page)) = MANAGE.get(index) else {
@@ -3883,17 +4021,22 @@ impl Desktop {
             let page_for_click = (*page).clone();
             let page_for_menu = (*page).clone();
             let label_for_menu = (*label).to_owned();
-            let nav_button = list_button(("manage", index), (*label).to_string(), section == *page, cx)
-                .h(px(ember::size::ROW))
-                .px(px(space::SM))
-                .icon(Icon::new(*glyph).with_size(px(14.)))
-                .when(roving, |button| {
-                    button.border_1().border_color(cx.theme().ring)
-                })
-                .on_click(cx.listener(move |v, _, w, cx| {
-                    v.manage_selected = position;
-                    v.execute(&Entry::Visit(page_for_click.clone()), w, cx);
-                }));
+            let nav_button = list_button(
+                ("manage", index),
+                (*label).to_string(),
+                section == *page,
+                cx,
+            )
+            .h(px(ember::size::ROW))
+            .px(px(space::SM))
+            .icon(Icon::new(*glyph).with_size(px(14.)))
+            .when(roving, |button| {
+                button.border_1().border_color(cx.theme().ring)
+            })
+            .on_click(cx.listener(move |v, _, w, cx| {
+                v.manage_selected = position;
+                v.execute(&Entry::Visit(page_for_click.clone()), w, cx);
+            }));
             let weak = cx.weak_entity();
             nav = nav.child(
                 div()
@@ -3903,25 +4046,22 @@ impl Desktop {
                         let mut menu = menu;
                         let open = Entry::Visit(page_for_menu.clone());
                         let label = label_for_menu.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(format!("Open {label}")).on_click({
-                                let weak = weak.clone();
-                                let open = open.clone();
-                                move |_, window, cx| {
-                                    let _ = weak.update(cx, |view, cx| {
-                                        view.execute(&open, window, cx);
-                                    });
-                                }
-                            }),
-                        );
+                        menu = menu.item(PopupMenuItem::new(format!("Open {label}")).on_click({
+                            let weak = weak.clone();
+                            let open = open.clone();
+                            move |_, window, cx| {
+                                let _ = weak.update(cx, |view, cx| {
+                                    view.execute(&open, window, cx);
+                                });
+                            }
+                        }));
                         let copy = label_for_menu.clone();
-                        menu = menu.item(PopupMenuItem::new("Copy Name").on_click(
-                            move |_, _, cx| {
+                        menu =
+                            menu.item(PopupMenuItem::new("Copy Name").on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
                                     copy.clone(),
                                 ));
-                            },
-                        ));
+                            }));
                         menu
                     })
                     .child(nav_button),
@@ -3934,10 +4074,7 @@ impl Desktop {
                     .py(px(space::SM))
                     .text_size(px(type_scale::CAPTION))
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "No Manage pages match “{}”.",
-                        query.trim()
-                    )),
+                    .child(format!("No Manage pages match “{}”.", query.trim())),
             );
         }
         column()
@@ -4001,9 +4138,7 @@ impl Desktop {
             hosts::HostState::Connected if !online && self.busy => cx.theme().warning,
             hosts::HostState::Connected => cx.theme().success,
             hosts::HostState::Restarted | hosts::HostState::Probing => cx.theme().warning,
-            hosts::HostState::IdentityChanged | hosts::HostState::Unauthorized => {
-                cx.theme().danger
-            }
+            hosts::HostState::IdentityChanged | hosts::HostState::Unauthorized => cx.theme().danger,
             hosts::HostState::Unreachable if online => cx.theme().success,
             _ => cx.theme().muted_foreground,
         };
@@ -4109,10 +4244,8 @@ impl Desktop {
                             }
                             _ => return,
                         };
-                        view.sidebar_width = px((view.sidebar_width.as_f32() + delta).clamp(
-                            SIDEBAR_MIN.as_f32(),
-                            SIDEBAR_MAX.as_f32(),
-                        ));
+                        view.sidebar_width = px((view.sidebar_width.as_f32() + delta)
+                            .clamp(SIDEBAR_MIN.as_f32(), SIDEBAR_MAX.as_f32()));
                         view.persist_sidebar_width();
                         cx.stop_propagation();
                         cx.notify();
@@ -4242,28 +4375,25 @@ mod tests {
         .unwrap();
         assert!(recent > inactive);
 
-        let actions = palette_match_score(
-            "open",
-            "Open",
-            "",
-            &[],
-            PaletteGroup::Actions,
-            false,
-            None,
-        )
-        .unwrap();
-        let settings = palette_match_score(
-            "open",
-            "Open",
-            "",
-            &[],
-            PaletteGroup::Settings,
-            false,
-            None,
-        )
-        .unwrap();
+        let actions =
+            palette_match_score("open", "Open", "", &[], PaletteGroup::Actions, false, None)
+                .unwrap();
+        let settings =
+            palette_match_score("open", "Open", "", &[], PaletteGroup::Settings, false, None)
+                .unwrap();
         assert!(actions > settings);
-        assert!(palette_match_score("zzzz", "Engine", "Settings", &keywords, PaletteGroup::Settings, false, None).is_none());
+        assert!(
+            palette_match_score(
+                "zzzz",
+                "Engine",
+                "Settings",
+                &keywords,
+                PaletteGroup::Settings,
+                false,
+                None
+            )
+            .is_none()
+        );
         assert!(fuzzy_score("cmpl", "complete").is_some());
         assert!(fuzzy_score("zzz", "complete").is_none());
     }
@@ -4287,8 +4417,16 @@ mod tests {
         };
         assert!(matches("vram", "Engine", &["engine", "vram", "gpu"]));
         assert!(matches("ollama", "Runtimes", &["runtimes", "ollama"]));
-        assert!(matches("cors", "OpenAI Server", &["openai", "server", "cors"]));
-        assert!(matches("web search", "Web Search", &["web search", "search"]));
+        assert!(matches(
+            "cors",
+            "OpenAI Server",
+            &["openai", "server", "cors"]
+        ));
+        assert!(matches(
+            "web search",
+            "Web Search",
+            &["web search", "search"]
+        ));
         assert!(matches("memory", "Memory", &["memory", "recall"]));
         assert!(!matches("cors", "Memory", &["memory", "recall"]));
     }
@@ -4319,7 +4457,10 @@ mod tests {
             gpui_kit::size(gpui_kit::px(400.), gpui_kit::px(300.)),
         );
         let clamped = clamp_window_bounds(offscreen, Some(display), min);
-        assert_eq!(clamped.origin.x, gpui_kit::px(0.).max(gpui_kit::px(1440.) - clamped.size.width));
+        assert_eq!(
+            clamped.origin.x,
+            gpui_kit::px(0.).max(gpui_kit::px(1440.) - clamped.size.width)
+        );
         assert_eq!(clamped.origin.y, gpui_kit::px(0.));
         assert_eq!(clamped.size.width, gpui_kit::px(560.));
         assert_eq!(clamped.size.height, gpui_kit::px(540.));

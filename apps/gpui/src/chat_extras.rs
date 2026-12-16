@@ -20,20 +20,10 @@ pub struct ToolTrace {
 #[derive(Clone)]
 #[allow(dead_code)]
 pub enum TurnSegment {
-    Text {
-        message_id: String,
-        text: String,
-    },
-    Reasoning {
-        message_id: String,
-    },
-    Tool {
-        index: usize,
-    },
-    Media {
-        message_id: String,
-        part: Value,
-    },
+    Text { message_id: String, text: String },
+    Reasoning { message_id: String },
+    Tool { index: usize },
+    Media { message_id: String, part: Value },
 }
 
 pub struct TurnTrace {
@@ -571,50 +561,50 @@ impl Desktop {
         let copy_key = format!("copy-reasoning-{scope}");
         let preview_id = format!("reasoning-preview-{scope}");
         let full_id = format!("reasoning-{scope}");
-        let mut reasoning_card = card(cx, 9.)
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(
-                row()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        Icon::new(Glyph::Brain)
-                            .small()
-                            .text_color(cx.theme().primary),
-                    )
-                    .child(div().flex_1().min_w_0().child(caption("Reasoning", cx)))
-                    .child(
-                        control(
-                            format!("reasoning-toggle-{scope}"),
-                            if open { "Hide reasoning" } else { "Show reasoning" },
-                            open,
-                            cx,
-                        )
-                        .on_click(cx.listener({
-                            let open_key = open_key.clone();
-                            move |view, _, _, cx| {
-                                if !view.details.remove(&open_key) {
-                                    view.details.insert(open_key.clone());
-                                }
-                                cx.notify();
-                            }
-                        })),
-                    )
-                    .child(crate::ember::copy_button(
-                        format!("copy-reasoning-button-{scope}"),
-                        copy_key.clone(),
-                        "Copy reasoning",
-                        reasoning.to_owned(),
-                        self.copy_feedback_is_copied(&copy_key),
+        let mut reasoning_card = card(cx, 9.).p_3().flex().flex_col().gap(px(6.)).child(
+            row()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    Icon::new(Glyph::Brain)
+                        .small()
+                        .text_color(cx.theme().primary),
+                )
+                .child(div().flex_1().min_w_0().child(caption("Reasoning", cx)))
+                .child(
+                    control(
+                        format!("reasoning-toggle-{scope}"),
+                        if open {
+                            "Hide reasoning"
+                        } else {
+                            "Show reasoning"
+                        },
+                        open,
                         cx,
-                    )),
-            );
+                    )
+                    .on_click(cx.listener({
+                        let open_key = open_key.clone();
+                        move |view, _, _, cx| {
+                            if !view.details.remove(&open_key) {
+                                view.details.insert(open_key.clone());
+                            }
+                            cx.notify();
+                        }
+                    })),
+                )
+                .child(crate::ember::copy_button(
+                    format!("copy-reasoning-button-{scope}"),
+                    copy_key.clone(),
+                    "Copy reasoning",
+                    reasoning.to_owned(),
+                    self.copy_feedback_is_copied(&copy_key),
+                    cx,
+                )),
+        );
         if open {
-            reasoning_card = reasoning_card
-                .child(crate::domains::chat::rich_text::markdown(full_id, reasoning));
+            reasoning_card = reasoning_card.child(crate::domains::chat::rich_text::markdown(
+                full_id, reasoning,
+            ));
         } else {
             reasoning_card = reasoning_card.child(
                 crate::domains::chat::rich_text::markdown_limited(preview_id, reasoning, 3),
@@ -664,7 +654,11 @@ impl Desktop {
                     .child(
                         control(
                             format!("tool-toggle-{scope}-{index}"),
-                            if collapsed { "Show details" } else { "Hide details" },
+                            if collapsed {
+                                "Show details"
+                            } else {
+                                "Hide details"
+                            },
                             false,
                             cx,
                         )
@@ -829,17 +823,13 @@ impl Desktop {
 }
 
 impl Desktop {
-
     pub(crate) fn complete_chat_command(
         &mut self,
         key: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.page != Page::Chat
-            || self.picker.is_some()
-            || self.after_discard.is_some()
-        {
+        if self.page != Page::Chat || self.picker.is_some() || self.after_discard.is_some() {
             return;
         }
         let draft = self.draft.read(cx);
@@ -990,9 +980,7 @@ impl Desktop {
         if matches.is_empty() {
             return None;
         }
-        let selected = self
-            .slash_index
-            .min(matches.len().saturating_sub(1));
+        let selected = self.slash_index.min(matches.len().saturating_sub(1));
         let mut list = card(cx, 10.)
             .id("slash-popup")
             .role(Role::ListBox)

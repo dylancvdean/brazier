@@ -63,17 +63,27 @@ enum PendingNav {
 
 enum ConfirmAction {
     DeleteRuntime(String),
-    DeleteModel { id: String, external: bool },
+    DeleteModel {
+        id: String,
+        external: bool,
+    },
     RemoveTorrent(String),
     Unsaved(PendingNav),
-    ServerSave { payload: Value },
+    ServerSave {
+        payload: Value,
+    },
     RemoveIntegration {
         section: settings::Section,
         id: String,
         name: String,
     },
-    RemoveKnowledge { kind: String, id: String },
-    ClearHostKey { id: String },
+    RemoveKnowledge {
+        kind: String,
+        id: String,
+    },
+    ClearHostKey {
+        id: String,
+    },
 }
 
 #[derive(Clone)]
@@ -944,9 +954,7 @@ impl Desktop {
             }
         })
         .detach();
-        let manage_filter = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Filter Manage…")
-        });
+        let manage_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter Manage…"));
         cx.subscribe(&manage_filter, |v, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 v.manage_selected = 0;
@@ -1414,8 +1422,8 @@ impl Desktop {
         if matches!(window_bounds, WindowBounds::Fullscreen(_)) {
             return;
         }
-        let maximized = matches!(window_bounds, WindowBounds::Maximized(_))
-            || window.is_maximized();
+        let maximized =
+            matches!(window_bounds, WindowBounds::Maximized(_)) || window.is_maximized();
         let bounds = window_bounds.get_bounds();
         let mut prefs = self.appearance.clone();
         if !prefs.is_object() {
@@ -1510,12 +1518,9 @@ impl Desktop {
             .bg(cx.theme().muted)
             .p(px(space::SM))
             .child(
-                gpui_kit::component::text::TextView::html(
-                    text_id,
-                    format!("<pre>{escaped}</pre>"),
-                )
-                .selectable(true)
-                .text_size(px(12.)),
+                gpui_kit::component::text::TextView::html(text_id, format!("<pre>{escaped}</pre>"))
+                    .selectable(true)
+                    .text_size(px(12.)),
             );
         #[cfg(test)]
         let details = {
@@ -1528,14 +1533,7 @@ impl Desktop {
     fn error_banner(&self, key: &'static str, raw: &str, cx: &Context<Self>) -> Div {
         let (summary, details) = error_summary_and_details(raw);
         let kind = notice_kind_for_text(raw);
-        let (
-            toggle_id,
-            copy_id,
-            details_id,
-            details_text_id,
-            copy_key,
-            dismiss_id,
-        ) = match key {
+        let (toggle_id, copy_id, details_id, details_text_id, copy_key, dismiss_id) = match key {
             "notice" => (
                 "notice-details-toggle",
                 "copy-notice-details",
@@ -1908,12 +1906,7 @@ impl Desktop {
     pub(crate) fn incognito_has_content(&self, cx: &App) -> bool {
         !self.messages.is_empty()
             || !self.reply.is_empty()
-            || !self
-                .draft
-                .read(cx)
-                .value()
-                .trim()
-                .is_empty()
+            || !self.draft.read(cx).value().trim().is_empty()
             || self.options.has_attachments()
     }
 
@@ -2118,7 +2111,13 @@ impl Desktop {
         }
     }
 
-    fn observe_agent_event(&mut self, session: &str, run: &str, event: &Value, cx: &mut Context<Self>) {
+    fn observe_agent_event(
+        &mut self,
+        session: &str,
+        run: &str,
+        event: &Value,
+        cx: &mut Context<Self>,
+    ) {
         let kind = text(&event["type"]);
         match kind.as_str() {
             "run-started" | "run-resumed" => {
@@ -2131,9 +2130,8 @@ impl Desktop {
                         .as_str()
                         .filter(|summary| !summary.is_empty())
                         .unwrap_or("Approval needed");
-                    self.agent_background_outcome = Some(format!(
-                        "Background task needs approval: {summary}"
-                    ));
+                    self.agent_background_outcome =
+                        Some(format!("Background task needs approval: {summary}"));
                 }
             }
             "approval-resolved" => {
@@ -2159,7 +2157,8 @@ impl Desktop {
                 } else {
                     crate::panels::agent_status_label(status)
                 };
-                self.agent_outcomes.insert(session.to_owned(), detail.clone());
+                self.agent_outcomes
+                    .insert(session.to_owned(), detail.clone());
                 if self.page != Page::Agent(session.to_owned()) {
                     let title = self
                         .agent_sessions
@@ -2321,8 +2320,7 @@ impl Desktop {
                             "reason": reason,
                         });
                         if let Some(existing) = self.agent_live_blocks.iter_mut().find(|block| {
-                            block["kind"] == "approval"
-                                && block["approval_id"] == approval_id
+                            block["kind"] == "approval" && block["approval_id"] == approval_id
                         }) {
                             *existing = block;
                         } else {
@@ -2575,10 +2573,7 @@ impl Desktop {
     fn has_unsaved_edits(&self, cx: &App) -> bool {
         (matches!(self.page, Page::Profile(_)) && self.editor.dirty(cx))
             || (self.picker == Some(Picker::Inference)
-                && self
-                    .inference
-                    .as_ref()
-                    .is_some_and(|state| state.dirty(cx)))
+                && self.inference.as_ref().is_some_and(|state| state.dirty(cx)))
     }
 
     fn open_confirm(&mut self, action: ConfirmAction, window: &mut Window, cx: &mut Context<Self>) {
@@ -2677,11 +2672,7 @@ impl Desktop {
         if page == self.page || !self.has_unsaved_edits(cx) {
             return false;
         }
-        self.open_confirm(
-            ConfirmAction::Unsaved(PendingNav::Page(page)),
-            window,
-            cx,
-        );
+        self.open_confirm(ConfirmAction::Unsaved(PendingNav::Page(page)), window, cx);
         true
     }
 
@@ -2692,10 +2683,7 @@ impl Desktop {
     ) -> bool {
         if self.pending_confirm.is_none()
             && self.picker == Some(Picker::Inference)
-            && self
-                .inference
-                .as_ref()
-                .is_some_and(|state| state.dirty(cx))
+            && self.inference.as_ref().is_some_and(|state| state.dirty(cx))
         {
             self.open_confirm(
                 ConfirmAction::Unsaved(PendingNav::DismissInference),
@@ -2726,11 +2714,7 @@ impl Desktop {
 
     pub(crate) fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_unsaved_edits(cx) {
-            self.open_confirm(
-                ConfirmAction::Unsaved(PendingNav::Quit),
-                window,
-                cx,
-            );
+            self.open_confirm(ConfirmAction::Unsaved(PendingNav::Quit), window, cx);
             cx.stop_propagation();
             return;
         }
@@ -2759,11 +2743,7 @@ impl Desktop {
         }
     }
 
-    fn discard_current_edits(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn discard_current_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.page, Page::Profile(_)) {
             self.editor.reset_fields(window, cx);
             self.editor.error = None;
@@ -2878,7 +2858,11 @@ impl Desktop {
                     } else {
                         "Deleting removes this model's files from the host, including its vision projector if attached. This cannot be undone."
                     },
-                    if external { "Delete external file" } else { "Delete model" },
+                    if external {
+                        "Delete external file"
+                    } else {
+                        "Delete model"
+                    },
                     true,
                     false,
                     &self.confirm_focus,
@@ -2981,7 +2965,9 @@ impl Desktop {
                 Some(ember::confirm_dialog(
                     "settings-confirm",
                     "Remove server?",
-                    format!("Remove {name}? Saved credentials and its cached tools or models are removed from this host."),
+                    format!(
+                        "Remove {name}? Saved credentials and its cached tools or models are removed from this host."
+                    ),
                     "Remove Server",
                     true,
                     false,
@@ -3083,14 +3069,12 @@ impl Desktop {
                 let discard_button = control("unsaved-discard", "Discard", false, cx)
                     .danger()
                     .track_focus(&self.confirm_tertiary_focus)
-                    .on_click(cx.listener(|v, _, window, cx| {
-                        v.confirm_unsaved_discard(window, cx)
-                    }));
+                    .on_click(
+                        cx.listener(|v, _, window, cx| v.confirm_unsaved_discard(window, cx)),
+                    );
                 let save_button = control("unsaved-save", "Save", true, cx)
                     .track_focus(&self.confirm_focus.confirm)
-                    .on_click(cx.listener(|v, _, window, cx| {
-                        v.confirm_unsaved_save(window, cx)
-                    }));
+                    .on_click(cx.listener(|v, _, window, cx| v.confirm_unsaved_save(window, cx)));
                 let dialog = column()
                     .id("unsaved-dialog")
                     .role(Role::AlertDialog)
@@ -3309,7 +3293,8 @@ impl Desktop {
             job,
             Job::Work(Command::Visit(Page::Customization | Page::Updates))
         ) {
-            if matches!(job, Job::Work(Command::Visit(Page::Updates))) && self.page == Page::Updates {
+            if matches!(job, Job::Work(Command::Visit(Page::Updates))) && self.page == Page::Updates
+            {
                 self.updater.check();
             }
             self.status.clear();
@@ -3332,8 +3317,7 @@ impl Desktop {
         }
         // Keep the loaded page and its form together until the new panel arrives.
         match &job {
-            Job::Work(Command::Visit(Page::Models))
-            | Job::Refresh if self.page == Page::Models => {
+            Job::Work(Command::Visit(Page::Models)) | Job::Refresh if self.page == Page::Models => {
                 self.manage.models_loading = true;
             }
             _ => {}
@@ -3628,7 +3612,8 @@ impl Desktop {
                 }
             }
             JobKind::Voice => {
-                let was_active = self.voice_live || self.voice.phase != domains::voice::types::VoicePhase::Idle;
+                let was_active =
+                    self.voice_live || self.voice.phase != domains::voice::types::VoicePhase::Idle;
                 self.voice_live = false;
                 if was_active {
                     self.voice.on_done();
@@ -3656,10 +3641,8 @@ impl Desktop {
                     if let Some(hash) = self.generation.pending_save.take() {
                         self.generation.saving.remove(&hash);
                     } else if matches!(key.as_str(), "preview" | "video") {
-                        self.generation.preview_error = result
-                            .as_ref()
-                            .err()
-                            .map(|error| format!("{error:#}"));
+                        self.generation.preview_error =
+                            result.as_ref().err().map(|error| format!("{error:#}"));
                     }
                 }
             }
@@ -3991,8 +3974,7 @@ impl Desktop {
                 self.polling = false;
                 if !self.busy {
                     if error.is_some()
-                        && (self.page == Page::Downloads
-                            || self.picker == Some(Picker::Downloads))
+                        && (self.page == Page::Downloads || self.picker == Some(Picker::Downloads))
                     {
                         self.manage.downloads_stale = true;
                     }
@@ -4306,9 +4288,11 @@ impl Desktop {
                     let follow = self.zot_is_near_bottom();
                     if self.zots.messages.len() > messages.len()
                         && let Some(first) = messages.first()
-                        && let Some(position) = self.zots.messages.iter().position(|existing| {
-                            existing["id"] == first["id"]
-                        })
+                        && let Some(position) = self
+                            .zots
+                            .messages
+                            .iter()
+                            .position(|existing| existing["id"] == first["id"])
                     {
                         let mut merged = self.zots.messages[..position].to_vec();
                         merged.extend(messages);
@@ -4437,7 +4421,11 @@ impl Desktop {
                 self.agent_images.clear();
                 self.agent_audio.clear();
                 self.agent_outcomes.remove(&id);
-                if !self.agent_sessions.iter().any(|session| session["id"] == id) {
+                if !self
+                    .agent_sessions
+                    .iter()
+                    .any(|session| session["id"] == id)
+                {
                     self.agent_sessions.push(serde_json::json!({
                         "id": id,
                         "title": "New task",
@@ -4853,8 +4841,7 @@ impl Desktop {
                 }
                 if page == Page::Preferences(settings::Section::Engine) {
                     if self.picker == Some(Picker::Settings)
-                        && (self.chat_settings.saving
-                            || self.chat_settings.pending_patch.is_some())
+                        && (self.chat_settings.saving || self.chat_settings.pending_patch.is_some())
                     {
                         let saved = self.chat_settings.pending_patch.take();
                         if let (Some(form), Some(Value::Object(saved))) =
@@ -5064,11 +5051,7 @@ impl Desktop {
                             );
                         }
                     } else {
-                        let tab = if same_page {
-                            self.settings.tab
-                        } else {
-                            0
-                        };
+                        let tab = if same_page { self.settings.tab } else { 0 };
                         self.settings = settings::Form::open(section, &data, window, cx);
                         self.settings.tab = tab;
                     }
@@ -5247,11 +5230,11 @@ impl Desktop {
                         }
                     }
                     Page::Discover => {
-                        if !domains::models::discover_engine_supported(self.manage.discover_engine) {
+                        if !domains::models::discover_engine_supported(self.manage.discover_engine)
+                        {
                             self.manage.discover_engine = "llama.cpp";
                         }
-                        if self.manage.discover_source
-                            == manage_extras::DiscoverSource::HuggingFace
+                        if self.manage.discover_source == manage_extras::DiscoverSource::HuggingFace
                             && self.manage.discover_results.is_null()
                             && !self.manage.discover_loading
                         {
@@ -5482,9 +5465,8 @@ impl Desktop {
                 }
                 if self.options.private {
                     if let Some(pending) = &self.pending_send {
-                        self.messages.retain(|message| {
-                            message["id"] != pending.optimistic_id.as_str()
-                        });
+                        self.messages
+                            .retain(|message| message["id"] != pending.optimistic_id.as_str());
                     }
                     for msg in messages {
                         if !self.messages.iter().any(|m| m["id"] == msg["id"]) {
@@ -5605,8 +5587,7 @@ impl Desktop {
                                 let composer_empty = self.draft.read(cx).value().trim().is_empty()
                                     && !self.options.has_attachments();
                                 if composer_empty {
-                                    self.draft_nonempty =
-                                        !pending.draft.text.trim().is_empty();
+                                    self.draft_nonempty = !pending.draft.text.trim().is_empty();
                                     self.draft.update(cx, |state, cx| {
                                         state.set_value(pending.draft.text.clone(), window, cx)
                                     });
@@ -5615,8 +5596,7 @@ impl Desktop {
                                         pending.draft.clipboard_images.clone();
                                     self.options.restored = pending.draft.restored.clone();
                                 }
-                                self.send_error =
-                                    Some(format!("Could not send message · {error}"));
+                                self.send_error = Some(format!("Could not send message · {error}"));
                                 self.failed_send = Some(FailedSend {
                                     pending: pending.clone(),
                                 });
@@ -5939,7 +5919,8 @@ impl Desktop {
         let Some(failed) = self.failed_send.take() else {
             return;
         };
-        self.messages.retain(|message| message["id"] != failed.pending.optimistic_id.as_str());
+        self.messages
+            .retain(|message| message["id"] != failed.pending.optimistic_id.as_str());
         if self.draft.read(cx).value().trim().is_empty() && !self.options.has_attachments() {
             self.draft.update(cx, |state, cx| {
                 state.set_value(failed.pending.draft.text.clone(), window, cx)
@@ -5948,8 +5929,8 @@ impl Desktop {
             self.options.clipboard_images = failed.pending.draft.clipboard_images.clone();
             self.options.restored = failed.pending.draft.restored.clone();
         }
-        let current_empty = self.draft.read(cx).value().trim().is_empty()
-            && !self.options.has_attachments();
+        let current_empty =
+            self.draft.read(cx).value().trim().is_empty() && !self.options.has_attachments();
         if current_empty && !failed.pending.prompt.is_empty() {
             self.draft.update(cx, |state, cx| {
                 state.set_value(failed.pending.prompt.clone(), window, cx)
@@ -5993,7 +5974,10 @@ impl Desktop {
             let names: Vec<String> = draft
                 .files
                 .iter()
-                .filter_map(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+                .filter_map(|path| {
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                })
                 .collect();
             if names.is_empty() {
                 "[Attachment]".to_owned()
@@ -6193,19 +6177,25 @@ impl Render for Desktop {
                         )
                     })
                     .child(
-                    icon_button("dismiss-status", Glyph::X, "Dismiss")
-                        .ghost()
-                        .size(px(ember::size::ICON_TARGET))
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.status.clear();
-                            v.status_details_open = false;
-                            cx.notify();
-                        })),
-                )
+                        icon_button("dismiss-status", Glyph::X, "Dismiss")
+                            .ghost()
+                            .size(px(ember::size::ICON_TARGET))
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.status.clear();
+                                v.status_details_open = false;
+                                cx.notify();
+                            })),
+                    )
             } else {
                 self.error_banner("status", &raw, cx)
             };
-            pane = pane.child(div().id("status-notice").w_full().role(status_role).child(banner))
+            pane = pane.child(
+                div()
+                    .id("status-notice")
+                    .w_full()
+                    .role(status_role)
+                    .child(banner),
+            )
         }
         if !self.notice.is_empty() {
             let raw = self.notice.clone();
@@ -6289,10 +6279,7 @@ impl Render for Desktop {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(title),
                                 )
-                                .child(caption(
-                                    format!("{elapsed_label} / {limit_label}"),
-                                    cx,
-                                ))
+                                .child(caption(format!("{elapsed_label} / {limit_label}"), cx))
                                 .child(caption(
                                     if self.dictation_at_limit || finish_requested {
                                         "Time limit"
@@ -6326,7 +6313,11 @@ impl Render for Desktop {
                 .child(
                     control(
                         "discard-audio",
-                        if finish_requested { "Cancel" } else { "Discard" },
+                        if finish_requested {
+                            "Cancel"
+                        } else {
+                            "Discard"
+                        },
                         false,
                         cx,
                     )
@@ -6480,9 +6471,7 @@ impl Render for Desktop {
                     .child(menu_bar),
             );
         }
-        root = root
-            .child(self.toolbar(window, cx))
-            .child(body_row);
+        root = root.child(self.toolbar(window, cx)).child(body_row);
         if let Some(tray) = self.download_tray(cx) {
             root = root.child(tray);
         }
@@ -6555,17 +6544,9 @@ fn main() {
             px(saved["window_width"].as_f64().unwrap_or(1280.) as f32).max(min_size.width),
             px(saved["window_height"].as_f64().unwrap_or(780.) as f32).max(min_size.height),
         );
-        let display = cx
-            .primary_display()
-            .map(|display| display.visible_bounds());
-        let restore = match (
-            saved["window_x"].as_f64(),
-            saved["window_y"].as_f64(),
-        ) {
-            (Some(x), Some(y)) => Bounds::new(
-                point(px(x as f32), px(y as f32)),
-                saved_size,
-            ),
+        let display = cx.primary_display().map(|display| display.visible_bounds());
+        let restore = match (saved["window_x"].as_f64(), saved["window_y"].as_f64()) {
+            (Some(x), Some(y)) => Bounds::new(point(px(x as f32), px(y as f32)), saved_size),
             _ => WindowBounds::centered(None, saved_size, cx).get_bounds(),
         };
         let restore = shell::clamp_window_bounds(restore, display, min_size);

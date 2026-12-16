@@ -74,10 +74,15 @@ impl HostHealth {
         let daemon = &value["daemon"];
         let access = &value["access"];
         let user = &value["user"];
-        let identity = ["display_name", "custom_name", "computer_name", "instance_id"]
-            .iter()
-            .find_map(|key| daemon[*key].as_str().filter(|s| !s.trim().is_empty()))
-            .map(str::to_owned);
+        let identity = [
+            "display_name",
+            "custom_name",
+            "computer_name",
+            "instance_id",
+        ]
+        .iter()
+        .find_map(|key| daemon[*key].as_str().filter(|s| !s.trim().is_empty()))
+        .map(str::to_owned);
         let scopes = ["allowed_scopes", "scopes"]
             .iter()
             .find_map(|key| access[*key].as_array())
@@ -199,10 +204,7 @@ pub fn classify_probe_error(raw: &str) -> HostState {
     HostState::Unreachable
 }
 
-async fn ping(
-    api: &Daemon,
-    expected_boot_id: Option<&str>,
-) -> std::result::Result<Value, String> {
+async fn ping(api: &Daemon, expected_boot_id: Option<&str>) -> std::result::Result<Value, String> {
     let path = match expected_boot_id.filter(|id| !id.is_empty()) {
         Some(id) => format!("/api/v1/daemon/ping?expected_boot_id={id}"),
         None => "/api/v1/daemon/ping".to_owned(),
@@ -219,7 +221,10 @@ async fn ping(
         .map_err(|error| format!("{error:#}"))
 }
 
-async fn probe_saved(id: &str, expected_boot_id: Option<&str>) -> std::result::Result<Value, String> {
+async fn probe_saved(
+    id: &str,
+    expected_boot_id: Option<&str>,
+) -> std::result::Result<Value, String> {
     let connected = pairing::reconnect(id)
         .await
         .map_err(|error| format!("{error:#}"))?;
@@ -374,11 +379,14 @@ impl Desktop {
                     }
                     v.connections.confirm = None;
                     v.connections.error = None;
-                    v.notice = "Cleared the saved API key for this host. The host profile was kept.".into();
+                    v.notice =
+                        "Cleared the saved API key for this host. The host profile was kept."
+                            .into();
                     cx.notify();
                 }
                 Err(error) => {
-                    v.connections.error = Some(format!("Could not clear the saved key · {error:#}"));
+                    v.connections.error =
+                        Some(format!("Could not clear the saved key · {error:#}"));
                     cx.notify();
                 }
             });
@@ -464,14 +472,17 @@ impl Desktop {
                 .health
                 .insert(key.clone(), HostHealth::probing(None));
         }
-        let handle = self.runtime.spawn(async move { probe_session(&api, "/api/v1/auth/session").await });
+        let handle = self
+            .runtime
+            .spawn(async move { probe_session(&api, "/api/v1/auth/session").await });
         cx.spawn(async move |this, cx| {
             let result = handle
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result);
             let _ = this.update(cx, |view, cx| {
-                if view.connection_generation != generation || view.hosts.probe_generation != probe {
+                if view.connection_generation != generation || view.hosts.probe_generation != probe
+                {
                     return;
                 }
                 match result {
@@ -505,15 +516,10 @@ impl Desktop {
             .health
             .get(&active_key)
             .and_then(|health| health.boot_id.clone());
-        if let Some(health) = self
-            .hosts
-            .health
-            .get_mut(&active_key)
-            .map(|health| {
-                health.state = HostState::Probing;
-                health.raw_error = None;
-            })
-        {
+        if let Some(health) = self.hosts.health.get_mut(&active_key).map(|health| {
+            health.state = HostState::Probing;
+            health.raw_error = None;
+        }) {
             let _ = health;
         } else {
             self.hosts.health.insert(
@@ -528,9 +534,9 @@ impl Desktop {
             let api = api.background_client();
             let key = active_key.clone();
             let expected_boot = previous_active_boot.clone();
-            let handle = self.runtime.spawn(async move {
-                ping(&api, expected_boot.as_deref()).await
-            });
+            let handle = self
+                .runtime
+                .spawn(async move { ping(&api, expected_boot.as_deref()).await });
             cx.spawn(async move |this, cx| {
                 let result = handle
                     .await
@@ -544,7 +550,8 @@ impl Desktop {
                     }
                     match result {
                         Ok(payload) => {
-                            view.hosts.access = payload.get("access").cloned().unwrap_or(Value::Null);
+                            view.hosts.access =
+                                payload.get("access").cloned().unwrap_or(Value::Null);
                             view.hosts
                                 .health
                                 .insert(key.clone(), HostHealth::from_payload(&payload));
@@ -562,9 +569,10 @@ impl Desktop {
             })
             .detach();
         } else {
-            self.hosts
-                .health
-                .insert(active_key.clone(), HostHealth::failure(HostState::Unreachable, "No active connection to this host."));
+            self.hosts.health.insert(
+                active_key.clone(),
+                HostHealth::failure(HostState::Unreachable, "No active connection to this host."),
+            );
         }
         for profile in self.hosts.saved.clone() {
             let key = profile_health_key(&profile.id);
@@ -584,9 +592,9 @@ impl Desktop {
                 },
             );
             let id = profile.id.clone();
-            let handle = self.runtime.spawn(async move {
-                probe_saved(&id, previous_boot.as_deref()).await
-            });
+            let handle = self
+                .runtime
+                .spawn(async move { probe_saved(&id, previous_boot.as_deref()).await });
             cx.spawn(async move |this, cx| {
                 let result = handle
                     .await
@@ -639,9 +647,9 @@ impl Desktop {
         );
         if let Some(id) = profile_id {
             let health_key = key.clone();
-            let handle = self.runtime.spawn(async move {
-                probe_saved(&id, previous_boot.as_deref()).await
-            });
+            let handle = self
+                .runtime
+                .spawn(async move { probe_saved(&id, previous_boot.as_deref()).await });
             cx.spawn(async move |this, cx| {
                 let result = handle
                     .await
@@ -663,10 +671,9 @@ impl Desktop {
                         }
                         Err(error) => {
                             let state = classify_probe_error(&error);
-                            view.hosts.health.insert(
-                                health_key.clone(),
-                                HostHealth::failure(state, error),
-                            );
+                            view.hosts
+                                .health
+                                .insert(health_key.clone(), HostHealth::failure(state, error));
                         }
                     }
                     cx.notify();
@@ -676,9 +683,9 @@ impl Desktop {
         } else if let Some(api) = self.queue_client.as_ref().map(|client| client.api()) {
             let api = api.background_client();
             let health_key = key.clone();
-            let handle = self.runtime.spawn(async move {
-                ping(&api, previous_boot.as_deref()).await
-            });
+            let handle = self
+                .runtime
+                .spawn(async move { ping(&api, previous_boot.as_deref()).await });
             cx.spawn(async move |this, cx| {
                 let result = handle
                     .await
@@ -770,11 +777,7 @@ impl Desktop {
         };
     }
 
-    pub(crate) fn activate_selected_host(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn activate_selected_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let index = self
             .host_options()
             .get(self.hosts.selected)
@@ -834,13 +837,13 @@ impl Desktop {
         cx.notify();
     }
 
-    fn host_row(
-        &self,
-        option: &HostOption,
-        highlighted: bool,
-        cx: &Context<Self>,
-    ) -> Button {
-        let health = self.hosts.health.get(&option.key).cloned().unwrap_or_default();
+    fn host_row(&self, option: &HostOption, highlighted: bool, cx: &Context<Self>) -> Button {
+        let health = self
+            .hosts
+            .health
+            .get(&option.key)
+            .cloned()
+            .unwrap_or_default();
         let remote = option.origin.is_some();
         let state = if health.state == HostState::Unknown && option.selected {
             if self.queue_client.is_some() && self.sync_error.is_none() {
@@ -866,7 +869,9 @@ impl Desktop {
             }
             HostState::Connected => state.label().to_owned(),
             HostState::Unknown => String::new(),
-            HostState::Unreachable if !remote && option.selected && self.busy => "Connecting…".into(),
+            HostState::Unreachable if !remote && option.selected && self.busy => {
+                "Connecting…".into()
+            }
             other => other.label().to_owned(),
         };
         let status_tone = if state == HostState::Connected && self.busy && option.selected {
@@ -895,27 +900,26 @@ impl Desktop {
                 (None, Some(origin)) => format!("{} · {}", option.name, origin),
                 (None, None) => option.name.clone(),
             })
-            .when(highlighted, |b| {
-                b.border_1().border_color(cx.theme().ring)
-            })
-            .child(
-                div()
-                    .size(px(7.))
-                    .rounded_full()
-                    .flex_shrink_0()
-                    .bg(if status_line.is_empty() {
-                        cx.theme().muted_foreground
-                    } else {
-                        crate::ember::tone_color(status_tone, cx)
-                    }),
-            )
+            .when(highlighted, |b| b.border_1().border_color(cx.theme().ring))
+            .child(div().size(px(7.)).rounded_full().flex_shrink_0().bg(
+                if status_line.is_empty() {
+                    cx.theme().muted_foreground
+                } else {
+                    crate::ember::tone_color(status_tone, cx)
+                },
+            ))
             .child(Icon::new(if remote { Glyph::Cloud } else { Glyph::Monitor }).small())
             .child(
                 column()
                     .flex_1()
                     .min_w_0()
                     .gap(px(space::HAIR))
-                    .child(div().truncate().text_size(px(13.)).child(option.name.clone()))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(13.))
+                            .child(option.name.clone()),
+                    )
                     .when_some(option.origin.clone(), |d, origin| {
                         d.child(
                             crate::ember::middle_ellipsis(
@@ -966,9 +970,8 @@ impl Desktop {
             ..
         }) = self.hosts.health.get(&option.key)
         {
-            button = button.child(
-                crate::ember::badge("Restarted", Tone::Warning, cx).flex_shrink_0(),
-            );
+            button =
+                button.child(crate::ember::badge("Restarted", Tone::Warning, cx).flex_shrink_0());
         }
         button
     }
@@ -1016,15 +1019,19 @@ impl Desktop {
                 } else {
                     "Reconnect to Host"
                 };
-                let mut items = vec![PopupMenuItem::new(switch_label).disabled(is_current).on_click({
-                    let weak = weak.clone();
-                    let index = o.index;
-                    move |_, window, cx| {
-                        let _ = weak.update(cx, |view, cx| {
-                            view.activate_host(index, window, cx);
-                        });
-                    }
-                })];
+                let mut items = vec![
+                    PopupMenuItem::new(switch_label)
+                        .disabled(is_current)
+                        .on_click({
+                            let weak = weak.clone();
+                            let index = o.index;
+                            move |_, window, cx| {
+                                let _ = weak.update(cx, |view, cx| {
+                                    view.activate_host(index, window, cx);
+                                });
+                            }
+                        }),
+                ];
                 items.push(PopupMenuItem::new("Test Connection").on_click({
                     let weak = weak.clone();
                     let key = o.key.clone();
@@ -1129,12 +1136,11 @@ impl Desktop {
                         .gap_1()
                         .flex_shrink_0()
                         .w_full()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(self.host_context_menu(option.clone(), content, cx)),
-                        )
+                        .child(div().flex_1().min_w_0().child(self.host_context_menu(
+                            option.clone(),
+                            content,
+                            cx,
+                        )))
                         .child(action),
                 );
             }
@@ -1171,16 +1177,11 @@ impl Desktop {
             .map(|profile| profile.id.clone());
         let checked = health
             .checked_at
-            .map(|at| {
-                format!(
-                    "Checked {}",
-                    relative_time(at, now_unix_secs())
-                )
-            })
+            .map(|at| format!("Checked {}", relative_time(at, now_unix_secs())))
             .unwrap_or_default();
-        let uptime = health.uptime_ms.map(|ms| {
-            format!("up {}", format_elapsed(Duration::from_millis(ms)))
-        });
+        let uptime = health
+            .uptime_ms
+            .map(|ms| format!("up {}", format_elapsed(Duration::from_millis(ms))));
         let mut card = column()
             .w(px(248.))
             .min_w_0()
@@ -1217,16 +1218,13 @@ impl Desktop {
         }
         if let Some(identity) = &health.identity {
             card = card.child(
-                row()
-                    .gap_1()
-                    .child(caption("Host", cx))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(type_scale::CAPTION))
-                            .child(identity.clone()),
-                    ),
+                row().gap_1().child(caption("Host", cx)).child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(type_scale::CAPTION))
+                        .child(identity.clone()),
+                ),
             );
         }
         if let Some(user) = &health.user {
@@ -1235,20 +1233,21 @@ impl Desktop {
                 parts.push(role.clone());
             }
             card = card.child(
-                row()
-                    .gap_1()
-                    .child(caption("Signed in as", cx))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(type_scale::CAPTION))
-                            .child(parts.join(" · ")),
-                    ),
+                row().gap_1().child(caption("Signed in as", cx)).child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(type_scale::CAPTION))
+                        .child(parts.join(" · ")),
+                ),
             );
         }
         if !health.scopes.is_empty() {
-            let mut scopes = row().gap_1().flex_wrap().items_center().child(caption("Scopes", cx));
+            let mut scopes = row()
+                .gap_1()
+                .flex_wrap()
+                .items_center()
+                .child(caption("Scopes", cx));
             for scope in &health.scopes {
                 scopes = scopes.child(crate::ember::badge(scope.clone(), Tone::Info, cx));
             }
@@ -1324,28 +1323,19 @@ impl Desktop {
         // snapshot. There is no separate per-mode host preference in the
         // daemon, so summarize the effective scope here.
         let access = &self.hosts.access;
-        let can_use_agent = access["can_use_agent"].as_bool().or_else(|| {
-            if access.is_null() {
-                None
-            } else {
-                Some(false)
-            }
-        });
-        let can_use_computer = access["can_use_computer"].as_bool().or_else(|| {
-            if access.is_null() {
-                None
-            } else {
-                Some(false)
-            }
-        });
-        let can_manage = access["can_manage"].as_bool().or_else(|| {
-            if access.is_null() {
-                None
-            } else {
-                Some(false)
-            }
-        });
-        let scope_line = |label: &'static str, allowed: Option<bool>, reason: &'static str, cx: &Context<Self>| {
+        let can_use_agent = access["can_use_agent"]
+            .as_bool()
+            .or_else(|| if access.is_null() { None } else { Some(false) });
+        let can_use_computer = access["can_use_computer"]
+            .as_bool()
+            .or_else(|| if access.is_null() { None } else { Some(false) });
+        let can_manage = access["can_manage"]
+            .as_bool()
+            .or_else(|| if access.is_null() { None } else { Some(false) });
+        let scope_line = |label: &'static str,
+                          allowed: Option<bool>,
+                          reason: &'static str,
+                          cx: &Context<Self>| {
             let (text, tone) = match allowed {
                 Some(true) | None => (format!("{label} · on {host}"), Tone::Accent),
                 Some(false) => (format!("{label} · {reason}"), Tone::Warning),
@@ -1397,29 +1387,26 @@ impl Desktop {
                                 "Open Agent defaults for this host"
                             })
                             .on_click(cx.listener(|v, _, w, cx| {
-                                v.execute(
-                                    &Entry::Visit(Page::Preferences(Section::Agent)),
-                                    w,
-                                    cx,
-                                );
+                                v.execute(&Entry::Visit(Page::Preferences(Section::Agent)), w, cx);
                             })),
                     )
                     .child(
-                        control("host-open-computer-settings", "Computer Use settings", false, cx)
-                            .small()
-                            .disabled(can_manage == Some(false))
-                            .tooltip(if can_manage == Some(false) {
-                                "This device is not allowed to manage host settings"
-                            } else {
-                                "Open Computer Use defaults for this host"
-                            })
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                v.execute(
-                                    &Entry::Visit(Page::Preferences(Section::Computer)),
-                                    w,
-                                    cx,
-                                );
-                            })),
+                        control(
+                            "host-open-computer-settings",
+                            "Computer Use settings",
+                            false,
+                            cx,
+                        )
+                        .small()
+                        .disabled(can_manage == Some(false))
+                        .tooltip(if can_manage == Some(false) {
+                            "This device is not allowed to manage host settings"
+                        } else {
+                            "Open Computer Use defaults for this host"
+                        })
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.execute(&Entry::Visit(Page::Preferences(Section::Computer)), w, cx);
+                        })),
                     ),
             )
             .when(can_manage == Some(false), |d| {

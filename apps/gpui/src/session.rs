@@ -175,7 +175,9 @@ impl Job {
                     JobKind::Download
                 }
                 A::Generate(..) | A::CancelGenerate => JobKind::Generate,
-                A::Preview(_) | A::PlayVideo(_) | A::OpenExternalVideo(_) | A::Save(..) => JobKind::Media,
+                A::Preview(_) | A::PlayVideo(_) | A::OpenExternalVideo(_) | A::Save(..) => {
+                    JobKind::Media
+                }
                 A::Desktop(..)
                 | A::StartBrowser(..)
                 | A::BrowserTask(..)
@@ -2263,55 +2265,61 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                     }
                     Poll::Zots(id) => {
                         let overview = crate::domains::agents::requests::zot_overview(host).await?;
-                        let (messages, activity, messages_total, messages_has_more, activity_total, activity_has_more) =
-                            if id.is_empty() {
-                                (Vec::new(), Vec::new(), 0, false, 0, false)
-                            } else {
-                                let safe = crate::workspace::segment(&id)?;
-                                let messages_value = crate::workspace::get(
-                                    host,
-                                    &format!(
-                                        "/api/v1/automations/agents/{safe}/messages?limit=120&offset=0"
-                                    ),
-                                )
-                                .await
-                                .unwrap_or(Value::Null);
-                                let messages = messages_value["data"]
-                                    .as_array()
-                                    .or_else(|| messages_value["messages"].as_array())
-                                    .cloned()
-                                    .unwrap_or_default();
-                                let messages_total = messages_value["total"]
-                                    .as_i64()
-                                    .unwrap_or(messages.len() as i64);
-                                let messages_has_more = messages_value["has_more"]
-                                    .as_bool()
-                                    .unwrap_or(messages_total > messages.len() as i64);
-                                let activity_value = crate::workspace::get(
-                                    host,
-                                    "/api/v1/automations/activity?limit=50&offset=0",
-                                )
-                                .await
-                                .unwrap_or(Value::Null);
-                                let activity = activity_value["data"]
-                                    .as_array()
-                                    .cloned()
-                                    .unwrap_or_default();
-                                let activity_total = activity_value["total"]
-                                    .as_i64()
-                                    .unwrap_or(activity.len() as i64);
-                                let activity_has_more = activity_value["has_more"]
-                                    .as_bool()
-                                    .unwrap_or(activity_total > activity.len() as i64);
-                                (
-                                    messages,
-                                    activity,
-                                    messages_total,
-                                    messages_has_more,
-                                    activity_total,
-                                    activity_has_more,
-                                )
-                            };
+                        let (
+                            messages,
+                            activity,
+                            messages_total,
+                            messages_has_more,
+                            activity_total,
+                            activity_has_more,
+                        ) = if id.is_empty() {
+                            (Vec::new(), Vec::new(), 0, false, 0, false)
+                        } else {
+                            let safe = crate::workspace::segment(&id)?;
+                            let messages_value = crate::workspace::get(
+                                host,
+                                &format!(
+                                    "/api/v1/automations/agents/{safe}/messages?limit=120&offset=0"
+                                ),
+                            )
+                            .await
+                            .unwrap_or(Value::Null);
+                            let messages = messages_value["data"]
+                                .as_array()
+                                .or_else(|| messages_value["messages"].as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            let messages_total = messages_value["total"]
+                                .as_i64()
+                                .unwrap_or(messages.len() as i64);
+                            let messages_has_more = messages_value["has_more"]
+                                .as_bool()
+                                .unwrap_or(messages_total > messages.len() as i64);
+                            let activity_value = crate::workspace::get(
+                                host,
+                                "/api/v1/automations/activity?limit=50&offset=0",
+                            )
+                            .await
+                            .unwrap_or(Value::Null);
+                            let activity = activity_value["data"]
+                                .as_array()
+                                .cloned()
+                                .unwrap_or_default();
+                            let activity_total = activity_value["total"]
+                                .as_i64()
+                                .unwrap_or(activity.len() as i64);
+                            let activity_has_more = activity_value["has_more"]
+                                .as_bool()
+                                .unwrap_or(activity_total > activity.len() as i64);
+                            (
+                                messages,
+                                activity,
+                                messages_total,
+                                messages_has_more,
+                                activity_total,
+                                activity_has_more,
+                            )
+                        };
                         events.unbounded_send(Event::ZotPoll(
                             overview,
                             id,

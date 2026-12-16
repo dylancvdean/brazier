@@ -15148,13 +15148,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["reachable"], true);
         assert_eq!(body["models"], json!(["mock-model"]));
-        let (_, listed) = json_request(
-            &app,
-            "GET",
-            "/api/v1/remote/connections",
-            json!({}),
-        )
-        .await;
+        let (_, listed) = json_request(&app, "GET", "/api/v1/remote/connections", json!({})).await;
         assert_eq!(listed["data"], json!([]));
         server.abort();
     }
@@ -17643,7 +17637,11 @@ mod tests {
         assert!(setup["adapters"].is_array());
         assert!(setup["os_permissions"].is_object());
         assert!(setup["browser"]["available"].is_boolean());
-        assert!(setup["browser"]["requirement"].as_str().is_some_and(|text| text.contains("Chromium")));
+        assert!(
+            setup["browser"]["requirement"]
+                .as_str()
+                .is_some_and(|text| text.contains("Chromium"))
+        );
 
         let (status, session) = json_request(
             &app,

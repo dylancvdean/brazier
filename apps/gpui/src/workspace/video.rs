@@ -1081,13 +1081,25 @@ mod tests {
     fn missing_video_tools_report_actionable_guidance() {
         let none = VideoTools::default();
         assert!(none.missing_message().unwrap().contains("FFmpeg"));
-        assert!(none.missing_message().unwrap().contains("brew install ffmpeg")
-            || none.missing_message().unwrap().contains("package manager")
-            || none.missing_message().unwrap().contains("ffmpeg.org"));
-        let full = VideoTools { ffmpeg: true, ffprobe: true, ffplay: true };
+        assert!(
+            none.missing_message()
+                .unwrap()
+                .contains("brew install ffmpeg")
+                || none.missing_message().unwrap().contains("package manager")
+                || none.missing_message().unwrap().contains("ffmpeg.org")
+        );
+        let full = VideoTools {
+            ffmpeg: true,
+            ffprobe: true,
+            ffplay: true,
+        };
         assert!(full.missing_message().is_none());
         assert!(full.preview_hint().is_none());
-        let no_probe = VideoTools { ffmpeg: true, ffprobe: false, ffplay: true };
+        let no_probe = VideoTools {
+            ffmpeg: true,
+            ffprobe: false,
+            ffplay: true,
+        };
         assert!(no_probe.missing_message().unwrap().contains("FFprobe"));
         assert!(no_probe.embedded_ready() == false);
     }

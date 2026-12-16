@@ -118,7 +118,11 @@ impl State {
         }
         self.profile
             .as_ref()
-            .map(|editor| changed_profile(editor, cx).map(|changed| changed.is_some()).unwrap_or(true))
+            .map(|editor| {
+                changed_profile(editor, cx)
+                    .map(|changed| changed.is_some())
+                    .unwrap_or(true)
+            })
             .unwrap_or(false)
     }
 }
@@ -371,12 +375,15 @@ impl Desktop {
             return;
         };
         let Some(form) = &state.form else { return };
-        if let Some(max) = state
-            .capabilities["max_context_length"]
+        if let Some(max) = state.capabilities["max_context_length"]
             .as_u64()
             .filter(|max| *max > 0)
         {
-            let raw = form.inputs["context_size"].read(cx).value().trim().to_owned();
+            let raw = form.inputs["context_size"]
+                .read(cx)
+                .value()
+                .trim()
+                .to_owned();
             if let Ok(value) = raw.parse::<u64>()
                 && value > max
             {
@@ -541,10 +548,9 @@ impl Desktop {
                 state.saving,
                 cx,
             ))
-            .when(
-                text(&state.residency["model_id"]) == state.model,
-                |body| body.child(residency_bars(&state.residency, cx)),
-            )
+            .when(text(&state.residency["model_id"]) == state.model, |body| {
+                body.child(residency_bars(&state.residency, cx))
+            })
             .child(heading("Host defaults"))
             .child(caption(
                 "Applies to Chat and Agent on this host, unless the model profile overrides it.",
@@ -638,10 +644,8 @@ impl Desktop {
                     if key == "context_size"
                         && let Some(max) = state.capabilities["max_context_length"].as_u64()
                     {
-                        field_column = field_column.child(caption(
-                            format!("Model maximum · {max} tokens"),
-                            cx,
-                        ));
+                        field_column = field_column
+                            .child(caption(format!("Model maximum · {max} tokens"), cx));
                     }
                     body.child(
                         row()
@@ -722,10 +726,7 @@ impl Desktop {
             .inference
             .as_ref()
             .is_some_and(|state| state.form.is_some());
-        let dirty = self
-            .inference
-            .as_ref()
-            .is_some_and(|state| state.dirty(cx));
+        let dirty = self.inference.as_ref().is_some_and(|state| state.dirty(cx));
         control(
             "save-inference",
             if saving {
@@ -1003,40 +1004,38 @@ impl Desktop {
                 .text_color(cx.theme().secondary_foreground),
         );
         body = body.child(
-            row().gap_2().flex_wrap()
-                .child(
-                    control(
-                        "configure-model-overrides",
-                        if model.is_empty() {
-                            "Configure model overrides…"
-                        } else {
-                            "Per-model overrides in Configure…"
-                        },
-                        false,
-                        cx,
-                    )
-                    .tooltip("Open model-specific overrides. Unset fields inherit these host defaults.")
-                    .on_click(cx.listener(|v, _, window, cx| {
-                        let model = if v.model.is_empty() {
-                            v.picker_model().to_owned()
-                        } else {
-                            v.model.clone()
-                        };
-                        if model.is_empty() {
-                            v.open_inference(window, cx);
-                        } else {
-                            v.open_model_inference(model, true, window, cx);
-                        }
-                    })),
-                ),
+            row().gap_2().flex_wrap().child(
+                control(
+                    "configure-model-overrides",
+                    if model.is_empty() {
+                        "Configure model overrides…"
+                    } else {
+                        "Per-model overrides in Configure…"
+                    },
+                    false,
+                    cx,
+                )
+                .tooltip("Open model-specific overrides. Unset fields inherit these host defaults.")
+                .on_click(cx.listener(|v, _, window, cx| {
+                    let model = if v.model.is_empty() {
+                        v.picker_model().to_owned()
+                    } else {
+                        v.model.clone()
+                    };
+                    if model.is_empty() {
+                        v.open_inference(window, cx);
+                    } else {
+                        v.open_model_inference(model, true, window, cx);
+                    }
+                })),
+            ),
         );
         if let Some(error) = &state.error {
             body = body.child(
-                notice(error, cx).child(
-                    control("retry-chat-settings", "Retry", false, cx).on_click(
+                notice(error, cx)
+                    .child(control("retry-chat-settings", "Retry", false, cx).on_click(
                         cx.listener(|v, _, window, cx| v.open_chat_settings(window, cx)),
-                    ),
-                ),
+                    )),
             );
         }
         let Some(form) = &state.form else {
@@ -1046,9 +1045,9 @@ impl Desktop {
         };
         let disabled = state.saving || self.busy;
         let changes = host_changes(form, &state.source, cx);
-        let dirty = changes.as_ref().is_ok_and(|patch| {
-            patch.as_object().is_some_and(|fields| !fields.is_empty())
-        });
+        let dirty = changes
+            .as_ref()
+            .is_ok_and(|patch| patch.as_object().is_some_and(|fields| !fields.is_empty()));
         if let Some(error) = changes.as_ref().err() {
             body = body.child(crate::observed(
                 div()
@@ -1081,16 +1080,24 @@ impl Desktop {
             ));
         }
         body = body.child(
-            row().gap_2().justify_end()
+            row()
+                .gap_2()
+                .justify_end()
                 .child(
                     control("revert-chat-settings", "Revert", false, cx)
                         .disabled(disabled)
-                        .on_click(cx.listener(|v, _, window, cx| v.revert_chat_settings(window, cx))),
+                        .on_click(
+                            cx.listener(|v, _, window, cx| v.revert_chat_settings(window, cx)),
+                        ),
                 )
                 .child(
                     control(
                         "save-chat-settings",
-                        if state.saving { "Saving…" } else { "Save host defaults" },
+                        if state.saving {
+                            "Saving…"
+                        } else {
+                            "Save host defaults"
+                        },
                         true,
                         cx,
                     )
@@ -1143,16 +1150,18 @@ impl Desktop {
                 );
             }
             block = block.child(
-                row().gap_2().child(
-                    div().w(px(150.)).child(
-                        crate::ember::field(input, cx)
-                            .aria_label(label)
-                            .disabled(disabled),
-                    ),
-                )
-                .when_some(crate::settings::schema::help(key), |r, help| {
-                    r.child(caption(help, cx))
-                }),
+                row()
+                    .gap_2()
+                    .child(
+                        div().w(px(150.)).child(
+                            crate::ember::field(input, cx)
+                                .aria_label(label)
+                                .disabled(disabled),
+                        ),
+                    )
+                    .when_some(crate::settings::schema::help(key), |r, help| {
+                        r.child(caption(help, cx))
+                    }),
             );
             body = body.child(block);
         }
@@ -1165,7 +1174,12 @@ impl Desktop {
                     .justify_between()
                     .gap_2()
                     .child(crate::ember::field_label("Context length", cx))
-                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(value)),
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(value),
+                    ),
             );
             if let Some(slider) = &state.context_slider {
                 block = block.child(
@@ -1185,16 +1199,18 @@ impl Desktop {
                 );
             }
             block = block.child(
-                row().gap_2().child(
-                    div().w(px(150.)).child(
-                        crate::ember::field(input, cx)
-                            .aria_label("Context length")
-                            .disabled(disabled),
-                    ),
-                )
-                .when_some(crate::settings::schema::help("context_size"), |r, help| {
-                    r.child(caption(help, cx))
-                }),
+                row()
+                    .gap_2()
+                    .child(
+                        div().w(px(150.)).child(
+                            crate::ember::field(input, cx)
+                                .aria_label("Context length")
+                                .disabled(disabled),
+                        ),
+                    )
+                    .when_some(crate::settings::schema::help("context_size"), |r, help| {
+                        r.child(caption(help, cx))
+                    }),
             );
             body = body.child(block);
         }
@@ -1243,7 +1259,6 @@ impl Desktop {
         );
         body
     }
-
 }
 
 fn residency_bars(residency: &Value, cx: &Context<Desktop>) -> Div {
@@ -1299,13 +1314,7 @@ fn residency_bars(residency: &Value, cx: &Context<Desktop>) -> Div {
                         .rounded_full()
                         .overflow_hidden()
                         .bg(cx.theme().secondary)
-                        .child(
-                            div()
-                                .h_full()
-                                .w(relative(frac))
-                                .rounded_full()
-                                .bg(color),
-                        ),
+                        .child(div().h_full().w(relative(frac)).rounded_full().bg(color)),
                 ),
         )
     };

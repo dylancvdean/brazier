@@ -478,7 +478,8 @@ pub async fn ensure_binary_with_progress(
         target
     });
     if force {
-        return install_managed_binary_with_progress(client, data_dir, target, channel, progress).await;
+        return install_managed_binary_with_progress(client, data_dir, target, channel, progress)
+            .await;
     }
     let managed = managed_binary_path_for_target(data_dir, target);
     progress(ProgressEvent::phase(

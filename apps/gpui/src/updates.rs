@@ -7,9 +7,7 @@ use futures::{StreamExt, channel::mpsc};
 use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable};
-use gpui_kit::{
-    Context as ViewContext, Div, Stateful, Window, div, prelude::*, px, relative,
-};
+use gpui_kit::{Context as ViewContext, Div, Stateful, Window, div, prelude::*, px, relative};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -21,7 +19,10 @@ enum State {
     Idle,
     Checking,
     Current,
-    Available { version: Version, notes: String },
+    Available {
+        version: Version,
+        notes: String,
+    },
     Downloading {
         bytes: u64,
         total: Option<u64>,
@@ -132,9 +133,8 @@ impl Updater {
                             if v.updater.preferences.save(&v.updater.path).is_err()
                                 && v.updater.preference_error.is_none()
                             {
-                                v.updater.preference_error = Some(
-                                    "Could not save desktop update preferences.".into(),
-                                );
+                                v.updater.preference_error =
+                                    Some("Could not save desktop update preferences.".into());
                             }
                         }
                         v.updater.state = state;
@@ -395,31 +395,31 @@ impl Updater {
                 ));
             }
             State::Available { version, notes } => {
-                status = status
-                    .child(format!("Brazier {version} is available."))
-                    .when_some((!notes.trim().is_empty()).then_some(notes.as_str()), |d, notes| {
-                        d.child(release_notes(cx, notes))
-                    })
-                    .child(
-                        row()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(
-                                control("download-update", "Download update", true, cx).on_click(
-                                    cx.listener(|v, _, _, cx| {
-                                        v.updater.download();
-                                        cx.notify();
-                                    }),
+                status =
+                    status
+                        .child(format!("Brazier {version} is available."))
+                        .when_some(
+                            (!notes.trim().is_empty()).then_some(notes.as_str()),
+                            |d, notes| d.child(release_notes(cx, notes)),
+                        )
+                        .child(
+                            row()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    control("download-update", "Download update", true, cx)
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.updater.download();
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    control("skip-update", "Skip this version", false, cx)
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.updater.skip_version(cx);
+                                        })),
                                 ),
-                            )
-                            .child(
-                                control("skip-update", "Skip this version", false, cx).on_click(
-                                    cx.listener(|v, _, _, cx| {
-                                        v.updater.skip_version(cx);
-                                    }),
-                                ),
-                            ),
-                    );
+                        );
             }
             State::Downloading {
                 bytes,
@@ -438,9 +438,10 @@ impl Updater {
                     _ => None,
                 };
                 status = status
-                    .when_some((!notes.trim().is_empty()).then_some(notes.as_str()), |d, notes| {
-                        d.child(release_notes(cx, notes))
-                    })
+                    .when_some(
+                        (!notes.trim().is_empty()).then_some(notes.as_str()),
+                        |d, notes| d.child(release_notes(cx, notes)),
+                    )
                     .child(
                         row()
                             .gap_2()
@@ -474,9 +475,7 @@ impl Updater {
                         ),
                     );
             }
-            State::Verified {
-                version, notes, ..
-            } => {
+            State::Verified { version, notes, .. } => {
                 status = status
                     .when_some((!notes.trim().is_empty()).then_some(notes.as_str()), |d, notes| {
                         d.child(release_notes(cx, notes))
@@ -517,10 +516,7 @@ impl Updater {
                 ));
             }
         }
-        let checking = matches!(
-            self.state,
-            State::Checking | State::Downloading { .. }
-        );
+        let checking = matches!(self.state, State::Checking | State::Downloading { .. });
         status = status.child(
             control(
                 "check-updates",
@@ -614,7 +610,11 @@ impl Updater {
             .child(
                 control("banner-view-update", "Details", false, cx).on_click(cx.listener(
                     |v, _, window, cx| {
-                        v.execute(&crate::shell::Entry::Visit(crate::Page::Customization), window, cx);
+                        v.execute(
+                            &crate::shell::Entry::Visit(crate::Page::Customization),
+                            window,
+                            cx,
+                        );
                     },
                 )),
             )
@@ -1055,7 +1055,8 @@ mod tests {
             "assets":[{"name":"Brazier-Setup.exe"},{"name":"gpui.json"},{"name":"gpui.json.sig"}]
         });
         let installed = Version::parse("1.0.0").unwrap();
-        let selected = select_release(&json!([release]), &installed, "Brazier-Setup.exe", None).unwrap();
+        let selected =
+            select_release(&json!([release]), &installed, "Brazier-Setup.exe", None).unwrap();
         assert_eq!(selected.version, Version::new(1, 1, 0));
         assert_eq!(selected.notes, "Fixes and polish.");
         assert!(

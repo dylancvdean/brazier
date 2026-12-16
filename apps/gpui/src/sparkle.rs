@@ -32,10 +32,7 @@ impl Updater {
         None
     }
 
-    pub fn install_modal(
-        &self,
-        _cx: &gpui_kit::Context<Desktop>,
-    ) -> Option<gpui_kit::AnyElement> {
+    pub fn install_modal(&self, _cx: &gpui_kit::Context<Desktop>) -> Option<gpui_kit::AnyElement> {
         None
     }
 

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum QuantFit {
+pub(crate) enum QuantFit {
     Gpu,
     Offload,
     System,

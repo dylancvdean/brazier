@@ -169,7 +169,12 @@ impl Connections {
             scopes
                 .iter()
                 .filter_map(Value::as_str)
-                .filter_map(|scope| SCOPES.iter().find(|(key, _)| *key == scope).map(|(key, _)| *key))
+                .filter_map(|scope| {
+                    SCOPES
+                        .iter()
+                        .find(|(key, _)| *key == scope)
+                        .map(|(key, _)| *key)
+                })
                 .collect(),
         )
     }
@@ -182,8 +187,10 @@ impl Connections {
                 .into_iter()
                 .zip(self.scopes)
                 .filter_map(|((key, _), on)| {
-                    (on && allowed.as_ref().is_none_or(|allowed| allowed.contains(&key)))
-                        .then_some(key)
+                    (on && allowed
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains(&key)))
+                    .then_some(key)
                 })
                 .collect(),
             user: self.user.clone(),
@@ -591,7 +598,9 @@ impl Desktop {
                     .border_color(cx.theme().border)
                     .child(caption("What this device can see", cx))
                     .when(!summary.is_empty(), |d| d.child(summary))
-                    .when(!scope_lines.is_empty(), |d| d.child(caption(scope_lines.join("\n"), cx)));
+                    .when(!scope_lines.is_empty(), |d| {
+                        d.child(caption(scope_lines.join("\n"), cx))
+                    });
                 if data_scope["can_read_other_users_data"] == false {
                     card = card.child(caption(
                         "Private data stays with its owner. Other members cannot see each other's conversations, memories or files.",
@@ -617,9 +626,9 @@ impl Desktop {
                 },
                 cx,
             ));
-            for warning in items(&review["warnings"]).filter_map(|v| {
-                v["message"].as_str().or_else(|| v.as_str())
-            }) {
+            for warning in items(&review["warnings"])
+                .filter_map(|v| v["message"].as_str().or_else(|| v.as_str()))
+            {
                 body = body.child(notice(warning, cx));
             }
             let reachability = if review["preview_reachability"].is_object() {
@@ -633,10 +642,10 @@ impl Desktop {
                     let warning = reachability["listening"] == false
                         || reachability["has_lan_address"] == false
                         || reachability["listener_available"] == false;
-                    reach = reach.child(caption(
-                        advice.to_owned(),
-                        cx,
-                    ).when(warning, |d| d.text_color(cx.theme().warning)));
+                    reach = reach.child(
+                        caption(advice.to_owned(), cx)
+                            .when(warning, |d| d.text_color(cx.theme().warning)),
+                    );
                 }
                 let addresses: Vec<&Value> = items(&reachability["addresses"]).collect();
                 if !addresses.is_empty() {
@@ -650,7 +659,9 @@ impl Desktop {
                                 _ => "Network",
                             };
                             Some(match entry["url"].as_str() {
-                                Some(url) if !url.is_empty() => format!("{scope} · {address} · {url}"),
+                                Some(url) if !url.is_empty() => {
+                                    format!("{scope} · {address} · {url}")
+                                }
                                 _ => format!("{scope} · {address}"),
                             })
                         })
@@ -725,7 +736,9 @@ impl Desktop {
                         Some("lan") => "Local network",
                         _ => "Network",
                     };
-                    let detail = address["url"].as_str().unwrap_or_else(|| address["address"].as_str().unwrap_or(""));
+                    let detail = address["url"]
+                        .as_str()
+                        .unwrap_or_else(|| address["address"].as_str().unwrap_or(""));
                     if !detail.is_empty() {
                         body = body.child(caption(format!("Suggested · {scope} · {detail}"), cx));
                     }
@@ -768,7 +781,10 @@ impl Desktop {
                     })),
             );
         }
-        if let Some(scopes) = allowed_scopes.as_ref().filter(|scopes| scopes.len() < SCOPES.len()) {
+        if let Some(scopes) = allowed_scopes
+            .as_ref()
+            .filter(|scopes| scopes.len() < SCOPES.len())
+        {
             body = body.child(caption(
                 format!(
                     "This device may only grant the scopes allowed to it: {}.",
@@ -887,21 +903,16 @@ impl Desktop {
                 cx,
             ));
         }
-        let any_scope = SCOPES
-            .into_iter()
-            .enumerate()
-            .any(|(i, (key, _))| {
-                c.scopes[i]
-                    && allowed_scopes
-                        .as_ref()
-                        .is_none_or(|scopes| scopes.contains(&key))
-            });
+        let any_scope = SCOPES.into_iter().enumerate().any(|(i, (key, _))| {
+            c.scopes[i]
+                && allowed_scopes
+                    .as_ref()
+                    .is_none_or(|scopes| scopes.contains(&key))
+        });
         body = body
             .child(
                 control("create-invite", "Create Invitation", true, cx)
-                    .disabled(
-                        self.busy || !valid_user || !any_scope || data.is_null(),
-                    )
+                    .disabled(self.busy || !valid_user || !any_scope || data.is_null())
                     .on_click(cx.listener(|v, _, _, cx| {
                         let mut form = v.connections.invitation(cx);
                         if form.address.is_empty()
@@ -1037,7 +1048,10 @@ impl Desktop {
             }
             for (field, label) in [("created_at", "created"), ("last_used_at", "last used")] {
                 if let Some(value) = d[field].as_str().filter(|v| !v.is_empty()) {
-                    detail.push(format!("{label} {}", crate::ember::humanize_timestamp(value)));
+                    detail.push(format!(
+                        "{label} {}",
+                        crate::ember::humanize_timestamp(value)
+                    ));
                 }
             }
             let mut line = row().gap_2().child(
@@ -1268,12 +1282,13 @@ impl Desktop {
                                 format!("Revoke all {devices} device(s) for {}?", text(&u["name"])),
                                 cx,
                             ))
-                            .child(control(("cancel-revoke-devices", i), "Cancel", false, cx).on_click(
-                                cx.listener(|v, _, _, cx| {
-                                    v.connections.confirm = None;
-                                    cx.notify();
-                                }),
-                            ))
+                            .child(
+                                control(("cancel-revoke-devices", i), "Cancel", false, cx)
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.connections.confirm = None;
+                                        cx.notify();
+                                    })),
+                            )
                             .child(
                                 task(
                                     ("confirm-revoke-devices", i),
@@ -1286,14 +1301,16 @@ impl Desktop {
                             ),
                     );
                 } else {
-                    body = body.child(row().child(
-                        control(("revoke-user-devices", i), "Revoke All Devices…", false, cx)
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.connections.confirm = Some(revoke_key.clone());
-                                cx.notify();
-                            })),
-                    ));
+                    body = body.child(
+                        row().child(
+                            control(("revoke-user-devices", i), "Revoke All Devices…", false, cx)
+                                .disabled(self.busy)
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.connections.confirm = Some(revoke_key.clone());
+                                    cx.notify();
+                                })),
+                        ),
+                    );
                 }
             }
             for (key, label) in [
@@ -1423,7 +1440,6 @@ fn seconds_left(expiry: &Value) -> u64 {
     )
 }
 
-
 fn access_summary(access: &Value, cx: &App) -> Div {
     let user = &access["membership"];
     let device = &access["device"];
@@ -1439,15 +1455,27 @@ fn access_summary(access: &Value, cx: &App) -> Div {
     } else {
         card = card.child(format!(
             "{} · {} · {}",
-            if name.is_empty() { "Unknown user".to_owned() } else { name },
-            if role.is_empty() { "unknown role".to_owned() } else { role },
+            if name.is_empty() {
+                "Unknown user".to_owned()
+            } else {
+                name
+            },
+            if role.is_empty() {
+                "unknown role".to_owned()
+            } else {
+                role
+            },
             if access["can_manage"] == true {
                 "can manage this host"
             } else {
                 "cannot manage this host"
             }
         ));
-        let membership = if user["is_member"] == true { "Member" } else { "Host owner" };
+        let membership = if user["is_member"] == true {
+            "Member"
+        } else {
+            "Host owner"
+        };
         card = card.child(caption(
             format!(
                 "Membership · {membership} · Device · {} ({})",
@@ -1482,8 +1510,8 @@ fn access_summary(access: &Value, cx: &App) -> Div {
             cx,
         ));
     }
-    for warning in items(&access["warnings"])
-        .filter_map(|w| w["message"].as_str().or_else(|| w.as_str()))
+    for warning in
+        items(&access["warnings"]).filter_map(|w| w["message"].as_str().or_else(|| w.as_str()))
     {
         card = card.child(caption(warning.to_owned(), cx).text_color(cx.theme().warning));
     }

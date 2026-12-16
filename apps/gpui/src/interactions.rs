@@ -2,8 +2,7 @@
 use super::{Command, Desktop, Event, Job, Page, Picker, pairing::Profile, shell::Entry};
 use crate::workspace::browser::Adapter;
 use gpui_kit::{
-    App, AppContext, Entity, Focusable, TestAppContext, Window, WindowOptions,
-    test::TestWindowExt,
+    App, AppContext, Entity, Focusable, TestAppContext, Window, WindowOptions, test::TestWindowExt,
 };
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -420,9 +419,7 @@ async fn computer_adapter_selector_and_desktop_continue_control(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
-async fn chat_settings_edit_host_defaults_instead_of_per_chat_overrides(
-    cx: &mut TestAppContext,
-) {
+async fn chat_settings_edit_host_defaults_instead_of_per_chat_overrides(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Chat;
@@ -480,11 +477,7 @@ async fn chat_settings_edit_host_defaults_instead_of_per_chat_overrides(
         w.render_frame(cx);
         w.click("save-chat-settings", cx);
         match requests.try_recv() {
-            Ok(Job::Work(Command::Configure(Change::Settings(
-                Section::Engine,
-                source,
-                patch,
-            )))) => {
+            Ok(Job::Work(Command::Configure(Change::Settings(Section::Engine, source, patch)))) => {
                 assert_eq!(patch["temperature"], json!(0.75));
                 assert_eq!(source["context_size"], json!(8192));
             }
@@ -504,7 +497,11 @@ async fn chat_settings_edit_host_defaults_instead_of_per_chat_overrides(
             });
             v.picker = Some(Picker::Settings);
             v.receive(
-                Event::Panel(Page::Preferences(Section::Engine), data.take(), "Saved".into()),
+                Event::Panel(
+                    Page::Preferences(Section::Engine),
+                    data.take(),
+                    "Saved".into(),
+                ),
                 w,
                 cx,
             );
@@ -543,9 +540,7 @@ async fn chat_settings_edit_host_defaults_instead_of_per_chat_overrides(
 }
 
 #[gpui_kit::test]
-async fn chat_send_shows_optimistic_message_and_restores_failed_draft(
-    cx: &mut TestAppContext,
-) {
+async fn chat_send_shows_optimistic_message_and_restores_failed_draft(cx: &mut TestAppContext) {
     let mut requests = in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Chat;
@@ -628,9 +623,7 @@ async fn chat_drafts_are_kept_per_chat_in_memory(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn chat_attachment_chips_validate_inline_and_offer_transcription(
-    cx: &mut TestAppContext,
-) {
+async fn chat_attachment_chips_validate_inline_and_offer_transcription(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let wav = dir.path().join("voice.wav");
     std::fs::write(&wav, b"RIFF....WAVE").unwrap();
@@ -657,7 +650,10 @@ async fn chat_attachment_chips_validate_inline_and_offer_transcription(
         w.render_frame(cx);
         assert!(w.try_find(("attachment-chip", 0usize)).is_some());
         assert!(w.try_find(("transcribe", 0usize)).is_some());
-        assert_eq!(w.find(("remove", 0usize)).label(), Some("Remove attachment"));
+        assert_eq!(
+            w.find(("remove", 0usize)).label(),
+            Some("Remove attachment")
+        );
         assert!(w.try_find("attachment-error").is_none());
         view.update(cx, |v, cx| {
             v.attach_paths(vec![image.clone()], cx);
@@ -687,9 +683,7 @@ async fn chat_attachment_chips_validate_inline_and_offer_transcription(
 }
 
 #[gpui_kit::test]
-async fn chat_slash_popup_supports_selection_escape_and_incognito_toggle(
-    cx: &mut TestAppContext,
-) {
+async fn chat_slash_popup_supports_selection_escape_and_incognito_toggle(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Chat;
@@ -711,7 +705,8 @@ async fn chat_slash_popup_supports_selection_escape_and_incognito_toggle(
         assert_eq!(view.read(cx).draft.read(cx).value().as_ref(), "/incognito ");
         assert!(requests.try_recv().is_err());
         view.update(cx, |v, cx| {
-            v.draft.update(cx, |draft, cx| draft.set_value("/export", w, cx));
+            v.draft
+                .update(cx, |draft, cx| draft.set_value("/export", w, cx));
             v.reset_chat(true, w, cx);
             v.draft
                 .update(cx, |draft, cx| draft.set_value("/export", w, cx));
@@ -748,9 +743,7 @@ async fn chat_slash_popup_supports_selection_escape_and_incognito_toggle(
 }
 
 #[gpui_kit::test]
-async fn sidebar_search_shows_snippets_and_rename_export_delete_actions(
-    cx: &mut TestAppContext,
-) {
+async fn sidebar_search_shows_snippets_and_rename_export_delete_actions(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Chat;
@@ -771,7 +764,8 @@ async fn sidebar_search_shows_snippets_and_rename_export_delete_actions(
                 w,
                 cx,
             );
-            v.search.update(cx, |search, cx| search.set_value("needle", w, cx));
+            v.search
+                .update(cx, |search, cx| search.set_value("needle", w, cx));
             v.last_search_query = "needle".into();
             cx.notify();
         });
@@ -786,7 +780,8 @@ async fn sidebar_search_shows_snippets_and_rename_export_delete_actions(
             Ok(Job::Work(Command::Export(id))) if id == "two"
         ));
         view.update(cx, |v, cx| {
-            v.search.update(cx, |search, cx| search.set_value("First", w, cx));
+            v.search
+                .update(cx, |search, cx| search.set_value("First", w, cx));
             v.matches = None;
             cx.notify();
         });
@@ -848,9 +843,7 @@ async fn sidebar_run_history_uses_snapshots_and_local_dates(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
-async fn chat_empty_states_distinguish_setup_choose_model_and_offline(
-    cx: &mut TestAppContext,
-) {
+async fn chat_empty_states_distinguish_setup_choose_model_and_offline(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Chat;
@@ -901,9 +894,7 @@ async fn chat_empty_states_distinguish_setup_choose_model_and_offline(
 }
 
 #[gpui_kit::test]
-async fn chat_model_picker_shows_capabilities_fit_and_load_controls(
-    cx: &mut TestAppContext,
-) {
+async fn chat_model_picker_shows_capabilities_fit_and_load_controls(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Chat;
@@ -939,7 +930,8 @@ async fn chat_model_picker_shows_capabilities_fit_and_load_controls(
             v.picker = Some(Picker::Models);
             v.model_operation = None;
             v.models.clear();
-            v.filter.update(cx, |filter, cx| filter.set_value("", w, cx));
+            v.filter
+                .update(cx, |filter, cx| filter.set_value("", w, cx));
             v.selected_index = 0;
             cx.notify();
         });
@@ -950,9 +942,7 @@ async fn chat_model_picker_shows_capabilities_fit_and_load_controls(
 }
 
 #[gpui_kit::test]
-async fn chat_message_trace_offers_reasoning_and_tool_copy_controls(
-    cx: &mut TestAppContext,
-) {
+async fn chat_message_trace_offers_reasoning_and_tool_copy_controls(cx: &mut TestAppContext) {
     in_workspace(cx, |view, _, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Chat;
@@ -1024,12 +1014,15 @@ async fn chat_markdown_remote_images_are_click_to_load(cx: &mut TestAppContext) 
             v.receive(
                 Event::Thread(
                     "chat".into(),
-                    vec![json!({
-                        "id":"u","role":"user","content":"look"
-                    }), json!({
-                        "id":"a1","role":"assistant","parent_id":"u",
-                        "content":"![cat](https://example.test/cat.png)"
-                    })],
+                    vec![
+                        json!({
+                            "id":"u","role":"user","content":"look"
+                        }),
+                        json!({
+                            "id":"a1","role":"assistant","parent_id":"u",
+                            "content":"![cat](https://example.test/cat.png)"
+                        }),
+                    ],
                 ),
                 w,
                 cx,
@@ -1072,7 +1065,11 @@ async fn chat_drafts_clear_when_switching_hosts(cx: &mut TestAppContext) {
                 .update(cx, |draft, cx| draft.set_value("unsent", w, cx));
             v.store_current_draft(cx);
             assert!(v.drafts.contains_key("first"));
-            v.receive(Event::Host(1, "https://other.example".into(), None, None), w, cx);
+            v.receive(
+                Event::Host(1, "https://other.example".into(), None, None),
+                w,
+                cx,
+            );
             assert!(v.drafts.is_empty());
             assert_eq!(v.draft.read(cx).value().as_ref(), "");
         });
@@ -1081,9 +1078,7 @@ async fn chat_drafts_clear_when_switching_hosts(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn chat_tools_panel_groups_and_disables_for_text_only_models(
-    cx: &mut TestAppContext,
-) {
+async fn chat_tools_panel_groups_and_disables_for_text_only_models(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Chat;
@@ -2317,7 +2312,11 @@ async fn voice_transcript_accumulates_speech_tools_and_diagnostics(cx: &mut Test
         view.update(cx, |v, cx| {
             v.receive(Event::Voice(VoiceEvent::UserPartial("hel".into())), w, cx);
             assert_eq!(v.voice.partial_transcript, "hel");
-            v.receive(Event::Voice(VoiceEvent::UserTranscript("hello".into())), w, cx);
+            v.receive(
+                Event::Voice(VoiceEvent::UserTranscript("hello".into())),
+                w,
+                cx,
+            );
             assert!(v.voice.partial_transcript.is_empty());
             v.receive(Event::VoiceText("Hi there".into()), w, cx);
             v.receive(
@@ -2363,7 +2362,11 @@ async fn voice_transcript_accumulates_speech_tools_and_diagnostics(cx: &mut Test
             );
             assert_eq!(v.voice.entries.len(), 3);
             assert_eq!(
-                v.voice.entries.iter().map(|entry| entry.kind).collect::<Vec<_>>(),
+                v.voice
+                    .entries
+                    .iter()
+                    .map(|entry| entry.kind)
+                    .collect::<Vec<_>>(),
                 vec![
                     crate::domains::voice::VoiceEntryKind::User,
                     crate::domains::voice::VoiceEntryKind::Assistant,
@@ -2433,9 +2436,10 @@ async fn voice_errors_stay_inline_and_can_be_retried_or_dismissed(cx: &mut TestA
         w.click("voice-retry-error", cx);
         assert!(matches!(
             requests.try_recv(),
-            Ok(Job::Controlled(Command::Voice(
-                crate::domains::voice::types::VoiceAction::Start(_)
-            ), _))
+            Ok(Job::Controlled(
+                Command::Voice(crate::domains::voice::types::VoiceAction::Start(_)),
+                _
+            ))
         ));
         view.update(cx, |v, cx| {
             v.voice_live = false;
@@ -2451,9 +2455,7 @@ async fn voice_errors_stay_inline_and_can_be_retried_or_dismissed(cx: &mut TestA
 }
 
 #[gpui_kit::test]
-async fn dictation_records_continuously_and_shows_level_and_time_limit(
-    cx: &mut TestAppContext,
-) {
+async fn dictation_records_continuously_and_shows_level_and_time_limit(cx: &mut TestAppContext) {
     use crate::domains::voice::types::VoiceEvent;
     use crate::session::TranscriptTarget;
     in_workspace(cx, |view, requests, w, cx| {
@@ -2555,9 +2557,7 @@ async fn dictation_and_wav_errors_are_actionable_in_the_banner(cx: &mut TestAppC
                     4,
                     crate::session::JobKind::Dictate,
                     "dictate".into(),
-                    Err(anyhow::anyhow!(
-                        "That attachment is not a WAV recording."
-                    )),
+                    Err(anyhow::anyhow!("That attachment is not a WAV recording.")),
                 ),
                 w,
                 cx,
@@ -2569,9 +2569,7 @@ async fn dictation_and_wav_errors_are_actionable_in_the_banner(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
-async fn voice_setup_filters_models_and_saves_host_transcription_choice(
-    cx: &mut TestAppContext,
-) {
+async fn voice_setup_filters_models_and_saves_host_transcription_choice(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Voice;
@@ -3578,8 +3576,9 @@ async fn integrations_remote_defaults_and_mcp_collapse_and_modal(cx: &mut TestAp
         view.update(cx, |v, cx| {
             v.settings.inputs["label"]
                 .update(cx, |state, cx| state.set_value("Workstation (vLLM)", w, cx));
-            v.settings.inputs["base_url"]
-                .update(cx, |state, cx| state.set_value("http://127.0.0.1:8080/v1", w, cx));
+            v.settings.inputs["base_url"].update(cx, |state, cx| {
+                state.set_value("http://127.0.0.1:8080/v1", w, cx)
+            });
         });
         w.render_frame(cx);
         w.click("save-settings", cx);
@@ -3674,7 +3673,8 @@ async fn restricted_access_hides_pairing_and_user_administration(cx: &mut TestAp
 #[gpui_kit::test]
 async fn memory_metadata_filters_disable_recall_and_paginate(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
-        let preferences = json!({"enabled":true,"recall_chars":2000,"recall_count":3,"dreaming":"ask"});
+        let preferences =
+            json!({"enabled":true,"recall_chars":2000,"recall_count":3,"dreaming":"ask"});
         let rows = json!([
             {"id":"m1","text":"Likes coffee","kind":"preference","source":"conversation",
              "tags":["drinks"],"pinned":true,"created_at":1700000000,"updated_at":1700000100},
@@ -3867,17 +3867,15 @@ async fn welcome_background_step_has_independent_consent_toggles(cx: &mut TestAp
 }
 
 const TINY_PNG: [u8; 68] = [
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
-    0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00,
-    0x00, 0xb5, 0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78,
-    0xda, 0x63, 0xfc, 0xff, 0x1f, 0x00, 0x03, 0x03, 0x02, 0x00, 0xef, 0x9a, 0xde, 0x2a,
-    0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xb5, 0x1c, 0x0c,
+    0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xfc, 0xff, 0x1f, 0x00,
+    0x03, 0x03, 0x02, 0x00, 0xef, 0x9a, 0xde, 0x2a, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+    0xae, 0x42, 0x60, 0x82,
 ];
 
 #[gpui_kit::test]
-async fn generation_busy_blocks_edits_and_stop_clears_on_terminal_status(
-    cx: &mut TestAppContext,
-) {
+async fn generation_busy_blocks_edits_and_stop_clears_on_terminal_status(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Generate;
@@ -3930,7 +3928,11 @@ async fn support_bundle_reveal_and_redaction_details_render(cx: &mut TestAppCont
     in_workspace(cx, |view, _, w, cx| {
         let path = std::path::PathBuf::from("/tmp/brazier-support.zip");
         view.update(cx, |v, cx| {
-            v.receive(Event::Panel(Page::Support, json!({"version":"0.5"}), String::new()), w, cx);
+            v.receive(
+                Event::Panel(Page::Support, json!({"version":"0.5"}), String::new()),
+                w,
+                cx,
+            );
             v.receive(Event::SupportBundleSaved(path), w, cx);
             v.receive(Event::Finished(Ok(())), w, cx);
         });
@@ -4001,9 +4003,7 @@ async fn generation_submit_disables_duplicates_and_failure_offers_retry_same_see
 }
 
 #[gpui_kit::test]
-async fn generation_quick_save_records_saved_path_and_native_save_prompts(
-    cx: &mut TestAppContext,
-) {
+async fn generation_quick_save_records_saved_path_and_native_save_prompts(cx: &mut TestAppContext) {
     let hash = "b".repeat(64);
     let panel = json!({"data":[{
         "id":"saved-item",
@@ -4024,7 +4024,10 @@ async fn generation_quick_save_records_saved_path_and_native_save_prompts(
         });
         w.render_frame(cx);
         w.click("save-gen-downloads", cx);
-        assert_eq!(view.read(cx).generation.pending_save.as_deref(), Some(hash_for_test.as_str()));
+        assert_eq!(
+            view.read(cx).generation.pending_save.as_deref(),
+            Some(hash_for_test.as_str())
+        );
         assert!(view.read(cx).generation.saving.contains(&hash_for_test));
         match requests.try_recv() {
             Ok(Job::Work(Command::Save(blob, None))) => {
@@ -4074,9 +4077,7 @@ async fn generation_quick_save_records_saved_path_and_native_save_prompts(
 }
 
 #[gpui_kit::test]
-async fn generation_delete_uses_confirmation_and_dispatches_delete(
-    cx: &mut TestAppContext,
-) {
+async fn generation_delete_uses_confirmation_and_dispatches_delete(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Generate;
@@ -4109,9 +4110,7 @@ async fn generation_delete_uses_confirmation_and_dispatches_delete(
 }
 
 #[gpui_kit::test]
-async fn generation_inspector_zooms_with_controls_keyboard_and_escape(
-    cx: &mut TestAppContext,
-) {
+async fn generation_inspector_zooms_with_controls_keyboard_and_escape(cx: &mut TestAppContext) {
     let hash = "d".repeat(64);
     in_workspace(cx, |view, _, w, cx| {
         view.update(cx, |v, cx| {
@@ -4160,15 +4159,15 @@ async fn generation_numeric_validation_is_inline_and_precise(cx: &mut TestAppCon
         view.update(cx, |v, cx| {
             v.page = Page::Generate;
             v.panel = json!({"data":[]});
-            v.fields.generate.update(cx, |field, cx| {
-                field.set_value("a lighthouse", w, cx)
-            });
-            v.generation.field("width").update(cx, |field, cx| {
-                field.set_value("20", w, cx)
-            });
-            v.generation.field("cfg_scale").update(cx, |field, cx| {
-                field.set_value("7.25", w, cx)
-            });
+            v.fields
+                .generate
+                .update(cx, |field, cx| field.set_value("a lighthouse", w, cx));
+            v.generation
+                .field("width")
+                .update(cx, |field, cx| field.set_value("20", w, cx));
+            v.generation
+                .field("cfg_scale")
+                .update(cx, |field, cx| field.set_value("7.25", w, cx));
             v.generation.validate_field("width", "20");
             v.submit_generation(cx);
             assert!(v.generation.error.is_some());
@@ -4186,9 +4185,9 @@ async fn generation_numeric_validation_is_inline_and_precise(cx: &mut TestAppCon
             "submission error remains visible"
         );
         view.update(cx, |v, cx| {
-            v.generation.field("width").update(cx, |field, cx| {
-                field.set_value("512", w, cx)
-            });
+            v.generation
+                .field("width")
+                .update(cx, |field, cx| field.set_value("512", w, cx));
             v.generation.validate_field("width", "512");
             v.submit_generation(cx);
         });
@@ -4225,9 +4224,9 @@ async fn generation_history_search_no_match_clear_and_load_more(cx: &mut TestApp
         w.render_frame(cx);
         assert!(w.try_find("load-more-history").is_some());
         view.update(cx, |v, cx| {
-            v.generation.history_search.update(cx, |field, cx| {
-                field.set_value("no such prompt", w, cx)
-            });
+            v.generation
+                .history_search
+                .update(cx, |field, cx| field.set_value("no such prompt", w, cx));
             cx.notify();
         });
         w.render_frame(cx);
@@ -4329,9 +4328,7 @@ fn job_kinds_separate_exclusive_transitions_from_concurrent_work() {
 }
 
 #[gpui_kit::test]
-async fn sidebar_chat_delete_confirm_disarms_on_escape_and_confirms_once(
-    cx: &mut TestAppContext,
-) {
+async fn sidebar_chat_delete_confirm_disarms_on_escape_and_confirms_once(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Chat;
@@ -4472,8 +4469,14 @@ async fn agent_sidebar_search_matches_metadata(cx: &mut TestAppContext) {
             "last_run_status": "failed",
             "runtime_metadata": {"worktree": {"branch": "fix-login", "source_path": "/repo/web"}}
         });
-        assert!(crate::panels::agent_session_matches(&session, "auth failed"));
-        assert!(crate::panels::agent_session_matches(&session, "powerful web fix-login"));
+        assert!(crate::panels::agent_session_matches(
+            &session,
+            "auth failed"
+        ));
+        assert!(crate::panels::agent_session_matches(
+            &session,
+            "powerful web fix-login"
+        ));
         assert!(!crate::panels::agent_session_matches(&session, "billing"));
         let other = json!({"title": "Write tests", "last_run_status": "completed"});
         assert!(!crate::panels::agent_session_matches(&other, "auth"));
@@ -4573,7 +4576,9 @@ async fn agent_subagent_review_and_summary_events_update_live_state(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-async fn agent_computer_approval_auto_approves_immediately_when_configured(cx: &mut TestAppContext) {
+async fn agent_computer_approval_auto_approves_immediately_when_configured(
+    cx: &mut TestAppContext,
+) {
     in_workspace(cx, |view, requests, _w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Agent("session".into());
@@ -4733,18 +4738,19 @@ async fn command_palette_groups_scores_models_and_conversations(cx: &mut TestApp
         let entries = view.read(cx).palette_entries(cx);
         assert!(entries.len() <= 40);
         assert!(entries.iter().any(|entry| entry.label == "New Chat"));
-        assert!(entries
-            .iter()
-            .all(|entry| !matches!(&entry.entry, Entry::Chat(id) if id == "hidden")));
+        assert!(
+            entries
+                .iter()
+                .all(|entry| !matches!(&entry.entry, Entry::Chat(id) if id == "hidden"))
+        );
         assert!(entries.iter().any(|entry| entry.label == "Untitled chat"));
         assert!(entries.iter().any(|entry| entry.label == "Saved chat"));
-        assert!(entries
-            .iter()
-            .any(|entry| entry.label == "model-Q4" && entry.active));
-        let orders: Vec<u8> = entries
-            .iter()
-            .map(|entry| entry.group.order())
-            .collect();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.label == "model-Q4" && entry.active)
+        );
+        let orders: Vec<u8> = entries.iter().map(|entry| entry.group.order()).collect();
         assert!(orders.windows(2).all(|pair| pair[0] <= pair[1]));
         // Model display names and raw IDs are both searchable.
         view.update(cx, |v, cx| {
@@ -4778,18 +4784,22 @@ async fn command_palette_groups_scores_models_and_conversations(cx: &mut TestApp
         });
         w.render_frame(cx);
         let entries = view.read(cx).palette_entries(cx);
-        assert!(entries
-            .iter()
-            .any(|entry| entry.label == "Engine" || entry.label == "Runtimes"));
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.label == "Engine" || entry.label == "Runtimes")
+        );
         view.update(cx, |v, cx| {
             v.filter
                 .update(cx, |input, cx| input.set_value("cors", w, cx));
             cx.notify();
         });
         let entries = view.read(cx).palette_entries(cx);
-        assert!(entries
-            .iter()
-            .any(|entry| entry.label == "OpenAI Server" || entry.label == "Web Search"));
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.label == "OpenAI Server" || entry.label == "Web Search")
+        );
 
         // Selecting a model records a recent entry and executes its command.
         view.update(cx, |v, cx| {
@@ -4809,11 +4819,12 @@ async fn command_palette_groups_scores_models_and_conversations(cx: &mut TestApp
         assert!(requests.try_recv().is_err());
         assert!(view.read(cx).picker.is_none());
         assert!(view.read(cx).model_is_explicit);
-        assert!(view
-            .read(cx)
-            .palette_recents
-            .iter()
-            .any(|key| key == &format!("model:{model_id}")));
+        assert!(
+            view.read(cx)
+                .palette_recents
+                .iter()
+                .any(|key| key == &format!("model:{model_id}"))
+        );
     })
     .await;
 }
@@ -4917,7 +4928,10 @@ async fn manage_filter_hides_admin_entries_and_errors_are_humanized(cx: &mut Tes
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some(raw.to_owned())
         );
-        assert_eq!(view.read(cx).window_title_applied, "Model Library — Brazier");
+        assert_eq!(
+            view.read(cx).window_title_applied,
+            "Model Library — Brazier"
+        );
         view.update(cx, |v, _| {
             v.status.clear();
             v.page = Page::Chat;
@@ -5073,9 +5087,7 @@ async fn sidebar_new_chat_and_incognito_controls_are_available(cx: &mut TestAppC
     })
     .await;
 }
-async fn configure_unsaved_changes_require_confirmation_before_leaving(
-    cx: &mut TestAppContext,
-) {
+async fn configure_unsaved_changes_require_confirmation_before_leaving(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Profile("gguf:org/model.gguf".into());
@@ -5088,15 +5100,12 @@ async fn configure_unsaved_changes_require_confirmation_before_leaving(
                 w,
                 cx,
             );
-            v.editor
-                .set_field_value("temperature", "1.5", w, cx);
+            v.editor.set_field_value("temperature", "1.5", w, cx);
             assert!(v.editor.dirty(cx));
             v.execute(&Entry::Visit(Page::Models), w, cx);
         });
         w.render_frame(cx);
-        assert!(
-            view.read(cx).page == Page::Profile("gguf:org/model.gguf".into())
-        );
+        assert!(view.read(cx).page == Page::Profile("gguf:org/model.gguf".into()));
         assert!(w.try_find("unsaved-cancel").is_some());
         assert!(w.try_find("unsaved-discard").is_some());
         assert!(w.try_find("unsaved-save").is_some());
@@ -5151,9 +5160,7 @@ async fn model_picker_shows_fit_size_and_explicit_load_control(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
-async fn downloads_show_setup_cancel_progress_clear_count_and_stale_badge(
-    cx: &mut TestAppContext,
-) {
+async fn downloads_show_setup_cancel_progress_clear_count_and_stale_badge(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Downloads;
@@ -5192,9 +5199,7 @@ async fn downloads_show_setup_cancel_progress_clear_count_and_stale_badge(
 }
 
 #[gpui_kit::test]
-async fn build_page_requires_trust_for_a_fork_before_enabling_build(
-    cx: &mut TestAppContext,
-) {
+async fn build_page_requires_trust_for_a_fork_before_enabling_build(cx: &mut TestAppContext) {
     in_workspace(cx, |view, _requests, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Build;

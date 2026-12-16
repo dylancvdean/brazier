@@ -85,8 +85,10 @@ impl Welcome {
         });
         cx.subscribe(&token_input, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
-        cx.subscribe(&first_responsibility, |_, _, _: &InputEvent, cx| cx.notify())
-            .detach();
+        cx.subscribe(&first_responsibility, |_, _, _: &InputEvent, cx| {
+            cx.notify()
+        })
+        .detach();
         Self {
             stage: Stage::Features,
             wanted: vec!["text"],
@@ -316,12 +318,12 @@ impl Desktop {
             )
             .await?;
             if persistent && !first.is_empty() {
-                let overview = crate::workspace::get(&client, "/api/v1/automations/overview")
-                    .await?;
+                let overview =
+                    crate::workspace::get(&client, "/api/v1/automations/overview").await?;
                 if let Some(agent) = overview["agents"].as_array().and_then(|agents| {
-                    agents.iter().find(|agent| {
-                        agent["is_primary"] == true && agent["status"] != "retired"
-                    })
+                    agents
+                        .iter()
+                        .find(|agent| agent["is_primary"] == true && agent["status"] != "retired")
                 }) {
                     let id = text(&agent["id"]);
                     let safe = crate::workspace::segment(&id)?;
@@ -405,22 +407,16 @@ impl Desktop {
                 Some(r) => r.json::<Value>().await.unwrap_or_default(),
                 None => Value::Null,
             };
-            let overview = match checked(
-                client.request(Method::GET, "/api/v1/automations/overview"),
-            )
-            .await
-            {
-                Ok(response) => response.json::<Value>().await.unwrap_or(Value::Null),
-                Err(_) => Value::Null,
-            };
-            let runtime = match checked(
-                client.request(Method::GET, "/api/v1/runtime/settings"),
-            )
-            .await
-            {
-                Ok(response) => response.json::<Value>().await.unwrap_or(Value::Null),
-                Err(_) => Value::Null,
-            };
+            let overview =
+                match checked(client.request(Method::GET, "/api/v1/automations/overview")).await {
+                    Ok(response) => response.json::<Value>().await.unwrap_or(Value::Null),
+                    Err(_) => Value::Null,
+                };
+            let runtime =
+                match checked(client.request(Method::GET, "/api/v1/runtime/settings")).await {
+                    Ok(response) => response.json::<Value>().await.unwrap_or(Value::Null),
+                    Err(_) => Value::Null,
+                };
             (token, hw_json, overview, runtime)
         });
         cx.spawn(async move |this, cx| {
@@ -786,9 +782,9 @@ impl Desktop {
                         .on_click(cx.listener(|v, _, window, cx| {
                             v.welcome.persistent_agent = false;
                             v.welcome.dreaming = false;
-                            v.welcome.first_responsibility.update(cx, |s, cx| {
-                                s.set_value("", window, cx)
-                            });
+                            v.welcome
+                                .first_responsibility
+                                .update(cx, |s, cx| s.set_value("", window, cx));
                             v.finish_welcome(false, window, cx);
                         })),
                 );
@@ -852,7 +848,8 @@ impl Desktop {
     fn welcome_background_step(&self, cx: &Context<Self>) -> Div {
         let w = &self.welcome;
         let overview = &w.background_overview;
-        let allowed = w.background_allowed && overview["access"]["persistent_agent_allowed"] != false;
+        let allowed =
+            w.background_allowed && overview["access"]["persistent_agent_allowed"] != false;
         let mut col = column().gap_2();
         // Host selection: local host or an existing paired host.
         let current = self.host == "This computer";
@@ -860,7 +857,11 @@ impl Desktop {
         let mut hosts = row().gap_1().flex_wrap().child(
             choice_button(
                 "welcome-host-local",
-                if current { format!("{local_label} (this host)") } else { "This computer".into() },
+                if current {
+                    format!("{local_label} (this host)")
+                } else {
+                    "This computer".into()
+                },
                 current,
                 cx,
             )
@@ -882,23 +883,18 @@ impl Desktop {
                     .is_some_and(|current| current.id == profile.id);
             let id = profile.id.clone();
             hosts = hosts.child(
-                choice_button(
-                    ("welcome-host", i),
-                    profile.name.clone(),
-                    selected,
-                    cx,
-                )
-                .disabled(w.loading)
-                .on_click(cx.listener(move |v, _, _, cx| {
-                    if v.busy {
-                        return;
-                    }
-                    if selected {
-                        return;
-                    }
-                    v.start(Job::Work(Command::Reconnect(id.clone())));
-                    cx.notify();
-                })),
+                choice_button(("welcome-host", i), profile.name.clone(), selected, cx)
+                    .disabled(w.loading)
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if v.busy {
+                            return;
+                        }
+                        if selected {
+                            return;
+                        }
+                        v.start(Job::Work(Command::Reconnect(id.clone())));
+                        cx.notify();
+                    })),
             );
         }
         col = col
@@ -965,13 +961,18 @@ impl Desktop {
             }
             col = col.child(info);
         } else {
-            col = col.child(section_card(cx).child(
-                row()
-                    .gap_2()
-                    .items_center()
-                    .child(crate::ember::spinner(cx))
-                    .child(caption("Loading background policy and model for this host…", cx)),
-            ));
+            col = col.child(
+                section_card(cx).child(
+                    row()
+                        .gap_2()
+                        .items_center()
+                        .child(crate::ember::spinner(cx))
+                        .child(caption(
+                            "Loading background policy and model for this host…",
+                            cx,
+                        )),
+                ),
+            );
         }
         col = col
             .child(
@@ -1587,7 +1588,6 @@ impl Desktop {
         col.child(caption("Find more in Manage → Recommended.", cx))
     }
 }
-
 
 #[cfg(test)]
 mod tests {

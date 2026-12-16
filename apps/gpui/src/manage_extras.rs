@@ -1086,12 +1086,13 @@ impl ManageState {
             cx.new(|cx| InputState::new(window, cx).placeholder("downloads.example.org"));
         let knowledge_name =
             cx.new(|cx| InputState::new(window, cx).placeholder("Collection name"));
-        let knowledge_path =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Folder or file path on this host"));
+        let knowledge_path = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Folder or file path on this host"));
         let knowledge_license =
             cx.new(|cx| InputState::new(window, cx).placeholder("Licence or terms (optional)"));
         for input in [&knowledge_name, &knowledge_path, &knowledge_license] {
-            cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify()).detach();
+            cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify())
+                .detach();
         }
         let model_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter models…"));
         cx.subscribe(&model_filter, |_, _, _: &InputEvent, cx| cx.notify())
@@ -1324,9 +1325,11 @@ pub(crate) fn progress_event_label(event: &Value) -> String {
         "download" => {
             let bytes = event["bytes"].as_u64().unwrap_or_default();
             let total = event["total"].as_u64();
-            let pct = event["percent"]
-                .as_f64()
-                .or_else(|| total.filter(|total| *total > 0).map(|total| bytes as f64 / total as f64 * 100.0));
+            let pct = event["percent"].as_f64().or_else(|| {
+                total
+                    .filter(|total| *total > 0)
+                    .map(|total| bytes as f64 / total as f64 * 100.0)
+            });
             match (total, pct) {
                 (Some(total), Some(pct)) => format!(
                     "Downloading {} / {} · {:.0}%",
@@ -1374,9 +1377,7 @@ impl Desktop {
         let generation = self.connection_generation;
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<Value>();
         let task = self.runtime.spawn(async move {
-            if let Err(error) =
-                read_progress_events(&client, &path, body, tx.clone()).await
-            {
+            if let Err(error) = read_progress_events(&client, &path, body, tx.clone()).await {
                 let message = format!("{error:#}");
                 let _ = tx.unbounded_send(json!({
                     "phase": "error",
@@ -1428,11 +1429,7 @@ impl Desktop {
             let response = checked(
                 client
                     .request(Method::GET, "/api/v1/huggingface/models")
-                    .query(&[
-                        ("q", query.as_str()),
-                        ("engine", engine),
-                        ("limit", "100"),
-                    ]),
+                    .query(&[("q", query.as_str()), ("engine", engine), ("limit", "100")]),
             )
             .await?;
             let mut hits: Value = response.json().await?;
@@ -1442,9 +1439,7 @@ impl Desktop {
         cx.spawn(async move |this, cx| {
             let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
-                if v.connection_generation != generation
-                    || v.manage.discover_request != request
-                {
+                if v.connection_generation != generation || v.manage.discover_request != request {
                     return;
                 }
                 v.manage.discover_loading = false;
@@ -1466,11 +1461,7 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(crate) fn discover_set_engine(
-        &mut self,
-        engine: &'static str,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn discover_set_engine(&mut self, engine: &'static str, cx: &mut Context<Self>) {
         if self.manage.discover_engine == engine && !self.manage.discover_results.is_null() {
             return;
         }
@@ -1658,9 +1649,7 @@ impl Desktop {
         cx.spawn(async move |this, cx| {
             let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
-                if v.connection_generation != generation
-                    || v.manage.access_request != request
-                {
+                if v.connection_generation != generation || v.manage.access_request != request {
                     return;
                 }
                 v.manage.access_loading = false;
@@ -1678,11 +1667,7 @@ impl Desktop {
         .detach();
     }
 
-    pub(crate) fn check_access_request(
-        &mut self,
-        repo: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn check_access_request(&mut self, repo: Option<String>, cx: &mut Context<Self>) {
         let Some(client) = self.queue_client.as_ref().map(|queue| queue.api()) else {
             return;
         };
@@ -1709,9 +1694,7 @@ impl Desktop {
         cx.spawn(async move |this, cx| {
             let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
-                if v.connection_generation != generation
-                    || v.manage.access_request != request
-                {
+                if v.connection_generation != generation || v.manage.access_request != request {
                     return;
                 }
                 v.manage.access_loading = false;
@@ -1771,9 +1754,7 @@ impl Desktop {
         let Some(client) = self.queue_client.as_ref().map(|queue| queue.api()) else {
             return;
         };
-        let Ok(segment) = crate::workspace::segment(
-            repo.trim_start_matches('/'),
-        ) else {
+        let Ok(segment) = crate::workspace::segment(repo.trim_start_matches('/')) else {
             self.manage.access_error = Some("Invalid repository name.".into());
             cx.notify();
             return;
@@ -1793,12 +1774,10 @@ impl Desktop {
                 .collect::<anyhow::Result<Vec<_>>>()?
                 .join("/");
             let _ = segment;
-            let response = checked(
-                client.request(
-                    Method::DELETE,
-                    &format!("/api/v1/huggingface/access/{encoded}"),
-                ),
-            )
+            let response = checked(client.request(
+                Method::DELETE,
+                &format!("/api/v1/huggingface/access/{encoded}"),
+            ))
             .await?
             .json::<Value>()
             .await?;
@@ -1850,10 +1829,9 @@ impl Desktop {
                     Ok(list) => {
                         let newly_completed = list.iter().any(|setup| {
                             setup["status"] == "completed"
-                                && v.manage
-                                    .setups
-                                    .iter()
-                                    .any(|old| old["id"] == setup["id"] && old["status"] != "completed")
+                                && v.manage.setups.iter().any(|old| {
+                                    old["id"] == setup["id"] && old["status"] != "completed"
+                                })
                         });
                         v.manage.setups = list;
                         v.manage.setups_error = None;
@@ -1908,8 +1886,8 @@ impl Desktop {
                 }
                 match result {
                     Ok(()) => {
-                        v.notice = "Recommendation setup cancelled; completed downloads were kept."
-                            .into();
+                        v.notice =
+                            "Recommendation setup cancelled; completed downloads were kept.".into();
                         v.load_setups(cx);
                     }
                     Err(error) => v.manage.setup_error = Some(format!("{error:#}")),
@@ -1928,10 +1906,7 @@ impl Desktop {
         force: bool,
         cx: &mut Context<Self>,
     ) {
-        let key = format!(
-            "{engine}:{}",
-            target.as_deref().unwrap_or("selected")
-        );
+        let key = format!("{engine}:{}", target.as_deref().unwrap_or("selected"));
         if self
             .manage
             .runtime_installs
@@ -1974,7 +1949,11 @@ impl Desktop {
                     let done = event["done"] == true;
                     let failed = event["error"]
                         .as_str()
-                        .or_else(|| (event["phase"] == "error").then(|| event["message"].as_str()).flatten())
+                        .or_else(|| {
+                            (event["phase"] == "error")
+                                .then(|| event["message"].as_str())
+                                .flatten()
+                        })
                         .map(str::to_owned);
                     if let Some(state) = v.manage.runtime_installs.get_mut(&key) {
                         state.phase = progress_event_label(&event);
@@ -1989,9 +1968,7 @@ impl Desktop {
                             state.running = false;
                             state.done = true;
                             state.percent = Some(100.0);
-                            state.binary = event["result"]["binary"]
-                                .as_str()
-                                .map(str::to_owned);
+                            state.binary = event["result"]["binary"].as_str().map(str::to_owned);
                             state.phase = "Ready".into();
                         }
                     }
@@ -2078,8 +2055,8 @@ impl Desktop {
         } else {
             &self.panel["hardware"]
         };
-        let platform = crate::domains::models::requests::build_platform(hardware)
-            .unwrap_or_default();
+        let platform =
+            crate::domains::models::requests::build_platform(hardware).unwrap_or_default();
         if let Value::Object(map) = &mut plan {
             map.insert("platform".into(), json!(platform));
             map.remove("trusted");
@@ -2225,7 +2202,8 @@ impl Desktop {
                 match result {
                     Ok(()) => {
                         v.manage.build_running = false;
-                        v.manage.build_progress = json!({"phase":"cancelled","message":"Build cancelled"});
+                        v.manage.build_progress =
+                            json!({"phase":"cancelled","message":"Build cancelled"});
                         v.notice = "Source build cancelled.".into();
                     }
                     Err(error) => v.manage.build_error = Some(format!("{error:#}")),
@@ -3316,8 +3294,7 @@ impl Desktop {
                     Ok(data) => {
                         v.manage.runtime_update_data = data.clone();
                         let summary = &data["summary"];
-                        let available =
-                            summary["update_available"].as_u64().unwrap_or_default();
+                        let available = summary["update_available"].as_u64().unwrap_or_default();
                         let up_to_date = summary["up_to_date"].as_u64().unwrap_or_default();
                         let pinned = summary["pinned"].as_u64().unwrap_or_default();
                         let errors = summary["errors"].as_u64().unwrap_or_default();
@@ -3348,8 +3325,7 @@ impl Desktop {
                         }
                     }
                     Err(error) => {
-                        v.manage.runtime_updates =
-                            Some(format!("Update check failed · {error:#}"));
+                        v.manage.runtime_updates = Some(format!("Update check failed · {error:#}"));
                         v.manage.error = Some(format!("{error:#}"));
                     }
                 }
@@ -3483,16 +3459,10 @@ impl Desktop {
                     v.manage
                         .knowledge_path
                         .update(cx, |input, cx| input.set_value(path_str, window, cx));
-                    if v.manage
-                        .knowledge_name
-                        .read(cx)
-                        .value()
-                        .trim()
-                        .is_empty()
-                    {
-                        v.manage.knowledge_name.update(cx, |input, cx| {
-                            input.set_value(default_name, window, cx)
-                        });
+                    if v.manage.knowledge_name.read(cx).value().trim().is_empty() {
+                        v.manage
+                            .knowledge_name
+                            .update(cx, |input, cx| input.set_value(default_name, window, cx));
                     }
                     cx.notify();
                 });
@@ -3502,9 +3472,27 @@ impl Desktop {
     }
 
     pub fn submit_knowledge_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.manage.knowledge_name.read(cx).value().trim().to_owned();
-        let path = self.manage.knowledge_path.read(cx).value().trim().to_owned();
-        let license = self.manage.knowledge_license.read(cx).value().trim().to_owned();
+        let name = self
+            .manage
+            .knowledge_name
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let path = self
+            .manage
+            .knowledge_path
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let license = self
+            .manage
+            .knowledge_license
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
         if name.is_empty() || path.is_empty() || self.manage.knowledge_importing || self.busy {
             return;
         }
@@ -3580,7 +3568,13 @@ impl Desktop {
     }
 
     fn save_hf_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let token = self.manage.hf_token_input.read(cx).value().trim().to_owned();
+        let token = self
+            .manage
+            .hf_token_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
         if token.is_empty() {
             return;
         }
@@ -3770,7 +3764,11 @@ impl Desktop {
                                 .flex_wrap()
                                 .child(div().font_weight(FontWeight::MEDIUM).child(repo))
                                 .child(crate::ember::badge(
-                                    if status.is_empty() { "waiting".to_owned() } else { status.clone() },
+                                    if status.is_empty() {
+                                        "waiting".to_owned()
+                                    } else {
+                                        status.clone()
+                                    },
                                     tone,
                                     cx,
                                 )),

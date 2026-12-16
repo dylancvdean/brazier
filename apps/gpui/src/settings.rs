@@ -151,7 +151,9 @@ impl Form {
                 form.inputs.insert(key, input);
             }
         }
-        let remote_create = fields.iter().any(|f| matches!(f, Field::Input("base_url", ..)))
+        let remote_create = fields
+            .iter()
+            .any(|f| matches!(f, Field::Input("base_url", ..)))
             && source["id"].is_null();
         if remote_create && let Some(trigger) = form.inputs.get("label").cloned() {
             cx.subscribe_in(&trigger, w, |view, _, event: &InputEvent, w, cx| {
@@ -215,7 +217,11 @@ impl Form {
 
     pub(crate) fn source_matches(&self, section: Section, data: &Value) -> bool {
         if matches!(section, Mcp | Remote) {
-            let Some(existing) = self.editing.as_ref().filter(|existing| existing.is_object()) else {
+            let Some(existing) = self
+                .editing
+                .as_ref()
+                .filter(|existing| existing.is_object())
+            else {
                 return true;
             };
             return data["data"]
@@ -241,9 +247,7 @@ impl Form {
         if section == Engine {
             return "Apply & Restart";
         }
-        if matches!(section, Mcp | Remote)
-            && self.editing.as_ref().is_some_and(Value::is_null)
-        {
+        if matches!(section, Mcp | Remote) && self.editing.as_ref().is_some_and(Value::is_null) {
             return "Add Server";
         }
         if section == Automations && self.record.is_some() {
@@ -421,9 +425,10 @@ impl Form {
         {
             return Some("Enter an HTTP or HTTPS server URL.".into());
         }
-        kind.parse(label, &raw).err().map(|error| format!("{error:#}"))
+        kind.parse(label, &raw)
+            .err()
+            .map(|error| format!("{error:#}"))
     }
-
 }
 
 fn action(
@@ -504,9 +509,7 @@ impl Desktop {
             for (i, m) in self.models.iter().enumerate() {
                 let id = text(&m["id"]);
                 let usable = match key {
-                    "default_voice_model" => {
-                        crate::domains::voice::is_compatible_voice_model(m)
-                    }
+                    "default_voice_model" => crate::domains::voice::is_compatible_voice_model(m),
                     "whisper_model" => id.starts_with("whisper:") || m["engine"] == "whisper.cpp",
                     "streaming_asr_model" => {
                         id.starts_with("streaming-asr:") || m["engine"] == "streaming-asr"
@@ -715,9 +718,11 @@ impl Desktop {
                         Some(help) => toggle.tooltip(help),
                         None => toggle,
                     };
-                    content.child(toggle).when_some(schema::help(key), |d, help| {
-                        d.child(crate::ember::caption(help, cx))
-                    })
+                    content
+                        .child(toggle)
+                        .when_some(schema::help(key), |d, help| {
+                            d.child(crate::ember::caption(help, cx))
+                        })
                 }
                 Field::Choice(key, label, values) => {
                     let mut choices = crate::ember::group(cx).flex_wrap();
@@ -807,7 +812,8 @@ impl Desktop {
                     } else {
                         format!("Automatic · {recommended}")
                     };
-                    let automatic_selected = form.draft["target"].as_str().unwrap_or("auto") == "auto";
+                    let automatic_selected =
+                        form.draft["target"].as_str().unwrap_or("auto") == "auto";
                     choices = choices.child(
                         self.setting_choice("target", 0, "auto", automatic, cx)
                             .icon(Glyph::Cpu)
@@ -978,7 +984,11 @@ impl Desktop {
         if !has_editor && !dirty {
             return None;
         }
-        Some(bar.child(self.settings_buttons(section, self.settings.current_change(section, cx), cx)))
+        Some(bar.child(self.settings_buttons(
+            section,
+            self.settings.current_change(section, cx),
+            cx,
+        )))
     }
 
     pub(crate) fn run_pending_leave(
@@ -1075,7 +1085,9 @@ impl Desktop {
             Computer => "Chat and agent computer use, permissions, and desktop safety.",
             Generate => "Default image and video models and how generations are shared with chat.",
             Voice => "Default native-tool duplex voice model, persona, and transcription defaults.",
-            Web => "Search provider, SafeSearch, and region for chat and tools. The Brave key is only used when Brave Search API is the selected provider; saving applies to the next search.",
+            Web => {
+                "Search provider, SafeSearch, and region for chat and tools. The Brave key is only used when Brave Search API is the selected provider; saving applies to the next search."
+            }
             Server => "OpenAI-compatible API server for other apps on your network.",
             Automations => "Global Zot settings, schedules, dreaming, and resource limits.",
             Mcp | Remote => "",
@@ -1468,8 +1480,7 @@ impl Desktop {
                 let id = text(&model["id"]).to_lowercase();
                 id.contains(&repo)
                     || text(&model["repo_id"]).to_lowercase() == repo
-                    || (model["capabilities"]["computer_use"] == true
-                        && id.contains("fara"))
+                    || (model["capabilities"]["computer_use"] == true && id.contains("fara"))
             });
         let setups = entries(&self.panel["setups"]);
         let computer_setups: Vec<&Value> = setups
@@ -1498,15 +1509,8 @@ impl Desktop {
                 .p(px(space::MD))
                 .rounded(px(radius::GROUP))
                 .bg(cx.theme().muted.opacity(0.45))
-                .child(crate::ember::section_label(
-                    "Recommended for this host",
-                    cx,
-                ))
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(label.clone()),
-                );
+                .child(crate::ember::section_label("Recommended for this host", cx))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(label.clone()));
             if !summary.is_empty() {
                 recommendation = recommendation.child(hint(summary, cx));
             }
@@ -1560,7 +1564,10 @@ impl Desktop {
                 let id = text(&setup["id"]);
                 let title = text(&setup["title"]);
                 let status = text(&setup["status"]);
-                let percent = setup["progress"]["percent"].as_f64().unwrap_or(0.).clamp(0., 100.);
+                let percent = setup["progress"]["percent"]
+                    .as_f64()
+                    .unwrap_or(0.)
+                    .clamp(0., 100.);
                 let completed = setup["progress"]["completed"].as_u64().unwrap_or(0);
                 let total = setup["progress"]["total"].as_u64().unwrap_or(0);
                 let current = text(&setup["progress"]["current_step"]);
@@ -1580,15 +1587,19 @@ impl Desktop {
                     .rounded(px(radius::GROUP))
                     .bg(cx.theme().muted.opacity(0.45))
                     .child(
-                        row().flex_wrap().gap(px(space::SM))
+                        row()
+                            .flex_wrap()
+                            .gap(px(space::SM))
                             .justify_between()
                             .gap_2()
                             .flex_wrap()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(if title.is_empty() { "Computer Use setup".to_owned() } else { title }),
-                            )
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(
+                                if title.is_empty() {
+                                    "Computer Use setup".to_owned()
+                                } else {
+                                    title
+                                },
+                            ))
                             .child(crate::ember::badge(status.clone(), tone, cx)),
                     )
                     .child(
@@ -1638,7 +1649,9 @@ impl Desktop {
                     let job_id = text(&step["job_id"]);
                     let status = text(&step["status"]);
                     let label = text(&step["label"]);
-                    let mut row = row().flex_wrap().gap(px(space::SM))
+                    let mut row = row()
+                        .flex_wrap()
+                        .gap(px(space::SM))
                         .justify_between()
                         .gap_2()
                         .flex_wrap()
@@ -1649,17 +1662,27 @@ impl Desktop {
                             cx,
                         ));
                     if !job_id.is_empty() {
-                        if matches!(status.as_str(), "paused" | "failed" | "cancelled" | "canceled") {
+                        if matches!(
+                            status.as_str(),
+                            "paused" | "failed" | "cancelled" | "canceled"
+                        ) {
                             row = row.child(
                                 task(
                                     format!("computer-setup-resume-{index}-{step_index}"),
-                                    if status == "paused" { "Resume" } else { "Retry" },
+                                    if status == "paused" {
+                                        "Resume"
+                                    } else {
+                                        "Retry"
+                                    },
                                     Command::ComputerTransfer(job_id.clone(), "resume".to_owned()),
                                     cx,
                                 )
                                 .disabled(self.busy),
                             );
-                        } else if matches!(status.as_str(), "pending" | "downloading" | "running" | "queued") {
+                        } else if matches!(
+                            status.as_str(),
+                            "pending" | "downloading" | "running" | "queued"
+                        ) {
                             row = row.child(
                                 task(
                                     format!("computer-setup-pause-{index}-{step_index}"),
@@ -1708,18 +1731,14 @@ impl Desktop {
                     .rounded(px(radius::GROUP))
                     .bg(cx.theme().muted.opacity(0.35))
                     .child(
-                        row().flex_wrap().gap(px(space::SM))
+                        row()
+                            .flex_wrap()
+                            .gap(px(space::SM))
                             .flex_wrap()
                             .gap_2()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(label),
-                            )
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
                             .when(!params.is_empty(), |t| t.child(caption(params, cx)))
-                            .when(!hf.is_empty(), |t| {
-                                t.child(caption(hf, cx))
-                            }),
+                            .when(!hf.is_empty(), |t| t.child(caption(hf, cx))),
                     );
                 if !summary.is_empty() {
                     item = item.child(caption(summary, cx));
@@ -1727,21 +1746,23 @@ impl Desktop {
                 if !command.is_empty() {
                     item = item
                         .child(hint(format!("Serve with vLLM: {command}"), cx))
-                        .child(
-                            row().flex_wrap().gap(px(space::SM)).child(crate::ember::copy_button(
+                        .child(row().flex_wrap().gap(px(space::SM)).child(
+                            crate::ember::copy_button(
                                 ("copy-fara-recipe", index),
                                 format!("fara-recipe-{id}"),
                                 "Copy vLLM command",
                                 command,
                                 self.copy_feedback_is_copied(&format!("fara-recipe-{id}")),
                                 cx,
-                            )),
-                        );
+                            ),
+                        ));
                 }
                 section = section.child(item);
             }
             section = section.child(
-                row().flex_wrap().gap(px(space::SM))
+                row()
+                    .flex_wrap()
+                    .gap(px(space::SM))
                     .flex_wrap()
                     .child(task(
                         "computer-setup-remote",
@@ -1759,7 +1780,9 @@ impl Desktop {
             card = card.child(section);
         }
         card.child(
-            row().flex_wrap().gap(px(space::SM))
+            row()
+                .flex_wrap()
+                .gap(px(space::SM))
                 .flex_wrap()
                 .child(task(
                     "computer-setup-check",
@@ -1855,7 +1878,9 @@ impl Desktop {
             ));
         }
         card.child(
-            row().flex_wrap().gap(px(space::SM))
+            row()
+                .flex_wrap()
+                .gap(px(space::SM))
                 .when(local_control, |t| {
                     t.child(
                         task(

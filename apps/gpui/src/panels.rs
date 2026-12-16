@@ -115,7 +115,8 @@ impl Fields {
                 })
             })
             .collect();
-        let agent_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search agent sessions"));
+        let agent_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search agent sessions"));
         cx.subscribe(&agent_search, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
         let agent_rename = cx.new(|cx| InputState::new(window, cx).placeholder("Session title"));
@@ -131,14 +132,14 @@ impl Fields {
         });
         cx.subscribe(&persona, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
-        let computer_search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search computer sessions")
-        });
+        let computer_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search computer sessions"));
         cx.subscribe(&computer_search, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
         let memory_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search memories"));
         let memory_kind = cx.new(|cx| InputState::new(window, cx).placeholder("Kind (optional)"));
-        let memory_source = cx.new(|cx| InputState::new(window, cx).placeholder("Source (optional)"));
+        let memory_source =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Source (optional)"));
         for input in [&memory_search, &memory_kind, &memory_source] {
             cx.subscribe(input, |view, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -159,7 +160,11 @@ impl Fields {
             browser: input_field(window, cx, "What should the browser do?"),
             computer_search,
             agent,
-            agent_note: input_field(window, cx, "Optional note for the agent (shown when you deny)…"),
+            agent_note: input_field(
+                window,
+                cx,
+                "Optional note for the agent (shown when you deny)…",
+            ),
             agent_notes,
             agent_search,
             agent_rename,
@@ -210,9 +215,7 @@ pub fn task(
                 if view.has_unsaved_edits(cx)
                     && view.guard_host_job(
                         match &action {
-                            A::Claim(review, save) => {
-                                Job::Work(A::Claim(review.clone(), *save))
-                            }
+                            A::Claim(review, save) => Job::Work(A::Claim(review.clone(), *save)),
                             _ => unreachable!(),
                         },
                         w,
@@ -227,7 +230,9 @@ pub fn task(
                 A::Recommended(_, entry) => {
                     entry["bundle_id"].is_null()
                         && entries(&entry["parts"]).is_empty()
-                        && entry["repo_id"].as_str().is_some_and(|repo| !repo.is_empty())
+                        && entry["repo_id"]
+                            .as_str()
+                            .is_some_and(|repo| !repo.is_empty())
                 }
                 A::Download(..) => true,
                 _ => false,
@@ -340,7 +345,12 @@ impl Desktop {
             "Zots"
         };
         let computer_query = if computer_page {
-            self.fields.computer_search.read(cx).value().trim().to_lowercase()
+            self.fields
+                .computer_search
+                .read(cx)
+                .value()
+                .trim()
+                .to_lowercase()
         } else {
             String::new()
         };
@@ -477,14 +487,16 @@ impl Desktop {
                 .filter(|(_, item)| agent_session_matches(item, &query))
                 .collect();
             if filtered.is_empty() {
-                return area.child(list.child(
-                    div()
-                        .px(px(10.))
-                        .py_3()
-                        .text_size(px(12.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child("No matching agent sessions"),
-                ));
+                return area.child(
+                    list.child(
+                        div()
+                            .px(px(10.))
+                            .py_3()
+                            .text_size(px(12.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("No matching agent sessions"),
+                    ),
+                );
             }
             let mut groups: Vec<(String, Vec<(usize, &Value)>)> = Vec::new();
             for (index, item) in filtered {
@@ -495,10 +507,8 @@ impl Desktop {
                     groups.push((label, vec![(index, item)]));
                 }
             }
-            let show_groups = groups.len() > 1
-                || groups
-                    .first()
-                    .is_some_and(|(label, _)| !label.is_empty());
+            let show_groups =
+                groups.len() > 1 || groups.first().is_some_and(|(label, _)| !label.is_empty());
             let weak = cx.weak_entity();
             for (group_label, group_items) in groups {
                 if show_groups && !group_label.is_empty() {
@@ -581,12 +591,17 @@ impl Desktop {
             } else {
                 Glyph::Globe
             };
-            let sidebar_running = computer_page && (item["status"] == "running" || item["running"] == true);
+            let sidebar_running =
+                computer_page && (item["status"] == "running" || item["running"] == true);
             let row_button = crate::ember::button(("history-item", i))
                 .ghost()
                 .cursor_pointer()
                 .w_full()
-                .h(px(if detail.is_empty() { ember::size::LIST_ROW } else { ember::size::HISTORY_ROW }))
+                .h(px(if detail.is_empty() {
+                    ember::size::LIST_ROW
+                } else {
+                    ember::size::HISTORY_ROW
+                }))
                 .px(px(8.))
                 .rounded(px(radius::CONTROL))
                 .when(active, |b| {
@@ -622,17 +637,13 @@ impl Desktop {
                                 .min_w_0()
                                 .gap(px(1.))
                                 .child(
-                                    crate::ember::ellipsis(
-                                        ("history-title", i),
-                                        label.clone(),
-                                        cx,
-                                    )
-                                    .text_size(px(13.))
-                                    .font_weight(if active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    }),
+                                    crate::ember::ellipsis(("history-title", i), label.clone(), cx)
+                                        .text_size(px(13.))
+                                        .font_weight(if active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        }),
                                 )
                                 .when(!detail.is_empty(), |d| {
                                     d.child(
@@ -720,8 +731,8 @@ impl Desktop {
                     ),
                 )
                 .child(
-                    icon_button("agent-rename-save", Glyph::Check, "Save name")
-                        .on_click(cx.listener(move |v, _, _, cx| {
+                    icon_button("agent-rename-save", Glyph::Check, "Save name").on_click(
+                        cx.listener(move |v, _, _, cx| {
                             let title = v.fields.agent_rename.read(cx).value().trim().to_owned();
                             if title.is_empty() {
                                 v.notice = "Enter a session title.".into();
@@ -729,7 +740,8 @@ impl Desktop {
                             } else {
                                 v.rename_agent_session(save_id.clone(), title, cx);
                             }
-                        })),
+                        }),
+                    ),
                 )
                 .child(
                     icon_button("agent-rename-cancel", Glyph::X, "Cancel rename").on_click(
@@ -756,7 +768,10 @@ impl Desktop {
                 parts.push(branch);
             }
             if let Some(outcome) = self.agent_outcomes.get(&id)
-                && matches!(status.as_str(), "completed" | "failed" | "cancelled" | "interrupted")
+                && matches!(
+                    status.as_str(),
+                    "completed" | "failed" | "cancelled" | "interrupted"
+                )
             {
                 let preview: String = outcome
                     .split_whitespace()
@@ -796,7 +811,11 @@ impl Desktop {
                     .cursor_pointer()
                     .flex_1()
                     .min_w_0()
-                    .h(px(if detail.is_empty() { ember::size::LIST_ROW } else { ember::size::HISTORY_ROW }))
+                    .h(px(if detail.is_empty() {
+                        ember::size::LIST_ROW
+                    } else {
+                        ember::size::HISTORY_ROW
+                    }))
                     .px(px(8.))
                     .rounded(px(radius::CONTROL))
                     .when(active, |b| {
@@ -810,13 +829,11 @@ impl Desktop {
                             .w_full()
                             .gap_2()
                             .min_w_0()
-                            .child(
-                                Icon::new(icon).small().text_color(if active {
-                                    cx.theme().primary
-                                } else {
-                                    cx.theme().muted_foreground
-                                }),
-                            )
+                            .child(Icon::new(icon).small().text_color(if active {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().muted_foreground
+                            }))
                             .child(
                                 column()
                                     .flex_1()
@@ -835,10 +852,14 @@ impl Desktop {
                                     )
                                     .when(!detail.is_empty(), |d| {
                                         d.child(
-                                            ember::ellipsis(("history-detail", i), detail.clone(), cx)
-                                                .text_size(px(type_scale::CAPTION))
-                                                .text_color(cx.theme().muted_foreground)
-                                                .line_height(relative(1.4)),
+                                            ember::ellipsis(
+                                                ("history-detail", i),
+                                                detail.clone(),
+                                                cx,
+                                            )
+                                            .text_size(px(type_scale::CAPTION))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .line_height(relative(1.4)),
                                         )
                                     }),
                             )
@@ -848,7 +869,9 @@ impl Desktop {
                                         .get(&id)
                                         .filter(|q| !q.is_empty())
                                         .map(|_| ember::badge("Queued", ember::Tone::Info, cx))
-                                        .unwrap_or_else(|| ember::badge("Running", ember::Tone::Info, cx)),
+                                        .unwrap_or_else(|| {
+                                            ember::badge("Running", ember::Tone::Info, cx)
+                                        }),
                                 )
                             }),
                     )

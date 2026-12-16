@@ -345,10 +345,21 @@ impl Desktop {
                         }))
                         .child(self.settings_fields(&fields[1..], cx)),
                 )
-                .child(caption("Key name · 1–80 characters. Press Return to generate.", cx))
+                .child(caption(
+                    "Key name · 1–80 characters. Press Return to generate.",
+                    cx,
+                ))
                 .child(
                     control("new-key", "Generate key", true, cx)
-                        .disabled(self.busy || !valid_key_name(self.settings.inputs["client_name"].read(cx).value().as_ref()))
+                        .disabled(
+                            self.busy
+                                || !valid_key_name(
+                                    self.settings.inputs["client_name"]
+                                        .read(cx)
+                                        .value()
+                                        .as_ref(),
+                                ),
+                        )
                         .on_click(cx.listener(|v, _, _, cx| {
                             let name = v
                                 .settings
@@ -390,13 +401,8 @@ impl Desktop {
                 cx,
             ));
         let payload = self.settings.server_payload(cx);
-        let mut save = control("save-server", "Save server settings", true, cx).disabled(
-            self.busy
-                || !editable
-                || port.is_none()
-                || keys_missing
-                || payload.is_err(),
-        );
+        let mut save = control("save-server", "Save server settings", true, cx)
+            .disabled(self.busy || !editable || port.is_none() || keys_missing || payload.is_err());
         if let Ok(payload) = payload {
             save = save.on_click(cx.listener(move |v, _, w, cx| {
                 v.pending_confirm = Some(crate::ConfirmAction::ServerSave {

@@ -4,8 +4,8 @@ use gpui_kit::component::FocusTrapElement;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::button::ButtonCustomVariant;
 use gpui_kit::component::live_region::LiveRegion;
-use gpui_kit::component::slider::{Slider, SliderState};
 use gpui_kit::component::skeleton::Skeleton;
+use gpui_kit::component::slider::{Slider, SliderState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
@@ -251,11 +251,7 @@ pub fn segment(id: impl Into<ElementId>, label: &'static str, active: bool, cx: 
     choice_button(id, label, active, cx).accessibility_label(label)
 }
 
-pub fn icon_button(
-    id: impl Into<ElementId>,
-    name: Glyph,
-    hint: impl Into<SharedString>,
-) -> Button {
+pub fn icon_button(id: impl Into<ElementId>, name: Glyph, hint: impl Into<SharedString>) -> Button {
     let hint: SharedString = hint.into();
     button(id)
         .ghost()
@@ -349,15 +345,12 @@ pub fn loading(label: impl Into<SharedString>, cx: &App) -> Div {
         .gap(px(space::MD))
         .w_full()
         .child(
-            row()
-                .gap(px(space::SM))
-                .child(spinner(cx))
-                .child(
-                    div()
-                        .text_size(px(type_scale::BODY))
-                        .text_color(cx.theme().secondary_foreground)
-                        .child(label.into()),
-                ),
+            row().gap(px(space::SM)).child(spinner(cx)).child(
+                div()
+                    .text_size(px(type_scale::BODY))
+                    .text_color(cx.theme().secondary_foreground)
+                    .child(label.into()),
+            ),
         )
         .child(
             div()
@@ -392,11 +385,7 @@ pub fn copy_button(
     };
     control(id, shown, false, cx)
         .icon(if copied { Glyph::Check } else { Glyph::Copy })
-        .accessibility_label(if copied {
-            "Copied".into()
-        } else {
-            label
-        })
+        .accessibility_label(if copied { "Copied".into() } else { label })
         .on_click(cx.listener(move |view, _, _, cx| {
             view.copy_to_clipboard(key.clone(), value.clone(), cx);
         }))
@@ -463,9 +452,7 @@ impl Render for CopyControl {
                 this.token = this.token.wrapping_add(1);
                 let token = this.token;
                 cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(CopyFeedback::DURATION)
-                        .await;
+                    cx.background_executor().timer(CopyFeedback::DURATION).await;
                     let _ = this.update(cx, |this, cx| {
                         if this.token == token {
                             this.copied = false;
@@ -597,11 +584,7 @@ pub fn confirm_dialog(
                 window.prevent_default();
                 cx.stop_propagation();
                 cancel_key(window, cx);
-            } else if key.key == "enter"
-                && !destructive
-                && !confirm_disabled
-                && !event.is_held
-            {
+            } else if key.key == "enter" && !destructive && !confirm_disabled && !event.is_held {
                 window.prevent_default();
                 cx.stop_propagation();
                 confirm_key(window, cx);
@@ -710,9 +693,7 @@ impl Tone {
             "active" | "enabled" | "ok" | "success" | "completed" | "ready" | "connected" => {
                 Self::Success
             }
-            "paused" | "needs_input" | "warning" | "waiting" | "starting" => {
-                Self::Warning
-            }
+            "paused" | "needs_input" | "warning" | "waiting" | "starting" => Self::Warning,
             "stopped" | "failed" | "error" | "cancelled" | "canceled" | "offline" | "denied" => {
                 Self::Danger
             }
@@ -1007,10 +988,7 @@ pub fn notice_kind(text: impl Into<SharedString>, kind: NoticeKind, cx: &App) ->
         text.hash(&mut hasher);
         hasher.finish()
     };
-    let region = LiveRegion::new(
-        ElementId::NamedInteger("notice-live".into(), hash),
-        text,
-    );
+    let region = LiveRegion::new(ElementId::NamedInteger("notice-live".into(), hash), text);
     let region = if matches!(kind, NoticeKind::Error) {
         region.assertive()
     } else {
@@ -1065,9 +1043,7 @@ impl Desktop {
         let key = key.into();
         let token = self.copy_feedback.mark(key.clone());
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(CopyFeedback::DURATION)
-                .await;
+            cx.background_executor().timer(CopyFeedback::DURATION).await;
             let _ = this.update(cx, |view, cx| {
                 if view.copy_feedback.expire(&key, token) {
                     cx.notify();

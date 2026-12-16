@@ -264,7 +264,10 @@ pub(crate) fn save(name: &str, bytes: &[u8]) -> Result<String> {
 /// dialog confirmed overwriting it.
 pub(crate) fn save_to(path: &std::path::Path, bytes: &[u8]) -> Result<String> {
     use std::io::Write;
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         std::fs::create_dir_all(parent)?;
     }
     let mut options = std::fs::OpenOptions::new();

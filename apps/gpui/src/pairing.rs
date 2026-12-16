@@ -13,8 +13,8 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
 use serde_json::{Value, json};
-use std::path::Path;
 use sha2::{Digest, Sha256};
+use std::path::Path;
 use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -356,7 +356,10 @@ pub async fn forget(id: &str) -> Result<()> {
 pub async fn rename_profile(id: &str, name: &str) -> Result<Profile> {
     let name = name.trim();
     ensure!(!name.is_empty(), "Enter a host name");
-    ensure!(name.chars().count() <= 80, "Host names can be up to 80 characters");
+    ensure!(
+        name.chars().count() <= 80,
+        "Host names can be up to 80 characters"
+    );
     let old = lookup(id).await?;
     let mut profile = old;
     let object = profile.as_object_mut().context("Invalid saved profile")?;
@@ -507,7 +510,9 @@ pub fn classify_ping_status(status: u16, body: &Value) -> HostHealth {
             message
         })),
         403 => HostHealth::Forbidden(with_advice(message)),
-        409 if code == "identity_changed" || body["error"]["details"]["instance_id"].is_string() => {
+        409 if code == "identity_changed"
+            || body["error"]["details"]["instance_id"].is_string() =>
+        {
             HostHealth::IdentityChanged(with_advice(message))
         }
         409 => HostHealth::Unreachable(with_advice(message)),
@@ -528,7 +533,14 @@ pub async fn ping(profile: &Profile) -> HostHealth {
             String::new()
         }
     };
-    let client = match manual_client(&profile.origin, &if profile.pin.is_empty() { Value::Null } else { json!(profile.pin) }) {
+    let client = match manual_client(
+        &profile.origin,
+        &if profile.pin.is_empty() {
+            Value::Null
+        } else {
+            json!(profile.pin)
+        },
+    ) {
         Ok(client) => client,
         Err(error) => return HostHealth::Unreachable(format!("{error:#}")),
     };
@@ -546,9 +558,7 @@ pub async fn ping(profile: &Profile) -> HostHealth {
             let status = response.status().as_u16();
             let body = response.json::<Value>().await.unwrap_or_default();
             let health = classify_ping_status(status, &body);
-            if key.is_empty()
-                && matches!(health, HostHealth::AccessRevoked(_))
-            {
+            if key.is_empty() && matches!(health, HostHealth::AccessRevoked(_)) {
                 HostHealth::AuthRequired(
                     "No API key is saved for this host. Add or replace the key to reconnect."
                         .into(),
@@ -1049,10 +1059,7 @@ mod tests {
         assert_eq!(restarted.label(), "Connected");
         assert!(restarted.detail().contains("restarted"));
 
-        let revoked = classify_ping_status(
-            401,
-            &json!({"error":{"message":"Client revoked"}}),
-        );
+        let revoked = classify_ping_status(401, &json!({"error":{"message":"Client revoked"}}));
         assert_eq!(revoked.label(), "Access revoked");
         assert!(matches!(revoked, HostHealth::AccessRevoked(_)));
 
@@ -1071,10 +1078,7 @@ mod tests {
         assert!(changed.detail().contains("Verify the host"));
         assert!(matches!(changed.tone(), crate::ember::Tone::Danger));
 
-        let down = classify_ping_status(
-            503,
-            &json!({"error":{"message":"Starting"}}),
-        );
+        let down = classify_ping_status(503, &json!({"error":{"message":"Starting"}}));
         assert_eq!(down.label(), "Unreachable");
     }
 
