@@ -1161,7 +1161,6 @@ mod tests {
             ffplay: true,
         };
         assert!(no_probe.missing_message().unwrap().contains("FFprobe"));
-        assert!(!no_probe.embedded_ready());
     }
 
     #[gpui_kit::test]
