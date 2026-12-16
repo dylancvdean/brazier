@@ -92,6 +92,13 @@ impl Desktop {
 
     pub(crate) fn chat_turn_options(&self) -> session::Options {
         let mut options = self.options.clone();
+        // Sampling and limits come from host defaults and per-model overrides on
+        // the daemon; never from per-chat overrides persisted on this computer.
+        options.reasoning = None;
+        options.temperature = None;
+        options.top_p = None;
+        options.tokens = None;
+        options.context_length = None;
         options.chat_computer = self.chat_computer_target();
         options.chat_computer_grants = self.chat_computer_grants.clone();
         options
@@ -179,68 +186,320 @@ impl Desktop {
             .py(px(space::LG));
         if self.messages.is_empty() && !self.busy && self.reply.is_empty() {
             let private = self.options.private;
-            thread = thread.child(
-                column()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(space::MD))
-                    .child(tile(private, cx))
+            let chat_models = self
+                .models
+                .iter()
+                .filter(|model| chat_model(model))
+                .count();
+            let offline = self.sync_error.is_some();
+            let loading = self.loading_page.as_ref().is_some_and(|page| *page == Page::Chat)
+                || (!self.models_loaded
+                    && self.models.is_empty()
+                    && self.sync_error.is_none()
+                    && (self.busy || self.status == "Loading…"));
+            let selected_missing = !self.model.is_empty()
+                && chat_models > 0
+                && !self.models.iter().any(|model| model["id"] == self.model.as_str());
+            let loading_model = match &self.model_operation {
+                Some(Command::Load(id)) => Some(model_name(id)),
+                Some(Command::Unload) => Some("Unloading model".to_owned()),
+                _ => None,
+            };
+            let mut empty = column()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap(px(space::MD))
+                .py(px(space::LG * 2.))
+                .px(px(space::LG));
+            if private {
+                empty = empty
+                    .child(tile(true, cx))
                     .child(
                         div()
                             .text_size(px(type_scale::TITLE))
                             .line_height(relative(1.2))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(if private {
-                                "Incognito chat"
-                            } else {
-                                "What’s on your mind?"
-                            }),
+                            .child("Incognito chat"),
                     )
                     .child(
                         div()
                             .text_color(cx.theme().secondary_foreground.opacity(0.8))
-                            .child(if private {
-                                "This conversation won’t appear in your history."
-                            } else if cfg!(target_os = "macos") {
+                            .child("This conversation isn’t saved to history. It isn’t written to disk or memory."),
+                    )
+                    .when(self.model.is_empty(), |d| {
+                        d.child(
+                            control("setup", "Choose Model…", true, cx)
+                                .on_click(cx.listener(|v, _, window, cx| {
+                                    v.show_picker(Picker::Models, window, cx)
+                                })),
+                        )
+                    });
+            } else if offline {
+                let detail = self
+                    .sync_error
+                    .clone()
+                    .unwrap_or_else(|| "Check that the host is running, or switch to another connection.".into());
+                empty = empty
+                    .child(
+                        Icon::new(Glyph::Cloud)
+                            .with_size(px(28.))
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::TITLE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Can’t reach the host"),
+                    )
+                    .child(caption(detail, cx).max_w(px(460.)).text_center())
+                    .child(
+                        row().gap_2().flex_wrap().justify_center()
+                            .child(
+                                control("retry-chat", "Retry", true, cx).on_click(
+                                    cx.listener(|v, _, _, cx| {
+                                        v.start(Job::Refresh);
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                control("open-connections", "Connections", false, cx).on_click(
+                                    cx.listener(|v, _, window, cx| {
+                                        v.execute(&crate::shell::Entry::Connections, window, cx);
+                                    }),
+                                ),
+                            ),
+                    );
+            } else if loading {
+                empty = empty.child(crate::ember::loading("Loading workspace…", cx));
+            } else if let Some(name) = loading_model.as_ref() {
+                empty = empty
+                    .child(crate::ember::spinner(cx))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::TITLE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("Preparing {name}…")),
+                    )
+                    .child(caption(
+                        if self.status.is_empty() || self.status == "Loading…" {
+                            "Getting the model ready for chat.".to_owned()
+                        } else {
+                            self.status.clone()
+                        },
+                        cx,
+                    ));
+            } else if let Some(error) = &self.model_error {
+                empty = empty
+                    .child(
+                        Icon::new(Glyph::CircleAlert)
+                            .with_size(px(28.))
+                            .text_color(cx.theme().danger),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::TITLE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Model failed to load"),
+                    )
+                    .child(
+                        caption(error.clone(), cx)
+                            .max_w(px(460.))
+                            .text_center(),
+                    )
+                    .child(
+                        row().gap_2().flex_wrap().justify_center()
+                            .child(
+                                control("retry-model-load", "Retry", true, cx).on_click(
+                                    cx.listener(|v, _, window, cx| {
+                                        if !v.model.is_empty() {
+                                            v.start(Job::Work(Command::Load(v.model.clone())));
+                                        } else {
+                                            v.show_picker(Picker::Models, window, cx);
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                control("choose-model-error", "Choose Model", false, cx).on_click(
+                                    cx.listener(|v, _, window, cx| {
+                                        v.show_picker(Picker::Models, window, cx)
+                                    }),
+                                ),
+                            ),
+                    );
+            } else if chat_models == 0 && self.model.is_empty() {
+                empty = empty
+                    .child(tile(false, cx))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::TITLE))
+                            .line_height(relative(1.2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("No chat models yet"),
+                    )
+                    .child(
+                        div()
+                            .text_color(cx.theme().secondary_foreground.opacity(0.8))
+                            .child("Install a model on this host, or connect to a host with models already installed."),
+                    )
+                    .child(
+                        row().gap_2().flex_wrap().justify_center()
+                            .child(
+                                control("setup", "Set Up a Model…", true, cx)
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.start(Job::Work(Command::Visit(Page::Recommendations)));
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                control("browse-models", "Browse Models", false, cx).on_click(
+                                    cx.listener(|v, _, _, cx| {
+                                        v.start(Job::Work(Command::Visit(Page::Models)));
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    );
+            } else if self.model.is_empty() {
+                empty = empty
+                    .child(tile(false, cx))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::TITLE))
+                            .line_height(relative(1.2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Choose a model"),
+                    )
+                    .child(
+                        div()
+                            .text_color(cx.theme().secondary_foreground.opacity(0.8))
+                            .child("Models are installed on this host, but none is selected for chat."),
+                    )
+                    .child(
+                        row().gap_2().flex_wrap().justify_center()
+                            .child(
+                                control("setup", "Set Up a Model…", true, cx).on_click(
+                                    cx.listener(|v, _, window, cx| {
+                                        v.show_picker(Picker::Models, window, cx)
+                                    }),
+                                ),
+                            )
+                            .child(
+                                control("choose-model-empty", "Choose Model", false, cx).on_click(
+                                    cx.listener(|v, _, window, cx| {
+                                        v.show_picker(Picker::Models, window, cx)
+                                    }),
+                                ),
+                            ),
+                    );
+            } else if selected_missing {
+                empty = empty
+                    .child(tile(false, cx))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::TITLE))
+                            .line_height(relative(1.2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Selected model is unavailable"),
+                    )
+                    .child(
+                        div()
+                            .text_color(cx.theme().secondary_foreground.opacity(0.8))
+                            .child("The model chosen for this chat is not installed on this host."),
+                    )
+                    .child(
+                        row().gap_2().flex_wrap().justify_center()
+                            .child(
+                                control("choose-model-missing", "Choose Model", true, cx)
+                                    .on_click(cx.listener(|v, _, window, cx| {
+                                        v.show_picker(Picker::Models, window, cx)
+                                    })),
+                            )
+                            .child(
+                                control("retry-models", "Retry", false, cx).on_click(
+                                    cx.listener(|v, _, _, cx| {
+                                        v.start(Job::Refresh);
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    );
+            } else {
+                empty = empty
+                    .child(tile(false, cx))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::TITLE))
+                            .line_height(relative(1.2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("What’s on your mind?"),
+                    )
+                    .child(
+                        div()
+                            .text_color(cx.theme().secondary_foreground.opacity(0.8))
+                            .child(if cfg!(target_os = "macos") {
                                 "Chat with your models on this Mac or a connected host."
                             } else {
                                 "Chat with your models on this computer or a connected host."
                             }),
                     )
-                    .when(!private && !self.model.is_empty() && self.draft.read(cx).value().is_empty(), |d| {
+                    .when(self.draft.read(cx).value().is_empty(), |d| {
                         d.child(row().gap_2().flex_wrap().justify_center().children(
                             [
                                 "Explain a concept",
                                 "Brainstorm ideas",
                                 "Help me write",
-                            ].into_iter().enumerate().map(|(index, prompt)| {
-                                control(("chat-starter", index), prompt, false, cx)
-                                    .on_click(cx.listener(move |v, _, w, cx| {
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, prompt)| {
+                                control(("chat-starter", index), prompt, false, cx).on_click(
+                                    cx.listener(move |v, _, window, cx| {
                                         v.draft.update(cx, |draft, cx| {
-                                            draft.set_value(prompt, w, cx);
+                                            draft.set_value(prompt, window, cx);
                                         });
-                                        v.draft.read(cx).focus_handle(cx).focus(w, cx);
+                                        v.draft.read(cx).focus_handle(cx).focus(window, cx);
                                         cx.notify();
-                                    }))
+                                    }),
+                                )
                             }),
                         ))
-                    })
-                    .when(self.model.is_empty(), |d| {
-                        d.child(
-                            task(
-                                "setup",
-                                "Set Up a Model…",
-                                Command::Visit(Page::Recommendations),
-                                cx,
-                            )
-                            .primary()
-                            .self_center()
-                            .mt_1()
-                            .text_color(cx.theme().primary_foreground)
-                            .bg(cx.theme().primary),
-                        )
-                    }),
+                    });
+            }
+            thread = thread.child(empty);
+        }
+        if let Some(Command::Load(id)) = &self.model_operation {
+            thread = thread.child(
+                row()
+                    .id("model-preparation-banner")
+                    .role(Role::Status)
+                    .w_full()
+                    .max_w(px(780.))
+                    .flex_shrink_0()
+                    .gap(px(space::SM))
+                    .px(px(space::MD))
+                    .py(px(space::SM))
+                    .rounded(px(radius::GROUP))
+                    .bg(cx.theme().primary.opacity(0.08))
+                    .border_1()
+                    .border_color(cx.theme().primary.opacity(0.25))
+                    .child(crate::ember::spinner(cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.5))
+                            .child(format!("Preparing {}…", model_name(id))),
+                    )
+                    .when(
+                        !self.status.is_empty()
+                            && self.status != "Loading…"
+                            && self.status != "Sending…",
+                        |r| r.child(caption(self.status.clone(), cx)),
+                    ),
             );
         }
         let rows = chat_extras::display_rows(branch(&self.messages, self.leaf.as_deref()));
@@ -251,18 +510,22 @@ impl Desktop {
                 answer: body,
                 branch_id,
                 has_array_content,
+                segments,
+                status,
+                model,
             } = display_row;
             let user = m["role"] == "user";
-            let id = branch_id;
+            let id = branch_id.clone();
             let label = if user { "You" } else { "Brazier" };
             let copy = body.clone();
             let copy_key = format!("copy-message-{i}");
             let copied = self.copy_feedback_is_copied(&copy_key);
             let show = self.details.contains(&id);
             let details_id = id.clone();
+            let trace_scope = format!("row-{i}-{id}");
             let mut header = row()
                 .gap_1()
-                .h(px(26.))
+                .min_h(px(26.))
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -270,31 +533,35 @@ impl Desktop {
                         .child(label),
                 )
                 .child(
-                    div()
+                    row()
                         .ml_1()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .text_size(px(11.))
-                        .text_color(cx.theme().muted_foreground)
-                        .when(!user, |d| {
-                            let model = text(&m["model"]);
-                            d.when(!model.is_empty(), |d| d.child(model_name(&model)))
+                        .gap_1()
+                        .when(!user && !model.is_empty(), |r| {
+                            let tip = model.clone();
+                            r.child(
+                                div()
+                                    .id(("message-model", i))
+                                    .min_w_0()
+                                    .max_w(px(220.))
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(model_name(&model))
+                                    .tooltip(move |window, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                            .build(window, cx)
+                                    }),
+                            )
                         })
-                        .when(
-                            matches!(
-                                m["status"].as_str(),
-                                Some("cancelled" | "canceled" | "failed" | "queued" | "superseded")
-                            ),
-                            |d| {
-                                let status = text(&m["status"]);
-                                d.child(crate::ember::badge(
-                                    status.replace('_', " "),
-                                    crate::ember::Tone::from_status(&status),
-                                    cx,
-                                ))
-                            },
-                        ),
+                        .when_some(status.clone(), |r, status| {
+                            r.child(crate::ember::badge(
+                                message_status_label(&status),
+                                crate::ember::Tone::from_status(&status),
+                                cx,
+                            ))
+                        }),
                 )
                 .when(!trace.is_empty(), |d| {
                     d.child(control(("details", i), trace.summary(), show, cx).on_click(
@@ -305,42 +572,43 @@ impl Desktop {
                             cx.notify()
                         }),
                     ))
-                })
-                .child(
-                    icon_button(("fork", i), Glyph::GitBranch, "Branch here")
-                        .ghost()
-                        .size(px(22.))
-                        .text_color(cx.theme().muted_foreground)
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            if !view.busy && !view.streaming && !view.watching {
-                                view.leaf = Some(id.clone());
-                                cx.notify()
-                            }
-                        })),
-                )
-                .child(
-                    icon_button(
-                        ("copy", i),
-                        if copied { Glyph::Check } else { Glyph::Copy },
-                        if copied { "Copied" } else { "Copy" },
-                    )
+                });
+            let mut actions = row().gap_0();
+            actions = actions.child(
+                icon_button(("fork", i), Glyph::GitBranch, "Branch here")
                     .ghost()
                     .size(px(22.))
-                    .text_color(if copied {
-                        cx.theme().primary
-                    } else {
-                        cx.theme().muted_foreground
-                    })
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.copy_to_clipboard(copy_key.clone(), copy.clone(), cx);
+                    .text_color(cx.theme().muted_foreground)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if !view.busy && !view.streaming && !view.watching {
+                            view.leaf = Some(id.clone());
+                            cx.notify()
+                        }
                     })),
-                );
+            );
+            actions = actions.child(
+                icon_button(
+                    ("copy", i),
+                    if copied { Glyph::Check } else { Glyph::Copy },
+                    if copied { "Copied" } else { "Copy" },
+                )
+                .ghost()
+                .size(px(22.))
+                .text_color(if copied {
+                    cx.theme().primary
+                } else {
+                    cx.theme().muted_foreground
+                })
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.copy_to_clipboard(copy_key.clone(), copy.clone(), cx);
+                })),
+            );
             if !user && !self.busy && !self.watching && !self.streaming
                 && self.model_operation.is_none() && !self.model.is_empty()
             {
                 let parent_turn = text(&m["parent_id"]);
                 if !parent_turn.is_empty() {
-                    header = header.child(
+                    actions = actions.child(
                         icon_button(("retry-asst", i), Glyph::RotateCw, "Regenerate")
                             .ghost()
                             .size(px(22.))
@@ -363,43 +631,43 @@ impl Desktop {
             }
             if user && !self.busy && !self.watching && !self.streaming {
                 let turn = text(&m["id"]);
-                {
-                    let (original, restored) = session::edit_content(&m["content"]);
-                    let parent = text(&m["parent_id"]);
-                    header = header.child(
-                        icon_button(("edit", i), Glyph::Pencil, "Edit")
-                            .ghost()
-                            .size(px(22.))
-                            .text_color(cx.theme().muted_foreground)
-                            .on_click(cx.listener(move |v, _, window, cx| {
-                                if v.streaming {
-                                    return;
-                                }
-                                if v.edit_snapshot.is_none() || v.edit_parent.as_deref() != Some(parent.as_str()) {
-                                    v.edit_snapshot = Some(EditSnapshot {
-                                        tip: v.leaf.clone(),
-                                        draft: v.draft.read(cx).value().to_string(),
-                                        files: v.options.files.clone(),
-                                        images: v.options.clipboard_images.clone(),
-                                        restored: v.options.restored.clone(),
-                                    });
-                                }
-                                // Show only the context before the edited message.
-                                v.leaf = Some(parent.clone());
-                                v.options.clear_attachments();
-                                v.options.restored = restored.clone();
-                                v.edit_parent = Some(parent.clone());
-                                v.draft.update(cx, |s, cx| {
-                                    s.set_value(original.clone(), window, cx)
+                let (original, restored) = session::edit_content(&m["content"]);
+                let parent = text(&m["parent_id"]);
+                actions = actions.child(
+                    icon_button(("edit", i), Glyph::Pencil, "Edit")
+                        .ghost()
+                        .size(px(22.))
+                        .text_color(cx.theme().muted_foreground)
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            if v.streaming {
+                                return;
+                            }
+                            if v.edit_snapshot.is_none()
+                                || v.edit_parent.as_deref() != Some(parent.as_str())
+                            {
+                                v.edit_snapshot = Some(EditSnapshot {
+                                    tip: v.leaf.clone(),
+                                    draft: v.draft.read(cx).value().to_string(),
+                                    files: v.options.files.clone(),
+                                    images: v.options.clipboard_images.clone(),
+                                    restored: v.options.restored.clone(),
                                 });
-                                v.draft.read(cx).focus_handle(cx).focus(window, cx);
-                                v.status.clear();
-                                cx.notify()
-                            })),
-                    );
-                }
+                            }
+                            // Show only the context before the edited message.
+                            v.leaf = Some(parent.clone());
+                            v.options.clear_attachments();
+                            v.options.restored = restored.clone();
+                            v.edit_parent = Some(parent.clone());
+                            v.draft.update(cx, |s, cx| {
+                                s.set_value(original.clone(), window, cx)
+                            });
+                            v.draft.read(cx).focus_handle(cx).focus(window, cx);
+                            v.status.clear();
+                            cx.notify()
+                        })),
+                );
                 if self.model_operation.is_none() && !self.model.is_empty() {
-                    header = header.child(
+                    actions = actions.child(
                         icon_button(("retry", i), Glyph::RotateCw, "Regenerate")
                             .ghost()
                             .size(px(22.))
@@ -420,6 +688,12 @@ impl Desktop {
                     );
                 }
             }
+            header = header.child(
+                div()
+                    .opacity(0.0)
+                    .group_hover(format!("message-actions-{i}"), |style| style.opacity(1.))
+                    .child(actions),
+            );
             let siblings: Vec<_> = self
                 .messages
                 .iter()
@@ -469,29 +743,71 @@ impl Desktop {
                         Some(idx + 1),
                     ));
             }
+            let mut content = column()
+                .min_w_0()
+                .flex_1()
+                .gap(px(space::XS))
+                .child(header);
+            let mut reasoning_drawn = false;
+            for (segment_index, segment) in segments.iter().enumerate() {
+                match segment {
+                    chat_extras::TurnSegment::Text { text, .. } => {
+                        content = content.child(markdown(
+                            format!("message-{i}-segment-{segment_index}"),
+                            text,
+                        ));
+                    }
+                    chat_extras::TurnSegment::Reasoning { .. } => {
+                        if show && !reasoning_drawn && !trace.reasoning.is_empty() {
+                            reasoning_drawn = true;
+                            content = content.child(self.render_reasoning_card(
+                                &trace.reasoning,
+                                &trace_scope,
+                                cx,
+                            ));
+                        }
+                    }
+                    chat_extras::TurnSegment::Tool { index } => {
+                        if show
+                            && let Some(tool) = trace.tools.get(*index)
+                        {
+                            content = content.child(self.render_tool_card(
+                                tool,
+                                &trace_scope,
+                                *index,
+                                cx,
+                            ));
+                        }
+                    }
+                    chat_extras::TurnSegment::Media { part, .. } => {
+                        if let Some(media) = self.chat_media_part(
+                            part,
+                            &format!("{trace_scope}-media"),
+                            segment_index,
+                            cx,
+                        ) {
+                            content = content.child(media);
+                        }
+                    }
+                }
+            }
+            if segments.is_empty() && !body.is_empty() {
+                content = content.child(markdown(("message", i), &body));
+            }
+            if user && has_array_content {
+                content = content.child(self.chat_attachments_at(&m, i * 1000, cx));
+            }
             thread = thread.child(
                 row()
                     .id(("chat-row", i))
+                    .group(format!("message-actions-{i}"))
                     .w_full()
                     .max_w(px(780.))
                     .flex_shrink_0()
                     .items_start()
                     .gap_3()
                     .child(avatar(user, cx))
-                    .child(
-                        column()
-                            .min_w_0()
-                            .flex_1()
-                            .gap(px(space::XS))
-                            .child(header)
-                            .when(show, |d| d.child(chat_extras::render_trace(&trace, cx)))
-                            .when(!body.is_empty(), |d| {
-                                d.child(markdown(("message", i), &body))
-                            })
-                            .when(has_array_content, |d| {
-                                d.child(self.chat_attachments(&m, cx))
-                            }),
-                    ),
+                    .child(content),
             );
         }
         let live_trace = chat_extras::TurnTrace {
@@ -500,7 +816,10 @@ impl Desktop {
         };
         if self.streaming_here() {
             let expanded = !self.details.contains("live-trace");
-            if live_trace.is_empty() && self.reply.is_empty() {
+            if live_trace.is_empty()
+                && self.reply.is_empty()
+                && self.live_segments.is_empty()
+            {
                 thread = thread.child(
                     row()
                         .items_start()
@@ -543,12 +862,44 @@ impl Desktop {
                                 ),
                         ),
                 );
-            }
-            if live_trace.is_empty() && self.reply.is_empty() {
-                // Placeholder already rendered above.
             } else {
-            thread =
-                thread.child(
+                let mut live_content = column().min_w_0().flex_1().gap(px(space::SM));
+                if self.live_segments.is_empty() {
+                    if expanded {
+                        live_content = live_content
+                            .child(self.render_turn_trace(&live_trace, "live", cx));
+                    }
+                    if !self.reply.is_empty() {
+                        live_content = live_content.child(markdown("reply", &self.reply));
+                    }
+                } else {
+                    for (segment_index, segment) in self.live_segments.iter().enumerate() {
+                        match segment {
+                            crate::LiveSegment::Text(text) => {
+                                live_content = live_content.child(markdown(
+                                    format!("live-text-{segment_index}"),
+                                    text,
+                                ));
+                            }
+                            crate::LiveSegment::Reasoning(text) if expanded => {
+                                live_content = live_content.child(self.render_reasoning_card(
+                                    text,
+                                    &format!("live-reasoning-{segment_index}"),
+                                    cx,
+                                ));
+                            }
+                            crate::LiveSegment::Tool(index) if expanded => {
+                                if let Some(tool) = self.chat_tools.get(*index) {
+                                    live_content = live_content.child(self.render_tool_card(
+                                        tool, "live", *index, cx,
+                                    ));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                thread = thread.child(
                     row()
                         .items_start()
                         .gap_3()
@@ -586,12 +937,7 @@ impl Desktop {
                                             )
                                         }),
                                 )
-                                .when(expanded, |d| {
-                                    d.child(chat_extras::render_trace(&live_trace, cx))
-                                })
-                                .when(!self.reply.is_empty(), |d| {
-                                    d.child(markdown("reply", &self.reply))
-                                }),
+                                .child(live_content),
                         ),
                 );
             }
@@ -694,7 +1040,6 @@ impl Desktop {
         column()
             .id("chat-drop")
             .relative()
-            .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().accent))
             .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
                 v.attach_paths(paths.paths().iter().cloned(), cx);
             }))
@@ -756,33 +1101,39 @@ impl Desktop {
                     .disabled(!self.can_attach())
                     .on_click(cx.listener(|v, _, _, cx| v.paste_clipboard_image(cx))),
             )
-            .when(!private, |d| {
-                d.child(
-                    self.composer_trigger(
-                        Picker::Tools,
-                        icon_button("tools", Glyph::Wrench, "Tools and memory")
-                            .disabled(self.busy)
-                            .w_auto()
-                            .px(px(space::MD))
-                            .label(if tools > 0 {
-                                tools.to_string()
-                            } else {
-                                "Tools".to_owned()
-                            })
-                            .when(tools > 0 || self.options.memory, |b| {
-                                b.bg(cx.theme().accent).text_color(cx.theme().primary)
-                            })
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                v.loading_page = None;
-                                v.tools_request = true;
-                                v.start(Job::Work(Command::Visit(Page::Tools)));
-                                v.picker = Some(Picker::Tools);
-                                v.overlay_focus.focus(w, cx);
-                                cx.notify()
-                            })),
-                    ),
-                )
-            })
+            .child(
+                self.composer_trigger(
+                    Picker::Tools,
+                    icon_button("tools", Glyph::Wrench, "Tools and memory")
+                        .disabled(self.busy)
+                        .w_auto()
+                        .px(px(space::MD))
+                        .label(if tools > 0 {
+                            tools.to_string()
+                        } else {
+                            "Tools".to_owned()
+                        })
+                        .tooltip(if self.options.private {
+                            "Tools and memory · incognito changes are not saved".to_owned()
+                        } else if tools > 0 {
+                            format!("{tools} tools enabled · Tools and memory")
+                        } else {
+                            "Tools and memory".to_owned()
+                        })
+                        .toggled(tools > 0)
+                        .when(tools > 0, |b| {
+                            b.bg(cx.theme().accent).text_color(cx.theme().primary)
+                        })
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.loading_page = None;
+                            v.tools_request = true;
+                            v.start(Job::Work(Command::Visit(Page::Tools)));
+                            v.picker = Some(Picker::Tools);
+                            v.overlay_focus.focus(w, cx);
+                            cx.notify()
+                        })),
+                ),
+            )
             .child(
                 div()
                     .w(relative(0.37))
@@ -792,21 +1143,16 @@ impl Desktop {
                     .justify_center()
                     .child(self.composer_trigger(Picker::Models, self.model_button(cx))),
             )
-            .when(!private, |d| {
-                d.child(
-                    self.composer_trigger(
-                        Picker::Settings,
-                        icon_button("settings", Glyph::SlidersHorizontal, "Chat settings")
-                            .disabled(self.busy)
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                v.refresh_residency(cx);
-                                v.picker = Some(Picker::Settings);
-                                v.overlay_focus.focus(w, cx);
-                                cx.notify()
-                            })),
-                    ),
-                )
-            })
+            .child(
+                self.composer_trigger(
+                    Picker::Settings,
+                    icon_button("settings", Glyph::SlidersHorizontal, "Chat settings")
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.open_chat_settings(w, cx);
+                        })),
+                ),
+            )
             .child(div().flex_grow(1.))
             .child(
                 icon_button("dictate", Glyph::Mic, "Dictate")
@@ -872,7 +1218,7 @@ impl Desktop {
         } else if self.leaf.is_some() {
             "Next message starts a new branch"
         } else if private {
-            "Incognito: this chat is not saved to history. Tools and memory are off."
+            "Incognito: this conversation is not saved to history; memory and export are off."
         } else {
             "Local models can be inaccurate. Verify important information."
         };
@@ -910,6 +1256,109 @@ impl Desktop {
                     )),
                 )
         });
+        let attachment_error = self.attachment_error.clone().map(|error| {
+            crate::observed(row()
+                .id("attachment-error")
+                .role(Role::Alert)
+                .w_full()
+                .max_w(px(780.))
+                .mb_1()
+                .gap_2()
+                .px(px(space::MD))
+                .py(px(space::SM))
+                .rounded(px(radius::GROUP))
+                .bg(cx.theme().danger.opacity(0.10))
+                .border_1()
+                .border_color(cx.theme().danger.opacity(0.32))
+                .child(
+                    Icon::new(Glyph::CircleAlert)
+                        .small()
+                        .text_color(cx.theme().danger),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .text_color(cx.theme().danger)
+                        .child(error),
+                )
+                .child(
+                    icon_button("dismiss-attachment-error", Glyph::X, "Dismiss attachment error")
+                        .ghost()
+                        .size(px(ember::size::ICON_TARGET))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.attachment_error = None;
+                            cx.notify();
+                        })),
+                ))
+        });
+        let send_error = self.send_error.clone().map(|error| {
+            let copy_key = "copy-send-error";
+            let retry = true;
+            crate::observed(row()
+                .id("composer-send-error")
+                .role(Role::Alert)
+                .w_full()
+                .max_w(px(780.))
+                .mb_1()
+                .gap_2()
+                .px(px(space::MD))
+                .py(px(space::SM))
+                .rounded(px(radius::GROUP))
+                .bg(cx.theme().danger.opacity(0.10))
+                .border_1()
+                .border_color(cx.theme().danger.opacity(0.32))
+                .child(
+                    Icon::new(Glyph::CircleAlert)
+                        .small()
+                        .text_color(cx.theme().danger),
+                )
+                .child(
+                    crate::ember::clamped_text(
+                        "composer-send-error-text",
+                        error.clone(),
+                        2,
+                        cx,
+                    )
+                    .flex_1()
+                    .text_size(px(12.))
+                    .text_color(cx.theme().danger),
+                )
+                .when(retry, |r| {
+                    r.child(
+                        control("retry-send", "Retry", true, cx).on_click(cx.listener(
+                            |v, _, window, cx| {
+                                if v.failed_send.is_some() {
+                                    v.retry_failed_send(window, cx);
+                                } else {
+                                    v.send_error = None;
+                                    v.send(window, cx);
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                    )
+                })
+                .child(crate::ember::copy_button(
+                    "copy-send-error",
+                    copy_key,
+                    "Copy details",
+                    error,
+                    self.copy_feedback_is_copied(copy_key),
+                    cx,
+                ))
+                .child(
+                    icon_button("dismiss-send-error", Glyph::X, "Dismiss send error")
+                        .ghost()
+                        .size(px(ember::size::ICON_TARGET))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.send_error = None;
+                            v.failed_send = None;
+                            cx.notify();
+                        })),
+                ))
+        });
         column()
             .w_full()
             .items_center()
@@ -917,6 +1366,8 @@ impl Desktop {
             .pt(px(space::SM))
             .flex_shrink_0()
             .when_some(editing, |column, banner| column.child(banner))
+            .when_some(send_error, |column, banner| column.child(banner))
+            .when_some(attachment_error, |column, banner| column.child(banner))
             .child(
                 card(cx, radius::CARD)
                     .flex()
@@ -926,6 +1377,14 @@ impl Desktop {
                     .max_w(px(780.))
                     .px(px(space::MD))
                     .py(px(space::SM))
+                    .drag_over::<ExternalPaths>(|style, _, _, cx| {
+                        style
+                            .border_color(cx.theme().primary)
+                            .bg(cx.theme().accent.opacity(0.45))
+                    })
+                    .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
+                        v.attach_paths(paths.paths().iter().cloned(), cx);
+                    }))
                     .border_color(if focused {
                         cx.theme().primary.opacity(0.45)
                     } else {
@@ -936,7 +1395,7 @@ impl Desktop {
                             column()
                                 .id("attachments")
                                 .overflow_y_scroll()
-                                .max_h(px(90.))
+                                .max_h(px(150.))
                                 .child(self.composer_tools(cx)),
                         )
                     })
@@ -968,33 +1427,82 @@ impl Desktop {
     }
 
     pub(crate) fn model_button(&self, cx: &Context<Self>) -> Button {
+        let loading = matches!(
+            self.model_operation,
+            Some(Command::Load(_))
+        );
         let model = self.picker_model();
         let name = model_name(model);
-        crate::ember::select(
-            "picker",
-            if name.is_empty() && self.page == Page::Chat {
-                "Choose Model".to_owned()
-            } else if name.is_empty() {
-                "No Model Selected".to_owned()
-            } else if self.page == Page::Chat && matches!(self.model_operation, Some(Command::Load(_))) {
-                format!("Loading {name}…")
-            } else {
-                name
-            },
-            Some(Glyph::Box),
-            cx,
-        )
-            .disabled(self.busy
-                || self.page == Page::Chat && self.model_operation.is_some()
-                || matches!(self.page, Page::Agent(_)) && !self.can_change_agent_model())
+        let empty = name.is_empty();
+        let label = if loading {
+            format!("Preparing {name}…")
+        } else if empty && self.page == Page::Chat {
+            "Choose Model".to_owned()
+        } else if empty {
+            "No Model Selected".to_owned()
+        } else {
+            name.clone()
+        };
+        let tooltip = if empty {
+            "Choose Model".to_owned()
+        } else if loading {
+            format!("Preparing {name}…\n{model}")
+        } else {
+            format!("{name}\n{model}")
+        };
+        let disabled = self.busy
+            || self.page == Page::Chat && self.model_operation.is_some()
+            || matches!(self.page, Page::Agent(_)) && !self.can_change_agent_model();
+        let residency_dot = (!empty && !loading).then(|| {
+            let placement = self.residency["placement"].as_str().unwrap_or_default();
+            let color: Hsla = match placement {
+                "gpu" => rgb(0x4ade80).into(),
+                "cpu_offload" => rgb(0xf59e0b).into(),
+                "ssd_streaming" => rgb(0xef4444).into(),
+                _ => cx.theme().muted_foreground,
+            };
+            div().size(px(7.)).rounded_full().flex_shrink_0().bg(color)
+        });
+        let mut button = crate::ember::button("picker")
+            .secondary()
+            .small()
+            .min_w_0()
             .max_w_full()
-            .accessibility_label("Choose Model")
-            .tooltip(if model.is_empty() {
-                "Choose Model".to_owned()
-            } else {
-                model.to_owned()
-            })
-            .on_click(cx.listener(|v, _, w, cx| v.show_picker(Picker::Models, w, cx)))
+            .px(px(space::SM))
+            .h(px(CONTROL_HEIGHT + 4.))
+            .rounded(px(radius::CONTROL))
+            .cursor_pointer()
+            .disabled(disabled)
+            .accessibility_label(label.clone())
+            .tooltip(tooltip)
+            .on_click(cx.listener(|v, _, w, cx| v.show_picker(Picker::Models, w, cx)));
+        if loading {
+            button = button.child(crate::ember::spinner(cx));
+        } else {
+            button = button.child(
+                Icon::new(Glyph::Box)
+                    .with_size(px(15.))
+                    .text_color(cx.theme().primary),
+            );
+        }
+        if let Some(dot) = residency_dot {
+            button = button.child(dot);
+        }
+        button
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_size(px(type_scale::LABEL))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(label),
+            )
+            .child(
+                Icon::new(Glyph::ChevronsUpDown)
+                    .with_size(px(11.))
+                    .text_color(cx.theme().muted_foreground),
+            )
     }
 
     pub(crate) fn pick_file(&mut self, import: bool, cx: &mut Context<Self>) {
@@ -1055,39 +1563,71 @@ impl Desktop {
         }
     }
 
-    fn attach_paths(
+    pub(crate) fn attach_paths(
         &mut self,
         paths: impl IntoIterator<Item = std::path::PathBuf>,
         cx: &mut Context<Self>,
     ) {
         if !self.can_attach() {
+            let message = "Attachments are unavailable while a reply is running.";
+            self.attachment_error = Some(message.into());
+            self.status = message.into();
+            cx.notify();
             return;
         }
-        let mut skipped = 0;
+        let mut unavailable = 0;
+        let mut oversized = 0;
         let mut unsupported = 0;
+        let mut added = 0;
         for path in paths {
-            if path
-                .metadata()
-                .is_ok_and(|meta| meta.is_file() && meta.len() <= 32 * 1024 * 1024)
-            {
-                if !self.attachment_supported(&path) {
-                    unsupported += 1;
-                    continue;
+            match path.metadata() {
+                Ok(meta) if meta.is_file() => {
+                    if meta.len() > session::MAX_ATTACHMENT_BYTES as u64 {
+                        oversized += 1;
+                        continue;
+                    }
+                    if !self.attachment_supported(&path) {
+                        unsupported += 1;
+                        continue;
+                    }
+                    if !self.options.files.contains(&path) {
+                        self.options.files.push(path);
+                        added += 1;
+                    }
                 }
-                if !self.options.files.contains(&path) {
-                    self.options.files.push(path);
-                }
-            } else {
-                skipped += 1;
+                _ => unavailable += 1,
             }
         }
-        self.status = if skipped > 0 {
-            format!("Skipped {skipped} unavailable or oversized items. Select files up to 32 MB.")
-        } else if unsupported > 0 {
-            format!("Skipped {unsupported} files this model cannot read.")
+        let mut messages = Vec::new();
+        if oversized > 0 {
+            messages.push(format!(
+                "Skipped {oversized} {} larger than 32 MB.",
+                if oversized == 1 { "file" } else { "files" }
+            ));
+        }
+        if unsupported > 0 {
+            messages.push(format!(
+                "Skipped {unsupported} {} this model cannot read (unsupported type or input capability).",
+                if unsupported == 1 { "file" } else { "files" }
+            ));
+        }
+        if unavailable > 0 {
+            messages.push(format!(
+                "Skipped {unavailable} unavailable {}.",
+                if unavailable == 1 { "item" } else { "items" }
+            ));
+        }
+        if messages.is_empty() {
+            self.status.clear();
+            self.attachment_error = None;
         } else {
-            String::new()
-        };
+            let message = messages.join(" ");
+            self.status = message.clone();
+            self.attachment_error = Some(message);
+        }
+        if added > 0 && self.attachment_error.is_none() {
+            self.status.clear();
+        }
         cx.notify();
     }
 
@@ -1119,8 +1659,14 @@ impl Desktop {
         if handled && self.can_attach() {
             self.attach_paths(paths, cx);
             if let Some(error) = skipped {
+                self.attachment_error = Some(error.clone());
                 self.status = error;
             }
+            cx.notify();
+        } else if handled && !self.can_attach() {
+            self.attachment_error =
+                Some("Attachments are unavailable while a reply is running.".into());
+            self.status = "Attachments are unavailable while a reply is running.".into();
             cx.notify();
         }
         handled
@@ -1131,67 +1677,186 @@ impl Desktop {
             .read_from_clipboard()
             .is_some_and(|item| self.attach_clipboard(&item, cx))
         {
-            self.status = "No image or files found in the clipboard.".into();
+            let message = "No image or files found in the clipboard.";
+            self.attachment_error = Some(message.into());
+            self.status = message.into();
             cx.notify();
         }
     }
 
+    fn attachment_glyph(name: &str, mime: &str) -> Glyph {
+        if mime.starts_with("image/") {
+            return Glyph::Image;
+        }
+        if mime.starts_with("audio/") {
+            return Glyph::Mic;
+        }
+        if mime.starts_with("video/") {
+            return Glyph::Video;
+        }
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".wav")
+            || lower.ends_with(".mp3")
+            || lower.ends_with(".m4a")
+            || lower.ends_with(".flac")
+            || lower.ends_with(".ogg")
+        {
+            Glyph::Mic
+        } else if lower.ends_with(".png")
+            || lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".webp")
+            || lower.ends_with(".gif")
+            || lower.ends_with(".bmp")
+        {
+            Glyph::Image
+        } else if lower.ends_with(".mp4")
+            || lower.ends_with(".mov")
+            || lower.ends_with(".webm")
+            || lower.ends_with(".mkv")
+        {
+            Glyph::Video
+        } else {
+            Glyph::FileText
+        }
+    }
+
     pub(crate) fn composer_tools(&self, cx: &Context<Self>) -> Div {
-        let mut bar = row().gap_1().flex_wrap();
+        let mut bar = row().gap_1().flex_wrap().items_start();
         for (i, path) in self.options.files.iter().enumerate() {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            if mime_guess::from_path(path)
-                .first()
-                .is_some_and(|m| m.type_() == "image")
-            {
-                bar = bar.child(
-                    img(path.clone())
-                        .w(px(52.))
-                        .h(px(52.))
-                        .object_fit(ObjectFit::Contain),
-                );
-            }
-            bar = bar.child(
-                control(("remove", i), format!("Remove {name}"), false, cx).on_click(cx.listener(
-                    move |v, _, _, cx| {
-                        if v.can_attach() && i < v.options.files.len() {
-                            v.options.files.remove(i);
-                            cx.notify()
-                        }
-                    },
-                )),
-            );
-            if !self.options.private
-                && path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
-            {
-                bar = bar.child(task(
-                    ("transcribe", i),
-                    "Transcribe WAV",
-                    A::Transcribe(path.clone()),
-                    cx,
-                ))
-            }
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let mime = mime_guess::from_path(path)
+                .first_or_octet_stream()
+                .to_string();
+            let glyph = Self::attachment_glyph(&name, &mime);
+            let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+            let wav = path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("wav"));
+            let remove = icon_button(
+                ("remove", i),
+                Glyph::X,
+                "Remove attachment".to_owned(),
+            )
+            .ghost()
+            .size(px(22.))
+            .text_color(cx.theme().muted_foreground)
+            .disabled(!self.can_attach())
+            .on_click(cx.listener(move |v, _, _, cx| {
+                if v.can_attach() && i < v.options.files.len() {
+                    v.options.files.remove(i);
+                    if !v.options.has_attachments() {
+                        v.attachment_error = None;
+                    }
+                    cx.notify()
+                }
+            }));
+            let chip = crate::observed(row()
+                .id(("attachment-chip", i))
+                .gap_2()
+                .px(px(space::SM))
+                .py(px(space::XS + space::HAIR))
+                .rounded(px(radius::CONTROL))
+                .bg(cx.theme().muted)
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(
+                    Icon::new(glyph)
+                        .small()
+                        .text_color(cx.theme().primary),
+                )
+                .child(
+                    column()
+                        .gap_0()
+                        .min_w_0()
+                        .max_w(px(190.))
+                        .child(crate::observed(
+                            crate::ember::ellipsis(
+                                ("attachment-name", i),
+                                name.clone(),
+                                cx,
+                            )
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM),
+                        ))
+                        .child(caption(
+                            if size > 0 {
+                                crate::chat_extras::format_bytes(size)
+                            } else {
+                                mime.clone()
+                            },
+                            cx,
+                        )),
+                )
+                .when(wav, |r| {
+                    r.child(
+                        task(
+                            ("transcribe", i),
+                            "Transcribe WAV",
+                            A::Transcribe(path.clone()),
+                            cx,
+                        )
+                        .tooltip("Transcribe this WAV into the draft with whisper.cpp")
+                        .disabled(self.busy),
+                    )
+                })
+                .child(remove));
+            bar = bar.child(chip);
         }
         for (i, image) in self.options.clipboard_images.iter().enumerate() {
+            let (mime, extension) = clipboard_image_type(image.format())
+                .unwrap_or(("image/png", "png"));
+            let name = format!("Clipboard image.{extension}");
+            let size = image.bytes().len() as u64;
             bar = bar.child(
                 row()
-                    .gap_1()
+                    .id(("clipboard-chip", i))
+                    .gap_2()
+                    .px(px(space::SM))
+                    .py(px(space::XS + space::HAIR))
+                    .rounded(px(radius::CONTROL))
+                    .bg(cx.theme().muted)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(Icon::new(Self::attachment_glyph(&name, mime)).small())
                     .child(
-                        img(image.clone())
-                            .w(px(space::LG * 2.))
-                            .h(px(space::LG * 2.))
-                            .object_fit(ObjectFit::Contain),
+                        column()
+                            .gap_0()
+                            .min_w_0()
+                            .max_w(px(190.))
+                            .child(
+                                crate::ember::ellipsis(
+                                    ("clipboard-name", i),
+                                    name.clone(),
+                                    cx,
+                                )
+                                .text_size(px(12.)),
+                            )
+                            .child(caption(crate::chat_extras::format_bytes(size), cx)),
                     )
                     .child(
-                        control(("clipboard-image", i), "Remove clipboard image", false, cx)
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                if v.can_attach() && i < v.options.clipboard_images.len() {
-                                    v.options.clipboard_images.remove(i);
-                                    cx.notify();
+                        icon_button(
+                            ("clipboard-image", i),
+                            Glyph::X,
+                            "Remove attachment",
+                        )
+                        .ghost()
+                        .size(px(22.))
+                        .text_color(cx.theme().muted_foreground)
+                        .disabled(!self.can_attach())
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if v.can_attach() && i < v.options.clipboard_images.len() {
+                                v.options.clipboard_images.remove(i);
+                                if !v.options.has_attachments() {
+                                    v.attachment_error = None;
                                 }
-                            })),
+                                cx.notify();
+                            }
+                        })),
                     ),
             );
         }
@@ -1199,16 +1864,59 @@ impl Desktop {
             let name = part["brazier_blob"]["name"]
                 .as_str()
                 .or_else(|| part["name"].as_str())
-                .unwrap_or("image");
+                .or_else(|| part["image_url"]["url"].as_str().map(|_| "Image"))
+                .unwrap_or("image")
+                .to_owned();
+            let mime = part["brazier_blob"]["mime_type"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
             bar = bar.child(
-                control(("restored", i), format!("Remove {name}"), false, cx).on_click(
-                    cx.listener(move |v, _, _, cx| {
-                        if v.can_attach() && i < v.options.restored.len() {
-                            v.options.restored.remove(i);
-                            cx.notify()
-                        }
-                    }),
-                ),
+                row()
+                    .id(("restored-chip", i))
+                    .gap_2()
+                    .px(px(space::SM))
+                    .py(px(space::XS + space::HAIR))
+                    .rounded(px(radius::CONTROL))
+                    .bg(cx.theme().muted)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(Icon::new(Self::attachment_glyph(&name, &mime)).small())
+                    .child(
+                        column()
+                            .gap_0()
+                            .min_w_0()
+                            .max_w(px(190.))
+                            .child(
+                                crate::ember::ellipsis(
+                                    ("restored-name", i),
+                                    name.clone(),
+                                    cx,
+                                )
+                                .text_size(px(12.)),
+                            )
+                            .child(caption("Attached", cx)),
+                    )
+                    .child(
+                        icon_button(
+                            ("restored", i),
+                            Glyph::X,
+                            "Remove attachment",
+                        )
+                        .ghost()
+                        .size(px(22.))
+                        .text_color(cx.theme().muted_foreground)
+                        .disabled(!self.can_attach())
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if v.can_attach() && i < v.options.restored.len() {
+                                v.options.restored.remove(i);
+                                if !v.options.has_attachments() {
+                                    v.attachment_error = None;
+                                }
+                                cx.notify()
+                            }
+                        })),
+                    ),
             );
         }
         bar
@@ -1221,12 +1929,18 @@ impl Desktop {
             .iter()
             .find(|model| model["id"] == self.model.as_str())
             .is_none_or(|model| model["capabilities"]["tools"] != false);
+        let unavailable_reason = if !supports_tools {
+            Some("This model does not advertise tool support.")
+        } else if self.busy {
+            Some("Wait for the current turn to finish.")
+        } else {
+            None
+        };
         let mut bulk = row().gap_2();
         let all_names: Vec<String> = rows
             .iter()
             .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
             .collect();
-        let none_names = all_names.clone();
         let all_selected = !all_names.is_empty()
             && all_names
                 .iter()
@@ -1235,34 +1949,50 @@ impl Desktop {
             .child(
                 control("tools-all", "All", all_selected, cx)
                     .disabled(self.busy || !supports_tools || all_selected)
+                    .when_some(unavailable_reason, |b, reason| b.tooltip(reason))
                     .on_click(cx.listener(move |v, _, _, cx| {
-                        v.options.tools.extend(all_names.iter().cloned());
-                        v.remember();
+                        if !v.busy && supports_tools {
+                            v.options.tools.extend(all_names.iter().cloned());
+                            if !v.options.private {
+                                v.remember();
+                            }
+                        }
                         cx.notify();
                     })),
             )
             .child(
-                control("tools-none", "None", false, cx)
+                control("tools-none", "None", self.options.tools.is_empty(), cx)
                     .disabled(self.busy || !supports_tools || self.options.tools.is_empty())
+                    .when_some(unavailable_reason, |b, reason| b.tooltip(reason))
                     .on_click(cx.listener(move |v, _, _, cx| {
-                        v.options.tools.clear();
-                        v.remember();
+                        if !v.busy && supports_tools {
+                            v.options.tools.clear();
+                            if !v.options.private {
+                                v.remember();
+                            }
+                        }
                         cx.notify();
                     })),
             );
-        let _ = none_names;
         body = body
             .child(
                 control("recall", "Recall memory", self.options.memory, cx)
                     .toggled(self.options.memory)
+                    .disabled(self.busy || !supports_tools)
+                    .when_some(unavailable_reason, |b, reason| b.tooltip(reason))
                     .icon(if self.options.memory {
                         Glyph::CircleCheck
                     } else {
                         Glyph::Circle
                     })
-                    .on_click(cx.listener(|v, _, _, cx| {
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if v.busy || !supports_tools {
+                            return;
+                        }
                         v.options.memory = !v.options.memory;
-                        v.remember();
+                        if !v.options.private {
+                            v.remember();
+                        }
                         cx.notify()
                     })),
             )
@@ -1290,10 +2020,145 @@ impl Desktop {
                     .text_size(px(12.))
                     .text_color(cx.theme().secondary_foreground)
                     .child("Enabled tools are available to the model for subsequent chat turns."),
-            )
-            .when(self.picker.is_none(), |d| {
-                d.child(task("done", "Back to chat", A::Visit(Page::Chat), cx))
-            });
+            );
+        let mut this_computer: Vec<(usize, &Value)> = Vec::new();
+        let mut bundled: Vec<(usize, &Value)> = Vec::new();
+        let mut mcp: std::collections::BTreeMap<String, Vec<(usize, &Value)>> =
+            std::collections::BTreeMap::new();
+        for (i, tool) in rows.iter().enumerate() {
+            let source = text(&tool["source"]);
+            let name = text(&tool["name"]);
+            if source == "mcp" {
+                let server = text(&tool["server_name"]);
+                let server = if server.is_empty() {
+                    "MCP".to_owned()
+                } else {
+                    server
+                };
+                mcp.entry(server).or_default().push((i, tool));
+            } else if source == "builtin" && name != "computer_use" {
+                bundled.push((i, tool));
+            } else {
+                this_computer.push((i, tool));
+            }
+        }
+        let render_group = |mut body: Stateful<Div>,
+                                title: String,
+                                group: Vec<(usize, &Value)>|
+         -> Stateful<Div> {
+            if group.is_empty() {
+                return body;
+            }
+            let group_id = {
+                let mut slug = String::new();
+                for ch in title.to_lowercase().chars() {
+                    let ch = if ch.is_ascii_alphanumeric() { ch } else { '-' };
+                    if ch != '-' || !slug.ends_with('-') {
+                        slug.push(ch);
+                    }
+                }
+                format!("tools-group-{}", slug.trim_matches('-'))
+            };
+            body = body.child(crate::observed(
+                crate::ember::section_label(title.clone(), cx)
+                    .id(group_id)
+                    .aria_label(title)
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border),
+            ));
+            for (i, tool) in group {
+                let name = text(&tool["name"]);
+                let title = tool["title"]
+                    .as_str()
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or(&name)
+                    .to_owned();
+                let enabled = self.options.tools.contains(&name);
+                let network = tool["network"] == true;
+                let description = text(&tool["description"]);
+                let disabled = self.busy || !supports_tools;
+                let tooltip = unavailable_reason
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        if enabled {
+                            format!("Disable {name}")
+                        } else {
+                            format!("Enable {name}")
+                        }
+                    });
+                body = body.child(
+                    column()
+                        .pt_2()
+                        .gap_1()
+                        .child(
+                            row()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    control(("tool", i), title, enabled, cx)
+                                        .toggled(enabled)
+                                        .disabled(disabled)
+                                        .tooltip(tooltip)
+                                        .icon(if enabled {
+                                            Glyph::CircleCheck
+                                        } else {
+                                            Glyph::Circle
+                                        })
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            if v.busy || !supports_tools {
+                                                return;
+                                            }
+                                            if !v.options.tools.remove(&name) {
+                                                v.options.tools.insert(name.clone());
+                                            }
+                                            if !v.options.private {
+                                                v.remember();
+                                            }
+                                            cx.notify()
+                                        })),
+                                )
+                                .when(network, |r| {
+                                    r.child(crate::observed(
+                                        div()
+                                            .id(("tool-network", i))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_color(cx.theme().info)
+                                            .tooltip(move |window, cx| {
+                                                gpui_kit::component::tooltip::Tooltip::new(
+                                                    "Network access · sends data off this computer",
+                                                )
+                                                .build(window, cx)
+                                            })
+                                            .child(Icon::new(Glyph::Globe).small())
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child("Network"),
+                                            ),
+                                    ))
+                                }),
+                        )
+                        .when(!description.is_empty(), |d| d.child(hint(description, cx))),
+                );
+            }
+            body
+        };
+        for (title, group) in [
+            ("This computer".to_owned(), this_computer),
+            ("Bundled".to_owned(), bundled),
+        ] {
+            body = render_group(body, title, group);
+        }
+        for (server, group) in mcp {
+            body = render_group(body, format!("MCP server · {server}"), group);
+        }
+        body = body.when(self.picker.is_none(), |d| {
+            d.child(task("done", "Back to chat", A::Visit(Page::Chat), cx))
+        });
         if self.chat_computer_active {
             body = body.child(control("stop-chat-computer", "Stop Computer Use", false, cx)
                 .on_click(cx.listener(|v, _, _, cx| {
@@ -1305,9 +2170,10 @@ impl Desktop {
             let enabled = self.chat_computer.enabled;
             let desktop_available = self.chat_desktop_available();
             body = body.child(
-                column().gap(px(space::XS))
+                column().gap(px(space::XS)).pt_2().border_t_1().border_color(cx.theme().border)
                     .child(control("chat-computer", "Computer Use", enabled, cx)
                         .toggled(enabled)
+                        .disabled(self.busy || !supports_tools)
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.update_chat_computer(ChatComputerConfig {
                                 enabled: !v.chat_computer.enabled,
@@ -1323,7 +2189,7 @@ impl Desktop {
                                     let selected = self.chat_computer.target == target;
                                     control(target, label, selected, cx)
                                         .toggled(selected)
-                                        .disabled(target == "desktop" && !desktop_available)
+                                        .disabled(self.busy || (target == "desktop" && !desktop_available))
                                         .on_click(cx.listener(move |v, _, _, cx| {
                                             v.update_chat_computer(ChatComputerConfig {
                                                 target: target.into(),
@@ -1335,6 +2201,7 @@ impl Desktop {
                         )).child(control("chat-computer-without-asking", "Allow without asking",
                             self.chat_computer.without_asking, cx)
                             .toggled(self.chat_computer.without_asking)
+                            .disabled(self.busy)
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.update_chat_computer(ChatComputerConfig {
                                     without_asking: !v.chat_computer.without_asking,
@@ -1344,66 +2211,6 @@ impl Desktop {
                             })))
                             .child(caption("When on, actions run without a separate Chat prompt.", cx))
                     }),
-            );
-        }
-        for (i, t) in rows.iter().enumerate() {
-            let name = text(&t["name"]);
-            let title = t["title"]
-                .as_str()
-                .filter(|title| !title.is_empty())
-                .unwrap_or(&name)
-                .to_owned();
-            let enabled = self.options.tools.contains(&name);
-            let network = t["network"] == true;
-            let mcp = t["source"] == "mcp";
-            let server = text(&t["server_name"]);
-            let description = text(&t["description"]);
-            body = body.child(
-                column()
-                    .pt_2()
-                    .gap_1()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        row()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(
-                                control(("tool", i), title, enabled, cx)
-                                    .toggled(enabled)
-                                    .icon(if enabled {
-                                        Glyph::CircleCheck
-                                    } else {
-                                        Glyph::Circle
-                                    })
-                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                        if !v.options.tools.remove(&name) {
-                                            v.options.tools.insert(name.clone());
-                                        }
-                                        v.remember();
-                                        cx.notify()
-                                    })),
-                            )
-                            .when(network, |r| {
-                                r.child(crate::ember::badge(
-                                    "Web",
-                                    crate::ember::Tone::Info,
-                                    cx,
-                                ))
-                            })
-                            .when(mcp, |r| {
-                                r.child(crate::ember::badge(
-                                    if server.is_empty() {
-                                        "MCP".to_owned()
-                                    } else {
-                                        format!("MCP · {server}")
-                                    },
-                                    crate::ember::Tone::Neutral,
-                                    cx,
-                                ))
-                            }),
-                    )
-                    .when(!description.is_empty(), |d| d.child(hint(description, cx))),
             );
         }
         body
@@ -1857,6 +2664,7 @@ impl Desktop {
         mut body: Stateful<Div>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        body = self.chat_settings_panel(body, cx);
         let label_for = |name: &'static str| {
             div()
                 .text_size(px(13.))
@@ -1866,159 +2674,70 @@ impl Desktop {
                 .border_color(cx.theme().border)
                 .child(name)
         };
-        body = body
-            .child(self.residency_card(cx))
-            .child(control("chat-inference-settings", "Host and model inference settings…", false, cx)
-                .on_click(cx.listener(|v, _, w, cx| v.open_inference(w, cx))))
-            .child(label_for("Sampling preset"));
-        let mut presets = row().gap_1().flex_wrap();
-        for (id, label, temperature, top_p) in [
-            ("preset-default", "Default", None, None),
-            ("preset-coding", "Coding · 0.15", Some(0.15), Some(0.9)),
-            ("preset-balanced", "Balanced · 0.7", Some(0.7), Some(0.95)),
-            ("preset-creative", "Creative · 1.0", Some(1.0), Some(0.98)),
-            ("preset-greedy", "Greedy · 0.0", Some(0.0), Some(1.0)),
-        ] {
-            let active = self.options.temperature == temperature && self.options.top_p == top_p;
-            presets = presets.child(choice_button(id, label, active, cx).on_click(cx.listener(
-                move |v, _, _, cx| {
-                    v.options.temperature = temperature;
-                    v.options.top_p = top_p;
-                    cx.notify()
-                },
-            )));
-        }
-        body = body.child(presets).child(label_for("Context length"));
-        let mut ctx_row = row().gap_1().flex_wrap();
-        for (label, len) in [
-            ("Default", None),
-            ("4K", Some(4096u32)),
-            ("8K", Some(8192)),
-            ("16K", Some(16384)),
-            ("32K", Some(32768)),
-            ("64K", Some(65536)),
-            ("128K", Some(131072)),
-        ] {
-            ctx_row = ctx_row.child(
-                choice_button(
-                    ("ctx-len", len.unwrap_or_default() as usize),
-                    label,
-                    self.options.context_length == len,
-                    cx,
-                )
-                .on_click(cx.listener(move |v, _, _, cx| {
-                    v.options.context_length = len;
-                    cx.notify()
-                })),
-            );
-        }
-        body = body.child(ctx_row).child(label_for("Reasoning"));
-        let mut line = row().gap_1().flex_wrap();
-        for (label, value) in [
-            ("Model default", None),
-            ("On", Some(true)),
-            ("Off", Some(false)),
-        ] {
-            line = line.child(
-                choice_button(label, label, self.options.reasoning == value, cx).on_click(
-                    cx.listener(move |v, _, _, cx| {
-                        v.options.reasoning = value;
-                        cx.notify()
-                    }),
-                ),
-            )
-        }
-        body = body.child(line).child(label_for("Maximum reply tokens"));
-        let mut line = row().gap_1().flex_wrap();
-        for n in [None, Some(512), Some(2048), Some(8192)] {
-            line = line.child(
-                choice_button(
-                    ("limit", n.unwrap_or_default() as usize),
-                    n.map(|x| x.to_string()).unwrap_or_else(|| "Default".into()),
-                    self.options.tokens == n,
-                    cx,
-                )
-                .on_click(cx.listener(move |v, _, _, cx| {
-                    v.options.tokens = n;
-                    cx.notify()
-                })),
-            )
-        }
-        body = body.child(line).child(label_for("Temperature"));
-        let mut line = row().gap_1().flex_wrap();
-        for (i, value) in [None, Some(0.0f32), Some(0.3), Some(0.7), Some(1.)]
-            .into_iter()
-            .enumerate()
-        {
-            let label = value
-                .map(|x| x.to_string())
-                .unwrap_or_else(|| "Default".into());
-            line = line.child(
-                choice_button(
-                    ("temperature", i),
-                    label,
-                    self.options.temperature == value,
-                    cx,
-                )
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.options.temperature = value;
-                    if value.is_none() {
-                        view.options.top_p = None;
-                    }
-                    cx.notify()
-                })),
-            );
-        }
-        body = body.child(line).child(label_for("Top P"));
-        let mut line = row().gap_1().flex_wrap();
-        for (i, value) in [None, Some(0.9f32), Some(0.95), Some(0.98), Some(1.)]
-            .into_iter()
-            .enumerate()
-        {
-            let label = value
-                .map(|x| x.to_string())
-                .unwrap_or_else(|| "Default".into());
-            line = line.child(
-                choice_button(("top-p", i), label, self.options.top_p == value, cx).on_click(
-                    cx.listener(move |view, _, _, cx| {
-                        view.options.top_p = value;
-                        cx.notify()
-                    }),
-                ),
-            );
-        }
-        body = body.child(line).child(label_for("Conversations")).child(
+        body = body.child(label_for("Conversations"));
+        body = body.child(
             control("import", "Import JSON", false, cx)
+                .disabled(self.busy || self.options.private)
+                .tooltip(if self.options.private {
+                    "Import is unavailable in incognito chats."
+                } else {
+                    "Import a conversation JSON file"
+                })
                 .on_click(cx.listener(|v, _, _, cx| v.pick_file(true, cx))),
         );
         if !self.chat.is_empty() {
-            body = body
-                .child(form(
-                    &self.fields.title,
-                    "Rename",
-                    |v, t, _| A::Rename(v.chat.clone(), t),
-                    cx,
-                ))
-                .child(task(
-                    "export",
-                    "Export JSON to Downloads",
-                    A::Export(self.chat.clone()),
-                    cx,
-                ));
+            body = body.child(form(
+                &self.fields.title,
+                "Rename",
+                |v, t, _| A::Rename(v.chat.clone(), t),
+                cx,
+            ));
+        }
+        body = body.child(
+            control("export", "Export JSON to Downloads", false, cx)
+                .disabled(self.busy)
+                .tooltip(if self.options.private {
+                    "Export is unavailable in incognito chats."
+                } else {
+                    "Export this conversation as JSON to Downloads"
+                })
+                .on_click(cx.listener(|v, _, _, cx| {
+                    if v.options.private {
+                        v.status = "Export is unavailable for incognito chats.".into();
+                    } else if v.chat.is_empty() {
+                        v.status = "Open a saved conversation before exporting.".into();
+                    } else {
+                        v.start(Job::Work(A::Export(v.chat.clone())));
+                    }
+                    cx.notify();
+                })),
+        );
+        if !self.chat.is_empty() && !self.options.private {
             body = if self.confirm_delete {
-                body.child(task(
-                    "confirm",
-                    "Confirm permanent deletion",
-                    A::Remove(self.chat.clone()),
-                    cx,
-                ))
+                body.child(
+                    row().gap_2().flex_wrap()
+                        .child(task(
+                            "confirm",
+                            "Confirm permanent deletion",
+                            A::Remove(self.chat.clone()),
+                            cx,
+                        ))
+                        .child(
+                            control("cancel-delete-chat", "Cancel", false, cx).on_click(
+                                cx.listener(|v, _, _, cx| {
+                                    v.confirm_delete = false;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                )
             } else {
                 body.child(
                     control("delete", "Delete chat…", false, cx)
                         .text_color(cx.theme().danger)
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.confirm_delete = true;
-                            cx.notify()
+                            cx.notify();
                         })),
                 )
             };
@@ -2027,5 +2746,22 @@ impl Desktop {
             d.child(task("done", "Back to chat", A::Visit(Page::Chat), cx))
         });
         body
+    }
+}
+
+fn message_status_label(status: &str) -> String {
+    match status.to_lowercase().as_str() {
+        "queued" | "pending" | "sending" => "Queued".into(),
+        "cancelled" | "canceled" => "Cancelled".into(),
+        "failed" | "error" => "Failed".into(),
+        "superseded" => "Superseded".into(),
+        "partial" => "Partial".into(),
+        other => {
+            let mut chars = other.replace('_', " ").chars().collect::<Vec<_>>();
+            if let Some(first) = chars.first_mut() {
+                *first = first.to_ascii_uppercase();
+            }
+            chars.into_iter().collect()
+        }
     }
 }

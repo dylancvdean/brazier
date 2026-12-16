@@ -420,17 +420,695 @@ async fn computer_adapter_selector_and_desktop_continue_control(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
-async fn chat_sampling_presets_set_and_clear_both_overrides(cx: &mut TestAppContext) {
+async fn chat_settings_edit_host_defaults_instead_of_per_chat_overrides(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.chat = "chat".into();
+            v.chats = vec![json!({"id":"chat","title":"Saved chat"})];
+            v.models = vec![json!({
+                "id":"model","engine":"llama.cpp","capabilities":{"tools":true}
+            })];
+            v.model = "model".into();
+            // Legacy per-chat values must never leak into outgoing requests.
+            v.options.temperature = Some(0.15);
+            v.options.top_p = Some(0.9);
+            let body = v.chat_turn_options().body("model", &[], "chat", "");
+            assert!(body.get("temperature").is_none());
+            assert!(body.get("top_p").is_none());
+            assert!(body.get("top_p").is_none());
+
+            let source = json!({
+                "context_size": 8192,
+                "temperature": 0.699999988079071f64,
+                "top_p": 0.95,
+                "max_tokens": 2048,
+                "enable_reasoning": true,
+                "reasoning_budget_tokens": 512,
+                "max_tool_rounds": 4,
+                "drop_reasoning_between_turns": false
+            });
+            v.picker = Some(Picker::Settings);
+            v.chat_settings.request = uuid::Uuid::new_v4();
+            v.chat_settings.residency = json!({
+                "model_id":"model","placement":"gpu",
+                "gpu_bytes":4_000_000_000u64,"gpu_kv_bytes":500_000_000u64
+            });
+            v.chat_settings.loaded = true;
+            let request = v.chat_settings.request;
+            v.install_chat_settings_form(request, source, w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("preset-coding", 0usize)).is_none());
+        assert!(w.try_find("configure-model-overrides").is_some());
+        assert!(w.try_find("save-chat-settings").is_some());
+        assert_eq!(
+            view.read(cx).chat_settings.form.as_ref().unwrap().inputs["temperature"]
+                .read(cx)
+                .value()
+                .as_ref(),
+            "0.699999988079071"
+        );
+        view.update(cx, |v, cx| {
+            v.chat_settings.form.as_ref().unwrap().inputs["temperature"]
+                .update(cx, |input, cx| input.set_value("0.75", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("save-chat-settings", cx);
+        match requests.try_recv() {
+            Ok(Job::Work(Command::Configure(Change::Settings(
+                Section::Engine,
+                source,
+                patch,
+            )))) => {
+                assert_eq!(patch["temperature"], json!(0.75));
+                assert_eq!(source["context_size"], json!(8192));
+            }
+            _ => panic!("expected host inference settings save"),
+        }
+        view.update(cx, |v, cx| {
+            let mut data = json!({
+                "context_size": 8192,
+                "temperature": 0.75,
+                "top_p": 0.95,
+                "max_tokens": 2048,
+                "enable_reasoning": true,
+                "reasoning_budget_tokens": 512,
+                "max_tool_rounds": 4,
+                "drop_reasoning_between_turns": false,
+                "hardware": {"os":"macos","memory_bytes":16_000_000_000u64}
+            });
+            v.picker = Some(Picker::Settings);
+            v.receive(
+                Event::Panel(Page::Preferences(Section::Engine), data.take(), "Saved".into()),
+                w,
+                cx,
+            );
+            v.receive(
+                Event::OperationFinished(
+                    v.connection_generation,
+                    1,
+                    crate::session::JobKind::Exclusive,
+                    "configure".into(),
+                    Ok(()),
+                ),
+                w,
+                cx,
+            );
+            assert!(v.page == Page::Chat);
+            assert_eq!(v.chat_settings.feedback.as_deref(), Some("Saved"));
+            assert!(!v.busy);
+        });
+        w.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.chat_settings.form.as_ref().unwrap().inputs["context_size"]
+                .update(cx, |input, cx| input.set_value("16384", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("revert-chat-settings", cx);
+        assert_eq!(
+            view.read(cx).chat_settings.form.as_ref().unwrap().inputs["context_size"]
+                .read(cx)
+                .value()
+                .as_ref(),
+            "8192"
+        );
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn chat_send_shows_optimistic_message_and_restores_failed_draft(
+    cx: &mut TestAppContext,
+) {
+    let mut requests = in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.chat = "chat".into();
+            v.model = "model".into();
+            v.models = vec![json!({"id":"model","engine":"llama.cpp"})];
+            v.residency = json!({"model_id":"model"});
+            cx.notify();
+        });
+        w.input("hello there", cx);
+        w.press("enter", cx);
+        {
+            let state = view.read(cx);
+            assert_eq!(state.draft.read(cx).value().as_ref(), "");
+            let last = state.messages.last().expect("optimistic message");
+            assert_eq!(last["role"], "user");
+            assert_eq!(last["content"], "hello there");
+            assert_eq!(last["status"], "queued");
+            assert!(state.pending_send.is_some());
+        }
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::StreamThread(
+                    "chat".into(),
+                    vec![json!({"id":"u1","role":"user","content":"hello there"})],
+                ),
+                w,
+                cx,
+            );
+            v.receive(
+                Event::StreamFinished("chat".into(), Err(anyhow::anyhow!("engine died"))),
+                w,
+                cx,
+            );
+            cx.notify();
+        });
+        assert_eq!(view.read(cx).draft.read(cx).value().as_ref(), "hello there");
+        assert!(view.read(cx).failed_send.is_some());
+        assert!(view.read(cx).send_error.is_some());
+        w.render_frame(cx);
+        assert!(w.try_find("composer-send-error").is_some());
+        assert!(w.try_find("retry-send").is_some());
+        w.click("copy-send-error", cx);
+        assert!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .is_some_and(|text| text.contains("engine died"))
+        );
+        w.click("retry-send", cx);
+        assert_eq!(view.read(cx).draft.read(cx).value().as_ref(), "");
+        assert!(view.read(cx).failed_send.is_none());
+    })
+    .await;
+    let mut found_send = false;
+    while let Ok(job) = requests.try_recv() {
+        if let Job::Turn(_, inner) = job
+            && matches!(&*inner, Job::Send { prompt, .. } if prompt == "hello there")
+        {
+            found_send = true;
+        }
+    }
+    assert!(found_send, "retry should send the restored draft");
+}
+
+#[gpui_kit::test]
+async fn chat_drafts_are_kept_per_chat_in_memory(cx: &mut TestAppContext) {
     in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.receive(Event::Thread("first".into(), vec![]), w, cx);
+            v.draft
+                .update(cx, |draft, cx| draft.set_value("first draft", w, cx));
+            v.receive(Event::Thread("second".into(), vec![]), w, cx);
+            assert_eq!(v.draft.read(cx).value().as_ref(), "");
+            v.receive(Event::Thread("first".into(), vec![]), w, cx);
+            assert_eq!(v.draft.read(cx).value().as_ref(), "first draft");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn chat_attachment_chips_validate_inline_and_offer_transcription(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("voice.wav");
+    std::fs::write(&wav, b"RIFF....WAVE").unwrap();
+    let image = dir.path().join("photo.png");
+    std::fs::write(&image, b"not really png").unwrap();
+    let huge = dir.path().join("huge.bin");
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(&huge)
+        .unwrap()
+        .set_len(33 * 1024 * 1024)
+        .unwrap();
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.model = "text".into();
+            v.models = vec![json!({
+                "id":"text","capabilities":{"input_modalities":["text"]}
+            })];
+            v.options.files.push(wav.clone());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("attachment-chip", 0usize)).is_some());
+        assert!(w.try_find(("transcribe", 0usize)).is_some());
+        assert_eq!(w.find(("remove", 0usize)).label(), Some("Remove attachment"));
+        assert!(w.try_find("attachment-error").is_none());
+        view.update(cx, |v, cx| {
+            v.attach_paths(vec![image.clone()], cx);
+        });
+        assert!(
+            view.read(cx)
+                .attachment_error
+                .as_deref()
+                .is_some_and(|error| error.contains("cannot read"))
+        );
+        view.update(cx, |v, cx| {
+            v.attach_paths(vec![huge.clone()], cx);
+        });
+        assert!(
+            view.read(cx)
+                .attachment_error
+                .as_deref()
+                .is_some_and(|error| error.contains("32 MB"))
+        );
+        w.render_frame(cx);
+        assert!(w.try_find("attachment-error").is_some());
+        w.click(("remove", 0usize), cx);
+        assert!(view.read(cx).options.files.is_empty());
+        assert!(view.read(cx).attachment_error.is_none());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn chat_slash_popup_supports_selection_escape_and_incognito_toggle(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.chat = "chat".into();
+            v.model = "model".into();
+            v.models = vec![json!({"id":"model"})];
+            v.draft.update(cx, |draft, cx| draft.set_value("/", w, cx));
+            v.draft.read(cx).focus_handle(cx).focus(w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).slash_index, 0);
+        w.press("down", cx);
+        assert_eq!(view.read(cx).slash_index, 1);
+        w.press("up", cx);
+        assert_eq!(view.read(cx).slash_index, 0);
+        w.press("down", cx);
+        w.press("tab", cx);
+        assert_eq!(view.read(cx).draft.read(cx).value().as_ref(), "/incognito ");
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |v, cx| {
+            v.draft.update(cx, |draft, cx| draft.set_value("/export", w, cx));
+            v.reset_chat(true, w, cx);
+            v.draft
+                .update(cx, |draft, cx| draft.set_value("/export", w, cx));
+            v.draft.read(cx).focus_handle(cx).focus(w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.press("enter", cx);
+        assert!(
+            view.read(cx)
+                .status
+                .contains("Export is unavailable for incognito chats")
+        );
+        view.update(cx, |v, cx| {
+            v.draft
+                .update(cx, |draft, cx| draft.set_value("/incognito", w, cx));
+            v.draft.read(cx).focus_handle(cx).focus(w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.press("enter", cx);
+        assert!(!view.read(cx).options.private);
+        view.update(cx, |v, cx| {
+            v.draft.update(cx, |draft, cx| draft.set_value("/m", w, cx));
+            v.draft.read(cx).focus_handle(cx).focus(w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.press("escape", cx);
+        assert!(view.read(cx).slash_dismissed);
+        assert_eq!(view.read(cx).draft.read(cx).value().as_ref(), "/m");
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn sidebar_search_shows_snippets_and_rename_export_delete_actions(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.chat = "one".into();
+            v.chats = vec![
+                json!({"id":"one","title":"First chat"}),
+                json!({"id":"two","title":"Second chat"}),
+            ];
+            v.receive(
+                Event::Matches(
+                    "needle".into(),
+                    vec![json!({
+                        "id":"two",
+                        "title":"Second chat",
+                        "matches":[{"snippet":"the needle is here","message_id":"m1","role":"user"}]
+                    })],
+                ),
+                w,
+                cx,
+            );
+            v.search.update(cx, |search, cx| search.set_value("needle", w, cx));
+            v.last_search_query = "needle".into();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("chat-snippet", 0usize)).is_some());
+        assert!(w.try_find(("chat-rename", 0usize)).is_some());
+        assert!(w.try_find(("chat-export", 0usize)).is_some());
+        assert!(w.try_find(("chat-del", 0usize)).is_some());
+        w.click(("chat-export", 0usize), cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Export(id))) if id == "two"
+        ));
+        view.update(cx, |v, cx| {
+            v.search.update(cx, |search, cx| search.set_value("First", w, cx));
+            v.matches = None;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("chat-del", 0usize)).is_some());
+        w.double_click(("chat", 0usize), cx);
+        assert_eq!(view.read(cx).rename_chat_id.as_deref(), Some("one"));
+        assert_eq!(
+            view.read(cx).rename_chat.read(cx).value().as_ref(),
+            "First chat"
+        );
+        w.input(" Renamed", cx);
+        assert_eq!(
+            view.read(cx).rename_chat.read(cx).value().as_ref(),
+            "First chat Renamed"
+        );
+        w.press("enter", cx);
+        let mut renamed = false;
+        while let Ok(job) = requests.try_recv() {
+            if let Job::Work(Command::Rename(id, title)) = job
+                && id == "one"
+                && title == "First chat Renamed"
+            {
+                renamed = true;
+            }
+        }
+        assert!(renamed, "inline rename should submit the new title");
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn sidebar_run_history_uses_snapshots_and_local_dates(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.chat = "chat".into();
+            v.chats = vec![json!({"id":"chat","title":"Chat"})];
+            v.run_history = crate::chat_extras::RunHistory {
+                chat: "chat".into(),
+                runs: vec![json!({
+                    "id":"run1",
+                    "model":"gguf:test.gguf",
+                    "created_at":"2026-12-15T15:42:00Z",
+                    "error":null,
+                    "response_text":"Finished answer"
+                })],
+                open: true,
+                ..Default::default()
+            };
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("run-history-toggle").is_some());
+        assert!(w.try_find(("run-history-row", 0usize)).is_some());
+        assert!(w.try_find(("run-history-response", 0usize)).is_some());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn chat_empty_states_distinguish_setup_choose_model_and_offline(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.models = vec![json!({"id":"ready","engine":"llama.cpp"})];
+            v.model.clear();
+            v.models_loaded = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("choose-model-empty").is_some());
+        w.click("setup", cx);
+        assert!(view.read(cx).picker == Some(Picker::Models));
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |v, cx| {
+            v.picker = None;
+            v.models.clear();
+            v.model.clear();
+            v.models_loaded = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("browse-models").is_some());
+        w.click("setup", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Visit(Page::Recommendations)))
+        ));
+        view.update(cx, |v, cx| {
+            v.picker = None;
+            v.loading_page = None;
+            v.sync_error = Some("Host offline".into());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("retry-chat").is_some());
+        assert!(w.try_find("open-connections").is_some());
+        view.update(cx, |v, cx| {
+            v.sync_error = None;
+            v.model_error = Some("Engine failed".into());
+            v.model = "ready".into();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("retry-model-load").is_some());
+        assert!(w.try_find("choose-model-error").is_some());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn chat_model_picker_shows_capabilities_fit_and_load_controls(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.models = vec![
+                json!({
+                    "id":"gguf:org/vision.gguf",
+                    "engine":"llama.cpp",
+                    "size_bytes":4_000_000_000u64,
+                    "fit":"Fits GPU",
+                    "capabilities":{
+                        "input_modalities":["text","image"],
+                        "tools":true,
+                        "reasoning":true
+                    }
+                }),
+                json!({"id":"loaded.gguf","engine":"llama.cpp"}),
+            ];
+            v.hardware = json!({"os":"macos","memory_bytes":16_000_000_000u64});
+            v.residency = json!({"model_id":"loaded.gguf","placement":"gpu"});
+            v.show_picker(Picker::Models, w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("picker-load", 0usize)).is_some());
+        assert!(w.try_find(("picker-unload", 1usize)).is_some());
+        assert!(w.try_find(("picker-capability", 0usize)).is_some());
+        w.click(("picker-load", 0usize), cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Load(id))) if id == "gguf:org/vision.gguf"
+        ));
+        view.update(cx, |v, cx| {
+            v.picker = Some(Picker::Models);
+            v.model_operation = None;
+            v.models.clear();
+            v.filter.update(cx, |filter, cx| filter.set_value("", w, cx));
+            v.selected_index = 0;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("picker-load", 0usize)).is_none());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn chat_message_trace_offers_reasoning_and_tool_copy_controls(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.chat = "chat".into();
+            v.model = "model".into();
+            v.models = vec![json!({"id":"model"})];
+            v.receive(
+                Event::Thread(
+                    "chat".into(),
+                    vec![
+                        json!({"id":"u","role":"user","content":"show me"}),
+                        json!({
+                            "id":"a1","role":"assistant","parent_id":"u",
+                            "model":"gguf:org/model.gguf",
+                            "content":"Intro",
+                            "metadata":{"reasoning_content":"secret thought"},
+                            "tool_calls":[{
+                                "id":"c1",
+                                "function":{"name":"search","arguments":"{\"q\":\"x\"}"}
+                            }]
+                        }),
+                        json!({"id":"t1","role":"tool","parent_id":"a1","tool_call_id":"c1","content":"Error: nope"}),
+                        json!({"id":"a2","role":"assistant","parent_id":"t1","content":"Final answer"}),
+                    ],
+                ),
+                w,
+                cx,
+            );
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click(("details", 1usize), cx);
+        w.render_frame(cx);
+        w.click("reasoning-toggle-row-1-a1", cx);
+        w.render_frame(cx);
+        w.click("copy-reasoning-button-row-1-a1", cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("secret thought".to_owned())
+        );
+        w.click("copy-tool-result-button-row-1-a1-0", cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("Error: nope".to_owned())
+        );
+        w.click("tool-toggle-row-1-a1-0", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("tool-result-row-1-a1-0").is_none());
+        // Hover-revealed message actions remain clickable and copy feedback uses
+        // the shared clipboard state.
+        w.click(("copy", 1usize), cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("Intro\n\nFinal answer".to_owned())
+        );
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn chat_markdown_remote_images_are_click_to_load(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.chat = "chat".into();
+            v.model = "model".into();
+            v.models = vec![json!({"id":"model"})];
+            v.receive(
+                Event::Thread(
+                    "chat".into(),
+                    vec![json!({
+                        "id":"u","role":"user","content":"look"
+                    }), json!({
+                        "id":"a1","role":"assistant","parent_id":"u",
+                        "content":"![cat](https://example.test/cat.png)"
+                    })],
+                ),
+                w,
+                cx,
+            );
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find_by_label("Load image: cat").is_some());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn chat_settings_prefills_the_current_conversation_title(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.chat = "chat".into();
+            v.chats = vec![json!({"id":"chat","title":"Trip notes"})];
+            v.models = vec![json!({"id":"model"})];
+            v.model = "model".into();
+            cx.notify();
+        });
         w.click("settings", cx);
-        w.click("preset-coding", cx);
-        let body = view.read(cx).chat_turn_options().body("model", &[], "", "");
-        assert_eq!(body["temperature"], json!(0.15f32));
-        assert_eq!(body["top_p"], json!(0.9f32));
-        w.click("preset-default", cx);
-        let body = view.read(cx).chat_turn_options().body("model", &[], "", "");
-        assert!(body.get("temperature").is_none());
-        assert!(body.get("top_p").is_none());
+        assert_eq!(
+            view.read(cx).fields.title.read(cx).value().as_ref(),
+            "Trip notes"
+        );
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn chat_drafts_clear_when_switching_hosts(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.receive(Event::Thread("first".into(), vec![]), w, cx);
+            v.draft
+                .update(cx, |draft, cx| draft.set_value("unsent", w, cx));
+            v.store_current_draft(cx);
+            assert!(v.drafts.contains_key("first"));
+            v.receive(Event::Host(1, "https://other.example".into(), None, None), w, cx);
+            assert!(v.drafts.is_empty());
+            assert_eq!(v.draft.read(cx).value().as_ref(), "");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn chat_tools_panel_groups_and_disables_for_text_only_models(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.model = "plain".into();
+            v.models = vec![json!({"id":"plain","capabilities":{"tools":false}})];
+            v.options.memory = true;
+            v.panel = json!({"data":[
+                {"name":"computer_use","title":"Computer Use","description":"desktop","source":"builtin","network":false},
+                {"name":"web_search","title":"Web search","description":"search","source":"builtin","network":true},
+                {"name":"mcp_calc","title":"Calc","description":"mcp","source":"mcp","server_name":"Math","network":true}
+            ]});
+            v.picker = Some(Picker::Tools);
+            v.tools_request = false;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("tools-group-this-computer").is_some());
+        assert!(w.try_find("tools-group-bundled").is_some());
+        assert!(w.try_find("tools-group-mcp-server-math").is_some());
+        assert!(w.try_find(("tool-network", 1usize)).is_some());
+        w.click(("tool", 1usize), cx);
+        assert!(view.read(cx).options.tools.is_empty());
+        w.click("recall", cx);
+        assert!(view.read(cx).options.memory);
+        assert!(requests.try_recv().is_err());
     })
     .await;
 }

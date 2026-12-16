@@ -7,7 +7,7 @@ use crate::workspace::{PROFILES, get, preferences};
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use serde_json::json;
 
-const FIELDS: &[Field] = &[
+pub(crate) const FIELDS: &[Field] = &[
     Field::Input(
         "context_size",
         "Context length",
@@ -53,7 +53,43 @@ pub(crate) struct State {
     error: Option<String>,
 }
 
-fn inference_source(settings: &Value) -> Value {
+pub(crate) struct ChatSettingsState {
+    pub(crate) request: uuid::Uuid,
+    pub(crate) source: Value,
+    pub(crate) form: Option<Form>,
+    pub(crate) residency: Value,
+    context_presets: Vec<u64>,
+    context_slider: Option<Entity<SliderState>>,
+    temperature_slider: Option<Entity<SliderState>>,
+    top_p_slider: Option<Entity<SliderState>>,
+    pub(crate) saving: bool,
+    pub(crate) feedback: Option<String>,
+    pub(crate) error: Option<String>,
+    pub(crate) pending_patch: Option<Value>,
+    pub(crate) loaded: bool,
+}
+
+impl Default for ChatSettingsState {
+    fn default() -> Self {
+        Self {
+            request: uuid::Uuid::nil(),
+            source: Value::Null,
+            form: None,
+            residency: Value::Null,
+            context_presets: Vec::new(),
+            context_slider: None,
+            temperature_slider: None,
+            top_p_slider: None,
+            saving: false,
+            feedback: None,
+            error: None,
+            pending_patch: None,
+            loaded: false,
+        }
+    }
+}
+
+pub(crate) fn inference_source(settings: &Value) -> Value {
     let settings = settings.as_object();
     Value::Object(
         FIELDS
@@ -98,7 +134,7 @@ fn changed_profile(editor: &configure::Editor, cx: &App) -> anyhow::Result<Optio
     Ok((profile != original).then_some(profile))
 }
 
-fn host_changes(form: &Form, source: &Value, cx: &App) -> anyhow::Result<Value> {
+pub(crate) fn host_changes(form: &Form, source: &Value, cx: &App) -> anyhow::Result<Value> {
     let mut patch = form.patch(FIELDS, cx)?;
     let fields = patch.as_object_mut().unwrap();
     for key in ["temperature", "top_p"] {
@@ -147,7 +183,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.options.private || self.busy {
+        if self.busy {
             return;
         }
         let request = uuid::Uuid::new_v4();
@@ -244,10 +280,10 @@ impl Desktop {
                         state.context_slider = Some(slider);
                         state.residency = residency;
                         for key in ["temperature", "top_p"] {
-                            if let Some(value) = source[key].as_f64() {
-                                let value = crate::ember::format_decimal(value);
+                            if !source[key].is_null() {
+                                let value = source[key].to_string();
                                 form.inputs[key].update(cx, |input, cx| {
-                                    input.set_value(value, w, cx);
+                                    input.set_value(value.clone(), w, cx);
                                 });
                             }
                         }
@@ -705,6 +741,509 @@ impl Desktop {
         .disabled(saving || !loaded || !dirty || self.busy)
         .on_click(cx.listener(|v, _, w, cx| v.save_inference(w, cx)))
     }
+
+    pub(crate) fn open_chat_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if !self.chat.is_empty() {
+            let title = self.chat_title(&self.chat);
+            self.fields.title.update(cx, |input, cx| {
+                input.set_value(title, window, cx);
+            });
+        }
+        let request = uuid::Uuid::new_v4();
+        let api = self.queue_client.as_ref().map(|client| client.api());
+        let model = if self.model.is_empty() {
+            self.picker_model().to_owned()
+        } else {
+            self.model.clone()
+        };
+        let capabilities = self
+            .models
+            .iter()
+            .find(|entry| entry["id"] == model)
+            .map(|entry| entry["capabilities"].clone())
+            .unwrap_or_default();
+        self.chat_settings = ChatSettingsState {
+            request,
+            source: Value::Null,
+            form: None,
+            residency: Value::Null,
+            context_presets: model_context_presets(&model, &capabilities),
+            context_slider: None,
+            temperature_slider: None,
+            top_p_slider: None,
+            saving: false,
+            feedback: None,
+            error: api
+                .is_none()
+                .then(|| "Connect to a host to edit host defaults.".into()),
+            pending_patch: None,
+            loaded: false,
+        };
+        if self.picker.is_none() {
+            self.picker_return = window.focused(cx);
+        }
+        self.picker = Some(Picker::Settings);
+        self.overlay_focus.focus(window, cx);
+        cx.notify();
+        let Some(api) = api else { return };
+        let host = api.generation;
+        let handle = self.runtime.spawn(async move {
+            let settings = get(&api, preferences::RUNTIME).await?;
+            let residency = get(&api, "/api/v1/models/loaded").await.unwrap_or_default();
+            anyhow::Ok((settings, residency))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update_in(cx, move |v, window, cx| {
+                if v.picker != Some(Picker::Settings) || v.connection_generation != host {
+                    return;
+                }
+                if v.chat_settings.request != request {
+                    return;
+                }
+                match result {
+                    Ok((settings, residency)) => {
+                        let source = inference_source(&settings);
+                        v.chat_settings.residency = residency;
+                        v.chat_settings.loaded = true;
+                        v.install_chat_settings_form(request, source, window, cx);
+                    }
+                    Err(error) => {
+                        if v.chat_settings.request == request {
+                            v.chat_settings.error = Some(format!("{error:#}"));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn install_chat_settings_form(
+        &mut self,
+        request: uuid::Uuid,
+        source: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let form = Form::new(FIELDS, &source, window, cx);
+        let mut state = std::mem::take(&mut self.chat_settings);
+        state.request = request;
+        state.source = source.clone();
+        let temperature = form.inputs["temperature"]
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<f32>()
+            .unwrap_or(0.7)
+            .clamp(0., 2.);
+        let top_p = form.inputs["top_p"]
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<f32>()
+            .unwrap_or(0.95)
+            .clamp(0., 1.);
+        let temp_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(2.)
+                .step(0.01)
+                .default_value(temperature)
+        });
+        cx.subscribe_in(&temp_slider, window, move |v, _, event, window, cx| {
+            if let SliderEvent::Change(SliderValue::Single(value)) = event
+                && let Some(state) = v
+                    .chat_settings
+                    .form
+                    .as_ref()
+                    .filter(|_| v.chat_settings.request == request && !v.chat_settings.saving)
+            {
+                state.inputs["temperature"].update(cx, |input, cx| {
+                    input.set_value(value.to_string(), window, cx)
+                });
+                cx.notify();
+            }
+        })
+        .detach();
+        let top_p_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(1.)
+                .step(0.01)
+                .default_value(top_p)
+        });
+        cx.subscribe_in(&top_p_slider, window, move |v, _, event, window, cx| {
+            if let SliderEvent::Change(SliderValue::Single(value)) = event
+                && let Some(state) = v
+                    .chat_settings
+                    .form
+                    .as_ref()
+                    .filter(|_| v.chat_settings.request == request && !v.chat_settings.saving)
+            {
+                state.inputs["top_p"].update(cx, |input, cx| {
+                    input.set_value(value.to_string(), window, cx)
+                });
+                cx.notify();
+            }
+        })
+        .detach();
+        let presets = state.context_presets.clone();
+        let selected = source["context_size"].as_u64().unwrap_or_default();
+        let index = presets
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, preset)| preset.abs_diff(selected))
+            .map_or(0, |(i, _)| i);
+        let context_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(presets.len().saturating_sub(1).max(1) as f32)
+                .step(1.)
+                .default_value(index as f32)
+        });
+        let presets_for_slider = state.context_presets.clone();
+        cx.subscribe_in(&context_slider, window, move |v, _, event, window, cx| {
+            if let SliderEvent::Change(SliderValue::Single(index)) = event
+                && let Some(state) = v
+                    .chat_settings
+                    .form
+                    .as_ref()
+                    .filter(|_| v.chat_settings.request == request && !v.chat_settings.saving)
+                && let Some(value) = presets_for_slider.get(*index as usize)
+            {
+                state.inputs["context_size"].update(cx, |input, cx| {
+                    input.set_value(value.to_string(), window, cx)
+                });
+                cx.notify();
+            }
+        })
+        .detach();
+        state.form = Some(form);
+        state.temperature_slider = Some(temp_slider);
+        state.top_p_slider = Some(top_p_slider);
+        state.context_slider = Some(context_slider);
+        state.error = None;
+        state.feedback = None;
+        state.loaded = true;
+        self.chat_settings = state;
+    }
+
+    pub(crate) fn revert_chat_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_settings.saving || self.chat_settings.source.is_null() {
+            return;
+        }
+        let request = self.chat_settings.request;
+        let source = self.chat_settings.source.clone();
+        self.install_chat_settings_form(request, source, window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn save_chat_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.chat_settings.saving {
+            return;
+        }
+        let Some(state) = self.chat_settings.form.as_ref() else {
+            return;
+        };
+        let result = host_changes(state, &self.chat_settings.source, cx);
+        let patch = match result {
+            Ok(patch) => patch,
+            Err(error) => {
+                self.chat_settings.error = Some(error.to_string());
+                self.chat_settings.feedback = None;
+                cx.notify();
+                return;
+            }
+        };
+        if patch.as_object().is_none_or(|fields| fields.is_empty()) {
+            self.chat_settings.feedback = Some("Up to date".into());
+            self.chat_settings.error = None;
+            cx.notify();
+            return;
+        }
+        let source = self.chat_settings.source.clone();
+        self.chat_settings.saving = true;
+        self.chat_settings.error = None;
+        self.chat_settings.feedback = None;
+        self.chat_settings.pending_patch = Some(patch.clone());
+        self.start(Job::Work(Command::Configure(
+            preferences::Change::Settings(Section::Engine, source, patch),
+        )));
+        cx.notify();
+    }
+
+    pub(crate) fn chat_settings_panel(
+        &self,
+        mut body: Stateful<Div>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let state = &self.chat_settings;
+        let model = if self.model.is_empty() {
+            self.picker_model().to_owned()
+        } else {
+            self.model.clone()
+        };
+        if !state.residency.is_null() {
+            body = body.child(self.model_residency_card(
+                &state.residency,
+                (!model.is_empty()).then_some(model.as_str()),
+                state.saving,
+                cx,
+            ));
+        } else {
+            body = body.child(self.residency_card(cx));
+        }
+        body = body.child(
+            caption("Host default · per-model overrides in Configure", cx)
+                .text_color(cx.theme().secondary_foreground),
+        );
+        body = body.child(
+            row().gap_2().flex_wrap()
+                .child(
+                    control(
+                        "configure-model-overrides",
+                        if model.is_empty() {
+                            "Configure model overrides…"
+                        } else {
+                            "Per-model overrides in Configure…"
+                        },
+                        false,
+                        cx,
+                    )
+                    .tooltip("Open model-specific overrides. Unset fields inherit these host defaults.")
+                    .on_click(cx.listener(|v, _, window, cx| {
+                        let model = if v.model.is_empty() {
+                            v.picker_model().to_owned()
+                        } else {
+                            v.model.clone()
+                        };
+                        if model.is_empty() {
+                            v.open_inference(window, cx);
+                        } else {
+                            v.open_model_inference(model, true, window, cx);
+                        }
+                    })),
+                ),
+        );
+        if let Some(error) = &state.error {
+            body = body.child(
+                notice(error, cx).child(
+                    control("retry-chat-settings", "Retry", false, cx).on_click(
+                        cx.listener(|v, _, window, cx| v.open_chat_settings(window, cx)),
+                    ),
+                ),
+            );
+        }
+        let Some(form) = &state.form else {
+            return body.when(state.error.is_none(), |d| {
+                d.child(crate::ember::loading("Loading host defaults…", cx))
+            });
+        };
+        let disabled = state.saving || self.busy;
+        let changes = host_changes(form, &state.source, cx);
+        let dirty = changes.as_ref().is_ok_and(|patch| {
+            patch.as_object().is_some_and(|fields| !fields.is_empty())
+        });
+        if let Some(error) = changes.as_ref().err() {
+            body = body.child(crate::observed(
+                div()
+                    .id("chat-settings-error")
+                    .role(Role::Alert)
+                    .text_size(px(12.))
+                    .text_color(cx.theme().danger)
+                    .child(error.to_string()),
+            ));
+        } else if dirty {
+            body = body.child(crate::observed(
+                div()
+                    .id("chat-settings-feedback")
+                    .role(Role::Status)
+                    .child(caption("Unsaved changes", cx).text_color(cx.theme().primary)),
+            ));
+        } else if let Some(feedback) = &state.feedback {
+            body = body.child(crate::observed(
+                div()
+                    .id("chat-settings-feedback")
+                    .role(Role::Status)
+                    .child(caption(feedback.clone(), cx).text_color(cx.theme().success)),
+            ));
+        } else {
+            body = body.child(crate::observed(
+                div()
+                    .id("chat-settings-feedback")
+                    .role(Role::Status)
+                    .child(caption("Up to date", cx)),
+            ));
+        }
+        body = body.child(
+            row().gap_2().justify_end()
+                .child(
+                    control("revert-chat-settings", "Revert", false, cx)
+                        .disabled(disabled)
+                        .on_click(cx.listener(|v, _, window, cx| v.revert_chat_settings(window, cx))),
+                )
+                .child(
+                    control(
+                        "save-chat-settings",
+                        if state.saving { "Saving…" } else { "Save host defaults" },
+                        true,
+                        cx,
+                    )
+                    .disabled(disabled || !dirty || changes.is_err())
+                    .on_click(cx.listener(|v, _, window, cx| v.save_chat_settings(window, cx))),
+                ),
+        );
+        let field_row = |label: &'static str,
+                         key: &'static str,
+                         input: &Entity<InputState>,
+                         cx: &Context<Self>| {
+            let field = crate::ember::field(input, cx)
+                .aria_label(label)
+                .disabled(disabled);
+            let top = row()
+                .justify_between()
+                .gap_2()
+                .child(crate::ember::field_label(label, cx))
+                .child(div().w(px(150.)).min_w_0().child(field));
+            let top = match crate::settings::schema::help(key) {
+                Some(help) => top.child(caption(help, cx)),
+                None => top,
+            };
+            top
+        };
+        body = body.child(heading("Sampling").mt_2());
+        for (key, label, slider) in [
+            ("temperature", "Temperature", &state.temperature_slider),
+            ("top_p", "Top P", &state.top_p_slider),
+        ] {
+            let input = &form.inputs[key];
+            let value = input.read(cx).value().to_string();
+            let mut block = column().gap_1().child(
+                row()
+                    .justify_between()
+                    .gap_2()
+                    .child(crate::ember::field_label(label, cx))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(value.clone()),
+                    ),
+            );
+            if let Some(slider) = slider {
+                block = block.child(
+                    crate::ember::slider(slider)
+                        .accessibility_label(label)
+                        .disabled(disabled),
+                );
+            }
+            block = block.child(
+                row().gap_2().child(
+                    div().w(px(150.)).child(
+                        crate::ember::field(input, cx)
+                            .aria_label(label)
+                            .disabled(disabled),
+                    ),
+                )
+                .when_some(crate::settings::schema::help(key), |r, help| {
+                    r.child(caption(help, cx))
+                }),
+            );
+            body = body.child(block);
+        }
+        body = body.child(heading("Context and limits").mt_2());
+        {
+            let input = &form.inputs["context_size"];
+            let value = input.read(cx).value().to_string();
+            let mut block = column().gap_1().child(
+                row()
+                    .justify_between()
+                    .gap_2()
+                    .child(crate::ember::field_label("Context length", cx))
+                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(value)),
+            );
+            if let Some(slider) = &state.context_slider {
+                block = block.child(
+                    crate::ember::slider(slider)
+                        .accessibility_label("Context length")
+                        .disabled(disabled || state.context_presets.len() <= 1),
+                );
+            }
+            if let (Some(first), Some(last)) =
+                (state.context_presets.first(), state.context_presets.last())
+            {
+                block = block.child(
+                    row()
+                        .justify_between()
+                        .child(caption(first.to_string(), cx))
+                        .child(caption(last.to_string(), cx)),
+                );
+            }
+            block = block.child(
+                row().gap_2().child(
+                    div().w(px(150.)).child(
+                        crate::ember::field(input, cx)
+                            .aria_label("Context length")
+                            .disabled(disabled),
+                    ),
+                )
+                .when_some(crate::settings::schema::help("context_size"), |r, help| {
+                    r.child(caption(help, cx))
+                }),
+            );
+            body = body.child(block);
+        }
+        body = body.child(field_row(
+            "Max tokens",
+            "max_tokens",
+            &form.inputs["max_tokens"],
+            cx,
+        ));
+        body = body.child(field_row(
+            "Tool round limit",
+            "max_tool_rounds",
+            &form.inputs["max_tool_rounds"],
+            cx,
+        ));
+        body = body.child(heading("Reasoning").mt_2());
+        body = body.child(
+            crate::ember::toggle("chat-enable-reasoning")
+                .label("Enable reasoning")
+                .checked(form.draft["enable_reasoning"] == true)
+                .disabled(disabled)
+                .on_change(cx.listener(|v, on, _, cx| {
+                    if let Some(form) = v.chat_settings.form.as_mut() {
+                        form.draft["enable_reasoning"] = json!(*on);
+                        cx.notify();
+                    }
+                })),
+        );
+        body = body.child(field_row(
+            "Thinking budget",
+            "reasoning_budget_tokens",
+            &form.inputs["reasoning_budget_tokens"],
+            cx,
+        ));
+        body = body.child(
+            crate::ember::toggle("chat-drop-reasoning")
+                .label("Omit previous reasoning from context")
+                .checked(form.draft["drop_reasoning_between_turns"] == true)
+                .disabled(disabled)
+                .on_change(cx.listener(|v, on, _, cx| {
+                    if let Some(form) = v.chat_settings.form.as_mut() {
+                        form.draft["drop_reasoning_between_turns"] = json!(*on);
+                        cx.notify();
+                    }
+                })),
+        );
+        body
+    }
+
 }
 
 fn residency_bars(residency: &Value, cx: &Context<Desktop>) -> Div {

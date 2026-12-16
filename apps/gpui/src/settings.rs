@@ -72,6 +72,7 @@ pub struct Form {
     pub(crate) draft_test: Option<Value>,
     record: Option<automations::Record>,
     utc_offset: i32,
+    pub(crate) pending_save: bool,
 }
 
 fn display(value: &Value) -> String {
@@ -140,10 +141,7 @@ impl Form {
                 let input = cx.new(|cx| InputState::new(w, cx).masked(secret).placeholder(hint));
                 if !secret && !source[key].is_null() {
                     let value = match kind {
-                        Kind::Decimal(..) => source[key]
-                            .as_f64()
-                            .map(crate::ember::format_decimal)
-                            .unwrap_or_else(|| display(&source[key])),
+                        Kind::Decimal(..) => source[key].to_string(),
                         _ => display(&source[key]),
                     };
                     input.update(cx, |state, cx| state.set_value(value, w, cx));
@@ -372,6 +370,10 @@ impl Form {
     }
 
     pub(crate) fn mark_saved(&mut self, section: Section, cx: &App) {
+        if matches!(section, Mcp | Remote | Server) {
+            self.clear_key = false;
+            return;
+        }
         let fields = if let Some(record) = self.record {
             record.fields()
         } else {
@@ -1037,6 +1039,7 @@ impl Desktop {
                 .disabled(self.busy || command.is_none())
                 .on_click(cx.listener(move |v, _, _, cx| {
                     if let Some(command) = command.clone() {
+                        v.settings.pending_save = true;
                         v.start(Job::Work(Command::Configure(command)));
                         cx.notify()
                     }

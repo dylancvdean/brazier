@@ -125,7 +125,7 @@ pub(crate) async fn execute(
         Export(id) => {
             let bundle = get(api, &format!("{CHATS}/{}/export", segment(&id)?)).await?;
             *notice = save("conversation.json", &serde_json::to_vec_pretty(&bundle)?)?;
-            Page::Settings
+            Page::Chat
         }
         Import(path) => {
             let file = std::fs::File::open(path)?;

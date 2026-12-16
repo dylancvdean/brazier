@@ -948,6 +948,7 @@ fn round_frame(
             args: text(&tool["arguments"]),
             result: text(&tool["output"]),
             is_error: tool["is_error"] == true,
+            media: Vec::new(),
         }))?;
     }
     if v["brazier"]["generation"].is_object() {
@@ -1835,7 +1836,7 @@ async fn run_stream_job(
                     .await;
                 }
                 if chat.is_empty() {
-                    let title: String = prompt.chars().take(60).collect();
+                    let title = conversation_title(&prompt);
                     let created = checked(
                         api.request(Method::POST, CHATS)
                             .json(&json!({"title":title})),
@@ -1875,6 +1876,15 @@ async fn run_stream_job(
     }
     .await;
     let _ = events.unbounded_send(Event::StreamFinished(chat_id, result));
+}
+
+fn conversation_title(prompt: &str) -> String {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        "New conversation".into()
+    } else {
+        trimmed.chars().take(60).collect()
+    }
 }
 
 pub(crate) async fn user_content(
@@ -2042,6 +2052,19 @@ async fn attachment_part(
     Ok(part)
 }
 
+async fn search_conversations(api: &Daemon, events: &Events, q: String) -> Result<()> {
+    let result = checked(
+        api.request(Method::GET, "/api/v1/conversations/search")
+            .query(&[("q", &q)]),
+    )
+    .await?
+    .json::<Value>()
+    .await?;
+    let items = serde_json::from_value(result["data"].clone())?;
+    events.unbounded_send(Event::Matches(q, items))?;
+    Ok(())
+}
+
 async fn execute(api: &Daemon, job: Job, events: &Events) -> Result<()> {
     match job {
         Job::Poll(_) => unreachable!(),
@@ -2054,14 +2077,7 @@ async fn execute(api: &Daemon, job: Job, events: &Events) -> Result<()> {
             return sync(api, events, &id).await;
         }
         Job::Search(q) => {
-            let result = checked(api.request(Method::GET, CHATS).query(&[("q", &q)]))
-                .await?
-                .json::<Value>()
-                .await?;
-            events.unbounded_send(Event::Matches(
-                q,
-                serde_json::from_value(result["data"].clone())?,
-            ))?;
+            search_conversations(api, events, q).await?;
             return Ok(());
         }
         Job::Open(id) => return open(api, events, &id).await,
@@ -2148,17 +2164,7 @@ async fn execute_concurrent(api: Daemon, job: Job, events: &Events) -> Result<()
     match job {
         Job::Poll(_) | Job::CloseComputer(..) | Job::Turn(..) | Job::StopTurn(_) => Ok(()),
         Job::Refresh => refresh(&api, events).await,
-        Job::Search(q) => {
-            let result = checked(api.request(Method::GET, CHATS).query(&[("q", &q)]))
-                .await?
-                .json::<Value>()
-                .await?;
-            events.unbounded_send(Event::Matches(
-                q,
-                serde_json::from_value(result["data"].clone())?,
-            ))?;
-            Ok(())
-        }
+        Job::Search(q) => search_conversations(&api, &events, q).await,
         Job::Open(id) => open(&api, events, &id).await,
         Job::Sync(id) => {
             refresh(&api, events).await?;
@@ -2898,6 +2904,14 @@ mod tests {
             assert!(!active_run(&json!({"status":status})))
         }
     }
+    #[test]
+    fn attachment_only_turns_get_a_non_empty_default_title() {
+        assert_eq!(conversation_title(""), "New conversation");
+        assert_eq!(conversation_title("   \n"), "New conversation");
+        assert_eq!(conversation_title("  Hello world  "), "Hello world");
+        assert_eq!(conversation_title(&"x".repeat(100)).chars().count(), 60);
+    }
+
     #[test]
     fn editing_keeps_files_out_of_the_prompt() {
         let blob = json!({"type":"brazier_blob","brazier_blob":{"sha256":"a"}});

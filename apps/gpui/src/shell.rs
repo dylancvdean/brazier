@@ -1,4 +1,5 @@
 use super::*;
+use crate::panels::entries;
 use gpui_kit::base::{HandleEdge, resize_handle};
 use gpui_kit::component::FocusTrapElement;
 use gpui_kit::component::TitleBar;
@@ -356,6 +357,65 @@ fn menu_definitions(modes: &Value, capabilities: MenuCapabilities) -> Vec<Menu> 
 }
 
 /// Refresh the platform menu bar after workspace modes change.
+fn highlighted_snippet(
+    cx: &App,
+    id: impl Into<ElementId>,
+    snippet: String,
+    query: &str,
+) -> Stateful<Div> {
+    let query_lower = query.trim().to_lowercase();
+    let lower = snippet.to_lowercase();
+    let mut line = div()
+        .id(id)
+        .flex()
+        .flex_wrap()
+        .line_clamp(2)
+        .min_w_0()
+        .text_size(px(11.))
+        .line_height(relative(1.35));
+    let tip = snippet.clone();
+    if query_lower.is_empty() || lower.len() != snippet.len() {
+        line = line.child(
+            div()
+                .text_color(cx.theme().muted_foreground)
+                .child(snippet),
+        );
+    } else {
+        let mut cursor = 0usize;
+        while let Some(found) = lower[cursor..].find(&query_lower) {
+            let start = cursor + found;
+            let end = start + query_lower.len();
+            if start > cursor {
+                line = line.child(
+                    div()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(snippet[cursor..start].to_owned()),
+                );
+            }
+            line = line.child(
+                div()
+                    .text_color(cx.theme().primary)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(snippet[start..end].to_owned()),
+            );
+            cursor = end;
+            if end >= snippet.len() {
+                break;
+            }
+        }
+        if cursor < snippet.len() {
+            line = line.child(
+                div()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(snippet[cursor..].to_owned()),
+            );
+        }
+    }
+    line.tooltip(move |window, cx| {
+        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+    })
+}
+
 pub fn refresh_menus(modes: &Value, cx: &mut App) {
     refresh_menus_for(modes, MenuCapabilities::default(), cx);
 }
@@ -1005,13 +1065,48 @@ impl Desktop {
             return;
         }
         self.delete_confirm.disarm();
-        if self.options.private {
+        if self.options.private && self.incognito_has_content(cx) {
             self.after_discard = Some(AfterDiscard::New(private));
         } else {
             self.reset_chat(private, window, cx);
             self.draft.read(cx).focus_handle(cx).focus(window, cx);
         }
         cx.notify();
+    }
+
+    fn start_inline_rename(
+        &mut self,
+        id: String,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.delete_confirm.disarm();
+        self.rename_chat_id = Some(id);
+        self.rename_chat.update(cx, |input, cx| {
+            input.set_value(title, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn commit_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.rename_chat_id.take() else {
+            return;
+        };
+        let title = self.rename_chat.read(cx).value().trim().to_owned();
+        if !title.is_empty() {
+            self.start(Job::Work(Command::Rename(id, title)));
+        }
+        self.draft.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn cancel_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rename_chat_id.take().is_some() {
+            self.draft.read(cx).focus_handle(cx).focus(window, cx);
+            cx.notify();
+        }
     }
 
     pub fn show_picker(&mut self, picker: Picker, window: &mut Window, cx: &mut Context<Self>) {
@@ -1023,7 +1118,7 @@ impl Desktop {
         }
         self.delete_confirm.disarm();
         self.picker = Some(picker);
-        if picker == Picker::Models && self.page == Page::Chat && !self.options.private {
+        if picker == Picker::Models && self.page == Page::Chat {
             self.refresh_model_picker_profiles(cx);
         }
         self.filter.update(cx, |s, cx| {
@@ -1045,6 +1140,9 @@ impl Desktop {
 
     pub fn dismiss_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.guard_picker_dismiss(window, cx) {
+            return;
+        }
+        if self.picker == Some(Picker::Settings) && self.chat_settings.saving {
             return;
         }
         if self.picker == Some(Picker::Inference) {
@@ -1807,6 +1905,27 @@ impl Desktop {
                 return;
             }
         }
+        if self.picker.is_none() && self.rename_chat_id.is_some() {
+            if key.key == "escape" {
+                self.cancel_inline_rename(window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+            if key.key == "enter" && !key.modifiers.shift && !key.modifiers.alt {
+                self.commit_inline_rename(window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if key.key == "escape" && self.confirm_delete {
+            self.confirm_delete = false;
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if !cfg!(target_os = "macos")
             && key.key == "q"
             && key.modifiers.control
@@ -2187,13 +2306,13 @@ impl Desktop {
                                     .on_click(cx.listener(|v, _, w, cx| v.dismiss_picker(w, cx))),
                             ),
                     )
-                    .child(
+                    .child(crate::observed(
                         column()
                             .id("panel-scroll")
                             .min_h_0()
                             .overflow_y_scroll()
                             .child(contents),
-                    )
+                    ))
                     .when(picker == Picker::Inference, |popup| {
                         popup.child(
                             row()
@@ -2374,9 +2493,13 @@ impl Desktop {
                                                 .child(detail),
                                         )
                                         .when_some(model, |r, model| {
-                                            r.child(crate::domains::models::hub_capability_icons(
-                                                &model["capabilities"],
-                                                cx,
+                                            r.child(crate::observed(
+                                                div()
+                                                    .id(("picker-capability", i))
+                                                    .child(crate::domains::models::hub_capability_icons(
+                                                        &model["capabilities"],
+                                                        cx,
+                                                    )),
                                             ))
                                         }),
                                 ),
@@ -2386,7 +2509,7 @@ impl Desktop {
                         column()
                             .flex_1()
                             .min_w_0()
-                            .gap_1()
+                            .gap(px(2.))
                             .child(
                                 div()
                                     .truncate()
@@ -3146,8 +3269,66 @@ impl Desktop {
         }
     }
 
+    fn export_chat(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.options.private {
+            self.status = "Export is unavailable for incognito chats.".into();
+        } else {
+            self.start(Job::Work(Command::Export(id)));
+        }
+        cx.notify();
+    }
+
     fn history(&self, cx: &Context<Self>) -> Div {
-        let query = self.search.read(cx).value().to_lowercase();
+        let raw_query = self.search.read(cx).value().trim().to_owned();
+        let query = raw_query.to_lowercase();
+        let content_results = self
+            .matches
+            .as_ref()
+            .filter(|(q, _)| !query.is_empty() && *q == query);
+        let searching = !query.is_empty()
+            && (self.searching || content_results.is_none());
+        let mut entries: Vec<(Value, Option<String>)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for chat in &self.chats {
+            if !chat["agent_session_id"].is_null() {
+                continue;
+            }
+            let title = text(&chat["title"]).to_lowercase();
+            if query.is_empty() || title.contains(&query) {
+                let id = text(&chat["id"]);
+                seen.insert(id.clone());
+                let snippet = content_results.and_then(|(_, rows)| {
+                    rows.iter()
+                        .find(|row| text(&row["id"]) == id)
+                        .and_then(|row| {
+                            row["matches"].as_array().and_then(|matches| {
+                                matches
+                                    .iter()
+                                    .find_map(|hit| hit["snippet"].as_str().map(str::to_owned))
+                            })
+                        })
+                });
+                entries.push((chat.clone(), snippet));
+            }
+        }
+        if let Some((_, rows)) = content_results {
+            for row in rows {
+                if !row["agent_session_id"].is_null() && row["agent_session_id"].is_string() {
+                    continue;
+                }
+                let id = text(&row["id"]);
+                if seen.contains(&id) {
+                    continue;
+                }
+                let snippet = row["matches"].as_array().and_then(|matches| {
+                    matches
+                        .iter()
+                        .find_map(|hit| hit["snippet"].as_str().map(str::to_owned))
+                });
+                seen.insert(id);
+                entries.push((row.clone(), snippet));
+            }
+        }
         let mut list = column()
             .id("history")
             .flex_1()
@@ -3155,100 +3336,185 @@ impl Desktop {
             .px(px(6.))
             .overflow_y_scroll()
             .gap(px(2.));
-        let results = self
-            .matches
-            .as_ref()
-            .filter(|(q, _)| q.to_lowercase() == query && !q.is_empty());
         let mut empty = true;
-        for (i, c) in results
-            .map(|(_, rows)| rows)
-            .unwrap_or(&self.chats)
-            .iter()
-            .enumerate()
-        {
-            let title = text(&c["title"]);
-            if !c["agent_session_id"].is_null()
-                || (results.is_none() && !title.to_lowercase().contains(&query))
-            {
-                continue;
-            }
+        for (i, (chat, snippet)) in entries.iter().enumerate() {
             empty = false;
-            let id = text(&c["id"]);
+            let title = text(&chat["title"]);
+            let display_title = if title.trim().is_empty() {
+                "New conversation".into()
+            } else {
+                title.replace(['\n', '\r'], " ")
+            };
+            let id = text(&chat["id"]);
             let active = self.page == Page::Chat && self.chat == id;
+            let renaming = self.rename_chat_id.as_deref() == Some(id.as_str());
             let open_id = id.clone();
             let export_id = id.clone();
             let del_id = id.clone();
-            let row_item = row()
+            let rename_id = id.clone();
+            let rename_title = title.clone();
+            let rename_title_click = rename_title.clone();
+            let rename_title_action = rename_title.clone();
+            let title_block: AnyElement = if renaming {
+                row()
+                    .id(("chat-rename", i))
+                    .gap_1()
+                    .capture_key_down(cx.listener(|v, event: &KeyDownEvent, window, cx| {
+                        let key = &event.keystroke;
+                        if key.key == "enter" && !event.is_held && !key.modifiers.shift && !key.modifiers.alt {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            v.commit_inline_rename(window, cx);
+                        } else if key.key == "escape" {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            v.cancel_inline_rename(window, cx);
+                        }
+                    }))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            crate::ember::field(&self.rename_chat, cx)
+                                .small()
+                                .aria_label("Conversation title"),
+                        ),
+                    )
+                    .child(
+                        icon_button(("chat-rename-save", i), Glyph::Check, "Save name")
+                            .ghost()
+                            .size(px(ember::size::ICON_TARGET))
+                            .on_click(cx.listener(|v, _, window, cx| {
+                                v.commit_inline_rename(window, cx);
+                            })),
+                    )
+                    .child(
+                        icon_button(("chat-rename-cancel", i), Glyph::X, "Cancel rename")
+                            .ghost()
+                            .size(px(ember::size::ICON_TARGET))
+                            .on_click(cx.listener(|v, _, window, cx| {
+                                v.cancel_inline_rename(window, cx);
+                            })),
+                    )
+                    .into_any_element()
+            } else {
+                list_button(("chat", i), display_title.clone(), active, cx)
+                    .tooltip(display_title.clone())
+                    .on_click(cx.listener(move |v, event: &ClickEvent, window, cx| {
+                        if event.click_count() == 2 {
+                            v.start_inline_rename(
+                                open_id.clone(),
+                                rename_title_click.clone(),
+                                window,
+                                cx,
+                            );
+                        } else {
+                            v.delete_confirm.disarm();
+                            v.rename_chat_id = None;
+                            v.start(Job::Open(open_id.clone()));
+                            cx.notify()
+                        }
+                    }))
+                    .into_any_element()
+            };
+            let mut row_item = row()
                 .id(("chat-history-row", i))
+                .group(format!("chat-history-hover-{i}"))
                 .w_full()
                 .min_w_0()
                 .gap(px(2.))
-                .child(
-                    div().flex_1().min_w_0().child(
-                        list_button(("chat", i), title.replace(['\n', '\r'], " "), active, cx)
-                            .tooltip(title)
+                .rounded(px(radius::CONTROL))
+                .when(active, |r| r.bg(cx.theme().accent.opacity(0.55)))
+                .child(div().flex_1().min_w_0().child(title_block));
+            if let Some(snippet) = snippet {
+                row_item = row_item.child(
+                    div()
+                        .ml(px(10.))
+                        .mr(px(6.))
+                        .pb(px(3.))
+                        .child(crate::observed(highlighted_snippet(cx, ("chat-snippet", i), snippet.clone(), &raw_query))),
+                );
+            }
+            let armed = self.delete_confirm.is_armed_for(&id);
+            if armed && !self.busy {
+                row_item = row_item
+                    .child(
+                        control(("chat-del-confirm", i), "Delete?", true, cx)
+                            .track_focus(&self.delete_confirm_focus)
                             .on_click(cx.listener(move |v, _, _, cx| {
-                                v.delete_confirm.disarm();
-                                v.start(Job::Open(open_id.clone()));
-                                cx.notify()
+                                if v.delete_confirm.take(&del_id) {
+                                    v.start(Job::Work(Command::Remove(del_id.clone())));
+                                }
+                                cx.notify();
                             })),
-                    ),
+                    )
+                    .child(
+                        control(("chat-del-cancel", i), "Cancel", false, cx).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.delete_confirm.disarm();
+                                cx.notify();
+                            }),
+                        ),
+                    );
+            } else if !self.busy && !renaming {
+                let actions = row().gap_0().child(
+                    icon_button(("chat-rename", i), Glyph::Pencil, "Rename chat")
+                        .ghost()
+                        .size(px(ember::size::ICON_TARGET))
+                        .text_color(cx.theme().muted_foreground)
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            v.start_inline_rename(
+                                rename_id.clone(),
+                                rename_title_action.clone(),
+                                window,
+                                cx,
+                            );
+                        })),
                 )
-                .when(active && !self.busy, |r| {
-                    if self.delete_confirm.is_armed_for(&id) {
-                        r.child(
-                            control(("chat-del-confirm", i), "Delete?", true, cx)
-                                .track_focus(&self.delete_confirm_focus)
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    if v.delete_confirm.take(&del_id) {
-                                        v.start(Job::Work(Command::Remove(del_id.clone())));
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            control(("chat-del-cancel", i), "Cancel", false, cx).on_click(
-                                cx.listener(|v, _, _, cx| {
-                                    v.delete_confirm.disarm();
-                                    cx.notify();
-                                }),
-                            ),
-                        )
-                    } else {
-                        r.child(
-                            icon_button(("chat-export", i), Glyph::Download, "Export chat JSON")
-                                .ghost()
-                                .size(px(ember::size::ICON_TARGET))
-                                .text_color(cx.theme().muted_foreground)
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.delete_confirm.disarm();
-                                    v.start(Job::Work(Command::Export(export_id.clone())));
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            icon_button(("chat-del", i), Glyph::Trash, "Delete chat")
-                                .ghost()
-                                .size(px(ember::size::ICON_TARGET))
-                                .text_color(cx.theme().muted_foreground)
-                                .on_click(cx.listener(move |v, _, window, cx| {
-                                    v.arm_delete_confirm(del_id.clone(), window, cx);
-                                })),
-                        )
-                    }
-                });
+                .child(
+                    icon_button(("chat-export", i), Glyph::Download, "Export chat JSON")
+                        .ghost()
+                        .size(px(ember::size::ICON_TARGET))
+                        .text_color(cx.theme().muted_foreground)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.delete_confirm.disarm();
+                            v.export_chat(export_id.clone(), cx);
+                        })),
+                )
+                .child(
+                    icon_button(("chat-del", i), Glyph::Trash, "Delete chat")
+                        .ghost()
+                        .size(px(ember::size::ICON_TARGET))
+                        .text_color(cx.theme().muted_foreground)
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            v.arm_delete_confirm(del_id.clone(), window, cx);
+                        })),
+                );
+                row_item = row_item.child(
+                    div()
+                        .opacity(0.0)
+                        .group_hover(format!("chat-history-hover-{i}"), |style| {
+                            style.opacity(1.)
+                        })
+                        .child(actions),
+                );
+            }
             let menu_open = id.clone();
             let menu_export = id.clone();
             let menu_delete = id.clone();
+            let menu_rename = id.clone();
+            let menu_title = title.clone();
             let weak = cx.weak_entity();
             let weak_export = weak.clone();
             let weak_delete = weak.clone();
+            let weak_rename = weak.clone();
             let row_item = row_item.context_menu(move |menu, _, _| {
                 let open = menu_open.clone();
                 let export = menu_export.clone();
                 let delete = menu_delete.clone();
+                let rename = menu_rename.clone();
+                let rename_title = menu_title.clone();
                 let weak_export = weak_export.clone();
                 let weak_delete = weak_delete.clone();
+                let weak_rename = weak_rename.clone();
                 menu.item(PopupMenuItem::new("Open chat").on_click({
                     let weak = weak.clone();
                     move |_, _, cx| {
@@ -3260,12 +3526,18 @@ impl Desktop {
                         });
                     }
                 }))
+                .item(PopupMenuItem::new("Rename chat").on_click(move |_, window, cx| {
+                    let rename = rename.clone();
+                    let rename_title = rename_title.clone();
+                    let _ = weak_rename.update(cx, |v, cx| {
+                        v.start_inline_rename(rename.clone(), rename_title.clone(), window, cx);
+                    });
+                }))
                 .item(PopupMenuItem::new("Export chat JSON").on_click(move |_, _, cx| {
                     let export = export.clone();
                     let _ = weak_export.update(cx, |v, cx| {
                         v.delete_confirm.disarm();
-                        v.start(Job::Work(Command::Export(export.clone())));
-                        cx.notify();
+                        v.export_chat(export.clone(), cx);
                     });
                 }))
                 .separator()
@@ -3282,20 +3554,43 @@ impl Desktop {
             });
             list = list.child(row_item);
         }
-        if empty {
-            list = list.child(
-                div()
+        if searching {
+            list = list.child(crate::observed(
+                row()
+                    .id("history-searching")
+                    .gap_2()
                     .px(px(10.))
-                    .text_size(px(12.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(if query.is_empty() {
-                        "No saved chats yet"
-                    } else {
-                        "No matches"
-                    }),
-            );
+                    .py(px(6.))
+                    .child(crate::ember::spinner(cx))
+                    .child(caption("Searching…", cx)),
+            ));
         }
-        column()
+        if empty && !searching {
+            list = list.child(crate::observed(
+                column()
+                    .id("history-empty")
+                    .px(px(10.))
+                    .py(px(12.))
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if query.is_empty() {
+                                "No saved chats yet"
+                            } else {
+                                "No matches"
+                            }),
+                    )
+                    .when(!query.is_empty(), |d| {
+                        d.child(caption(
+                            format!("No conversations match \"{raw_query}\". Search checks titles and message text."),
+                            cx,
+                        ))
+                    }),
+            ));
+        }
+        let mut container = column()
             .flex_1()
             .min_h_0()
             .child(
@@ -3354,6 +3649,7 @@ impl Desktop {
                     .child(
                         crate::ember::field(&self.search, cx)
                             .small()
+                            .aria_label("Search conversations")
                             .text_size(px(type_scale::LABEL))
                             .min_h(px(27.))
                             .prefix(
@@ -3373,13 +3669,176 @@ impl Desktop {
                     .child(
                         icon_button("history-import", Glyph::Upload, "Import Chat")
                             .ghost()
+                            .tooltip("Import chat JSON")
                             .size(px(ember::size::ICON_TARGET))
                             .text_color(cx.theme().muted_foreground)
                             .disabled(self.busy || self.options.private)
                             .on_click(cx.listener(|v, _, _, cx| v.pick_file(true, cx))),
                     ),
             )
-            .child(list)
+            .child(list);
+        if !self.chat.is_empty() && !self.options.private {
+            let history = &self.run_history;
+            let count = history.runs.len();
+            let toggle_label = if count > 0 {
+                format!("Run history · {count}")
+            } else {
+                "Run history".to_owned()
+            };
+            let mut panel = column()
+                .mx(px(8.))
+                .mb(px(8.))
+                .rounded(px(radius::GROUP))
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().group_box)
+                .child(crate::observed(
+                    row()
+                        .id("run-history-toggle")
+                        .role(Role::Button)
+                        .aria_label(toggle_label.clone())
+                        .cursor_pointer()
+                        .px(px(space::SM))
+                        .py(px(6.))
+                        .gap_2()
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.run_history.open = !v.run_history.open;
+                            if v.run_history.open
+                                && v.run_history.runs.is_empty()
+                                && !v.run_history.loading
+                            {
+                                v.refresh_run_history(cx);
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(if history.open {
+                                Glyph::ChevronDown
+                            } else {
+                                Glyph::ChevronRight
+                            })
+                            .small()
+                            .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .child(toggle_label),
+                        )
+                        .when(history.loading, |r| r.child(crate::ember::spinner(cx))),
+                ));
+            if history.open {
+                if let Some(error) = &history.error {
+                    panel = panel.child(
+                        column()
+                            .px(px(space::SM))
+                            .pb(px(space::SM))
+                            .gap_1()
+                            .child(caption(error.clone(), cx).text_color(cx.theme().danger))
+                            .child(
+                                control("run-history-retry", "Retry", false, cx).on_click(
+                                    cx.listener(|v, _, _, cx| v.refresh_run_history(cx)),
+                                ),
+                            ),
+                    );
+                } else if history.loading && history.runs.is_empty() {
+                    panel = panel.child(
+                        row()
+                            .px(px(space::SM))
+                            .pb(px(space::SM))
+                            .gap_2()
+                            .child(crate::ember::spinner(cx))
+                            .child(caption("Loading run history…", cx)),
+                    );
+                } else if history.runs.is_empty() {
+                    panel = panel.child(
+                        div()
+                            .px(px(space::SM))
+                            .pb(px(space::SM))
+                            .child(caption("No recorded runs for this conversation.", cx)),
+                    );
+                } else {
+                    for (i, run) in history.runs.iter().rev().take(12).enumerate() {
+                        let model = text(&run["model"]);
+                        let created = crate::ember::humanize_timestamp(&text(&run["created_at"]));
+                        let error = run["error"].as_str().unwrap_or_default().to_owned();
+                        let response = run["response_text"].as_str().unwrap_or_default().to_owned();
+                        let status = if !error.is_empty() {
+                            "Failed"
+                        } else {
+                            "Completed"
+                        };
+                        panel = panel.child(crate::observed(
+                            column()
+                                .id(("run-history-row", i))
+                                .px(px(space::SM))
+                                .py(px(6.))
+                                .gap(px(2.))
+                                .border_t_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    row()
+                                        .gap_2()
+                                        .child(
+                                            crate::ember::ellipsis(
+                                                ("run-history-model", i),
+                                                if model.is_empty() {
+                                                    "Run".to_owned()
+                                                } else {
+                                                    model_name(&model)
+                                                },
+                                                cx,
+                                            )
+                                            .flex_1()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM),
+                                        )
+                                        .child(crate::ember::badge(
+                                            status,
+                                            if error.is_empty() {
+                                                crate::ember::Tone::Neutral
+                                            } else {
+                                                crate::ember::Tone::Danger
+                                            },
+                                            cx,
+                                        )),
+                                )
+                                .when(!created.is_empty(), |d| {
+                                    d.child(caption(created, cx))
+                                })
+                                .when(!error.is_empty(), |d| {
+                                    d.child(
+                                        crate::ember::clamped_text(
+                                            ("run-history-error", i),
+                                            error,
+                                            2,
+                                            cx,
+                                        )
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().danger),
+                                    )
+                                })
+                                .when(!response.is_empty(), |d| {
+                                    d.child(crate::observed(
+                                        crate::ember::clamped_text(
+                                            ("run-history-response", i),
+                                            response,
+                                            2,
+                                            cx,
+                                        )
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().secondary_foreground),
+                                    ))
+                                }),
+                        ));
+                    }
+                }
+            }
+            container = container.child(panel);
+        }
+        container
     }
 
     fn management(&self, cx: &Context<Self>) -> Stateful<Div> {
