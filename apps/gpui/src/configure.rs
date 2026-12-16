@@ -725,24 +725,6 @@ impl Editor {
         !self.collapsed_groups.borrow().contains(&group)
     }
 
-    #[cfg(test)]
-    pub(crate) fn toggle_group(&self, group: &'static str) {
-        let mut collapsed = self.collapsed_groups.borrow_mut();
-        if !collapsed.remove(group) {
-            collapsed.insert(group);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_group_open(&self, group: &'static str, open: bool) {
-        let mut collapsed = self.collapsed_groups.borrow_mut();
-        if open {
-            collapsed.remove(group);
-        } else {
-            collapsed.insert(group);
-        }
-    }
-
     pub(crate) fn reset_fields(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
         for (key, _, input) in &self.fields {
             let value = &self.original[*key];
@@ -2935,8 +2917,7 @@ mod tests {
     use super::{
         Editor, Flag, Number, Value, build_preview_is_current, build_repo_trusted,
         build_targets_for, capabilities_for_model, convert, inherited_defaults, json,
-        monospace_field, multiline_field, multiline_rows, numeric_field, profile_field_help,
-        profile_field_label, profile_group_id, profile_group_rank, profile_is_empty, schema,
+        numeric_field, profile_field_help, profile_field_label, profile_is_empty, schema,
         uses_integrated_gpu_vulkan_defaults,
     };
 
@@ -3081,14 +3062,6 @@ mod tests {
         assert_eq!(inherited.capability_reasoning, Some(true));
         assert_eq!(inherited.capability_tools, Some(false));
         assert_eq!(inherited.capability_computer_use, Some(true));
-        assert_eq!(
-            inherited.flag_default_label("capability_vision"),
-            "Default · on"
-        );
-        assert_eq!(
-            inherited.flag_default_label("capability_tools"),
-            "Default · off"
-        );
         assert_eq!(capabilities_for_model(&response, "missing"), Value::Null);
     }
 
@@ -3158,33 +3131,6 @@ mod tests {
         assert_eq!(video.capability_reasoning, Some(true));
         assert_eq!(video.capability_tools, Some(false));
         assert_eq!(video.capability_computer_use, Some(true));
-        assert_eq!(video.number_placeholder("height").as_deref(), Some("320"));
-        assert_eq!(
-            video.number_placeholder("video_frames").as_deref(),
-            Some("17")
-        );
-        assert_eq!(
-            video.number_placeholder("max_tokens").as_deref(),
-            Some("Model default")
-        );
-        assert_eq!(
-            video.number_placeholder("temperature").as_deref(),
-            Some("0.7")
-        );
-        assert_eq!(
-            video.select_default_label("kv_cache_type_k"),
-            "Default · q8_0"
-        );
-        assert_eq!(
-            video.select_default_label("params_backend"),
-            "Default · cpu"
-        );
-        assert_eq!(video.flag_default_label("auto_fit"), "Default · off");
-        assert_eq!(
-            video.flag_default_label("capability_vision"),
-            "Default · on"
-        );
-
         let image = inherited_defaults("image", &settings, &integrated, &capabilities);
         assert_eq!(image.diffusion_height, 512);
         assert!(image.clip_on_cpu);
@@ -3208,60 +3154,10 @@ mod tests {
         assert_eq!(discrete.params_backend, None);
         assert!(!discrete.stream_layers);
         assert_eq!(discrete.capability_vision, None);
-        assert_eq!(discrete.flag_default_label("capability_vision"), "Default");
     }
 
     #[test]
-    fn groups_are_ordered_and_collapse_state_is_remembered() {
-        let keys = [
-            "temperature",
-            "repeat_penalty",
-            "capability_vision",
-            "max_subagents",
-            "context_size",
-            "flash_attention",
-            "language",
-            "system_prompt",
-            "extra_args",
-        ];
-        let mut ordered = keys.to_vec();
-        ordered.sort_by_key(|key| profile_group_rank(key));
-        let ranks: Vec<usize> = ordered.iter().map(|key| profile_group_rank(key)).collect();
-        assert!(ranks.windows(2).all(|pair| pair[0] <= pair[1]));
-        assert_eq!(ordered.first().copied(), Some("temperature"));
-        assert_eq!(ordered.last().copied(), Some("extra_args"));
-        assert_eq!(
-            profile_group_id("Sampling and generation"),
-            "profile-group-sampling-and-generation"
-        );
-
-        let editor = Editor::default();
-        assert!(editor.group_open("Sampling and generation"));
-        editor.toggle_group("Sampling and generation");
-        assert!(!editor.group_open("Sampling and generation"));
-        editor.toggle_group("Sampling and generation");
-        assert!(editor.group_open("Sampling and generation"));
-        editor.set_group_open("Memory and placement", false);
-        assert!(!editor.group_open("Memory and placement"));
-        assert!(editor.group_open("Capabilities"));
-    }
-
-    #[test]
-    fn multiline_field_rules_and_profile_empty_check() {
-        for key in [
-            "system_prompt",
-            "negative_prompt",
-            "initial_prompt",
-            "persona_text",
-            "chat_template",
-        ] {
-            assert!(multiline_field(key), "{key}");
-        }
-        assert!(!multiline_field("temperature"));
-        assert!(monospace_field("chat_template"));
-        assert!(!monospace_field("system_prompt"));
-        assert_eq!(multiline_rows("chat_template"), 12);
-        assert_eq!(multiline_rows("system_prompt"), 3);
+    fn empty_profiles_ignore_null_and_empty_overrides() {
         assert!(profile_is_empty(&json!({"kind": "text"})));
         assert!(profile_is_empty(
             &json!({"kind": "text", "loras": [], "temperature": null})

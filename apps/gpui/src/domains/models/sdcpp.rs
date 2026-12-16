@@ -1432,17 +1432,15 @@ mod tests {
     }
 
     #[test]
-    fn resolve_bundle_without_choices_preserves_bundle() {
-        let bundle = sample_bundle();
-        let resolved = resolve_bundle(&bundle, &BTreeMap::new());
-        assert_eq!(resolved, bundle);
-    }
-
-    #[test]
     fn resolve_bundle_gives_a_chosen_quant_its_own_id_and_key() {
         let bundle = sample_bundle();
         let choices = BTreeMap::from([(0, "Q8_0".to_owned())]);
-        let resolved = resolve_bundle(&bundle, &choices);
+        let target = queue_target(&bundle, &choices).unwrap();
+        assert!(target.get("id").is_none());
+        let resolved = &target["bundle"];
+        assert_eq!(selected_label(&bundle["components"][0], None), "Q4_K_S");
+        assert_eq!(selected_label(&bundle["components"][0], Some("Q8_0")), "Q8_0");
+        assert_eq!(selected_label(&bundle["components"][1], None), "");
         assert_eq!(resolved["id"], "flux1-schnell-q8-0");
         assert_eq!(resolved["key"], "black-forest-labs/flux1-schnell-q8-0");
         let component = &resolved["components"][0];
@@ -1454,8 +1452,10 @@ mod tests {
     }
 
     #[test]
-    fn unknown_variant_choice_leaves_bundle_unchanged() {
+    fn empty_or_unknown_choices_preserve_the_bundle() {
         let bundle = sample_bundle();
+        assert_eq!(resolve_bundle(&bundle, &BTreeMap::new()), bundle);
+        assert_eq!(queue_target(&bundle, &BTreeMap::new()).unwrap(), json!({"id":"flux1-schnell"}));
         let choices = BTreeMap::from([(1, "Full VAE".to_owned())]);
         let resolved = resolve_bundle(&bundle, &choices);
         assert_eq!(resolved["id"], "flux1-schnell");
@@ -1582,30 +1582,6 @@ mod tests {
         assert_eq!(decoder["path"], "vae.safetensors");
         assert_eq!(decoder["flag"], "vae");
         assert_eq!(decoder["approx_bytes"], 7);
-    }
-
-    #[test]
-    fn queue_target_uses_id_only_when_no_choices_were_made() {
-        let bundle = sample_bundle();
-        assert_eq!(
-            queue_target(&bundle, &BTreeMap::new()).unwrap(),
-            json!({"id": "flux1-schnell"})
-        );
-        let choices = BTreeMap::from([(0, "Q8_0".to_owned())]);
-        let target = queue_target(&bundle, &choices).unwrap();
-        assert!(target.get("id").is_none());
-        assert_eq!(target["bundle"]["id"], "flux1-schnell-q8-0");
-        assert_eq!(target["bundle"]["components"][0]["path"], "flux1-schnell-Q8_0.gguf");
-    }
-
-    #[test]
-    fn selected_label_prefers_choice_then_default_path() {
-        let bundle = sample_bundle();
-        let component = &bundle["components"][0];
-        assert_eq!(selected_label(component, None), "Q4_K_S");
-        assert_eq!(selected_label(component, Some("Q8_0")), "Q8_0");
-        let no_variants = &bundle["components"][1];
-        assert_eq!(selected_label(no_variants, None), "");
     }
 
     #[test]

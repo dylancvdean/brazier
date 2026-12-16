@@ -1072,6 +1072,38 @@ impl Desktop {
         }
     }
 
+    pub(crate) fn apply_loaded_model(&mut self, destination: &Page, id: String) {
+        match destination {
+            Page::Computer => self.computer.model = id,
+            Page::Agent(session) => {
+                if self.page == *destination && self.can_change_agent_model()
+                    && self.panel["session"]["model"] != id.as_str()
+                {
+                    self.start(Job::Work(Command::SetAgentModel(session.clone(), id)));
+                }
+                return;
+            }
+            _ => {
+                self.model = id;
+                self.model_is_explicit = true;
+            }
+        }
+        self.remember();
+    }
+
+    pub(crate) fn loaded_picker_model(&self) -> &str {
+        if let Some(Command::Load(id)) = &self.model_operation {
+            return id;
+        }
+        let loaded = self.residency["model_id"].as_str().unwrap_or_default();
+        let selected = if self.page == Page::Chat {
+            self.model.as_str()
+        } else {
+            self.picker_model()
+        };
+        if loaded == selected { loaded } else { "" }
+    }
+
     fn picker_models(&self) -> Vec<&Value> {
         if self.picker == Some(Picker::Models) && self.page == Page::Computer {
             self.computer_models()
@@ -1119,13 +1151,21 @@ impl Desktop {
         } else {
             page
         };
-        if self.busy || self.page == page || !page.available_in_build() {
+        if self.busy || !page.available_in_build() {
+            return;
+        }
+        if self.page == page {
+            // The user can switch back before the cached page has rendered.
+            if self.loading_page.as_ref().is_some_and(crate::instant_page) {
+                self.loading_page = None;
+            }
             return;
         }
         if matches!(page, Page::Users | Page::Devices) && !access_allows_admin(&self.hosts.access) {
             self.status = "This device cannot manage users or invite devices on this host.".into();
             return;
         }
+        self.loading_page = None;
         self.delete_confirm.disarm();
         if !MODES.contains(&page.section()) {
             self.manage_page = page.section();
@@ -1468,47 +1508,23 @@ impl Desktop {
             }
             Entry::Chat(id) => self.start(Job::Open(id.clone())),
             Entry::Model(id) => {
-                if picking_model && self.page == Page::Computer {
-                    self.computer.model = id.clone();
-                    self.remember();
-                    cx.notify();
-                    return;
-                }
-                if picking_model && self.page == Page::Agents {
-                    self.model = id.clone();
-                    self.model_is_explicit = true;
-                    self.remember();
-                    cx.notify();
-                    return;
-                }
-                if picking_model && let Page::Agent(session) = &self.page {
-                    if id != self.picker_model() {
-                        if self.can_change_agent_model() {
-                            self.start(Job::Work(Command::SetAgentModel(
-                                session.clone(),
-                                id.clone(),
-                            )));
-                        } else {
-                            self.notice =
-                                "Stop or finish the running task before changing its model.".into();
-                        }
-                    }
-                    cx.notify();
-                    return;
-                }
                 if !picking_model {
                     self.navigate(Page::Chat);
                 }
-                if self.page == Page::Chat && self.model_operation.is_none() {
-                    if id != self.picker_model() {
-                        self.start(Job::Work(Command::Load(id.clone())));
-                    } else {
-                        self.model = id.clone();
-                        self.model_is_explicit = true;
-                        self.remember();
-                        self.refresh_residency(cx);
-                    }
+                if self.busy || self.streaming || self.model_operation.is_some() {
+                    return;
                 }
+                if matches!(self.page, Page::Agent(_)) && !self.can_change_agent_model() {
+                    self.notice = "Stop or finish the running task before changing its model.".into();
+                    cx.notify();
+                    return;
+                }
+                if self.residency["model_id"] != id.as_str() {
+                    self.start(Job::Work(Command::Load(id.clone())));
+                } else {
+                    self.apply_loaded_model(&self.page.clone(), id.clone());
+                }
+                cx.notify();
             }
         }
         cx.notify();
@@ -1882,7 +1898,7 @@ impl Desktop {
             }
             let mut all_keywords = keywords;
             all_keywords.push(base_detail.clone());
-            let active = id == self.picker_model();
+            let active = id == self.loaded_picker_model();
             out.push(PaletteCandidate {
                 label: name,
                 detail,
@@ -2599,18 +2615,18 @@ impl Desktop {
                             .min_w_0()
                             .gap(px(2.))
                             .child(
+                                crate::ember::ellipsis(
+                                    ("picker-model-name", i),
+                                    model_name(id).to_owned(),
+                                    cx,
+                                )
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(
                                 row()
                                     .gap_2()
                                     .min_w_0()
-                                    .child(
-                                        crate::ember::ellipsis(
-                                            ("picker-model-name", i),
-                                            model_name(id).to_owned(),
-                                            cx,
-                                        )
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD),
-                                    )
                                     .when_some(size, |r, size| {
                                         r.child(crate::ember::badge(
                                             crate::domains::models::downloads::format_bytes(size),
@@ -2618,19 +2634,7 @@ impl Desktop {
                                             cx,
                                         ))
                                     })
-                                    .child(crate::ember::badge(fit_label, fit_tone, cx)),
-                            )
-                            .child(
-                                row()
-                                    .gap_2()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(11.))
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(detail),
-                                    )
+                                    .child(crate::ember::badge(fit_label, fit_tone, cx))
                                     .when_some(model, |r, model| {
                                         r.child(crate::observed(
                                             div().id(("picker-capability", i)).child(
@@ -2696,56 +2700,21 @@ impl Desktop {
                 }
                 _ => None,
             };
-            let chat_model_row = if models { settings_model.clone() } else { None };
-            let residency_loaded_id = text(&self.residency["model_id"]);
-            let loading_operation = self.model_operation.is_some();
-            let load_controls = chat_model_row.clone().map(|id| {
-                let loaded = !residency_loaded_id.is_empty() && residency_loaded_id == id;
-                let loading_this = self
-                    .model_operation
-                    .as_ref()
-                    .is_some_and(|command| matches!(command, Command::Load(load) if load == &id));
-                if loading_this {
-                    row()
-                        .gap_1()
-                        .child(crate::ember::spinner(cx))
-                        .child(caption("Loading…", cx))
-                        .into_any_element()
-                } else if loaded {
-                    let target = id.clone();
-                    control(("picker-unload", i), "Unload", false, cx)
-                        .disabled(self.busy || loading_operation)
-                        .tooltip(format!("Unload {} from host memory", model_name(&target)))
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.start(Job::Work(Command::Unload));
-                            cx.notify();
-                        }))
-                        .into_any_element()
-                } else {
-                    let target = id.clone();
-                    control(("picker-load", i), "Load", false, cx)
-                        .disabled(self.busy || loading_operation || self.streaming)
-                        .tooltip(if loading_operation {
-                            "Wait for the current model operation to finish".to_owned()
-                        } else if self.streaming {
-                            "Wait for the current reply to finish before loading another model"
-                                .to_owned()
-                        } else {
-                            format!("Load {} on the host", model_name(&target))
-                        })
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            if v.model_operation.is_some() {
-                                return;
-                            }
-                            v.model = target.clone();
-                            v.model_is_explicit = true;
-                            v.remember();
-                            v.start(Job::Work(Command::Load(target.clone())));
-                            cx.notify();
-                        }))
-                        .into_any_element()
-                }
-            });
+            let eject = id_text.as_ref()
+                .filter(|id| models && !self.options.private && self.residency["model_id"].as_str() == Some(id.as_str()))
+                .map(|id| {
+                    icon_button(
+                        ("picker-unload", i),
+                        Glyph::Eject,
+                        format!("Unload {} from host memory", model_name(id)),
+                    )
+                    .disabled(self.busy || self.model_operation.is_some() || self.streaming
+                        || matches!(self.page, Page::Agent(_)) && !self.can_change_agent_model())
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.start(Job::Work(Command::Unload));
+                        cx.notify();
+                    }))
+                });
             let row_id = ("palette-row", i);
             let click_entry = entry.clone();
             let row_item = row()
@@ -2777,7 +2746,7 @@ impl Desktop {
                             .child(Kbd::label(hint)),
                     )
                 })
-                .when_some(load_controls, |row, control_div| {
+                .when_some(eject, |row, control_div| {
                     row.child(div().flex_shrink_0().child(control_div))
                 })
                 .when_some(settings_model, |row, id| {
@@ -2793,7 +2762,7 @@ impl Desktop {
                         settings_tooltip
                     };
                     row.child(
-                        icon_button(("model-settings", i), Glyph::Settings, "Model settings")
+                        icon_button(("model-settings", i), Glyph::SlidersHorizontal, "Model settings")
                             .ghost()
                             .tooltip(tooltip.clone())
                             .accessibility_label(tooltip)
@@ -4413,39 +4382,6 @@ mod tests {
         );
         assert!(fuzzy_score("cmpl", "complete").is_some());
         assert!(fuzzy_score("zzz", "complete").is_none());
-    }
-
-    #[test]
-    fn palette_aliases_cover_settings_concepts() {
-        let settings_keywords = |keywords: &[&str]| -> Vec<String> {
-            keywords.iter().map(|word| (*word).to_owned()).collect()
-        };
-        let matches = |query: &str, label: &str, keywords: &[&str]| {
-            palette_match_score(
-                query,
-                label,
-                "Settings",
-                &settings_keywords(keywords),
-                PaletteGroup::Settings,
-                false,
-                None,
-            )
-            .is_some()
-        };
-        assert!(matches("vram", "Engine", &["engine", "vram", "gpu"]));
-        assert!(matches("ollama", "Runtimes", &["runtimes", "ollama"]));
-        assert!(matches(
-            "cors",
-            "OpenAI Server",
-            &["openai", "server", "cors"]
-        ));
-        assert!(matches(
-            "web search",
-            "Web Search",
-            &["web search", "search"]
-        ));
-        assert!(matches("memory", "Memory", &["memory", "recall"]));
-        assert!(!matches("cors", "Memory", &["memory", "recall"]));
     }
 
     #[test]

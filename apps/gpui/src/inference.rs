@@ -1350,6 +1350,9 @@ mod tests {
     fn shows_context_presets_and_reasoning_supported_by_the_model() {
         assert_eq!(context_presets(Some(6000)), [2048, 4096, 6000]);
         assert_eq!(context_presets(Some(1024)), [1024]);
+        let capabilities = json!({"max_context_length":4096});
+        assert_eq!(model_context_presets("gguf:model", &capabilities), [2048, 4096]);
+        assert!(model_context_presets("vllm:owner/model", &capabilities).contains(&8192));
         assert_eq!(
             reasoning_support(&json!({"reasoning_modes":["off","on","budget"]})),
             (true, true)
@@ -1359,16 +1362,6 @@ mod tests {
             reasoning_support(&json!({"reasoning":true,"reasoning_modes":[]})),
             (false, false)
         );
-    }
-
-    #[::core::prelude::v1::test]
-    fn vllm_context_presets_can_raise_the_configured_context() {
-        let capabilities = json!({"max_context_length":4096});
-        assert_eq!(
-            model_context_presets("gguf:model", &capabilities),
-            [2048, 4096]
-        );
-        assert!(model_context_presets("vllm:owner/model", &capabilities).contains(&8192));
     }
 
     #[::core::prelude::v1::test]

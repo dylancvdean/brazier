@@ -4696,7 +4696,7 @@ mod tests {
         build_setting_editors, catalog_choice_body, catalog_selection_error,
         default_catalog_selection, format_mib, install_confirmation_body, install_plan_lines,
         local_install_plan_body, local_install_ready, managed_install_plan_body,
-        manifest_needs_native, manifest_requires_checkout, next_dropdown_open,
+        manifest_needs_native, manifest_requires_checkout,
         parse_engine_manifest, parse_installed_response, parse_recipes_response,
         set_catalog_choice, setting_hint, setting_value, validate_engine_manifest,
     };
@@ -5001,13 +5001,6 @@ mod tests {
         );
 
         assert_eq!(format_mib(1024 * 1024), "1.0 MiB");
-    }
-
-    #[test]
-    fn dropdown_state_toggles_open_and_closed() {
-        assert_eq!(next_dropdown_open(None, 2), Some(2));
-        assert_eq!(next_dropdown_open(Some(2), 2), None);
-        assert_eq!(next_dropdown_open(Some(2), 1), Some(1));
     }
 
     fn catalog_fixture() -> (Value, Value, Value) {

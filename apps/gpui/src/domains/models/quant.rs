@@ -172,7 +172,7 @@ mod tests {
     }
 
     #[test]
-    fn group_quants_groups_the_shards_of_one_quant_into_a_single_downloadable() {
+    fn shards_are_sorted_and_summed_per_quant() {
         let groups = group_quants(&[
             file(
                 "UD-Q4_K_M/Inkling-Small-UD-Q4_K_M-00002-of-00003.gguf",
@@ -201,6 +201,7 @@ mod tests {
             .iter()
             .find(|group| group.key == "UD-Q4_K_M/Inkling-Small-UD-Q4_K_M.gguf")
             .unwrap();
+        assert_eq!(quant_group_name(q4), "Inkling-Small-UD-Q4_K_M.gguf");
         assert_eq!(q4.size, Some(6000));
         assert_eq!(
             q4.files,
@@ -221,71 +222,24 @@ mod tests {
     }
 
     #[test]
-    fn group_quants_keeps_single_file_quants_and_companions_as_their_own_groups() {
+    fn quant_groups_preserve_companions_extensions_and_unknown_sizes() {
         let groups = group_quants(&[
             file("model-Q4_K_M.gguf", Some(4000)),
             file("mmproj-model-f16.gguf", Some(800)),
-        ]);
-
-        assert_eq!(groups.len(), 2);
-        assert_eq!(
-            groups
-                .iter()
-                .find(|group| group.key == "model-Q4_K_M.gguf")
-                .unwrap()
-                .files
-                .len(),
-            1
-        );
-        assert_eq!(
-            groups
-                .iter()
-                .find(|group| group.key == "mmproj-model-f16.gguf")
-                .unwrap()
-                .size,
-            Some(800)
-        );
-    }
-
-    #[test]
-    fn group_quants_reports_an_unknown_size_when_any_shard_size_is_unknown() {
-        let groups = group_quants(&[
+            file("ggml-large-v3.bin", Some(500)),
             file("model-Q8_0-00001-of-00002.gguf", Some(1000)),
             file("model-Q8_0-00002-of-00002.gguf", None),
         ]);
-
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].size, None);
-    }
-
-    #[test]
-    fn quant_group_name_names_a_sharded_group_like_the_single_file_it_stands_in_for() {
-        let [group] = group_quants(&[file(
-            "UD-Q4_K_M/Inkling-Small-UD-Q4_K_M-00001-of-00003.gguf",
-            Some(1),
-        )])
-        .try_into()
-        .unwrap();
-        assert_eq!(
-            quant_group_name(&group),
-            "Inkling-Small-UD-Q4_K_M.gguf"
-        );
-    }
-
-    #[test]
-    fn quant_group_name_keeps_an_unsharded_file_name_as_is() {
-        let [group] = group_quants(&[file("model-Q4_K_M.gguf", Some(1))])
-            .try_into()
-            .unwrap();
-        assert_eq!(quant_group_name(&group), "model-Q4_K_M.gguf");
-    }
-
-    #[test]
-    fn quant_group_name_does_not_invent_a_gguf_name_for_whisper_bin_files() {
-        let [group] = group_quants(&[file("ggml-large-v3.bin", Some(1))])
-            .try_into()
-            .unwrap();
-        assert_eq!(quant_group_name(&group), "ggml-large-v3.bin");
+        assert_eq!(groups.len(), 4);
+        for (name, count, size) in [
+            ("model-Q4_K_M.gguf", 1, Some(4000)),
+            ("mmproj-model-f16.gguf", 1, Some(800)),
+            ("ggml-large-v3.bin", 1, Some(500)),
+            ("model-Q8_0.gguf", 2, None),
+        ] {
+            let group = groups.iter().find(|g| quant_group_name(g) == name).unwrap();
+            assert_eq!((group.files.len(), group.size), (count, size), "{name}");
+        }
     }
 
     #[test]
@@ -325,50 +279,23 @@ mod tests {
     }
 
     #[test]
-    fn generation_fit_ranks_discrete_gpu_fits_offloads_and_oversized_quants() {
-        let hardware = json!({
-            "os":"linux",
-            "gpu_offload_memory_bytes":1000,
-            "vram_bytes":2000,
-            "memory_bytes":10_000,
-            "gpu":{"name":"Discrete GPU"},
-            "amd_apu":false,
-            "intel_igpu":false
+    fn generation_fit_uses_accelerator_capacity_and_handles_unknown_memory() {
+        let discrete = json!({
+            "os":"linux", "memory_bytes":10_000, "gpu":{"name":"Discrete GPU"},
+            "gpu_offload_memory_bytes":1000, "vram_bytes":2000
         });
-
-        assert_eq!(generation_fit(Some(700), &hardware), QuantFit::Gpu);
-        assert_eq!(generation_fit(Some(800), &hardware), QuantFit::Offload);
-        assert_eq!(generation_fit(Some(7000), &hardware), QuantFit::None);
-    }
-
-    #[test]
-    fn generation_fit_reports_unknown_for_a_discrete_gpu_without_a_vram_figure() {
-        let hardware = json!({
-            "os":"linux",
-            "gpu_offload_memory_bytes":null,
-            "vram_bytes":null,
-            "memory_bytes":10_000,
-            "gpu":{"name":"Discrete GPU"},
-            "amd_apu":false,
-            "intel_igpu":false
-        });
-
-        assert_eq!(generation_fit(Some(1000), &hardware), QuantFit::Unknown);
-    }
-
-    #[test]
-    fn generation_fit_uses_system_memory_for_macos_unified_memory() {
-        let hardware = json!({
-            "os":"macos",
-            "gpu_offload_memory_bytes":null,
-            "vram_bytes":null,
-            "memory_bytes":10_000,
-            "gpu":null,
-            "amd_apu":false,
-            "intel_igpu":false
-        });
-
-        assert_eq!(generation_fit(Some(6000), &hardware), QuantFit::System);
+        let unknown = json!({"os":"windows", "memory_bytes":10_000, "gpu":"AMD GPU"});
+        let unified = json!({"os":"macos", "memory_bytes":10_000});
+        for (hardware, size, expected) in [
+            (&discrete, 700, QuantFit::Gpu),
+            (&discrete, 800, QuantFit::Offload),
+            (&discrete, 7000, QuantFit::None),
+            (&unknown, 1000, QuantFit::Unknown),
+            (&Value::Null, 1000, QuantFit::Unknown),
+            (&unified, 6000, QuantFit::System),
+        ] {
+            assert_eq!(generation_fit(Some(size), hardware), expected, "{hardware} {size}");
+        }
     }
 
     #[test]
@@ -406,8 +333,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn generation_fit_reports_unknown_for_null_hardware() {
-        assert_eq!(generation_fit(Some(1000), &Value::Null), QuantFit::Unknown);
-    }
 }

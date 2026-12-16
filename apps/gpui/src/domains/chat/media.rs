@@ -800,12 +800,8 @@ mod tests {
     use super::*;
 
     #[::core::prelude::v1::test]
-    fn quicktime_uses_the_mov_video_player() {
-        assert_eq!(playback_format("video/quicktime"), Some(("mov", false)));
-    }
-
-    #[::core::prelude::v1::test]
     fn attachment_playback_uses_explicit_safe_demuxers() {
+        assert_eq!(playback_format("video/quicktime"), Some(("mov", false)));
         assert_eq!(playback_format("video/webm"), Some(("matroska", false)));
         assert_eq!(playback_format("audio/wav"), Some(("wav", true)));
         assert!(playback_format("application/vnd.apple.mpegurl").is_none());

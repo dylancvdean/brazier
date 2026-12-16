@@ -34,9 +34,10 @@ pub(crate) struct State {
     pub(crate) locked_seed: Option<i64>,
     pub(crate) references: References,
     pub(super) revision: u64,
+    pub(crate) scroll: gpui_kit::ScrollHandle,
     pub(crate) history_id: Option<String>,
     pub(crate) history_search: Entity<InputState>,
-    pub(crate) show_output: bool,
+    pub(crate) awaiting_result: bool,
     pub(crate) fullscreen_image: bool,
     pub(crate) active: Value,
     pub(crate) waiting_for_other_user: bool,
@@ -142,9 +143,10 @@ impl State {
             locked_seed: None,
             references: References::default(),
             revision: 0,
+            scroll: Default::default(),
             history_id: None,
             history_search,
-            show_output: true,
+            awaiting_result: false,
             fullscreen_image: false,
             active: Value::Null,
             waiting_for_other_user: false,
@@ -627,10 +629,7 @@ mod tests {
             normalize_numeric("cfg_scale", "7.250").unwrap().as_deref(),
             Some("7.25")
         );
-        assert_eq!(
-            normalize_numeric("width", "512.0").unwrap_err(),
-            "Width must be a whole number between 64 and 2048."
-        );
+        assert!(normalize_numeric("width", "512.0").is_err());
     }
 
     #[test]

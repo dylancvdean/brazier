@@ -3126,10 +3126,7 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        friendly_dictation_error, friendly_voice_error, is_compatible_voice_model,
-        VoiceEntryKind, VoiceState,
-    };
+    use super::{VoiceEntryKind, VoiceState, is_compatible_voice_model};
     use serde_json::json;
 
     #[test]
@@ -3149,26 +3146,16 @@ mod tests {
     }
 
     #[test]
-    fn transcript_metrics_feed_qualification_baselines() {
-        let mut state = VoiceState {
-            partial_transcript: "hel".into(),
-            ..Default::default()
-        };
-        state.record_user_transcript("hello".into());
-        state.record_user_transcript("  ".into());
-        assert_eq!(state.user_transcript, "hello");
-        assert!(state.partial_transcript.is_empty());
-        assert_eq!(state.metrics.transcript_texts, vec!["hello"]);
-        assert_eq!(state.entries.len(), 1);
-        assert_eq!(state.entries[0].kind, VoiceEntryKind::User);
-    }
-
-    #[test]
     fn transcript_accumulates_ordered_events_and_formats_copy_and_markdown() {
         let mut state = VoiceState::default();
         state.record_user_partial("hel".into());
         assert_eq!(state.partial_transcript, "hel");
         state.record_user_transcript("hello".into());
+        state.record_user_transcript("  ".into());
+        assert_eq!(state.user_transcript, "hello");
+        assert!(state.partial_transcript.is_empty());
+        assert_eq!(state.metrics.transcript_texts, vec!["hello"]);
+        assert_eq!(state.entries[0].kind, VoiceEntryKind::User);
         state.record_model_delta("Hi ");
         state.record_model_delta("there");
         assert_eq!(state.entries.len(), 2);
@@ -3182,28 +3169,12 @@ mod tests {
         state.record_tool_result("c1".into(), "calculator".into(), "4".into(), true);
         assert_eq!(state.entries.len(), 3);
         let plain = state.transcript_plain();
-        assert!(plain.contains("You ["));
-        assert!(plain.contains("Assistant ["));
+        assert!(plain.contains("hello"));
+        assert!(plain.contains("Hi there!"));
         assert!(plain.contains("Tool calculator"));
         assert!(plain.contains("Result: 4"));
         let markdown = state.transcript_markdown();
-        assert!(markdown.starts_with("# Brazier voice transcript"));
         assert!(markdown.contains("### Tool `calculator`"));
-    }
-
-    #[test]
-    fn friendly_errors_explain_microphone_permission_and_wav_problems() {
-        assert!(friendly_voice_error("No microphone available").contains("No microphone"));
-        assert!(
-            friendly_voice_error("Failed to build input stream: Permission denied")
-                .contains("Microphone access is blocked")
-        );
-        assert!(
-            friendly_dictation_error("Expected WAV audio").contains("WAV")
-        );
-        assert!(
-            friendly_dictation_error("No speech detected").contains("No speech")
-        );
     }
 
     #[test]

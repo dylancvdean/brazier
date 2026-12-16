@@ -949,6 +949,7 @@ impl Desktop {
     pub(crate) fn workspace_scroll(&self) -> Stateful<Div> {
         column()
             .id(self.page.label())
+            .when(self.page == Page::Generate, |body| body.track_scroll(&self.generation.scroll))
             .when(matches!(self.page, Page::Agents), |body| {
                 body.track_scroll(&self.agent_editor.scroll)
             })

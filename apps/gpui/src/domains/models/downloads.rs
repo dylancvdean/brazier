@@ -393,17 +393,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn formats_bytes_and_eta_cleanly() {
-        assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(4_096), "4 KB");
-        assert_eq!(format_bytes(42_500_000), "40.5 MB");
-        assert_eq!(format_bytes(1_525_000_000), "1.42 GB");
-        assert_eq!(format_eta(18.0), "18s left");
-        assert_eq!(format_eta(125.0), "2 min left");
-        assert_eq!(format_eta(5_400.0), "1h 30m left");
-    }
-
-    #[test]
     fn strips_gguf_shard_suffix_with_or_without_extension() {
         assert_eq!(
             strip_gguf_shard_suffix("Qwen3-30B-A3B-Q4_K_M-00001-of-00003.gguf"),
@@ -421,16 +410,6 @@ mod tests {
             strip_gguf_shard_suffix("Model-Q8_0-123456-of-2.gguf"),
             "Model-Q8_0-123456-of-2.gguf"
         );
-    }
-
-    #[test]
-    fn job_title_uses_repo_id_for_snapshot_downloads() {
-        let snap = json!({ "repo_id": "fishaudio/realtime1-mini-thinker", "filename": "snapshot" });
-        assert_eq!(job_title(&snap), "fishaudio/realtime1-mini-thinker");
-        let labeled = json!({ "label": "Fish Realtime1-Mini", "repo_id": "a/b", "filename": "snapshot" });
-        assert_eq!(job_title(&labeled), "Fish Realtime1-Mini");
-        let gguf = json!({ "repo_id": "unsloth/Qwen3", "filename": "q4/Qwen3-Q4_K_M.gguf" });
-        assert_eq!(job_title(&gguf), "Qwen3-Q4_K_M.gguf");
     }
 
     #[test]

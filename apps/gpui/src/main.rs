@@ -420,6 +420,7 @@ struct Desktop {
     chat_media: domains::chat::media::ChatMedia,
     residency: Value,
     model_operation: Option<Command>,
+    model_load_page: Option<Page>,
     model_picker_profiles: Value,
     model_picker_profiles_request: u64,
     placement: Value,
@@ -1350,6 +1351,7 @@ impl Desktop {
             image_loading: Default::default(),
             residency: Value::Null,
             model_operation: None,
+            model_load_page: None,
             model_picker_profiles: Value::Null,
             model_picker_profiles_request: 0,
             placement: Value::Null,
@@ -1517,6 +1519,7 @@ impl Desktop {
         if reset_ui {
             self.page = Page::Chat;
             self.model_operation = None;
+            self.model_load_page = None;
             self.edit_parent = None;
             self.edit_snapshot = None;
             self.reply.clear();
@@ -3460,6 +3463,7 @@ impl Desktop {
         };
         let sent = self.jobs.send(job).is_ok();
         if sent && model_operation.is_some() {
+            self.model_load_page = matches!(model_operation, Some(Command::Load(_))).then(|| self.page.clone());
             self.model_operation = model_operation;
             self.model_error = None;
             self.residency_request = self.residency_request.wrapping_add(1);
@@ -3702,6 +3706,7 @@ impl Desktop {
                 self.media_cancel = None;
                 if kind == JobKind::Generate {
                     self.generation.running = false;
+                    self.generation.awaiting_result = false;
                     self.generation.stopping = false;
                 }
                 if kind == JobKind::Media && result.is_err() {
@@ -3714,12 +3719,11 @@ impl Desktop {
                 }
             }
             JobKind::Model => {
+                let destination = self.model_load_page.take().unwrap_or_else(|| self.page.clone());
                 if let Some(Command::Load(id)) = self.model_operation.take() {
                     if result.is_ok() {
-                        self.model = id;
-                        self.model_is_explicit = true;
                         self.model_error = None;
-                        self.remember();
+                        self.apply_loaded_model(&destination, id);
                     } else {
                         self.model_error = Some(
                             error_text
@@ -4658,12 +4662,24 @@ impl Desktop {
                 self.preview = Some((hash, image));
             }
             Event::Video(hash, source) if self.page == Page::Generate => {
+                let selected = self.generation.history_id.as_deref().and_then(|id| {
+                    panels::entries(&self.panel["data"]).iter().find(|item| item["id"] == id)
+                });
+                if !selected.is_some_and(|item| {
+                    item["blob"]["sha256"] == hash || item["media_id"] == hash || item["sha256"] == hash
+                }) {
+                    return;
+                }
                 let player = cx.new(|cx| workspace::video::VideoPlayer::new(source, window, cx));
                 cx.subscribe(
                     &player,
                     |_, _, _: &workspace::video::FullscreenChanged, cx| cx.notify(),
                 )
                 .detach();
+                if self.generation.fullscreen_image {
+                    self.generation.fullscreen_image = false;
+                    player.update(cx, |player, cx| player.toggle_fullscreen(window, cx));
+                }
                 self.video_player = Some((hash, player));
             }
             Event::Video(..) => (),
@@ -4702,6 +4718,7 @@ impl Desktop {
                 self.pending_confirm = None;
                 self.residency = Value::Null;
                 self.model_operation = None;
+                self.model_load_page = None;
                 self.model_picker_profiles = Value::Null;
                 self.placement = Value::Null;
                 self.dream_status = Value::Null;
@@ -4974,6 +4991,9 @@ impl Desktop {
                     self.load_conversation_settings(&data, window, cx);
                     data = Value::Null;
                 }
+                if page == Page::Generate {
+                    self.record_generation_save(&notice);
+                }
                 if instant_page(&page) {
                     self.page_cache.retain(|(cached, _)| cached != &page);
                     let mut snapshot = data.clone();
@@ -4983,6 +5003,11 @@ impl Desktop {
                         }
                     }
                     self.page_cache.push((page.clone(), snapshot));
+                    // A late refresh may warm the cache, but only the latest destination
+                    // can replace the visible panel or clear a pending navigation.
+                    if self.loading_page.as_ref().unwrap_or(&self.page) != &page {
+                        return;
+                    }
                 }
                 if page == Page::Modes {
                     self.set_modes(data.clone(), cx);
@@ -5207,6 +5232,9 @@ impl Desktop {
                         self.last_agent_session = None;
                     }
                 }
+                if page == Page::Generate && self.page != Page::Generate {
+                    self.enter_generate(window, cx);
+                }
                 let previous_generation_ids = if page == Page::Generate
                     && self.page == Page::Generate
                     && self.panel["data"].is_array()
@@ -5366,8 +5394,7 @@ impl Desktop {
                 }
                 self.notice = notice;
                 if self.page == Page::Generate {
-                    let notice_text = self.notice.clone();
-                    self.generation_panel_synced(previous_generation_ids, &notice_text, cx);
+                    self.generation_panel_synced(previous_generation_ids, cx);
                 }
                 if self.page == Page::Tools {
                     let known: std::collections::HashSet<String> =
@@ -6193,14 +6220,18 @@ impl Render for Desktop {
             .loading_page
             .as_ref()
             .filter(|p| instant_page(p) && **p != self.page)
+            .cloned()
         {
             self.panel = self
                 .page_cache
                 .iter()
-                .find(|(key, _)| key == page)
+                .find(|(key, _)| key == &page)
                 .map(|(_, data)| data.clone())
                 .unwrap_or_else(|| serde_json::json!({}));
-            if let Page::Preferences(section) = page {
+            if page == Page::Generate {
+                self.enter_generate(window, cx);
+            }
+            if let Page::Preferences(section) = &page {
                 self.settings = settings::Form::open(*section, &self.panel, window, cx);
             }
             self.page = page.clone();
@@ -6243,6 +6274,11 @@ impl Render for Desktop {
                 .size_full()
                 .bg(cx.theme().background)
                 .child(player.clone());
+        }
+        if self.page == Page::Generate && let Some(preview) = self.fullscreen_generation(window, cx) {
+            return div().size_full().bg(cx.theme().background).text_color(cx.theme().foreground)
+                .capture_key_down(cx.listener(|v, event, window, cx| v.key_down(event, window, cx)))
+                .child(preview);
         }
         let mut pane = column().flex_1().min_w_0().h_full();
         if self.options.private && self.after_discard.is_some() {

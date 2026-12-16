@@ -1112,7 +1112,11 @@ impl Desktop {
         let host = client.generation;
         self.residency_request = self.residency_request.wrapping_add(1);
         let request = self.residency_request;
-        let model = self.model_is_explicit.then(|| self.model.clone());
+        let model = if matches!(self.page, Page::Agent(_) | Page::Computer) {
+            Some(self.picker_model().to_owned()).filter(|id| !id.is_empty())
+        } else {
+            self.model_is_explicit.then(|| self.model.clone())
+        };
         let handle = self.runtime.spawn(async move {
             let mut loaded_request = client.request(Method::GET, "/api/v1/models/loaded");
             if let Some(model) = model {
@@ -1154,10 +1158,16 @@ impl Desktop {
         if host != self.connection_generation || request != self.residency_request {
             return false;
         }
-        let remote_ready = self.residency["model_id"] == self.model
+        let scoped = matches!(self.page, Page::Agent(_) | Page::Computer);
+        let selected = if scoped { self.picker_model() } else { &self.model };
+        let remote_ready = self.residency["model_id"] == selected
             && self.residency["backend"] == "remote"
-            && !self.model.starts_with("vllm:");
-        if !loaded.is_null() {
+            && !selected.starts_with("vllm:");
+        if !loaded.is_null() && scoped {
+            if loaded["model_id"] == selected || !remote_ready {
+                self.residency = loaded;
+            }
+        } else if !loaded.is_null() {
             if let Some(id) = loaded["model_id"].as_str().filter(|id| {
                 *id == self.model
                     || !self.model_is_explicit

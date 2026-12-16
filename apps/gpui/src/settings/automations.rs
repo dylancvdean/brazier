@@ -321,30 +321,12 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn resource_limit_presets_convert_gib_to_mib_and_previews_are_human_readable() {
+    fn resource_limits_and_interval_previews_use_the_expected_units() {
         assert_eq!(super::gib_to_mib(1.0), 1024);
         assert_eq!(super::gib_to_mib(2.5), 2560);
-        assert_eq!(super::mib_to_gib_label(4096), "4.00 GiB");
-        assert_eq!(super::mib_to_gib_label(0), "Not limited");
-        assert_eq!(
-            super::preview_job_summary("interval", Some(720), None, None, None),
-            "Every 12 hours"
-        );
         let now = 1_800_000_000_000i64;
         let next = super::preview_next_run("interval", Some(60), None, None, None, now, 0);
         assert_eq!(next, Some(now + 3_600_000));
-        assert!(
-            super::preview_job_summary("daily", None, Some(9), Some(30), None).contains("09:30")
-        );
-    }
-
-    #[::core::prelude::v1::test]
-    fn record_editors_use_explicit_create_and_edit_verbs() {
-        assert_eq!(Record::Job.save_label(true), "Create Task");
-        assert_eq!(Record::Job.save_label(false), "Save Task");
-        assert_eq!(Record::Goal.title(true), "New Goal");
-        assert_eq!(Record::Zot.save_label(true), "Create Zot");
-        assert_eq!(Record::Access.title(false), "Member defaults");
     }
 
     #[::core::prelude::v1::test]

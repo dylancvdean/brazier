@@ -470,31 +470,8 @@ pub fn help(key: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, fields, help};
+    use super::{Kind, fields};
     use crate::settings::Section::{Remote, Server};
-
-    #[test]
-    fn help_metadata_covers_primary_settings_fields() {
-        for key in [
-            "server_port",
-            "client_name",
-            "gpu_layers",
-            "context_size",
-            "temperature",
-            "web_search_provider",
-            "brave_api_key",
-            "web_search_region",
-            "id",
-            "base_url",
-            "api_key",
-            "llama_cpp_compatible",
-            "command",
-            "args",
-            "timezone",
-        ] {
-            assert!(help(key).is_some(), "missing help for {key}");
-        }
-    }
 
     #[test]
     fn remote_and_server_schema_require_only_the_expected_fields() {

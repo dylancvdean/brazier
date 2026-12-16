@@ -187,14 +187,6 @@ mod tests {
     };
 
     #[test]
-    fn defaults_are_direct_voice_and_transcription_only() {
-        let config = VoiceConfig::default();
-        assert_eq!(config.asr_preference, AsrPreference::Auto);
-        assert!(config.show_voice_transcripts);
-        assert_eq!(config.voice_session_max_duration_ms, 20 * 60 * 1000);
-    }
-
-    #[test]
     fn persisted_document_round_trips_and_ignores_removed_routing_fields() {
         let config = VoiceConfig {
             asr_preference: AsrPreference::StreamingAsr,
@@ -216,48 +208,29 @@ mod tests {
             "asrPreference": "auto"
         }});
         let loaded = VoiceConfig::from_preferences(&legacy);
+        assert!(loaded.show_voice_transcripts);
         assert_eq!(loaded.asr_preference, AsrPreference::Auto);
         assert_eq!(loaded.max_duration_ms(), 20 * 60 * 1000);
     }
 
     #[test]
-    fn resolve_asr_engine_prefers_whisper_and_honours_explicit_choices() {
-        assert_eq!(resolve_asr_engine(AsrPreference::Auto, BOTH), None);
-        assert_eq!(resolve_asr_engine(AsrPreference::Auto, WHISPER_ONLY), None);
-        assert_eq!(
-            resolve_asr_engine(AsrPreference::Auto, STREAMING_ONLY),
-            Some("streaming-asr")
-        );
-        assert_eq!(
-            resolve_asr_engine(AsrPreference::StreamingAsr, WHISPER_ONLY),
-            Some("streaming-asr")
-        );
-        assert_eq!(resolve_asr_engine(AsrPreference::WhisperCpp, STREAMING_ONLY), None);
-        assert_eq!(resolve_asr_engine(AsrPreference::Auto, NEITHER), None);
+    fn asr_engine_and_fallback_follow_preference_and_availability() {
+        use AsrPreference::{Auto, StreamingAsr, WhisperCpp};
+        let streaming = Some("streaming-asr");
+        for (preference, installed, primary, fallback) in [
+            (Auto, BOTH, None, Some(streaming)),
+            (Auto, WHISPER_ONLY, None, None),
+            (Auto, STREAMING_ONLY, streaming, None),
+            (Auto, NEITHER, None, None),
+            (StreamingAsr, WHISPER_ONLY, streaming, None),
+            (WhisperCpp, STREAMING_ONLY, None, None),
+            (WhisperCpp, BOTH, None, Some(streaming)),
+            (StreamingAsr, BOTH, streaming, Some(None)),
+        ] {
+            assert_eq!(resolve_asr_engine(preference, installed), primary);
+            assert_eq!(resolve_asr_fallback(preference, installed, primary), fallback);
+        }
+        assert_eq!(resolve_asr_fallback(Auto, BOTH, streaming), Some(None));
     }
 
-    #[test]
-    fn fallback_is_only_configured_when_both_interfaces_are_installed() {
-        assert_eq!(
-            resolve_asr_fallback(AsrPreference::Auto, BOTH, None),
-            Some(Some("streaming-asr"))
-        );
-        assert_eq!(
-            resolve_asr_fallback(AsrPreference::Auto, BOTH, Some("streaming-asr")),
-            Some(None)
-        );
-        assert_eq!(
-            resolve_asr_fallback(AsrPreference::Auto, WHISPER_ONLY, None),
-            None
-        );
-        assert_eq!(
-            resolve_asr_fallback(AsrPreference::Auto, STREAMING_ONLY, Some("streaming-asr")),
-            None
-        );
-        assert_eq!(resolve_asr_fallback(AsrPreference::Auto, NEITHER, None), None);
-        assert_eq!(
-            resolve_asr_fallback(AsrPreference::WhisperCpp, BOTH, None),
-            Some(Some("streaming-asr"))
-        );
-    }
 }

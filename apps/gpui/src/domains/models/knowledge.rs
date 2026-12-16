@@ -719,28 +719,22 @@ mod tests {
     use super::{archive_groups, archive_matches, archive_update_available, json};
 
     #[test]
-    fn archive_search_keeps_installed_archives_and_finds_any_language() {
-        let archive =
-            json!({"id":"manual-es","language":"es","language_name":"Spanish","title":"Manual"});
-        assert!(!archive_matches(&archive, "", false));
-        assert!(archive_matches(&archive, "spanish", false));
-        assert!(archive_matches(&archive, "", true));
-        let mut installed = archive;
-        installed["installed"] = json!({});
-        assert!(archive_matches(&installed, "", false));
-    }
-
-    #[test]
-    fn archive_search_matches_variant_labels_and_language_codes() {
+    fn archive_search_filters_language_variants_and_keeps_installed_entries() {
         let archive = json!({
             "id":"wikipedia_es_top","language":"es","language_code":"es",
             "language_name":"Spanish","variant":"top","variant_label":"Top articles",
             "category":"wikipedia","title":"Wikipedia"
         });
+        assert!(!archive_matches(&archive, "", false));
+        assert!(archive_matches(&archive, "", true));
+        assert!(archive_matches(&archive, "spanish", false));
         assert!(archive_matches(&archive, "top articles", true));
         assert!(archive_matches(&archive, "spanish", true));
         assert!(archive_matches(&archive, "es", true));
         assert!(!archive_matches(&archive, "french", true));
+        let mut installed = archive;
+        installed["installed"] = json!({});
+        assert!(archive_matches(&installed, "", false));
     }
 
     #[test]

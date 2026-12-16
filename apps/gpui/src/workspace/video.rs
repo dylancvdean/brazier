@@ -1,6 +1,6 @@
 use crate::{
-    column,
-    ember::{caption, control, radius, slider, space},
+    Glyph, column,
+    ember::{caption, control, icon_button, radius, slider, space},
     row,
 };
 use anyhow::{Context as _, Result, ensure};
@@ -9,8 +9,8 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use gpui_kit::{
-    AppContext, Context, Entity, EventEmitter, IntoElement, ObjectFit, ParentElement, Render,
-    RenderImage, Styled, StyledImage, Window,
+    AppContext, Context, Entity, EventEmitter, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, Render, RenderImage, StatefulInteractiveElement, Styled, StyledImage, Window,
     component::{
         Disableable,
         slider::{SliderEvent, SliderState, SliderValue},
@@ -730,6 +730,7 @@ pub(crate) struct VideoPlayer {
     has_audio: bool,
     scrubbing: bool,
     fullscreen: bool,
+    fullscreen_focus: gpui_kit::FocusHandle,
     owns_native_fullscreen: bool,
     frame: Option<Arc<RenderImage>>,
     error: Option<String>,
@@ -834,6 +835,7 @@ impl VideoPlayer {
             has_audio: false,
             scrubbing: false,
             fullscreen: false,
+            fullscreen_focus: cx.focus_handle(),
             owns_native_fullscreen: false,
             frame: None,
             error: None,
@@ -851,6 +853,36 @@ impl VideoPlayer {
 
     pub(crate) fn is_fullscreen(&self) -> bool {
         self.fullscreen
+    }
+
+    pub(crate) fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fullscreen = !self.fullscreen;
+        if self.fullscreen {
+            self.fullscreen_focus.focus(window, cx);
+        }
+        if self.fullscreen && !window.is_fullscreen() {
+            self.owns_native_fullscreen = true;
+            window.toggle_fullscreen();
+        } else if !self.fullscreen && self.owns_native_fullscreen {
+            self.owns_native_fullscreen = false;
+            if window.is_fullscreen() {
+                window.toggle_fullscreen();
+            }
+        }
+        cx.emit(FullscreenChanged);
+        cx.notify();
+    }
+
+    fn toggle_playback(&mut self, cx: &mut Context<Self>) {
+        if self.ready() {
+            let at = if self.position >= self.duration {
+                0.
+            } else {
+                self.position
+            };
+            self.restart(at, !self.playing);
+            cx.notify();
+        }
     }
 
     fn restart(&mut self, at: f64, playing: bool) {
@@ -941,7 +973,22 @@ impl Render for VideoPlayer {
         column()
             .w_full()
             .when(self.fullscreen, |layout| {
-                layout.size_full().min_h_0().p(px(space::MD))
+                layout
+                    .size_full()
+                    .min_h_0()
+                    .p(px(space::MD))
+                    .track_focus(&self.fullscreen_focus)
+                    .on_key_down(cx.listener(
+                        |player, event: &gpui_kit::KeyDownEvent, window, cx| {
+                            match event.keystroke.key.as_str() {
+                                "escape" => player.toggle_fullscreen(window, cx),
+                                "space" => player.toggle_playback(cx),
+                                _ => return,
+                            }
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        },
+                    ))
             })
             .gap(px(space::SM))
             .when(!self.source.audio_only, |layout| {
@@ -951,11 +998,64 @@ impl Render for VideoPlayer {
                         .rounded(px(radius::GROUP))
                         .overflow_hidden()
                         .bg(gpui_kit::black())
+                        .relative()
+                        .id("video-surface")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|player, _, _, cx| player.toggle_playback(cx)))
                         .when(self.fullscreen, |surface| surface.flex_1().min_h_0())
                         .when(!self.fullscreen, |surface| surface.h(px(300.)))
                         .when_some(self.frame.clone(), |surface, frame| {
                             surface.child(img(frame).size_full().object_fit(ObjectFit::Contain))
-                        }),
+                        })
+                        .child(
+                            div().absolute().bottom_2().left_2().child(
+                                icon_button(
+                                    "video-play-pause",
+                                    if self.playing {
+                                        Glyph::Pause
+                                    } else {
+                                        Glyph::Play
+                                    },
+                                    if self.playing { "Pause" } else { "Play" },
+                                )
+                                .bg(gpui_kit::white())
+                                .text_color(gpui_kit::black())
+                                .rounded_full()
+                                .disabled(!ready)
+                                .on_click(cx.listener(
+                                    |player, _, _, cx| {
+                                        cx.stop_propagation();
+                                        player.toggle_playback(cx);
+                                    },
+                                )),
+                            ),
+                        )
+                        .child(
+                            div().absolute().top_2().right_2().child(
+                                icon_button(
+                                    "video-fullscreen",
+                                    if self.fullscreen {
+                                        Glyph::Minimize
+                                    } else {
+                                        Glyph::Maximize
+                                    },
+                                    if self.fullscreen {
+                                        "Exit fullscreen"
+                                    } else {
+                                        "Fullscreen"
+                                    },
+                                )
+                                .bg(gpui_kit::white())
+                                .text_color(gpui_kit::black())
+                                .rounded_full()
+                                .on_click(cx.listener(
+                                    |player, _, window, cx| {
+                                        cx.stop_propagation();
+                                        player.toggle_fullscreen(window, cx);
+                                    },
+                                )),
+                            ),
+                        ),
                 )
             })
             .when_some(self.error.as_ref(), |layout, error| {
@@ -978,24 +1078,18 @@ impl Render for VideoPlayer {
                     .flex_none()
                     .flex_wrap()
                     .gap(px(space::SM))
-                    .child(
-                        control(
-                            "video-play-pause",
-                            if self.playing { "Pause" } else { "Play" },
-                            true,
-                            cx,
+                    .when(self.source.audio_only, |row| {
+                        row.child(
+                            control(
+                                "video-play-pause",
+                                if self.playing { "Pause" } else { "Play" },
+                                true,
+                                cx,
+                            )
+                            .disabled(!ready)
+                            .on_click(cx.listener(|player, _, _, cx| player.toggle_playback(cx))),
                         )
-                        .disabled(!ready)
-                        .on_click(cx.listener(|player, _, _, cx| {
-                            let at = if player.position >= player.duration {
-                                0.
-                            } else {
-                                player.position
-                            };
-                            player.restart(at, !player.playing);
-                            cx.notify();
-                        })),
-                    )
+                    })
                     .child(caption(
                         format!(
                             "{} / {}",
@@ -1024,36 +1118,6 @@ impl Render for VideoPlayer {
                             .w(px(90.))
                             .child(slider(&self.volume_slider).disabled(!self.has_audio || !ready)),
                     )
-                    .when(!self.source.audio_only, |controls| {
-                        controls.child(
-                            control(
-                                "video-fullscreen",
-                                if self.fullscreen {
-                                    "Exit fullscreen"
-                                } else {
-                                    "Fullscreen"
-                                },
-                                false,
-                                cx,
-                            )
-                            .on_click(cx.listener(
-                                |player, _, window, cx| {
-                                    player.fullscreen = !player.fullscreen;
-                                    if player.fullscreen && !window.is_fullscreen() {
-                                        player.owns_native_fullscreen = true;
-                                        window.toggle_fullscreen();
-                                    } else if !player.fullscreen && player.owns_native_fullscreen {
-                                        player.owns_native_fullscreen = false;
-                                        if window.is_fullscreen() {
-                                            window.toggle_fullscreen();
-                                        }
-                                    }
-                                    cx.emit(FullscreenChanged);
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                    })
                     .when(self.source.allow_external, |controls| {
                         controls.child(
                             control("video-external", "Open externally", false, cx).on_click(

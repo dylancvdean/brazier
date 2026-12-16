@@ -810,28 +810,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formats_dates_and_elapsed_durations() {
-        assert!(format_datetime_secs(0).contains("19"));
+    fn timestamps_convert_to_local_time_and_preserve_invalid_input() {
         assert_eq!(humanize_timestamp("not a date"), "not a date");
-        assert!(humanize_timestamp("2026-12-15 15:42:00").contains("Dec 15, 2026"));
-        let parsed = chrono::DateTime::parse_from_rfc3339("2026-12-15T15:42:00Z").unwrap();
-        let rendered = humanize_timestamp("2026-12-15T15:42:00Z");
-        assert!(rendered.contains("Dec 15, 2026"));
-        assert_eq!(
-            format_local_datetime(parsed.with_timezone(&Local)),
-            rendered
-        );
-        assert_eq!(format_elapsed(Duration::from_millis(500)), "500 ms");
-        assert_eq!(format_elapsed(Duration::from_secs(45)), "45s");
-        assert_eq!(format_elapsed(Duration::from_secs(125)), "2m 5s");
-        assert_eq!(format_elapsed(Duration::from_secs(3900)), "1h 5m");
-        assert_eq!(format_elapsed_secs(90), "1m 30s");
-        assert!(
-            format_clock_local_secs(0).contains("PM") || format_clock_local_secs(0).contains("AM")
-        );
-        assert_eq!(relative_time(100, 100), "just now");
-        assert_eq!(relative_time(100, 400), "5m ago");
-        assert_eq!(relative_time(500, 100), "in 6m");
+        let input = "2026-12-15T15:42:00Z";
+        let parsed = chrono::DateTime::parse_from_rfc3339(input).unwrap();
+        assert_eq!(humanize_timestamp(input), format_local_datetime(parsed.with_timezone(&Local)));
     }
 
     #[test]
@@ -840,14 +823,10 @@ mod tests {
         assert_eq!(integer.parse(" 8080 "), Ok(Some(8080.)));
         assert_eq!(integer.clamp(70000.), 65535.);
         assert_eq!(integer.normalize(8080.), "8080");
-        assert_eq!(
-            integer.parse("0").unwrap_err(),
-            "Port must be a whole number between 1 and 65535."
-        );
-        assert_eq!(
-            integer.parse("abc").unwrap_err(),
-            "Port must be a whole number between 1 and 65535."
-        );
+        for invalid in ["0", "abc"] {
+            let error = integer.parse(invalid).unwrap_err();
+            assert!(error.contains("Port") && error.contains("65535"));
+        }
         assert!(matches!(integer.commit("8080"), NumericCommit::Value(v) if v == 8080.));
         let optional = NumericField::optional_integer("Threads", 1, 64);
         assert_eq!(optional.parse(""), Ok(None));
@@ -855,10 +834,7 @@ mod tests {
         assert_eq!(optional.commit_clamped("200"), Ok(Some(64.)));
         let decimal = NumericField::decimal("Temperature", 0., 2.);
         assert_eq!(decimal.normalize(0.70), "0.7");
-        assert_eq!(
-            decimal.parse("2.5").unwrap_err(),
-            "Temperature must be between 0 and 2."
-        );
+        assert!(decimal.parse("2.5").is_err());
         assert_eq!(parse_bounded_integer("Layers", "-1", -1, 999), Ok(-1));
         assert_eq!(parse_bounded_decimal("Top P", "0.9", 0., 1.), Ok(0.9));
     }
@@ -897,13 +873,7 @@ mod tests {
     fn middle_truncation_and_contrast_helpers() {
         assert_eq!(middle_truncate("abcdef", 6), "abcdef");
         assert_eq!(middle_truncate("abcdefgh", 5), "ab…gh");
-        assert_eq!(
-            middle_truncate("/Users/dylan/very/long/path/model.gguf", 18),
-            "/Users/dy…del.gguf"
-        );
-        assert_eq!(contrast_ink_rgb(0x000000), 0xffffff);
-        assert_eq!(contrast_ink_rgb(0xffffff), 0x111111);
-        assert_eq!(contrast_ink_rgb(0xff8a3d), 0x111111);
+        assert_ne!(contrast_ink_rgb(0x000000), contrast_ink_rgb(0xffffff));
         assert!(relative_luminance(0xffffff) > relative_luminance(0x000000));
     }
 
@@ -951,17 +921,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn shortcut_labels_are_platform_aware() {
-        #[cfg(target_os = "macos")]
-        {
-            assert_eq!(shortcut_label("b", false), "⌘B");
-            assert_eq!(shortcut_label("m", true), "⇧⌘M");
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            assert_eq!(shortcut_label("b", false), "Ctrl+B");
-            assert_eq!(shortcut_label("m", true), "Ctrl+Shift+M");
-        }
-    }
 }

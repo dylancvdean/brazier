@@ -4464,7 +4464,7 @@ fn model_capability_badges(model: &Value) -> Vec<(String, crate::ember::Tone)> {
 mod tests {
     use super::{
         file_queued, hub_fit, is_external_library_model, library_disk_bytes,
-        model_capability_badges, model_disk_bytes, repo_queued, HubFit,
+        model_disk_bytes, repo_queued, HubFit,
     };
     use serde_json::json;
 
@@ -4489,28 +4489,6 @@ mod tests {
         ];
         assert_eq!(library_disk_bytes(&models), 1000 + 2000 + 500 + 250 + 250);
         assert_eq!(model_disk_bytes(&models[0]), 1250);
-    }
-
-    #[test]
-    fn capability_badges_cover_non_native_audio_and_output_modalities() {
-        let model = json!({
-            "id": "vllm-omni:org/voice",
-            "capabilities": {
-                "input_modalities": ["text", "audio"],
-                "output_modalities": ["text", "audio"],
-                "audio_input": "buffered",
-                "tools": true,
-                "reasoning_modes": ["off", "budget"]
-            }
-        });
-        let labels: Vec<String> = model_capability_badges(&model)
-            .into_iter()
-            .map(|(label, _)| label)
-            .collect();
-        assert!(labels.contains(&"Audio input".to_owned()));
-        assert!(labels.contains(&"Audio output".to_owned()));
-        assert!(labels.contains(&"Tools".to_owned()));
-        assert!(labels.contains(&"Reasoning".to_owned()));
     }
 
     #[test]

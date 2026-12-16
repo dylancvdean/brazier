@@ -1100,7 +1100,7 @@ impl Desktop {
             .child(div().flex_1().min_w_0().overflow_hidden()
                 .child(self.composer_trigger(Picker::Models, self.model_button(cx).w_full())))
             .when(self.residency["model_id"].as_str().is_some_and(|id| !id.is_empty()), |bar| bar.child(
-                icon_button("eject-model", Glyph::Square, format!("Unload {}", text(&self.residency["model_id"])))
+                icon_button("eject-model", Glyph::Eject, format!("Unload {}", text(&self.residency["model_id"])))
                     .disabled(self.busy || self.model_operation.is_some() || self.streaming
                         || matches!(self.page, Page::Agent(_)) && !self.can_change_agent_model())
                     .on_click(cx.listener(|v, _, _, cx| {
@@ -1497,20 +1497,13 @@ impl Desktop {
             self.model_operation,
             Some(Command::Load(_))
         );
-        let model = if self.page == Page::Chat && !loading && !self.model.is_empty() {
-            self.model.as_str()
-        } else {
-            self.picker_model()
-        };
-        let loaded = self.residency["model_id"] == model;
+        let model = self.loaded_picker_model();
         let name = model_name(model);
         let empty = name.is_empty();
         let label = if loading {
             format!("Preparing {name}…")
-        } else if empty && self.page == Page::Chat {
-            "Choose Model".to_owned()
         } else if empty {
-            "No Model Selected".to_owned()
+            "Choose Model".to_owned()
         } else {
             name.clone()
         };
@@ -1519,18 +1512,14 @@ impl Desktop {
         } else if loading {
             format!("Preparing {name}…\n{model}")
         } else {
-            format!(
-                "{name}\n{model} · {}",
-                if loaded { "Loaded" } else { "Not loaded" }
-            )
+            format!("{name}\n{model} · Loaded")
         };
         let disabled = self.busy
-            || self.page == Page::Chat && self.model_operation.is_some()
+            || self.streaming || self.model_operation.is_some()
             || matches!(self.page, Page::Agent(_)) && !self.can_change_agent_model();
         let residency_dot = (!empty && !loading).then(|| {
             let placement = self.residency["placement"].as_str().unwrap_or_default();
             let color: Hsla = match placement {
-                _ if !loaded => cx.theme().warning,
                 "cpu_offload" => rgb(0xf59e0b).into(),
                 "ssd_streaming" => rgb(0xef4444).into(),
                 _ => rgb(0x4ade80).into(),
