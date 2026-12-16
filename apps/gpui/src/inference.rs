@@ -68,6 +68,25 @@ fn inference_source(settings: &Value) -> Value {
     )
 }
 
+impl State {
+    pub(crate) fn dirty(&self, cx: &App) -> bool {
+        let Some(form) = &self.form else {
+            return false;
+        };
+        let host_dirty = match host_changes(form, &self.source, cx) {
+            Ok(patch) => patch.as_object().is_some_and(|fields| !fields.is_empty()),
+            Err(_) => true,
+        };
+        if host_dirty {
+            return true;
+        }
+        self.profile
+            .as_ref()
+            .map(|editor| changed_profile(editor, cx).map(|changed| changed.is_some()).unwrap_or(true))
+            .unwrap_or(false)
+    }
+}
+
 fn changed_profile(editor: &configure::Editor, cx: &App) -> anyhow::Result<Option<Value>> {
     let mut profile = editor.collect(cx)?;
     let mut original = editor.original.clone();
@@ -226,13 +245,67 @@ impl Desktop {
                         state.residency = residency;
                         for key in ["temperature", "top_p"] {
                             if let Some(value) = source[key].as_f64() {
+                                let value = crate::ember::format_decimal(value);
                                 form.inputs[key].update(cx, |input, cx| {
-                                    input.set_value((value as f32).to_string(), w, cx);
+                                    input.set_value(value, w, cx);
                                 });
                             }
                         }
+                        let context_input = form.inputs["context_size"].clone();
+                        let max_context = state
+                            .capabilities["max_context_length"]
+                            .as_u64()
+                            .filter(|max| *max > 0);
                         let capabilities = state.capabilities.clone();
                         state.form = Some(form);
+                        cx.subscribe_in(&context_input, w, move |v, _, event: &InputEvent, w, cx| {
+                            if !matches!(
+                                event,
+                                InputEvent::PressEnter { shift: false, .. } | InputEvent::Blur
+                            ) {
+                                return;
+                            }
+                            let Some(max) = max_context else {
+                                return;
+                            };
+                            let Some(raw) = v
+                                .inference
+                                .as_ref()
+                                .and_then(|state| state.form.as_ref())
+                                .map(|form| {
+                                    form.inputs["context_size"].read(cx).value().trim().to_owned()
+                                })
+                            else {
+                                return;
+                            };
+                            if raw.is_empty() {
+                                return;
+                            }
+                            match raw.parse::<u64>() {
+                                Ok(value) if value > max => {
+                                    if let Some(input) = v
+                                        .inference
+                                        .as_ref()
+                                        .and_then(|state| state.form.as_ref())
+                                        .map(|form| form.inputs["context_size"].clone())
+                                    {
+                                        input.update(cx, |input, cx| {
+                                            input.set_value(max.to_string(), w, cx);
+                                        });
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(_) => {
+                                    if let Some(state) = v.inference.as_mut() {
+                                        state.error = Some(format!(
+                                            "Context length must be a whole number between 1 and {max}."
+                                        ));
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        })
+                        .detach();
                         state.source = source;
                         if !state.model.is_empty() {
                             state.profile = Some(configure::Editor::open_with(
@@ -254,7 +327,7 @@ impl Desktop {
         .detach();
     }
 
-    fn save_inference(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn save_inference(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(api) = self.queue_client.as_ref().map(|client| client.api()) else {
             return;
         };
@@ -262,6 +335,21 @@ impl Desktop {
             return;
         };
         let Some(form) = &state.form else { return };
+        if let Some(max) = state
+            .capabilities["max_context_length"]
+            .as_u64()
+            .filter(|max| *max > 0)
+        {
+            let raw = form.inputs["context_size"].read(cx).value().trim().to_owned();
+            if let Ok(value) = raw.parse::<u64>()
+                && value > max
+            {
+                form.inputs["context_size"].update(cx, |input, cx| {
+                    input.set_value(max.to_string(), window, cx);
+                });
+                state.error = None;
+            }
+        }
         let changes = (|| {
             Ok::<_, anyhow::Error>((
                 host_changes(form, &state.source, cx)?,
@@ -347,16 +435,29 @@ impl Desktop {
                     }
                 }
                 match result {
-                    Ok(()) if v.picker == Some(Picker::Inference) => {
+                    Ok(()) => {
                         if let Some(profile) = saved_profile {
+                            if let Some(editor) = state.profile.as_mut() {
+                                editor.original = profile.clone();
+                            }
                             v.model_picker_profiles_request =
                                 v.model_picker_profiles_request.wrapping_add(1);
                             v.model_picker_profiles[&state.model] = profile;
                         }
+                        if let Some(form) = &state.form {
+                            let source = state.source.clone();
+                            let _ = source;
+                            let _ = form;
+                        }
                         v.notice = "Inference settings saved".into();
-                        v.dismiss_picker(window, cx);
+                        if v.picker == Some(Picker::Inference) {
+                            v.pending_confirm = None;
+                            v.picker = None;
+                            if let Some(focus) = v.picker_return.take() {
+                                focus.focus(window, cx);
+                            }
+                        }
                     }
-                    Ok(()) => {}
                     Err(error) => state.error = Some(format!("{error:#}")),
                 }
                 cx.notify();
@@ -404,6 +505,10 @@ impl Desktop {
                 state.saving,
                 cx,
             ))
+            .when(
+                text(&state.residency["model_id"]) == state.model,
+                |body| body.child(residency_bars(&state.residency, cx)),
+            )
             .child(heading("Host defaults"))
             .child(caption(
                 "Applies to Chat and Agent on this host, unless the model profile overrides it.",
@@ -479,15 +584,36 @@ impl Desktop {
                 {
                     body
                 }
-                Field::Input(key, label, _) => {
+                Field::Input(key, label, kind) => {
+                    let hint = match key {
+                        "temperature" => "Sampling randomness from 0 (deterministic) to 2 (creative).".to_owned(),
+                        "top_p" => "Nucleus sampling cutoff from 0 to 1.".to_owned(),
+                        "max_tokens" => "Maximum tokens per response. Leave blank for the model default.".to_owned(),
+                        "reasoning_budget_tokens" => "Thinking token budget when reasoning mode is budget.".to_owned(),
+                        "max_tool_rounds" => "Most tool-call rounds one reply may take. Blank allows as many as the model asks for.".to_owned(),
+                        _ => kind.hint(),
+                    };
+                    let mut field_column = column()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(crate::ember::field(&form.inputs[key], cx).disabled(disabled))
+                        .child(caption(hint, cx));
+                    if key == "context_size"
+                        && let Some(max) = state.capabilities["max_context_length"].as_u64()
+                    {
+                        field_column = field_column.child(caption(
+                            format!("Model maximum · {max} tokens"),
+                            cx,
+                        ));
+                    }
                     body.child(
                         row()
                             .gap_2()
                             .flex_shrink_0()
-                            .child(div().w(px(150.)).child(label))
-                            .child(div().flex_1().child(
-                                crate::ember::field(&form.inputs[key], cx).disabled(disabled),
-                            )),
+                            .items_start()
+                            .child(div().w(px(150.)).pt_1().child(label))
+                            .child(field_column),
                     )
                 }
                 Field::Flag(key, label) => body.child(
@@ -522,8 +648,33 @@ impl Desktop {
                 })),
             );
             if state.advanced {
-                body = body.child(caption("Inherit uses the host defaults. Overrides apply whenever this model is used.", cx))
-                    .children(profile.rows(150., disabled, cx));
+                let model_id = state.model.clone();
+                body = body
+                    .child(caption("Inherit uses the host defaults. Overrides apply whenever this model is used.", cx))
+                    .children(profile.rows(150., disabled, cx))
+                    .child(
+                        row()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                control("inference-open-model", "Open full model settings", false, cx)
+                                    .disabled(disabled)
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.execute(
+                                            &shell::Entry::Visit(Page::Profile(model_id.clone())),
+                                            w,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                control("inference-open-configure", "Configure all models", false, cx)
+                                    .disabled(disabled)
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.execute(&shell::Entry::Visit(Page::Models), w, cx);
+                                    })),
+                            ),
+                    );
             }
         }
         body
@@ -535,15 +686,112 @@ impl Desktop {
             .inference
             .as_ref()
             .is_some_and(|state| state.form.is_some());
+        let dirty = self
+            .inference
+            .as_ref()
+            .is_some_and(|state| state.dirty(cx));
         control(
             "save-inference",
-            if saving { "Saving…" } else { "Save changes" },
+            if saving {
+                "Saving…"
+            } else if dirty {
+                "Save changes"
+            } else {
+                "Up to date"
+            },
             true,
             cx,
         )
-        .disabled(saving || !loaded || self.busy)
+        .disabled(saving || !loaded || !dirty || self.busy)
         .on_click(cx.listener(|v, _, w, cx| v.save_inference(w, cx)))
     }
+}
+
+fn residency_bars(residency: &Value, cx: &Context<Desktop>) -> Div {
+    let gpu = residency["gpu_bytes"].as_u64().unwrap_or_default();
+    let cpu = residency["cpu_bytes"].as_u64().unwrap_or_default();
+    let ssd = residency["ssd_bytes"].as_u64().unwrap_or_default();
+    let gpu_kv = residency["gpu_kv_bytes"].as_u64().unwrap_or_default();
+    let cpu_kv = residency["cpu_kv_bytes"].as_u64().unwrap_or_default();
+    let capacity = residency["gpu_capacity_bytes"].as_u64().unwrap_or_default();
+    let total = gpu
+        .saturating_add(cpu)
+        .saturating_add(ssd)
+        .saturating_add(gpu_kv)
+        .saturating_add(cpu_kv);
+    if total == 0 {
+        return div();
+    }
+    let scale = if capacity > 0 {
+        capacity.max(total) as f32
+    } else {
+        total as f32
+    };
+    let bar = |label: String, bytes: u64, color: Hsla, cx: &Context<Desktop>| {
+        if bytes == 0 {
+            return None;
+        }
+        let frac = (bytes as f32 / scale).clamp(0.0, 1.0);
+        let is_gpu = label.contains("GPU");
+        Some(
+            column()
+                .gap(px(2.))
+                .child(
+                    row()
+                        .justify_between()
+                        .child(caption(label, cx))
+                        .child(caption(
+                            if capacity > 0 && bytes <= capacity && is_gpu {
+                                format!(
+                                    "{} / {}",
+                                    crate::domains::models::downloads::format_bytes(bytes),
+                                    crate::domains::models::downloads::format_bytes(capacity)
+                                )
+                            } else {
+                                crate::domains::models::downloads::format_bytes(bytes)
+                            },
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(5.))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(cx.theme().secondary)
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(frac))
+                                .rounded_full()
+                                .bg(color),
+                        ),
+                ),
+        )
+    };
+    let mut bars = column().gap_2().pt_1();
+    for item in [
+        bar(
+            format!(
+                "GPU weights · {}",
+                residency["placement"].as_str().unwrap_or("resident")
+            ),
+            gpu,
+            cx.theme().primary,
+            cx,
+        ),
+        bar("GPU KV cache".into(), gpu_kv, cx.theme().info, cx),
+        bar("System RAM weights".into(), cpu, cx.theme().warning, cx),
+        bar("System RAM KV cache".into(), cpu_kv, cx.theme().success, cx),
+        bar("SSD streaming".into(), ssd, cx.theme().danger, cx),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        bars = bars.child(item);
+    }
+    bars
 }
 
 fn context_presets(max: Option<u64>) -> Vec<u64> {

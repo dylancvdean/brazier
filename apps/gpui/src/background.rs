@@ -158,6 +158,7 @@ pub fn attach(
         .ok();
     view.update(cx, |v, _| v.tray = tray);
     let weak = view.downgrade();
+    let quit_view = weak.clone();
     window.on_window_should_close(cx, move |window, cx| {
         if let Some(view) = weak.upgrade() {
             view.read(cx).background(window, cx);
@@ -172,7 +173,22 @@ pub fn attach(
                     let _ = handle.update(cx, |_, window, cx| show(window, cx));
                 }
                 Request::Quit => {
-                    cx.update(|cx| cx.quit());
+                    let handled = handle
+                        .update(cx, |_, window, cx| {
+                            if let Some(view) = quit_view.upgrade() {
+                                let _ = view.update(cx, |view, cx| {
+                                    if view.has_unsaved_edits(cx) {
+                                        view.request_quit(window, cx);
+                                    } else {
+                                        cx.quit();
+                                    }
+                                });
+                            } else {
+                                cx.quit();
+                            }
+                        })
+                        .is_ok();
+                    let _ = handled;
                     break;
                 }
             }

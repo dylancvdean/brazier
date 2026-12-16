@@ -19,6 +19,18 @@ pub(super) struct QuantGroup {
 }
 
 pub(super) fn generation_fit(bytes: Option<u64>, hardware: &Value) -> QuantFit {
+    generation_fit_staged(bytes, hardware, bytes)
+}
+
+/// Stable-diffusion.cpp bundles stage their encoders, denoiser and VAE as
+/// separate phases, so only the diffusion checkpoint (used on every step) has
+/// to stay resident in GPU memory while the whole bundle must fit in system
+/// RAM for a staged offload. This mirrors Electron's `generationFit`.
+pub(super) fn generation_fit_staged(
+    bytes: Option<u64>,
+    hardware: &Value,
+    diffusion_bytes: Option<u64>,
+) -> QuantFit {
     let Some(bytes) = bytes else {
         return QuantFit::Unknown;
     };
@@ -33,6 +45,12 @@ pub(super) fn generation_fit(bytes: Option<u64>, hardware: &Value) -> QuantFit {
     if let Some(gpu) = gpu {
         if (bytes as f64) <= (gpu as f64) * 0.7 {
             return QuantFit::Gpu;
+        }
+        if diffusion_bytes
+            .is_some_and(|diffusion| (diffusion as f64) <= (gpu as f64) * 0.7)
+            && system.is_some()
+        {
+            return QuantFit::Offload;
         }
         return if system.is_some_and(|system| (bytes as f64) <= (system as f64) * 0.6) {
             QuantFit::Offload
@@ -351,6 +369,41 @@ mod tests {
         });
 
         assert_eq!(generation_fit(Some(6000), &hardware), QuantFit::System);
+    }
+
+    #[test]
+    fn generation_fit_stages_multi_component_bundles_by_diffusion_weights() {
+        let hardware = json!({
+            "os":"linux",
+            "gpu_offload_memory_bytes":1000,
+            "vram_bytes":1000,
+            "memory_bytes":10_000,
+            "gpu":{"name":"Discrete GPU"},
+            "amd_apu":false,
+            "intel_igpu":false
+        });
+        // The whole bundle is too large for VRAM, but the diffusion checkpoint
+        // fits and the whole bundle fits in system RAM for staged offload.
+        assert_eq!(
+            generation_fit_staged(Some(2000), &hardware, Some(500)),
+            QuantFit::Offload
+        );
+        assert_eq!(
+            generation_fit_staged(Some(2000), &hardware, Some(900)),
+            QuantFit::Offload
+        );
+        // A multi-component bundle whose diffusion weights fit in VRAM and
+        // whose host can stage the remaining components reports offload.
+        assert_eq!(
+            generation_fit_staged(Some(7000), &hardware, Some(500)),
+            QuantFit::Offload
+        );
+        let mut no_ram = hardware.clone();
+        no_ram["memory_bytes"] = serde_json::Value::Null;
+        assert_eq!(
+            generation_fit_staged(Some(7000), &no_ram, Some(500)),
+            QuantFit::None
+        );
     }
 
     #[test]

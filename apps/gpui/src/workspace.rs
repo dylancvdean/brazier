@@ -279,4 +279,39 @@ mod tests {
         );
         assert_eq!(body["required_bytes"], 23);
     }
+
+    #[test]
+    fn split_bundle_setup_sends_bundles_with_variant_fallback() {
+        let entry = json!({
+            "id": "video-split",
+            "label": "Video pair",
+            "variant": "Q4_K_S",
+            "parts": [
+                {"bundle_id": "wan-t2v", "role": "text-to-video", "label": "Wan T2V"},
+                {"bundle_id": "wan-i2v", "role": "image-to-video", "label": "Wan I2V", "variant": "Q8_0"}
+            ],
+            "bytes": 42
+        });
+        let body = setup("video", &entry).unwrap();
+        assert_eq!(
+            body["bundles"],
+            json!([
+                {"bundle_id":"wan-t2v","variant":"Q4_K_S","role":"text-to-video","label":"Wan T2V"},
+                {"bundle_id":"wan-i2v","variant":"Q8_0","role":"image-to-video","label":"Wan I2V"}
+            ])
+        );
+        assert_eq!(body["works"], json!([]));
+        let single = json!({
+            "id": "image-one",
+            "label": "Image",
+            "bundle_id": "flux",
+            "variant": "Q8_0"
+        });
+        let body = setup("image", &single).unwrap();
+        assert_eq!(
+            body["bundles"],
+            json!([{"bundle_id":"flux","variant":"Q8_0","label":"Image","role":"model"}])
+        );
+        assert!(setup("image", &json!({"id": "empty"})).is_err());
+    }
 }

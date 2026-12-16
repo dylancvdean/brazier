@@ -2359,3 +2359,160 @@ async fn fatal_session_panel_offers_retry_and_ui_restart(cx: &mut TestAppContext
     })
     .await;
 }
+
+
+#[gpui_kit::test]
+async fn configure_unsaved_changes_require_confirmation_before_leaving(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Profile("gguf:org/model.gguf".into());
+            v.editor = crate::configure::Editor::open_with(
+                "gguf:org/model.gguf",
+                &json!({"kind":"text","temperature":0.7}),
+                &json!({"temperature":0.7}),
+                &json!({}),
+                &json!({}),
+                w,
+                cx,
+            );
+            v.editor
+                .set_field_value("temperature", "1.5", w, cx);
+            assert!(v.editor.dirty(cx));
+            v.execute(&Entry::Visit(Page::Models), w, cx);
+        });
+        w.render_frame(cx);
+        assert!(
+            view.read(cx).page == Page::Profile("gguf:org/model.gguf".into())
+        );
+        assert!(w.try_find("unsaved-cancel").is_some());
+        assert!(w.try_find("unsaved-discard").is_some());
+        assert!(w.try_find("unsaved-save").is_some());
+        w.click("unsaved-cancel", cx);
+        assert!(view.read(cx).pending_confirm.is_none());
+        assert!(view.read(cx).editor.dirty(cx));
+        view.update(cx, |v, cx| {
+            v.execute(&Entry::Visit(Page::Models), w, cx);
+        });
+        w.render_frame(cx);
+        w.click("unsaved-discard", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Visit(Page::Models)))
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn model_picker_shows_fit_size_and_explicit_load_control(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.models = vec![json!({
+                "id": "gguf:org/model/model.gguf",
+                "engine": "llama.cpp",
+                "size_bytes": 4_000_000_000u64,
+                "capabilities": {
+                    "input_modalities": ["image", "text"],
+                    "output_modalities": ["text"],
+                    "tools": true
+                }
+            })];
+            v.manage.hardware = json!({
+                "os": "macos",
+                "architecture": "aarch64",
+                "memory_bytes": 16_000_000_000u64
+            });
+            v.show_picker(Picker::Models, w, cx);
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("picker-load", 0usize)).is_some());
+        assert!(w.try_find(("model-settings", 0usize)).is_some());
+        w.click(("picker-load", 0usize), cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Load(id))) if id == "gguf:org/model/model.gguf"
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn downloads_show_setup_cancel_progress_clear_count_and_stale_badge(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Downloads;
+            v.downloads = vec![
+                json!({"id":"done","status":"completed","label":"Done job"}),
+                json!({"id":"failed","status":"failed","label":"Failed job","error":"disk full"}),
+                json!({"id":"running","status":"downloading","label":"Active job"}),
+            ];
+            v.manage.setups = vec![json!({
+                "id": "setup-1",
+                "recommendation_id": "qwen",
+                "title": "Qwen setup",
+                "status": "running",
+                "can_cancel": true,
+                "progress": {"percent": 50.0, "completed": 1, "total": 2, "current_step": "Download model"},
+                "steps": [{"label": "Download model", "status": "running"}]
+            })];
+            v.manage.downloads_stale = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("clear-finished-downloads").label(),
+            Some("Clear 2 finished")
+        );
+        assert!(w.try_find("cancel-setup-setup-1").is_some());
+        w.click("clear-finished-downloads", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::ModelManage(
+                crate::domains::models::requests::Edit::ClearFinished
+            )))
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn build_page_requires_trust_for_a_fork_before_enabling_build(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, _requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Build;
+            v.panel = json!({});
+            v.manage.hardware = json!({
+                "os": "macos",
+                "architecture": "aarch64",
+                "targets": [{"id":"cpu","name":"CPU","available":true,"detail":"Compatible fallback"}]
+            });
+            v.build.prefill(
+                "llama.cpp",
+                "https://github.com/someone/llama.cpp",
+                "main",
+                None,
+                w,
+                cx,
+            );
+            v.manage.build_trusted = false;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("build-trust").is_some());
+        assert!(!view.read(cx).manage.build_trusted);
+        view.update(cx, |v, cx| {
+            v.manage.build_trusted = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(view.read(cx).manage.build_trusted);
+    })
+    .await;
+}

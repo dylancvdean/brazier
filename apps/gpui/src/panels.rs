@@ -132,13 +132,46 @@ pub fn task(
     control(id, label, false, cx)
         .when(destructive, |button| button.danger())
         .on_click(cx.listener(move |view, _, w, cx| {
-            if matches!(view.page, Page::Preferences(_))
-                && let A::Visit(page) = &action
-            {
-                view.execute(&shell::Entry::Visit(page.clone()), w, cx);
-                return;
+            if let A::Visit(page) = &action {
+                if matches!(view.page, Page::Preferences(_)) {
+                    view.execute(&shell::Entry::Visit(page.clone()), w, cx);
+                    return;
+                }
+                if view.guard_page_visit(page.clone(), w, cx) {
+                    return;
+                }
             }
+            if matches!(&action, A::Claim(..)) {
+                let job = Job::Work(action.clone());
+                if view.has_unsaved_edits(cx)
+                    && view.guard_host_job(
+                        match &action {
+                            A::Claim(review, save) => {
+                                Job::Work(A::Claim(review.clone(), *save))
+                            }
+                            _ => unreachable!(),
+                        },
+                        w,
+                        cx,
+                    )
+                {
+                    return;
+                }
+                let _ = job;
+            }
+            let ensure_runtime = match &action {
+                A::Recommended(_, entry) => {
+                    entry["bundle_id"].is_null()
+                        && entries(&entry["parts"]).is_empty()
+                        && entry["repo_id"].as_str().is_some_and(|repo| !repo.is_empty())
+                }
+                A::Download(..) => true,
+                _ => false,
+            };
             view.start(Job::Work(action.clone()));
+            if ensure_runtime {
+                view.install_runtime_target("llama.cpp", None, false, cx);
+            }
             cx.notify()
         }))
 }

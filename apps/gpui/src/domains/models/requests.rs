@@ -31,7 +31,7 @@ pub(super) fn refresh_model_files(current: &Page, page: &Page, panel: &Value) ->
     }
 }
 
-fn build_platform(hardware: &Value) -> Result<String> {
+pub(crate) fn build_platform(hardware: &Value) -> Result<String> {
     let os = hardware["os"].as_str().unwrap_or_default();
     let arch = match hardware["architecture"].as_str() {
         Some("x86_64") => "x64",
@@ -84,7 +84,7 @@ pub(crate) enum Edit {
     Sdcpp(SdcppOperation),
 }
 
-pub(super) async fn hub_files(api: &Daemon, repo: &str, engine: &str) -> Result<Value> {
+pub(crate) async fn hub_files(api: &Daemon, repo: &str, engine: &str) -> Result<Value> {
     let (owner, name) = repo.split_once('/').context("Expected owner/repo")?;
     let path = format!(
         "/api/v1/huggingface/models/{}/{}/files",
@@ -112,7 +112,7 @@ async fn hub_files_data(api: &Daemon, repo: &str, engine: &str) -> Result<Value>
     Ok(data)
 }
 
-async fn hub_trust(api: &Daemon, repo: &str) -> Result<Value> {
+pub(crate) async fn hub_trust(api: &Daemon, repo: &str) -> Result<Value> {
     let (owner, name) = repo.split_once('/').context("Expected owner/repo")?;
     let path = format!(
         "/api/v1/huggingface/models/{}/{}/trust",
@@ -925,19 +925,74 @@ pub(crate) async fn execute(
 }
 
 pub(crate) fn setup(category: &str, entry: &Value) -> Result<Value> {
-    let files = entry["files"]
-        .as_array()
-        .filter(|a| !a.is_empty())
-        .context("No compatible files")?;
-    let works:Vec<_>=files.iter()
+    let files = entry["files"].as_array().cloned().unwrap_or_default();
+    let works: Vec<Value> = files
+        .iter()
         .chain(entry["companion_files"].as_array().into_iter().flatten())
         .chain(entry["draft_files"].as_array().into_iter().flatten())
-        .map(|file|json!({"kind":"gguf","repo_id":entry["repo_id"],"filename":file,"revision":"main","engine":"llama.cpp"})).collect();
+        .map(|file| {
+            json!({
+                "kind": "gguf",
+                "repo_id": entry["repo_id"],
+                "filename": file,
+                "revision": "main",
+                "engine": "llama.cpp"
+            })
+        })
+        .collect();
+    let entry_variant = entry["variant"]
+        .as_str()
+        .filter(|variant| !variant.is_empty());
+    let mut bundles: Vec<Value> = Vec::new();
+    let parts = entry["parts"].as_array().map(Vec::as_slice).unwrap_or_default();
+    for part in parts {
+        let Some(bundle_id) = part["bundle_id"].as_str().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let variant = part["variant"]
+            .as_str()
+            .filter(|variant| !variant.is_empty())
+            .or(entry_variant);
+        let mut bundle = json!({
+            "bundle_id": bundle_id,
+            "variant": variant,
+            "role": part["role"],
+        });
+        if let Some(label) = part["label"].as_str().filter(|label| !label.is_empty()) {
+            bundle["label"] = json!(label);
+        }
+        bundles.push(bundle);
+    }
+    if parts.is_empty()
+        && let Some(bundle_id) = entry["bundle_id"].as_str().filter(|id| !id.is_empty())
+    {
+        let mut bundle = json!({
+            "bundle_id": bundle_id,
+            "variant": entry_variant,
+        });
+        if let Some(label) = entry["label"].as_str().filter(|label| !label.is_empty()) {
+            bundle["label"] = json!(label);
+            bundle["role"] = json!("model");
+        }
+        bundles.push(bundle);
+    }
+    ensure!(
+        !works.is_empty() || !bundles.is_empty(),
+        "No compatible files or bundles"
+    );
     let mut build = entry["runtime_build"].clone();
     if build.is_object() {
         build["jobs"] = json!(0);
     }
-    Ok(
-        json!({"recommendation_id":entry["id"],"categories":[category],"works":works,"build":build,"required_bytes":entry["bytes"].as_u64().unwrap_or_default()}),
-    )
+    let mut body = json!({
+        "recommendation_id": entry["id"],
+        "categories": [category],
+        "works": works,
+        "build": build,
+        "required_bytes": entry["bytes"].as_u64().unwrap_or_default(),
+    });
+    if !bundles.is_empty() {
+        body["bundles"] = json!(bundles);
+    }
+    Ok(body)
 }

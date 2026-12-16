@@ -1,6 +1,6 @@
 use super::*;
 use crate::workspace::{get, post, segment};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use daemon::{Daemon, checked};
 use reqwest::Method;
 use serde_json::json;
@@ -16,6 +16,7 @@ pub(crate) enum Operation {
     Key(String),
     Settings(Value),
     Torrent(String, &'static str),
+    Files(String, Vec<String>),
 }
 
 pub(super) async fn run(api: &Daemon, op: Operation, query: &str) -> Result<Value> {
@@ -63,6 +64,14 @@ pub(super) async fn run(api: &Daemon, op: Operation, query: &str) -> Result<Valu
             )
             .await?;
         }
+        Operation::Files(hash, files) => {
+            post(
+                api,
+                &format!("{ROOT}/torrents/{}", segment(&hash)?),
+                json!({"action":"files", "files":files}),
+            )
+            .await?;
+        }
     }
     let catalogue = checked(
         api.request(Method::GET, &format!("{ROOT}/catalogue"))
@@ -72,8 +81,9 @@ pub(super) async fn run(api: &Daemon, op: Operation, query: &str) -> Result<Valu
     let key_path = format!("{ROOT}/key");
     let (catalogue, client, key) =
         tokio::try_join!(catalogue, get(api, &torrents_path), get(api, &key_path))?;
+    let hardware = get(api, "/api/v1/hardware").await.unwrap_or(Value::Null);
     let mut data = json!({"catalogue":catalogue.json::<Value>().await?,"client":client,
-        "key_configured":key["configured"]});
+        "key_configured":key["configured"],"hardware":hardware});
     if !keep_preview {
         data["preview"] = preview;
     }
@@ -85,8 +95,10 @@ pub(crate) struct Form {
     key: Entity<InputState>,
     limits: [Entity<InputState>; 3],
     selected: std::collections::BTreeSet<String>,
+    file_edits: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     acknowledged: bool,
     engine: &'static str,
+    pub(crate) limit_error: Option<String>,
 }
 
 const LIMITS: [(&str, &str); 3] = [
@@ -100,13 +112,19 @@ fn limit_settings(original: &Value, limits: [&str; 3]) -> Result<Value> {
     for (i, raw) in limits.into_iter().enumerate() {
         let (key, label) = LIMITS[i];
         let value = if i == 2 {
-            let ratio: f64 = raw.trim().parse()?;
-            ensure!((0.0..=1000.0).contains(&ratio), "{label} must be 0–1000.");
+            let field = crate::ember::NumericField::decimal(label, 0.0, 1000.0);
+            let ratio = field
+                .parse(raw)
+                .map_err(|error| anyhow::anyhow!(error))?
+                .ok_or_else(|| anyhow::anyhow!("{label} is required."))?;
             json!(ratio)
         } else {
-            let rate: u32 = raw.trim().parse()?;
-            ensure!(rate <= 4_000_000, "{label} must be 0–4000000.");
-            json!(rate)
+            let field = crate::ember::NumericField::integer(label, 0, 4_000_000);
+            let rate = field
+                .parse(raw)
+                .map_err(|error| anyhow::anyhow!(error))?
+                .ok_or_else(|| anyhow::anyhow!("{label} is required."))?;
+            json!(rate as u64)
         };
         if value != original[key] {
             patch[key] = value;
@@ -128,8 +146,10 @@ impl Form {
             key,
             limits,
             selected: Default::default(),
+            file_edits: Default::default(),
             acknowledged: false,
             engine: "files",
+            limit_error: None,
         }
     }
 
@@ -146,6 +166,17 @@ impl Form {
             data["preview"] = preview.clone();
         } else {
             self.reset_preview(&Value::Null);
+        }
+        // Drop local per-torrent edits once the host confirms the same selection.
+        for torrent in entries(&data["client"]["torrents"]) {
+            let hash = text(&torrent["hash"]);
+            let server: std::collections::BTreeSet<String> = entries(&torrent["selected"])
+                .iter()
+                .map(|path| text(path))
+                .collect();
+            if self.file_edits.get(&hash).is_some_and(|local| *local == server) {
+                self.file_edits.remove(&hash);
+            }
         }
         let settings = &data["client"]["settings"];
         for (i, (key, _)) in LIMITS.iter().enumerate() {
@@ -182,7 +213,7 @@ impl Form {
 }
 
 impl Desktop {
-    pub(super) fn pirate(&mut self, op: Operation, cx: &mut Context<Self>) {
+    pub(crate) fn pirate(&mut self, op: Operation, cx: &mut Context<Self>) {
         let query = self.manage.pirate.query.read(cx).value().trim().to_owned();
         self.start(Job::Work(A::ModelManage(requests::Edit::Pirate(op, query))));
         cx.notify();
@@ -292,15 +323,16 @@ impl Desktop {
         if data["preview"].is_object() {
             panel = panel.child(self.pirate_preview(&data["preview"], consent, cx));
         }
+        let pirate_form = &self.manage.pirate;
         let mut torrents = section_card(cx).child(heading("Torrent activity"));
         if entries(&data["client"]["torrents"]).is_empty() {
             torrents = torrents.child(caption("No torrents on this host.", cx));
         }
         for (i, torrent) in entries(&data["client"]["torrents"]).iter().enumerate() {
             let hash = text(&torrent["hash"]);
+            let repo = text(&torrent["repo"]);
+            let revision = text(&torrent["revision"]);
             let stats = &torrent["stats"];
-            let transferred = stats["progress_bytes"].as_u64().unwrap_or_default() as f64 / 1e6;
-            let total = stats["total_bytes"].as_u64().unwrap_or_default() as f64 / 1e6;
             let fallback = torrent["http_fallback"] == true;
             let paused = stats.is_null() || stats["state"] == "paused";
             let downloaded = stats["progress_bytes"].as_u64().unwrap_or_default();
@@ -310,12 +342,22 @@ impl Desktop {
             } else {
                 0.0
             };
-            let uploaded = stats["uploaded_bytes"].as_u64().unwrap_or_default() as f64 / 1e6;
-            let ratio = stats["ratio"].as_f64().unwrap_or_default();
-            let download_rate = stats["download_rate"].as_u64().unwrap_or_default() as f64 / 1e6;
-            let upload_rate = stats["upload_rate"].as_u64().unwrap_or_default() as f64 / 1e6;
-            let peers = stats["peers"].as_u64().unwrap_or_default();
-            let seeds = stats["seeds"].as_u64().unwrap_or_default();
+            let uploaded = stats["uploaded_bytes"].as_u64().unwrap_or_default();
+            let ratio = stats["ratio"]
+                .as_f64()
+                .or_else(|| {
+                    (total_bytes > 0).then_some(uploaded as f64 / total_bytes as f64)
+                })
+                .unwrap_or_default();
+            let live = &stats["live"];
+            let peer_stats = &live["snapshot"]["peer_stats"];
+            let live_peers = peer_stats["live"].as_u64().unwrap_or_default();
+            let live_seeds = peer_stats["live_seeders"].as_u64().unwrap_or_default();
+            let seen = peer_stats["seen"].as_u64().unwrap_or_default();
+            let download_mbps = live["download_speed"]["mbps"].as_f64().unwrap_or_default();
+            let upload_mbps = live["upload_speed"]["mbps"].as_f64().unwrap_or_default();
+            let download_rate = (download_mbps * 1024.0 * 1024.0) as u64;
+            let upload_rate = (upload_mbps * 1024.0 * 1024.0) as u64;
             let mut actions = row().gap(px(space::SM)).flex_wrap();
             for (op, label, disabled) in [
                 (
@@ -333,7 +375,6 @@ impl Desktop {
                 ),
                 ("recheck", "Recheck", fallback || consent.is_none()),
                 ("fallback", "HTTP Fallback", fallback || consent.is_none()),
-                ("remove", "Remove Torrent", false),
             ] {
                 if op == "fallback" && torrent["engine"] == "index" {
                     continue;
@@ -346,60 +387,278 @@ impl Desktop {
                     cx,
                 ));
             }
-            torrents = torrents.child(
-                column()
-                    .gap(px(space::XS))
-                    .pt(px(space::SM))
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(text(&torrent["repo"]))
-                    .child(caption(
-                        format!(
-                            "{} · {transferred:.1} / {total:.1} MB{}",
-                            if fallback {
-                                "HTTP fallback".to_owned()
-                            } else {
-                                let state = text(&stats["state"]);
-                                if state.is_empty() { "queued".into() } else { state }
-                            },
-                            if torrent["installed"] == true {
-                                " · Installed"
-                            } else {
-                                ""
-                            }
-                        ),
-                        cx,
-                    ))
-                    .when(!stats.is_null() && !fallback, |d| {
-                        d.child(
-                            div()
-                                .h(px(5.))
-                                .w_full()
-                                .rounded_full()
-                                .bg(cx.theme().secondary)
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(progress))
-                                        .rounded_full()
-                                        .bg(cx.theme().primary),
-                                ),
+            let remove_hash = hash.clone();
+            actions = actions.child(
+                control(("remove-torrent", i), "Remove Torrent", false, cx)
+                    .danger()
+                    .disabled(self.busy)
+                    .on_click(cx.listener(move |v, _, window, cx| {
+                        v.confirm_remove_torrent(remove_hash.clone(), window, cx);
+                    })),
+            );
+            let output_folder = torrent["details"]["output_folder"]
+                .as_str()
+                .or_else(|| torrent["output_dir"].as_str())
+                .or_else(|| torrent["path"].as_str())
+                .filter(|path| !path.is_empty());
+            let copy_key = format!("copy-pirate-{i}");
+            let copied = self.copy_feedback_is_copied(&copy_key);
+            let details_files = entries(&torrent["details"]["files"])
+                .iter()
+                .filter(|file| file["attributes"]["padding"] != true)
+                .cloned()
+                .collect::<Vec<_>>();
+            let server_selected: std::collections::BTreeSet<String> = entries(&torrent["selected"])
+                .iter()
+                .map(|path| text(path))
+                .collect();
+            let selected = pirate_form
+                .file_edits
+                .get(&hash)
+                .cloned()
+                .unwrap_or_else(|| server_selected.clone());
+            let edited = pirate_form.file_edits.contains_key(&hash);
+            let mut detail_col = column()
+                .gap(px(space::XS))
+                .pt(px(space::SM))
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(
+                    row()
+                        .gap_2()
+                        .flex_wrap()
+                        .items_center()
+                        .child(
+                            crate::ember::ellipsis(
+                                ("pirate-repo", i),
+                                repo.clone(),
+                                cx,
+                            )
+                            .font_weight(FontWeight::MEDIUM),
                         )
                         .child(caption(
                             format!(
-                                "↑ {uploaded:.1} MB · ratio {ratio:.2} · ↓ {download_rate:.2} MB/s · ↑ {upload_rate:.2} MB/s · {peers} peers · {seeds} seeds",
+                                "{} · {} · {}",
+                                if revision.is_empty() {
+                                    "main".to_owned()
+                                } else {
+                                    format!("rev {}", &revision[..revision.len().min(12)])
+                                },
+                                if fallback {
+                                    "HTTP fallback".to_owned()
+                                } else {
+                                    let state = text(&stats["state"]);
+                                    if state.is_empty() {
+                                        "queued".into()
+                                    } else {
+                                        state
+                                    }
+                                },
+                                if torrent["installed"] == true {
+                                    "Installed"
+                                } else {
+                                    "In library"
+                                }
                             ),
                             cx,
                         ))
-                    })
-                    .when_some(torrent["output_dir"].as_str().or_else(|| torrent["path"].as_str()), |d, path| {
-                        d.child(caption(format!("Output · {path}"), cx))
-                    })
-                    .when_some(torrent["error"].as_str(), |d, error| {
-                        d.child(crate::ember::notice_kind(error.to_owned(), crate::ember::NoticeKind::Error, cx))
-                    })
-                    .child(actions),
-            );
+                        .child(
+                            row()
+                                .gap_1()
+                                .child(
+                                    crate::ember::middle_ellipsis(
+                                        ("pirate-hash", i),
+                                        hash.clone(),
+                                        cx,
+                                    )
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground),
+                                )
+                                .child(crate::ember::copy_button(
+                                    ("copy-pirate", i),
+                                    copy_key,
+                                    "Copy",
+                                    hash.clone(),
+                                    copied,
+                                    cx,
+                                )),
+                        ),
+                )
+                .child(caption(
+                    format!(
+                        "{} / {}{}",
+                        downloads::format_bytes(downloaded),
+                        downloads::format_bytes(total_bytes),
+                        if torrent["engine"].as_str().is_some_and(|engine| !engine.is_empty()) {
+                            format!(" · engine {}", text(&torrent["engine"]))
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    cx,
+                ));
+            if !stats.is_null() && !fallback {
+                detail_col = detail_col.child(
+                    div()
+                        .h(px(5.))
+                        .w_full()
+                        .rounded_full()
+                        .bg(cx.theme().secondary)
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(progress))
+                                .rounded_full()
+                                .bg(cx.theme().primary),
+                        ),
+                );
+                let peer_line = if live.is_object() {
+                    format!(
+                        "↓ {}/s · ↑ {}/s · {live_peers} peers ({live_seeds} seeds) · {seen} seen",
+                        downloads::format_bytes(download_rate),
+                        downloads::format_bytes(upload_rate),
+                    )
+                } else {
+                    format!(
+                        "↓ {}/s · ↑ {}/s · {live_peers} peers ({live_seeds} seeds)",
+                        downloads::format_bytes(download_rate),
+                        downloads::format_bytes(upload_rate),
+                    )
+                };
+                detail_col = detail_col
+                    .child(caption(
+                        format!(
+                            "↑ {} · ratio {ratio:.2}",
+                            downloads::format_bytes(uploaded)
+                        ),
+                        cx,
+                    ))
+                    .child(caption(peer_line, cx));
+            }
+            if let Some(path) = output_folder {
+                detail_col = detail_col.child(
+                    row()
+                        .gap_2()
+                        .child(caption("Output folder", cx))
+                        .child(
+                            crate::ember::middle_ellipsis(
+                                ("pirate-output", i),
+                                path.to_owned(),
+                                cx,
+                            )
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground),
+                        ),
+                );
+            }
+            if !details_files.is_empty() {
+                let mut files_col = column().gap_1().pt_1();
+                for (fi, file) in details_files.iter().enumerate() {
+                    let path = text(&file["name"]);
+                    let length = file["length"]
+                        .as_u64()
+                        .or_else(|| file["size"].as_u64())
+                        .unwrap_or_default();
+                    let path_for_toggle = path.clone();
+                    let hash_for_toggle = hash.clone();
+                    let server_selected_for_toggle = server_selected.clone();
+                    files_col = files_col.child(
+                        crate::ember::toggle(("pirate-torrent-file", i * 128 + fi))
+                            .label(format!(
+                                "{} · {}",
+                                path_for_toggle,
+                                downloads::format_bytes(length)
+                            ))
+                            .checked(selected.contains(&path))
+                            .disabled(self.busy || torrent["engine"] == "index")
+                            .on_change(cx.listener(move |v, on, _, cx| {
+                                let entry = v
+                                    .manage
+                                    .pirate
+                                    .file_edits
+                                    .entry(hash_for_toggle.clone())
+                                    .or_insert_with(|| server_selected_for_toggle.clone());
+                                if *on {
+                                    entry.insert(path_for_toggle.clone());
+                                } else {
+                                    entry.remove(&path_for_toggle);
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                if edited {
+                    let files: Vec<String> = selected.iter().cloned().collect();
+                    let hash_for_apply = hash.clone();
+                    let server_for_cancel = hash.clone();
+                    files_col = files_col.child(
+                        row()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                control(("apply-pirate-files", i), "Apply File Selection", true, cx)
+                                    .disabled(
+                                        self.busy
+                                            || consent.is_none()
+                                            || files.is_empty()
+                                            || selected == server_selected,
+                                    )
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.pirate(
+                                            Operation::Files(
+                                                hash_for_apply.clone(),
+                                                files.clone(),
+                                            ),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                control(("cancel-pirate-files", i), "Cancel", false, cx)
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.manage.pirate.file_edits.remove(&server_for_cancel);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(caption(
+                                format!(
+                                    "{} of {} files selected · {}",
+                                    selected.len(),
+                                    details_files.len(),
+                                    downloads::format_bytes(
+                                        details_files
+                                            .iter()
+                                            .filter(|file| selected.contains(&text(&file["name"])))
+                                            .filter_map(|file| {
+                                                file["length"]
+                                                    .as_u64()
+                                                    .or_else(|| file["size"].as_u64())
+                                            })
+                                            .sum::<u64>()
+                                    )
+                                ),
+                                cx,
+                            )),
+                    );
+                }
+                detail_col = detail_col.child(
+                    crate::ember::section_label("Files in torrent", cx),
+                ).child(files_col);
+            }
+            if let Some(error) = torrent["error"]
+                .as_str()
+                .or_else(|| stats["error"].as_str())
+                .filter(|error| !error.is_empty())
+            {
+                detail_col = detail_col.child(crate::ember::notice_kind(
+                    error.to_owned(),
+                    crate::ember::NoticeKind::Error,
+                    cx,
+                ));
+            }
+            detail_col = detail_col.child(actions);
+            torrents = torrents.child(detail_col);
         }
         panel = panel.child(torrents);
         for (i, listing) in entries(&catalogue["models"]).iter().enumerate() {
@@ -430,7 +689,7 @@ impl Desktop {
                                         .as_u64()
                                         .or_else(|| listing["size_bytes"].as_u64())
                                     {
-                                        meta.push(format!("{:.1} GB", bytes as f64 / 1e9));
+                                        meta.push(downloads::format_bytes(bytes));
                                     }
                                     if let Some(url) = listing["url"].as_str().filter(|u| !u.is_empty()) {
                                         meta.push(url.to_owned());
@@ -484,6 +743,9 @@ impl Desktop {
             );
         }
         let original = settings.clone();
+        if let Some(error) = &self.manage.pirate.limit_error {
+            card = card.child(caption(error.clone(), cx).text_color(cx.theme().danger));
+        }
         card.child(
             control("pf-limits", "Save Limits", false, cx)
                 .disabled(self.busy)
@@ -496,10 +758,16 @@ impl Desktop {
                         .map(|input| input.read(cx).value().to_string());
                     match limit_settings(&original, raw.each_ref().map(String::as_str)) {
                         Ok(settings) if settings != json!({}) => {
+                            v.manage.pirate.limit_error = None;
                             v.pirate(Operation::Settings(settings), cx)
                         }
-                        Ok(_) => {}
-                        Err(error) => v.notice = format!("Invalid torrent limits: {error}"),
+                        Ok(_) => {
+                            v.manage.pirate.limit_error = Some("No limit changes to save.".into());
+                        }
+                        Err(error) => {
+                            v.manage.pirate.limit_error =
+                                Some(format!("Invalid torrent limits: {error}"));
+                        }
                     }
                     cx.notify();
                 })),
@@ -512,6 +780,10 @@ impl Desktop {
             },
             cx,
         ))
+        .child(
+            control("pirate-open-settings", "Open Pirate Face settings", false, cx)
+                .on_click(|_, _, cx| cx.open_url("https://pirateface.co/settings")),
+        )
         .child(
             row()
                 .gap(px(space::SM))
@@ -547,18 +819,32 @@ impl Desktop {
     fn pirate_preview(&self, preview: &Value, seeding: Option<bool>, cx: &Context<Self>) -> Div {
         let form = &self.manage.pirate;
         let repo = text(&preview["requested_repo"]);
+        let seeders = preview["listing"]["seeders"]
+            .as_u64()
+            .map(|count| format!("{count} seeders"))
+            .unwrap_or_else(|| "seeders unknown".to_owned());
+        let model_url = format!("https://pirateface.co/{repo}");
         let mut card = section_card(cx).child(
             row()
                 .gap_2()
                 .flex_wrap()
+                .items_center()
                 .child(heading(repo.clone()))
                 .when(preview["listing"]["gated"] == true, |r| {
                     r.child(crate::ember::badge("Gated", crate::ember::Tone::Warning, cx))
-                }),
+                })
+                .child(
+                    control("pirate-open-model", "Model & license", false, cx).on_click(
+                        move |_, _, cx| cx.open_url(&model_url),
+                    ),
+                ),
         ).child(caption(
             format!(
-                "Revision {} · choose all shards for split GGUFs or all snapshot files for MLX.",
-                text(&preview["listing"]["revision"])
+                "Revision {} · {seeders} · choose all shards for split GGUFs or all snapshot files for MLX.",
+                {
+                    let revision = text(&preview["listing"]["revision"]);
+                    revision.chars().take(12).collect::<String>()
+                }
             ),
             cx,
         ))
@@ -597,6 +883,16 @@ impl Desktop {
             .filter(|file| form.selected.contains(&text(&file["path"])))
             .filter_map(|file| file["size"].as_u64())
             .sum();
+        let fit_label = if form.selected.is_empty() {
+            "Select files to estimate fit".to_owned()
+        } else {
+            let hardware = &self.panel["pirate"]["hardware"];
+            if hardware.is_null() {
+                quant::fit_label(quant::QuantFit::Unknown).to_owned()
+            } else {
+                quant::fit_label(quant::generation_fit(Some(selected_bytes), hardware)).to_owned()
+            }
+        };
         card = card.child(
             row()
                 .gap_2()
@@ -621,9 +917,9 @@ impl Desktop {
                 )
                 .child(caption(
                     format!(
-                        "{} selected · {:.1} MB",
+                        "{} selected · {} · {fit_label}",
                         form.selected.len(),
-                        selected_bytes as f64 / 1e6
+                        downloads::format_bytes(selected_bytes)
                     ),
                     cx,
                 )),
@@ -633,8 +929,8 @@ impl Desktop {
             card = card.child(
                 crate::ember::toggle(("pirate-file", i))
                     .label(format!(
-                        "{path} · {:.1} MB",
-                        file["size"].as_u64().unwrap_or_default() as f64 / 1e6
+                        "{path} · {}",
+                        downloads::format_bytes(file["size"].as_u64().unwrap_or_default())
                     ))
                     .checked(form.selected.contains(&path))
                     .disabled(self.busy)

@@ -86,7 +86,117 @@ fn field_display(key: &str, value: &Value) -> String {
     value
         .as_str()
         .map(str::to_owned)
+        .or_else(|| value.as_f64().map(crate::ember::format_decimal))
         .unwrap_or_else(|| value.to_string())
+}
+
+fn numeric_field(key: &str) -> Option<crate::ember::NumericField> {
+    use crate::ember::NumericField;
+    Some(match key {
+        "temperature" | "temperature_whisper" => NumericField::decimal("Temperature", 0., 2.),
+        "top_p" => NumericField::decimal("Top P", 0., 1.),
+        "top_k" => NumericField::integer("Top K", 0, 1000),
+        "min_p" => NumericField::decimal("Min P", 0., 1.),
+        "typical_p" => NumericField::decimal("Typical P", 0., 1.),
+        "repeat_penalty" => NumericField::decimal("Repetition penalty", 0., 10.),
+        "presence_penalty" | "frequency_penalty" => NumericField::decimal("Penalty", -2., 2.),
+        "context_size" => NumericField::integer("Context length", 1, u32::MAX as i64),
+        "max_tokens" => NumericField::integer("Max tokens", 1, u32::MAX as i64),
+        "reasoning_budget_tokens" => NumericField::integer("Thinking budget", 1, u32::MAX as i64),
+        "threads" => NumericField::integer("Threads", 1, 4096),
+        "gpu_layers" => NumericField::integer("GPU layers", -1, 999),
+        "batch_size" | "ubatch_size" => NumericField::integer("Batch size", 1, 8192),
+        "max_subagents" => NumericField::integer("Max subagents", 1, 16),
+        "main_gpu" => NumericField::integer("Main GPU", 0, 16),
+        "n_cpu_moe" => NumericField::integer("MoE layers on CPU", 0, 999),
+        "repeat_last_n" => NumericField::integer("Repetition window", -1, 1_000_000),
+        "seed" => NumericField::integer("Seed", -1, i64::MAX),
+        "gpu_memory_gib" | "ram_memory_gib" => NumericField::decimal("Memory budget", 0., 1_048_576.),
+        "width" | "height" => NumericField::integer("Size", 64, 8192),
+        "steps" => NumericField::integer("Steps", 1, 500),
+        "cfg_scale" => NumericField::decimal("CFG scale", 0., 50.),
+        "guidance" => NumericField::decimal("Guidance", 0., 50.),
+        "img_cfg_scale" => NumericField::decimal("Image CFG scale", 0., 50.),
+        "batch_count" => NumericField::integer("Batch count", 1, 64),
+        "strength" => NumericField::decimal("Strength", 0., 1.),
+        "clip_skip" => NumericField::integer("CLIP skip", 0, 32),
+        "eta" => NumericField::decimal("Eta", 0., 2.),
+        "slg_scale" => NumericField::decimal("Skip-layer guidance", 0., 10.),
+        "skip_layer_start" | "skip_layer_end" => NumericField::integer("Skip layer", 0, 999),
+        "flow_shift" => NumericField::decimal("Flow shift", 0., 100.),
+        "max_vram" => NumericField::decimal("GPU graph budget", 0., 1_048_576.),
+        "video_frames" => NumericField::integer("Frames", 1, 1024),
+        "fps" => NumericField::integer("FPS", 1, 120),
+        "mirostat" => NumericField::integer("Mirostat", 0, 2),
+        "mirostat_tau" => NumericField::decimal("Mirostat tau", 0., 100.),
+        "mirostat_eta" => NumericField::decimal("Mirostat eta", 0., 10.),
+        "dry_multiplier" => NumericField::decimal("DRY multiplier", 0., 100.),
+        "dry_base" => NumericField::decimal("DRY base", 1., 100.),
+        "dry_allowed_length" => NumericField::integer("DRY allowed length", 1, 100_000),
+        "mtp_draft_tokens" => NumericField::integer("MTP draft tokens", 1, 1024),
+        "rope_freq_base" | "rope_freq_scale" | "yarn_orig_ctx" => NumericField::decimal("RoPE value", 0., 1_000_000.),
+        "defrag_threshold" => NumericField::decimal("Defrag threshold", 0., 1.),
+        "beam_size" | "best_of" => NumericField::integer("Decoding beams", 1, 64),
+        "max_context" | "max_len" | "lookahead" => NumericField::integer("Transcription window", 0, 1_000_000),
+        "word_threshold" | "entropy_threshold" | "logprob_threshold" | "no_speech_threshold" => NumericField::decimal("Threshold", -100., 100.),
+        _ => return None,
+    })
+}
+
+fn profile_field_help(key: &str) -> Option<String> {
+    let field = numeric_field(key);
+    let text = match key {
+        "gpu_memory_gib" => "Maximum GPU memory this model may use, in GiB. Leave blank to inherit.",
+        "ram_memory_gib" => "Maximum system RAM this model may use, in GiB.",
+        "ssd_streaming" => "Stream layers from disk when the model does not fit in memory.",
+        "context_size" => "Prompt context window in tokens. Must not exceed the model's trained maximum.",
+        "max_tokens" => "Maximum generated tokens per reply. Blank uses the model default.",
+        "temperature" => "Sampling randomness: 0 is deterministic, 2 is most creative. Step 0.05.",
+        "top_p" => "Nucleus sampling cutoff from 0 to 1. Lower values are more focused.",
+        "top_k" => "Only sample from the K most likely tokens. 0 disables the cutoff.",
+        "min_p" => "Minimum relative probability for sampled tokens (0–1).",
+        "typical_p" => "Typical sampling mass cutoff (0–1).",
+        "repeat_penalty" => "Penalty applied to recently repeated tokens (1.0 = off).",
+        "repeat_last_n" => "How many recent tokens the repetition penalty considers (-1 = context size).",
+        "presence_penalty" | "frequency_penalty" => "OpenAI-style token penalty from -2 to 2.",
+        "reasoning_budget_tokens" => "Thinking token budget used when reasoning mode is budget.",
+        "gpu_layers" => "Layers offloaded to the GPU. -1 lets llama.cpp choose automatically; 0 keeps weights on CPU.",
+        "threads" => "CPU worker threads (1–4096). Blank inherits the host setting.",
+        "batch_size" => "Prompt batch size processed per step (32–8192).",
+        "ubatch_size" => "Physical micro-batch size (1–8192).",
+        "flash_attention" => "Enable flash attention for lower memory use on supported GPUs.",
+        "enable_reasoning" => "Let a reasoning model think before answering.",
+        "drop_reasoning_between_turns" => "Omit earlier thinking from multi-turn context to save tokens.",
+        "max_subagents" => "Most concurrent subagents this model may coordinate (1–16).",
+        "width" | "height" => "Generation size in pixels (64–8192).",
+        "steps" => "Diffusion sampling steps (1–500). More steps cost more time.",
+        "cfg_scale" => "Classifier-free guidance scale. Distilled models often use 1.",
+        "guidance" => "Distilled guidance scale used by Flow/Flux families.",
+        "video_frames" => "Number of frames in a generated clip (1–1024).",
+        "fps" => "Frames per second of the generated clip (1–120).",
+        "max_vram" => "GPU graph memory budget in GiB (0–1048576).",
+        "seed" => "Random seed. -1 chooses a new seed each run.",
+        "temperature_whisper" => "Decoding randomness for transcription (0–1).",
+        "beam_size" | "best_of" => "Beam search width (1–64). Higher is slower but can be more accurate.",
+        "language" => "Spoken language code such as en, de, or auto.",
+        "translate" => "Translate the transcript to English.",
+        "vae_tiling" | "vae_on_cpu" | "clip_on_cpu" | "diffusion_fa" => "Memory-saving option; leave on Default unless you hit out-of-memory errors.",
+        "offload_to_cpu" => "Move idle model components to system RAM.",
+        "auto_fit" => "Let stable-diffusion.cpp choose placement automatically.",
+        "stream_layers" => "Stream weights through VRAM per layer to reduce peak memory.",
+        _ => "",
+    };
+    if let Some(field) = field {
+        if text.is_empty() {
+            Some(field.range_message())
+        } else {
+            Some(format!("{text} {}", field.range_message()))
+        }
+    } else if !text.is_empty() {
+        Some(text.to_owned())
+    } else {
+        None
+    }
 }
 
 fn select_options(key: &str) -> Option<&'static [&'static str]> {
@@ -607,6 +717,38 @@ impl Editor {
         }
     }
 
+    pub(crate) fn reset_fields(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
+        for (key, _, input) in &self.fields {
+            let value = &self.original[*key];
+            let display = if value.is_null() {
+                String::new()
+            } else {
+                field_display(key, value)
+            };
+            input.update(cx, |state, cx| state.set_value(display, window, cx));
+        }
+        for (key, area) in &self.areas {
+            let value = &self.original[*key];
+            let display = if value.is_null() {
+                String::new()
+            } else {
+                field_display(key, value)
+            };
+            area.update(cx, |state, cx| state.set_value(display, window, cx));
+        }
+        self.loras = self.original["loras"].as_array().cloned().unwrap_or_default();
+        self.control_nets = self.original["control_nets"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        self.explicit_empty.clear();
+        self.error = None;
+    }
+
     pub(crate) fn is_empty(&self, cx: &App) -> bool {
         self.collect(cx)
             .map(|profile| profile_is_empty(&profile))
@@ -734,7 +876,31 @@ impl Editor {
             {
                 continue;
             }
-            let parsed = convert(&raw, ty).with_context(|| key.to_string())?;
+            let parsed = if raw.trim().is_empty() {
+                Value::Null
+            } else if matches!(ty, Number)
+                && let Some(field) = numeric_field(key)
+            {
+                match field.parse(&raw) {
+                    Ok(Some(value)) => {
+                        if field.integer {
+                            json!(value as i64)
+                        } else {
+                            json!(value)
+                        }
+                    }
+                    Ok(None) => Value::Null,
+                    Err(message) => {
+                        return Err(anyhow::anyhow!(
+                            "{}: {}",
+                            profile_field_label(key),
+                            message
+                        ));
+                    }
+                }
+            } else {
+                convert(&raw, ty).with_context(|| profile_field_label(key))?
+            };
             if parsed != self.original[key] {
                 value[key] = parsed;
             } else if let Some(object) = value.as_object_mut()
@@ -923,6 +1089,82 @@ pub const ENGINES: &[(&str, &str, &str)] = &[
     ("whisperkit", "argmaxinc/argmax-oss-swift", "main"),
 ];
 
+fn host_platform() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "macos-arm64",
+        ("macos", _) => "macos-x64",
+        ("linux", "aarch64") => "linux-arm64",
+        ("linux", _) => "linux-x64",
+        ("windows", "aarch64") => "windows-arm64",
+        ("windows", _) => "windows-x64",
+        _ => "unsupported",
+    }
+}
+
+pub(crate) fn build_engine_supported(engine: &str) -> bool {
+    let platform = host_platform();
+    match engine {
+        "llama.cpp" | "whisper.cpp" | "stable-diffusion.cpp" => platform != "unsupported",
+        "mlx-lm" | "mlx-vlm" | "fish-mlx" | "whisperkit" => platform == "macos-arm64",
+        "vllm" => matches!(platform, "linux-x64" | "linux-arm64" | "macos-arm64"),
+        "vllm-omni" => matches!(platform, "linux-x64" | "linux-arm64"),
+        "streaming-asr" => !matches!(platform, "windows-x64" | "windows-arm64"),
+        _ => false,
+    }
+}
+
+pub(crate) fn build_targets_for(engine: &str) -> Vec<&'static str> {
+    if engine == "vllm" {
+        return if host_platform() == "macos-arm64" {
+            vec!["metal"]
+        } else {
+            vec!["cpu", "cuda", "rocm"]
+        };
+    }
+    match host_platform() {
+        "macos-arm64" | "macos-x64" => vec!["auto", "cpu", "metal"],
+        "linux-x64" | "linux-arm64" => vec!["auto", "cpu", "cuda", "rocm", "vulkan", "sycl"],
+        "windows-x64" | "windows-arm64" => vec!["auto", "cpu", "cuda", "vulkan"],
+        _ => vec!["auto", "cpu"],
+    }
+}
+
+pub(crate) fn build_repo_trusted(engine: &str, repository: &str) -> bool {
+    let normalized = repository
+        .trim()
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .to_ascii_lowercase();
+    let allowed: &[&str] = match engine {
+        "llama.cpp" => &[
+            "https://github.com/ggml-org/llama.cpp",
+            "https://github.com/ggerganov/llama.cpp",
+        ],
+        "whisper.cpp" => &[
+            "https://github.com/ggml-org/whisper.cpp",
+            "https://github.com/ggerganov/whisper.cpp",
+        ],
+        "stable-diffusion.cpp" => &["https://github.com/leejet/stable-diffusion.cpp"],
+        "mlx-lm" | "fish-mlx" => &["https://github.com/ml-explore/mlx-lm"],
+        "mlx-vlm" => &["https://github.com/blaizzy/mlx-vlm"],
+        "vllm" => &[
+            "https://github.com/vllm-project/vllm",
+            "https://github.com/vllm-project/vllm-metal",
+        ],
+        "vllm-omni" => &["https://github.com/vllm-project/vllm-omni"],
+        "streaming-asr" => &[
+            "https://github.com/huggingface/transformers",
+            "https://github.com/huggingface/transformers.git",
+        ],
+        "whisperkit" => &[
+            "https://github.com/argmaxinc/argmax-oss-swift",
+            "https://github.com/argmaxinc/whisperkit",
+        ],
+        _ => &[],
+    };
+    allowed.iter().any(|candidate| normalized == *candidate)
+}
+
 pub struct Build {
     engine: usize,
     target: &'static str,
@@ -952,13 +1194,50 @@ impl Build {
         };
         build.choose(0, window, cx);
         for input in [&build.repo, &build.revision] {
-            cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify())
-                .detach();
+            cx.subscribe(input, |v, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    v.manage.build_trusted = false;
+                }
+                cx.notify();
+            })
+            .detach();
         }
         build
     }
+
+    pub(crate) fn prefill(
+        &mut self,
+        engine: &str,
+        repository: &str,
+        revision: &str,
+        name: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
+        if let Some(index) = ENGINES.iter().position(|(candidate, ..)| *candidate == engine) {
+            self.choose(index, window, cx);
+        }
+        self.repo.update(cx, |state, cx| {
+            state.set_value(repository.to_owned(), window, cx)
+        });
+        self.revision.update(cx, |state, cx| {
+            state.set_value(
+                if revision.is_empty() { "main" } else { revision }.to_owned(),
+                window,
+                cx,
+            )
+        });
+        let name_value = name.unwrap_or_default();
+        self.name.update(cx, |state, cx| {
+            state.set_value(name_value.to_owned(), window, cx)
+        });
+    }
     fn choose(&mut self, i: usize, window: &mut Window, cx: &mut Context<Desktop>) {
         self.engine = i;
+        let targets = build_targets_for(ENGINES[i].0);
+        if !targets.contains(&self.target) {
+            self.target = targets.first().copied().unwrap_or("auto");
+        }
         self.repo.update(cx, |s, cx| {
             s.set_value(format!("https://github.com/{}", ENGINES[i].1), window, cx)
         });
@@ -976,7 +1255,20 @@ impl Build {
 
     fn plan(&self, cx: &App) -> Result<Value> {
         let mut plan = self.source(cx);
-        let url = reqwest::Url::parse(plan["repository"].as_str().unwrap_or_default())?;
+        let engine = plan["engine"].as_str().unwrap_or_default();
+        ensure!(
+            build_engine_supported(engine),
+            "{engine} is not supported on this platform."
+        );
+        let target = plan["target"].as_str().unwrap_or_default();
+        let allowed = build_targets_for(engine);
+        ensure!(
+            allowed.contains(&target),
+            "{} is not a valid target for {engine} on this platform.",
+            target
+        );
+        let url = reqwest::Url::parse(plan["repository"].as_str().unwrap_or_default())
+            .context("Enter a valid HTTPS repository URL")?;
         ensure!(
             url.scheme() == "https"
                 && url.username().is_empty()
@@ -990,15 +1282,20 @@ impl Build {
             !revision.is_empty() && !revision.starts_with('-'),
             "Enter a branch, tag or commit"
         );
-        let jobs = self.jobs.read(cx).value();
-        let jobs = jobs.trim();
-        let jobs = if jobs.is_empty() {
+        let jobs_raw = self.jobs.read(cx).value();
+        let jobs = if jobs_raw.trim().is_empty() {
             None
         } else {
-            Some(
-                jobs.parse::<std::num::NonZeroU16>()
-                    .context("Use a positive job count")?,
-            )
+            let field = crate::ember::NumericField::optional_integer(
+                "Parallel build jobs",
+                1,
+                65535,
+            );
+            match field.parse(&jobs_raw) {
+                Ok(Some(value)) => Some(value as u16),
+                Ok(None) => None,
+                Err(message) => return Err(anyhow::anyhow!(message)),
+            }
         };
         let name = self.name.read(cx).value();
         let name = name.trim();
@@ -2066,12 +2363,22 @@ impl Editor {
                         .child(crate::ember::field(input, cx).disabled(disabled))
                 }
             };
+            let field_widget = if let Some(help) = profile_field_help(key) {
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(field_widget)
+                    .child(caption(help, cx))
+            } else {
+                field_widget
+            };
             rows.push(
                 row()
                     .gap_2()
                     .flex_shrink_0()
                     .items_start()
-                    .child(div().w(px(label_width)).child(label))
+                    .child(div().w(px(label_width)).pt_1().child(label))
                     .child(field_widget),
             );
         }
@@ -2080,36 +2387,264 @@ impl Editor {
 }
 
 impl Desktop {
+    pub fn prefill_build(
+        &mut self,
+        engine: &str,
+        repository: &str,
+        revision: &str,
+        name: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.build
+            .prefill(engine, repository, revision, name, window, cx);
+        self.manage.build_trusted = false;
+        self.manage.build_error = None;
+        self.manage.build_error_plan = None;
+        self.manage.toolchain = Value::Null;
+        self.start(Job::Work(Command::Visit(Page::Build)));
+        cx.notify();
+    }
+
     pub fn build_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         body = body
             .child(task("back", "Runtimes", Command::Visit(Page::Runtimes), cx))
-            .child(heading("Engine"));
-        for (row_index, group) in ENGINES.chunks(3).enumerate() {
-            let mut line = row().gap_1();
-            for (j, (engine, _, _)) in group.iter().enumerate() {
-                let i = row_index * 3 + j;
-                line = line.child(
-                    control(("engine", i), *engine, self.build.engine == i, cx).on_click(
-                        cx.listener(move |v, _, w, cx| {
-                            v.build.choose(i, w, cx);
-                            cx.notify()
-                        }),
-                    ),
-                );
+            .child(heading("Build from source"));
+        let current_engine = ENGINES[self.build.engine].0;
+        let engine_choices = section_card(cx)
+            .child(crate::ember::field_label("Engine", cx))
+            .child(caption(
+                "Only engines supported on this host's operating system and architecture are shown.",
+                cx,
+            ));
+        let mut engine_rows = column().gap_1();
+        for (i, (engine, repository, _)) in ENGINES.iter().enumerate() {
+            if !build_engine_supported(engine) {
+                continue;
             }
-            body = body.child(line);
+            let mut reason = String::new();
+            if let Some(entry) = self
+                .manage
+                .hardware
+                .get("targets")
+                .and_then(Value::as_array)
+                .and_then(|targets| targets.iter().find(|target| target["id"] == current_engine))
+            {
+                reason = text(&entry["detail"]);
+            }
+            engine_rows = engine_rows.child(
+                control(("engine", i), *engine, self.build.engine == i, cx)
+                    .tooltip(format!("{engine} · {repository}"))
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.build.choose(i, w, cx);
+                        v.manage.build_trusted = false;
+                        cx.notify()
+                    })),
+            );
+            let _ = reason;
         }
-        let mut targets = row().gap_1();
-        for target in ["auto", "cpu", "cuda", "rocm", "metal", "vulkan", "sycl"] {
-            targets = targets.child(
-                control(target, target, self.build.target == target, cx).on_click(cx.listener(
-                    move |v, _, _, cx| {
+        let hardware_targets = self
+            .manage
+            .hardware
+            .get("targets")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let valid_targets = build_targets_for(current_engine);
+        let mut target_choices = column().gap_2();
+        let mut target_row = row().gap_1().flex_wrap();
+        let mut target_details = column().gap_1();
+        for target in valid_targets {
+            let hardware_target = hardware_targets
+                .iter()
+                .find(|entry| entry["id"].as_str() == Some(target));
+            let available = if target == "auto" || target == "cpu" {
+                true
+            } else {
+                hardware_target.is_none_or(|entry| entry["available"] == true)
+            };
+            let detail = hardware_target
+                .map(|entry| text(&entry["detail"]))
+                .filter(|detail| !detail.is_empty())
+                .unwrap_or_else(|| match target {
+                    "auto" => "Choose the best available target for this hardware.".to_owned(),
+                    "cpu" => "Build without GPU acceleration.".to_owned(),
+                    "metal" => "Apple Metal GPU acceleration.".to_owned(),
+                    "cuda" => "NVIDIA CUDA GPU acceleration.".to_owned(),
+                    "rocm" => "AMD ROCm GPU acceleration (Linux).".to_owned(),
+                    "vulkan" => "Vulkan GPU acceleration.".to_owned(),
+                    "sycl" => "Intel oneAPI SYCL acceleration.".to_owned(),
+                    _ => String::new(),
+                });
+            let label = if available {
+                target.to_owned()
+            } else {
+                format!("{target} · Unavailable")
+            };
+            target_row = target_row.child(
+                control(format!("build-target-{target}"), label, self.build.target == target, cx)
+                    .tooltip(if available {
+                        detail.clone()
+                    } else {
+                        format!("{target} is unavailable on this host: {detail}")
+                    })
+                    .disabled(self.busy || !available)
+                    .on_click(cx.listener(move |v, _, _, cx| {
                         v.build.target = target;
                         cx.notify()
-                    },
-                )),
+                    })),
             );
+            if self.build.target == target || !available {
+                target_details = target_details.child(caption(
+                    format!(
+                        "{target}{} · {}",
+                        if self.build.target == target { " (selected)" } else { "" },
+                        detail
+                    ),
+                    cx,
+                ));
+            }
         }
+        target_choices = target_choices.child(target_row).child(target_details);
+        body = body
+            .child(engine_choices.child(engine_rows))
+            .child(
+                section_card(cx)
+                    .child(crate::ember::field_label("Acceleration target", cx))
+                    .child(target_choices),
+            )
+            .child(
+                section_card(cx)
+                    .child(crate::ember::field_label("Repository", cx))
+                    .child(
+                        crate::ember::field(&self.build.repo, cx)
+                            .aria_label("Source repository URL")
+                            .disabled(self.busy),
+                    )
+                    .child(crate::ember::field_label("Revision", cx))
+                    .child(
+                        crate::ember::field(&self.build.revision, cx)
+                            .aria_label("Branch, tag or commit")
+                            .disabled(self.busy),
+                    )
+                    .child(crate::ember::field_label("Parallel build jobs", cx))
+                    .child(
+                        crate::ember::field(&self.build.jobs, cx)
+                            .aria_label("Parallel build jobs · automatic (1–65535)")
+                            .disabled(self.busy),
+                    )
+                    .child(caption("Leave blank for automatic (half the available CPU threads).", cx))
+                    .child(crate::ember::field_label("Build name (optional)", cx))
+                    .child(
+                        crate::ember::field(&self.build.name, cx)
+                            .aria_label("Optional build name")
+                            .disabled(self.busy),
+                    ),
+            );
+        // Toolchain checklist
+        let mut toolchain = section_card(cx)
+            .child(
+                row()
+                    .justify_between()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(heading("Build toolchain"))
+                    .child(
+                        control("refresh-toolchain", "Refresh", false, cx)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|v, _, _, cx| v.load_toolchain(cx))),
+                    ),
+            )
+            .child(caption(
+                "Source builds run these tools on the selected host. Missing tools show install hints.",
+                cx,
+            ));
+        if let Some(error) = &self.manage.toolchain_error {
+            toolchain = toolchain.child(notice(error, cx));
+        }
+        let tools = panels::entries(&self.manage.toolchain["tools"]);
+        if tools.is_empty() {
+            toolchain = toolchain.child(
+                row()
+                    .gap_2()
+                    .items_center()
+                    .child(crate::ember::spinner(cx))
+                    .child(caption("Checking installed build tools…", cx)),
+            );
+        } else {
+            for (i, tool) in tools.iter().enumerate() {
+                let available = tool["available"] == true;
+                let mut row_div = row()
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .pt_1()
+                    .child(caption(text(&tool["label"]), cx))
+                    .child(crate::ember::badge(
+                        if available { "Available" } else { "Missing" },
+                        if available {
+                            crate::ember::Tone::Success
+                        } else {
+                            crate::ember::Tone::Danger
+                        },
+                        cx,
+                    ))
+                    .when(!text(&tool["path"]).is_empty(), |r| {
+                        r.child(
+                            crate::ember::middle_ellipsis(
+                                ("tool-path", i),
+                                text(&tool["path"]),
+                                cx,
+                            )
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground),
+                        )
+                    });
+                toolchain = toolchain.child(row_div.child(caption(
+                    text(&tool["required_for"]),
+                    cx,
+                )));
+                if !available
+                    && let Some(hint) = tool["install_hint"].as_str().filter(|hint| !hint.is_empty())
+                {
+                    toolchain = toolchain.child(caption(format!("Install · {hint}"), cx));
+                }
+            }
+            if let Some(platforms) = self.manage.toolchain.get("platforms") {
+                let mut supported = Vec::new();
+                for (key, label) in [
+                    ("llama_cpp", "llama.cpp"),
+                    ("whisper_cpp", "whisper.cpp"),
+                    ("mlx", "MLX"),
+                    ("streaming_asr", "Streaming ASR"),
+                ] {
+                    if platforms[key] == true {
+                        supported.push(label);
+                    }
+                }
+                if !supported.is_empty() {
+                    toolchain = toolchain.child(caption(
+                        format!("Supported on this platform · {}", supported.join(", ")),
+                        cx,
+                    ));
+                }
+            }
+        }
+        body = body.child(toolchain);
+        let source = self.build.source(cx);
+        let preview_current = build_preview_is_current(&self.panel["request"], &source);
+        let trusted = preview_current
+            .then(|| self.panel["trusted_origin"].as_bool())
+            .flatten()
+            .unwrap_or_else(|| {
+                build_repo_trusted(
+                    current_engine,
+                    source["repository"].as_str().unwrap_or_default(),
+                )
+            });
         let mut plan_card = section_card(cx)
             .child(heading("Build plan"))
             .child(caption(
@@ -2117,22 +2652,35 @@ impl Desktop {
                 cx,
             ))
             .child(
-                control("preview-build", "Preview Plan", false, cx)
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        match v.build.plan(cx) {
-                            Ok(plan) => v.start(Job::Work(Command::ModelManage(
-                                crate::domains::models::requests::Edit::BuildPlan(plan),
-                            ))),
-                            Err(error) => v.status = error.to_string(),
-                        }
-                        cx.notify();
-                    })),
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        control("preview-build", "Preview Plan", false, cx)
+                            .disabled(self.busy || self.manage.build_running)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                match v.build.plan(cx) {
+                                    Ok(plan) => v.start(Job::Work(Command::ModelManage(
+                                        crate::domains::models::requests::Edit::BuildPlan(plan),
+                                    ))),
+                                    Err(error) => v.status = format!("{error:#}"),
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(caption(format!(
+                        "{} · {} · {}",
+                        current_engine, self.build.target, host_platform()
+                    ), cx)),
             );
-        if build_preview_is_current(&self.panel["request"], &self.build.source(cx)) {
+        if preview_current {
             let plan = &self.panel;
             if let Some(warning) = plan["warning"].as_str() {
-                plan_card = plan_card.child(notice(warning, cx));
+                plan_card = plan_card.child(crate::ember::notice_kind(
+                    warning.to_owned(),
+                    crate::ember::NoticeKind::Warning,
+                    cx,
+                ));
             }
             for command in panels::entries(&plan["checkout"])
                 .iter()
@@ -2144,31 +2692,193 @@ impl Desktop {
                         .filter_map(Value::as_str),
                 )
                 .unwrap_or_default();
-                plan_card = plan_card.child(caption(text(&command["label"]), cx)).child(
-                    div()
-                        .font_family("monospace")
-                        .child(format!("{} {args}", text(&command["program"]))),
-                );
+                plan_card = plan_card
+                    .child(caption(text(&command["label"]), cx))
+                    .child(
+                        div()
+                            .font_family("monospace")
+                            .text_size(px(11.5))
+                            .child(format!("{} {args}", text(&command["program"]))),
+                    );
             }
         }
-        body.child(heading("Acceleration")).child(targets)
- .child(crate::ember::field(&self.build.repo, cx)).child(crate::ember::field(&self.build.revision, cx))
- .child(crate::ember::field(&self.build.jobs, cx)).child(crate::ember::field(&self.build.name, cx))
- .child(plan_card)
- .child(caption(format!("Build and activate on {}. Only build trusted source code. Track progress in Downloads.",self.host), cx))
- .child(control("compile","Build and activate",true,cx).on_click(cx.listener(|v,_,_,cx|{
- match v.build.plan(cx){Ok(plan)=>v.start(Job::Work(Command::Build(plan))),Err(e)=>v.status=format!("{e:#}")}
- cx.notify()
- })))
+        if !trusted {
+            plan_card = plan_card
+                .child(crate::ember::notice_kind(
+                    format!(
+                        "{} is not a Brazier-whitelisted upstream. Building and running this fork executes untrusted native code on {}.",
+                        source["repository"].as_str().unwrap_or("This repository"),
+                        self.host
+                    ),
+                    crate::ember::NoticeKind::Warning,
+                    cx,
+                ))
+                .child(
+                    crate::ember::toggle("build-trust")
+                        .label("I trust this repository and understand building it runs native code on this host.")
+                        .checked(self.manage.build_trusted)
+                        .disabled(self.busy || self.manage.build_running)
+                        .on_change(cx.listener(|v, on, _, cx| {
+                            v.manage.build_trusted = *on;
+                            cx.notify();
+                        })),
+                );
+        }
+        let can_build = trusted
+            || self.manage.build_trusted
+            ;
+        plan_card = plan_card.child(
+            row()
+                .gap_2()
+                .flex_wrap()
+                .items_center()
+                .child(
+                    control("compile", "Build and activate", true, cx)
+                        .disabled(
+                            self.busy
+                                || self.manage.build_running
+                                || !trusted && !self.manage.build_trusted,
+                        )
+                        .tooltip(if can_build {
+                            format!("Build {} on {}", current_engine, self.host)
+                        } else {
+                            "Confirm you trust the source repository first".into()
+                        })
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            match v.build.plan(cx) {
+                                Ok(plan) => {
+                                    v.manage.build_error = None;
+                                    v.manage.build_error_plan = None;
+                                    v.start_build_stream(plan, cx);
+                                }
+                                Err(error) => v.status = format!("{error:#}"),
+                            }
+                            cx.notify();
+                        })),
+                )
+                .when(!can_build, |r| {
+                    r.child(caption("Confirm the trust checkbox to enable builds.", cx))
+                }),
+        );
+        body = body.child(plan_card);
+        if self.manage.build_running
+            || !self.manage.build_logs.is_empty()
+            || self.manage.build_error.is_some()
+            || self.manage.build_progress.is_object()
+        {
+            let phase = crate::manage_extras::progress_event_label(&self.manage.build_progress);
+            let percent = self.manage.build_progress["percent"]
+                .as_f64()
+                .unwrap_or(0.0)
+                .clamp(0.0, 100.0);
+            let mut progress = section_card(cx).child(
+                row()
+                    .justify_between()
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .child(
+                        row()
+                            .gap_2()
+                            .items_center()
+                            .when(self.manage.build_running, |r| {
+                                r.child(crate::ember::spinner(cx))
+                            })
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(if self.manage.build_running {
+                                        format!("Building · {phase}")
+                                    } else if self.manage.build_error.is_some() {
+                                        "Build failed".to_owned()
+                                    } else {
+                                        "Build finished".to_owned()
+                                    }),
+                            ),
+                    )
+                    .when(self.manage.build_running && self.manage.build_id.is_some(), |r| {
+                        r.child(
+                            control("cancel-build-stream", "Cancel build", false, cx)
+                                .danger()
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.cancel_build_stream(cx);
+                                })),
+                        )
+                    }),
+            );
+            if self.manage.build_running || percent > 0.0 {
+                progress = progress.child(
+                    div()
+                        .w_full()
+                        .h(px(5.))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(cx.theme().secondary)
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative((percent / 100.0).clamp(0.0, 1.0) as f32))
+                                .rounded_full()
+                                .bg(cx.theme().primary),
+                        ),
+                );
+            }
+            if let Some(error) = &self.manage.build_error {
+                progress = progress.child(crate::ember::notice_kind(
+                    error.clone(),
+                    crate::ember::NoticeKind::Error,
+                    cx,
+                ));
+            }
+            if let Some(step) = &self.manage.build_error_plan {
+                progress = progress.child(caption(step.clone(), cx));
+            }
+            for hint in &self.manage.build_hints {
+                progress = progress.child(caption(format!("Hint · {hint}"), cx));
+            }
+            if !self.manage.build_logs.is_empty() {
+                let mut log = column()
+                    .id("build-log")
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
+                    .gap(px(1.))
+                    .p_2()
+                    .rounded(px(radius::CONTROL))
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().border);
+                for (i, line) in self.manage.build_logs.iter().enumerate() {
+                    log = log.child(
+                        div()
+                            .id(("build-log-line", i))
+                            .font_family("monospace")
+                            .text_size(px(11.))
+                            .text_color(cx.theme().secondary_foreground)
+                            .child(line.clone()),
+                    );
+                }
+                progress = progress.child(log);
+            }
+            body = body.child(progress);
+        }
+        body.child(caption(
+            format!(
+                "Build and activate on {}. Only build trusted source code.",
+                self.host
+            ),
+            cx,
+        ))
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Editor, Flag, Number, Value, build_preview_is_current, capabilities_for_model, convert,
-        inherited_defaults, json, monospace_field, multiline_field, multiline_rows,
-        profile_field_label, profile_group_id, profile_group_rank, profile_is_empty, schema,
-        uses_integrated_gpu_vulkan_defaults,
+        Editor, Flag, Number, Value, build_preview_is_current, build_repo_trusted,
+        build_targets_for, capabilities_for_model, convert,
+        inherited_defaults, json, monospace_field, multiline_field, multiline_rows, numeric_field,
+        profile_field_help, profile_field_label, profile_group_id, profile_group_rank,
+        profile_is_empty, schema, uses_integrated_gpu_vulkan_defaults,
     };
 
     #[test]
@@ -2563,4 +3273,36 @@ mod tests {
         })
         .await;
     }
+    #[test]
+    fn profile_numeric_fields_reject_out_of_range_values_with_helpful_ranges() {
+        let temperature = numeric_field("temperature").unwrap();
+        assert_eq!(
+            temperature.parse("2.5").unwrap_err(),
+            "Temperature must be between 0 and 2."
+        );
+        assert_eq!(temperature.parse("0.7"), Ok(Some(0.7)));
+        let context = numeric_field("context_size").unwrap();
+        assert!(context.parse("0").is_err());
+        assert!(profile_field_help("context_size").unwrap().contains("tokens"));
+        assert!(profile_field_help("temperature").unwrap().contains("0"));
+    }
+
+    #[test]
+    fn build_trust_and_platform_helpers_are_conservative() {
+        assert!(build_repo_trusted(
+            "llama.cpp",
+            "https://github.com/ggml-org/llama.cpp"
+        ));
+        assert!(build_repo_trusted(
+            "llama.cpp",
+            "https://github.com/ggml-org/llama.cpp.git"
+        ));
+        assert!(!build_repo_trusted(
+            "llama.cpp",
+            "https://github.com/someone/llama.cpp"
+        ));
+        assert!(build_targets_for("llama.cpp").contains(&"auto"));
+        assert!(!build_targets_for("vllm").contains(&"auto"));
+    }
+
 }

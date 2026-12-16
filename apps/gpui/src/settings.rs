@@ -122,9 +122,14 @@ impl Form {
                 };
                 let input = cx.new(|cx| InputState::new(w, cx).masked(secret).placeholder(hint));
                 if !secret && !source[key].is_null() {
-                    input.update(cx, |state, cx| {
-                        state.set_value(display(&source[key]), w, cx)
-                    });
+                    let value = match kind {
+                        Kind::Decimal(..) => source[key]
+                            .as_f64()
+                            .map(crate::ember::format_decimal)
+                            .unwrap_or_else(|| display(&source[key])),
+                        _ => display(&source[key]),
+                    };
+                    input.update(cx, |state, cx| state.set_value(value, w, cx));
                 }
                 cx.subscribe(&input, |_, _, _: &InputEvent, cx| cx.notify())
                     .detach();
@@ -565,24 +570,89 @@ impl Desktop {
                     let hw = &self.panel["hardware"];
                     let recommended = text(&hw["recommended_target"]);
                     let mut choices = crate::ember::group(cx).flex_wrap().self_start();
-                    let targets = entries(&hw["targets"])
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, t)| t["available"] == true && t["id"] != "auto");
+                    let mut available_auto = true;
+                    let mut details = column().gap_1();
+                    for (i, target) in entries(&hw["targets"]).iter().enumerate() {
+                        let id = text(&target["id"]);
+                        let name = text(&target["name"]);
+                        let available = target["available"] == true;
+                        let detail = text(&target["detail"]);
+                        if id == "auto" {
+                            available_auto = available;
+                            continue;
+                        }
+                        let label = if target["recommended"] == true {
+                            format!("{name} · Recommended")
+                        } else if !available {
+                            format!("{name} · Unavailable")
+                        } else {
+                            name.clone()
+                        };
+                        let selected = form.draft["target"].as_str().unwrap_or("auto") == id;
+                        let button = self
+                            .setting_choice("target", i + 1, &id, label, cx)
+                            .icon(Glyph::Cpu)
+                            .disabled(self.busy || !available)
+                            .tooltip(if detail.is_empty() {
+                                if available {
+                                    format!("Use {name}")
+                                } else {
+                                    format!("{name} is not available on this host")
+                                }
+                            } else {
+                                detail.clone()
+                            });
+                        choices = choices.child(button);
+                        if selected || !available || target["recommended"] == true {
+                            let mut line = caption(
+                                format!(
+                                    "{name}{} · {}",
+                                    if selected { " (selected)" } else { "" },
+                                    if detail.is_empty() {
+                                        if available {
+                                            "Available on this host"
+                                        } else {
+                                            "Unavailable on this host"
+                                        }
+                                    } else {
+                                        detail.as_str()
+                                    }
+                                ),
+                                cx,
+                            );
+                            if selected {
+                                line = line.text_color(cx.theme().primary);
+                            }
+                            details = details.child(line);
+                        }
+                    }
                     let automatic = if recommended.is_empty() {
                         "Automatic".into()
                     } else {
                         format!("Automatic · {recommended}")
                     };
-                    for (i, id, label) in std::iter::once((0, "auto".to_owned(), automatic))
-                        .chain(targets.map(|(i, t)| (i + 1, text(&t["id"]), text(&t["name"]))))
-                    {
-                        choices = choices.child(
-                            self.setting_choice("target", i, &id, label, cx)
-                                .icon(Glyph::Cpu),
-                        );
+                    let automatic_selected = form.draft["target"].as_str().unwrap_or("auto") == "auto";
+                    choices = choices.child(
+                        self.setting_choice("target", 0, "auto", automatic, cx)
+                            .icon(Glyph::Cpu)
+                            .disabled(self.busy || !available_auto)
+                            .tooltip(if recommended.is_empty() {
+                                "Let Brazier choose the acceleration target"
+                            } else {
+                                "Let Brazier choose; the recommended target is shown above"
+                            }),
+                    );
+                    if automatic_selected {
+                        details = details.child(caption(
+                            if recommended.is_empty() {
+                                "Automatic chooses the best available target for this hardware when a model loads."
+                            } else {
+                                "Automatic currently resolves to the recommended target shown on the button."
+                            },
+                            cx,
+                        ));
                     }
-                    content.child(choices)
+                    content.child(choices).child(details)
                 }
                 Field::PowerTools => {
                     let all_power_tools: Vec<Value> = entries(&self.panel["catalog"])

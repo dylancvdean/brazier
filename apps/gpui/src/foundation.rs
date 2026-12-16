@@ -338,6 +338,26 @@ impl NumericField {
     }
 }
 
+/// Format a decimal for an editable field without exposing binary floating
+/// point noise such as `0.699999988079071`. Six decimal places keeps useful
+/// sampling precision while presenting a human authored value.
+pub fn format_decimal(value: f64) -> String {
+    if !value.is_finite() {
+        return String::new();
+    }
+    let rounded = (value * 1_000_000.0).round() / 1_000_000.0;
+    let mut text = format!("{rounded}");
+    if text.contains('.') {
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
+    }
+    text
+}
+
 pub fn clamp_number(value: f64, min: f64, max: f64) -> f64 {
     value.clamp(min, max)
 }

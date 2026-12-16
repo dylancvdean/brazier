@@ -162,6 +162,18 @@ impl Desktop {
                     None => Job::Connect(None),
                     Some(id) => Job::Work(Command::Reconnect(id.clone())),
                 };
+                if v.has_unsaved_edits(cx)
+                    && v.guard_host_job(
+                        match &id {
+                            None => Job::Connect(None),
+                            Some(id) => Job::Work(Command::Reconnect(id.clone())),
+                        },
+                        w,
+                        cx,
+                    )
+                {
+                    return;
+                }
                 v.start(job);
                 if quick && v.busy {
                     v.picker = Some(Picker::Hosts);

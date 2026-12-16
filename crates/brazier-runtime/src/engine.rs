@@ -2038,9 +2038,16 @@ impl Runtime {
                 return Ok(path.clone());
             }
         }
-        let path =
-            sdcpp::ensure_binary_with_progress(&self.http, &self.data_dir, target, force, progress)
-                .await?;
+        let channel = self.settings.lock().await.sdcpp_release_channel;
+        let path = sdcpp::ensure_binary_with_progress(
+            &self.http,
+            &self.data_dir,
+            target,
+            channel,
+            force,
+            progress,
+        )
+        .await?;
         if target_override.is_none() {
             let mut guard = self.sdcpp.lock().await;
             guard.binary = Some(path.clone());

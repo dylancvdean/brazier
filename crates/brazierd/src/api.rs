@@ -8099,7 +8099,8 @@ async fn managed_sdcpp_status(
 ) -> ApiResult<Json<Value>> {
     use crate::runtime_settings::RuntimeTarget;
 
-    let cached = sdcpp::cached_release_tag(&state.http, query.force);
+    let channel = state.runtime.settings().await.sdcpp_release_channel;
+    let cached = sdcpp::cached_release_tag(&state.http, query.force, channel);
     let (latest_tag, latest_pending, pointer_unresolved) = managed_release_status(cached);
     let target_specs = [
         ("cpu", RuntimeTarget::Cpu),
