@@ -433,6 +433,65 @@ impl Form {
     }
 }
 
+/// One settings row: label (and optional help) on the left, control on the right.
+fn setting_row(
+    label: impl Into<SharedString>,
+    help: Option<&'static str>,
+    control: impl IntoElement,
+    cx: &App,
+) -> Div {
+    row()
+        .w_full()
+        .gap(px(space::LG))
+        .justify_between()
+        .flex_wrap()
+        .child(setting_label(label, help, cx))
+        .child(row().flex_shrink_0().max_w_full().justify_end().child(control))
+}
+
+fn setting_label(label: impl Into<SharedString>, help: Option<&'static str>, cx: &App) -> Div {
+    column()
+        .flex_1()
+        .min_w(px(180.))
+        .gap(px(space::HAIR))
+        .child(
+            div()
+                .text_size(px(type_scale::BODY))
+                .text_color(cx.theme().foreground)
+                .child(label.into()),
+        )
+        .when_some(help, |d, help| d.child(caption(help, cx)))
+}
+
+/// Separate consecutive setting rows with a hairline divider.
+fn divided(item: Div, first: &mut bool, cx: &App) -> Div {
+    let item = if *first {
+        item
+    } else {
+        item.pt(px(space::MD)).border_t_1().border_color(cx.theme().border)
+    };
+    *first = false;
+    item
+}
+
+/// Compact heading for use inside a settings card.
+pub(crate) fn card_heading(label: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(type_scale::BODY))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(label.into())
+}
+
+pub(crate) fn settings_card(cx: &App) -> Div {
+    card(cx, radius::GROUP)
+        .flex()
+        .flex_col()
+        .gap(px(space::MD))
+        .px(px(space::LG))
+        .py(px(space::MD))
+        .flex_shrink_0()
+}
+
 fn action(
     id: impl Into<ElementId>,
     label: &'static str,
@@ -482,32 +541,29 @@ impl Desktop {
     fn model_setting(&self, key: &'static str, label: &'static str, cx: &Context<Self>) -> Div {
         let active = self.settings.expanded == Some(key);
         let id = text(&self.settings.draft[key]);
-        let mut content = column().gap_2().child(
-            row()
-                .gap_2()
-                .flex_wrap()
-                .justify_between()
-                .child(label)
-                .child(
-                    crate::ember::select(
-                        key,
-                        if id.is_empty() {
-                            "Automatic".to_owned()
-                        } else {
-                            model_name(&id)
-                        },
-                        Some(Glyph::Box),
-                        cx,
-                    )
-                    .disabled(self.busy)
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.settings.expanded = (!active).then_some(key);
-                        cx.notify()
-                    })),
-                ),
-        );
+        let mut content = column().gap_2().child(setting_row(
+            label,
+            schema::help(key),
+            crate::ember::select(
+                key,
+                if id.is_empty() {
+                    "Automatic".to_owned()
+                } else {
+                    model_name(&id)
+                },
+                Some(Glyph::Box),
+                cx,
+            )
+            .disabled(self.busy)
+            .on_click(cx.listener(move |v, _, _, cx| {
+                v.settings.expanded = (!active).then_some(key);
+                cx.notify()
+            })),
+            cx,
+        ));
         if active {
-            content = content.child(self.setting_choice(key, 0, "", "Automatic".into(), cx));
+            let mut list = row().gap_1().flex_wrap().justify_end();
+            list = list.child(self.setting_choice(key, 0, "", "Automatic".into(), cx));
             for (i, m) in self.models.iter().enumerate() {
                 let id = text(&m["id"]);
                 let usable = match key {
@@ -522,27 +578,27 @@ impl Desktop {
                     _ => chat_model(m),
                 };
                 if usable {
-                    content =
-                        content.child(self.setting_choice(key, i + 1, &id, model_name(&id), cx));
+                    list = list.child(self.setting_choice(key, i + 1, &id, model_name(&id), cx));
                 }
             }
+            content = content.child(list);
         }
         content
     }
 
     fn settings_fields(&self, fields: &[Field], cx: &Context<Self>) -> Div {
         let form = &self.settings;
-        let mut content = column().gap_3().text_size(px(13.));
+        let mut content = column().gap(px(space::MD)).text_size(px(type_scale::BODY));
+        let mut first = true;
         for &field in fields {
-            content = match field {
-                Field::Multiline(key, label) => content
-                    .child(caption(label, cx))
+            let item: Div = match field {
+                Field::Multiline(key, label) => column()
+                    .gap(px(space::SM))
+                    .child(setting_label(label, schema::help(key), cx))
                     .child(crate::ember::text_area(&form.areas[key], cx).disabled(self.busy)),
                 Field::RunAs => {
-                    let mut choices = row()
-                        .gap_2()
+                    let mut choices = crate::ember::group(cx)
                         .flex_wrap()
-                        .child("Run as")
                         .child(self.setting_choice("agent_id", 0, "", "Standalone".into(), cx));
                     for (i, agent) in entries(&self.panel["agents"])
                         .iter()
@@ -557,21 +613,17 @@ impl Desktop {
                             cx,
                         ));
                     }
-                    content.child(choices)
+                    setting_row("Run as", None, choices, cx)
                 }
-                Field::Heading(label) => content.child(
-                    heading(label)
-                        .mt_2()
-                        .pt_4()
-                        .border_t_1()
-                        .border_color(cx.theme().border),
-                ),
-                Field::Hint(label) => content.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(cx.theme().secondary_foreground)
-                        .child(label),
-                ),
+                Field::Heading(label) => {
+                    content = content.child(
+                        crate::ember::section_label(label.to_uppercase(), cx)
+                            .when(!first, |d| d.mt(px(space::SM))),
+                    );
+                    first = true;
+                    continue;
+                }
+                Field::Hint(label) => div().child(hint(label, cx)),
                 Field::Input(key, label, kind) => {
                     let secret = matches!(kind, Kind::Password);
                     if key == "brave_api_key"
@@ -580,8 +632,14 @@ impl Desktop {
                         continue;
                     }
                     if key == "id" && form.editing.as_ref().is_some_and(Value::is_object) {
-                        content = content.child(caption(
-                            format!("{label} · {}", text(&form.original[key])),
+                        content = content.child(divided(
+                            setting_row(
+                                label,
+                                None,
+                                caption(text(&form.original[key]), cx),
+                                cx,
+                            ),
+                            &mut first,
                             cx,
                         ));
                         continue;
@@ -611,17 +669,16 @@ impl Desktop {
                                 || gated
                                 || (key == "server_port" && form.draft["enabled"] != true),
                         );
-                    content = content.child(
-                        row()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .w(relative(0.40))
-                                    .text_color(cx.theme().secondary_foreground)
-                                    .child(label),
-                            )
-                            .child(div().flex_1().min_w_0().child(input)),
-                    );
+                    let wide = secret
+                        || matches!(kind, Kind::Text(_) | Kind::Required(_) | Kind::Arguments)
+                        || key.ends_with("_url")
+                        || key.ends_with("_path");
+                    let mut item = column().gap(px(space::SM)).child(setting_row(
+                        label,
+                        schema::help(key),
+                        div().w(px(if wide { 280. } else { 160. })).max_w_full().child(input),
+                        cx,
+                    ));
                     let error = if key == "server_port" && form.draft["enabled"] != true {
                         None
                     } else {
@@ -640,13 +697,10 @@ impl Desktop {
                             use gpui_kit::TestSupportExt as _;
                             error.test_support()
                         };
-                        content = content.child(error);
-                    }
-                    if let Some(help) = schema::help(key) {
-                        content = content.child(crate::ember::caption(help, cx));
+                        item = item.child(error);
                     }
                     if key == "brave_api_key" {
-                        content = content.child(
+                        item = item.child(
                             row()
                                 .gap_2()
                                 .flex_wrap()
@@ -667,7 +721,7 @@ impl Desktop {
                         && form.original["key_saved"] != true
                         && form.inputs[key].read(cx).value().trim().is_empty()
                     {
-                        content = content.child(
+                        item = item.child(
                             caption(
                                 "Brave is selected but no API key is saved; web search will fail until one is set.",
                                 cx,
@@ -679,7 +733,7 @@ impl Desktop {
                         && (form.original["key_saved"] == true
                             || form.original["has_api_key"] == true)
                     {
-                        content = content.child(
+                        item = item.child(
                             crate::ember::toggle("clear-key")
                                 .checked(form.clear_key)
                                 .disabled(self.busy)
@@ -694,7 +748,7 @@ impl Desktop {
                                 })),
                         );
                     }
-                    content
+                    item
                 }
                 Field::Flag(key, label) => {
                     let gated = (key == "reload_llm_after_generation"
@@ -702,22 +756,14 @@ impl Desktop {
                         || (key == "persistent_agent_enabled"
                             && self.panel["access"]["persistent_agent_allowed"] == false);
                     let toggle = crate::ember::toggle(key)
-                        .label(label)
+                        .accessibility_label(label)
                         .checked(form.draft[key] == true)
                         .disabled(self.busy || gated)
                         .on_change(cx.listener(move |v, on, _, cx| {
                             v.settings.draft[key] = json!(*on);
                             cx.notify()
                         }));
-                    let toggle = match schema::help(key) {
-                        Some(help) => toggle.tooltip(help),
-                        None => toggle,
-                    };
-                    content
-                        .child(toggle)
-                        .when_some(schema::help(key), |d, help| {
-                            d.child(crate::ember::caption(help, cx))
-                        })
+                    setting_row(label, schema::help(key), toggle, cx)
                 }
                 Field::Choice(key, label, values) => {
                     let mut choices = crate::ember::group(cx).flex_wrap();
@@ -725,17 +771,7 @@ impl Desktop {
                         choices =
                             choices.child(self.setting_choice(key, i, value, name.to_string(), cx));
                     }
-                    content
-                        .child(
-                            row()
-                                .gap_2()
-                                .flex_wrap()
-                                .child(div().flex_1().min_w(px(140.)).child(label))
-                                .child(choices),
-                        )
-                        .when_some(schema::help(key), |d, help| {
-                            d.child(crate::ember::caption(help, cx))
-                        })
+                    setting_row(label, schema::help(key), choices, cx)
                 }
                 Field::Model(key, label) => {
                     if key == "fallback_model"
@@ -745,11 +781,7 @@ impl Desktop {
                     {
                         continue;
                     }
-                    content
-                        .child(self.model_setting(key, label, cx))
-                        .when_some(schema::help(key), |d, help| {
-                            d.child(crate::ember::caption(help, cx))
-                        })
+                    self.model_setting(key, label, cx)
                 }
                 Field::Targets => {
                     let hw = &self.panel["hardware"];
@@ -838,7 +870,11 @@ impl Desktop {
                             cx,
                         ));
                     }
-                    content.child(choices).child(details)
+                    column()
+                        .gap(px(space::SM))
+                        .child(setting_label("Hardware target", schema::help("target"), cx))
+                        .child(choices)
+                        .child(details)
                 }
                 Field::PowerTools => {
                     let all_power_tools: Vec<Value> = entries(&self.panel["catalog"])
@@ -863,35 +899,46 @@ impl Desktop {
                             entries(&form.draft["power_tools"]).contains(&name)
                         };
                         let all_for_toggle = all_power_tools.clone();
-                        content = content
+                        let toggle = crate::ember::toggle(("power-tool", i))
+                            .accessibility_label(title.clone())
+                            .disabled(self.busy)
+                            .checked(checked)
+                            .on_change(cx.listener(move |v, on, _, cx| {
+                                let tools = &mut v.settings.draft["power_tools"];
+                                let mut chosen = if tools.is_null() {
+                                    all_for_toggle.clone()
+                                } else {
+                                    entries(tools).to_vec()
+                                };
+                                chosen.retain(|tool| *tool != name);
+                                if *on {
+                                    chosen.push(name.clone());
+                                }
+                                *tools = Value::Array(chosen);
+                                cx.notify()
+                            }));
+                        let row = row()
+                            .w_full()
+                            .gap(px(space::LG))
+                            .justify_between()
                             .child(
-                                crate::ember::toggle(("power-tool", i))
-                                    .label(title)
-                                    .disabled(self.busy)
-                                    .checked(checked)
-                                    .on_change(cx.listener(move |v, on, _, cx| {
-                                        let tools = &mut v.settings.draft["power_tools"];
-                                        let mut chosen = if tools.is_null() {
-                                            all_for_toggle.clone()
-                                        } else {
-                                            entries(tools).to_vec()
-                                        };
-                                        chosen.retain(|tool| *tool != name);
-                                        if *on {
-                                            chosen.push(name.clone());
-                                        }
-                                        *tools = Value::Array(chosen);
-                                        cx.notify()
-                                    })),
+                                column()
+                                    .flex_1()
+                                    .min_w(px(180.))
+                                    .gap(px(space::HAIR))
+                                    .child(div().text_color(cx.theme().foreground).child(title))
+                                    .child(caption(text(&tool["description"]), cx)),
                             )
-                            .child(caption(text(&tool["description"]), cx));
+                            .child(toggle);
+                        content = content.child(divided(row, &mut first, cx));
                     }
-                    content.child(caption(
+                    div().child(caption(
                         "Defaults for new Powerful tasks. Each task can change its own set in the Session tools menu.",
                         cx,
                     ))
                 }
-            }
+            };
+            content = content.child(divided(item, &mut first, cx));
         }
         content
     }
@@ -1103,25 +1150,25 @@ impl Desktop {
         }
         let fields = schema::fields(section);
         for group in fields.chunk_by(|_, next| !matches!(next, Field::Heading(_))) {
-            let mut card = section_card(cx);
             let fields = if let [Field::Heading(label), rest @ ..] = group {
-                card = card.child(
-                    heading(*label)
-                        .mt_0()
-                        .pb_3()
-                        .border_b_1()
-                        .border_color(cx.theme().border),
+                body = body.child(
+                    crate::ember::section_label(label.to_uppercase(), cx)
+                        .px(px(space::XS))
+                        .mt(px(space::SM))
+                        .mb(px(-space::SM)),
                 );
                 rest
             } else {
                 group
             };
-            body = body.child(card.child(self.settings_fields(fields, cx)));
+            if !fields.is_empty() {
+                body = body.child(settings_card(cx).child(self.settings_fields(fields, cx)));
+            }
         }
         match section {
             Engine => body.child(
-                section_card(cx)
-                    .child(heading("Model folders and served models"))
+                settings_card(cx)
+                    .child(card_heading("Model folders and served models"))
                     .child(caption(
                         "Manage shared model folders and vLLM launch options on this host.",
                         cx,
@@ -1147,8 +1194,8 @@ impl Desktop {
             Voice => body
                 .child(self.voice_preferences_card(cx))
                 .child(
-                    section_card(cx)
-                        .child(heading("Voice & transcription"))
+                    settings_card(cx)
+                        .child(card_heading("Voice & transcription"))
                         .child(caption(
                             "The default voice model and persona are used when no model is selected in Voice. Live voice requires a compatible native-tool duplex model and a vLLM-Omni or Fish MLX runtime; dictation and WAV transcription use the separate ASR paths.",
                             cx,
@@ -1188,8 +1235,8 @@ impl Desktop {
             Chat => {
                 let prefs = &self.panel["memory_preferences"];
                 let enabled = prefs["enabled"] != false;
-                let card = section_card(cx)
-                    .child(heading("Chat memory"))
+                let card = settings_card(cx)
+                    .child(card_heading("Chat memory"))
                     .child(caption(
                         "Relevant memories are added to each chat turn, and the model can save and recall them. Incognito conversations never read or write memories.",
                         cx,
@@ -1361,8 +1408,8 @@ impl Desktop {
                     .child(self.computer_setup_card(cx))
                     .child(self.computer_permissions_card(cx));
                 body.child(
-                    section_card(cx)
-                        .child(heading("Chat and agent computer use"))
+                    settings_card(cx)
+                        .child(card_heading("Chat and agent computer use"))
                         .child(availability)
                         .child(
                             crate::ember::toggle("computer-chat-without-asking")
@@ -1410,8 +1457,8 @@ impl Desktop {
     fn computer_setup_card(&self, cx: &Context<Self>) -> Div {
         let setup = &self.panel["setup"];
         if !setup.is_object() {
-            return section_card(cx)
-                .child(heading("Vision model and browser"))
+            return settings_card(cx)
+                .child(card_heading("Vision model and browser"))
                 .child(caption(
                     "Computer Use setup details are not available yet. Refresh to check the recommended vision model and Chromium browser.",
                     cx,
@@ -1432,8 +1479,8 @@ impl Desktop {
         } else {
             crate::ember::Tone::Warning
         };
-        let mut card = section_card(cx)
-            .child(heading("Vision model and browser"))
+        let mut card = settings_card(cx)
+            .child(card_heading("Vision model and browser"))
             .child(caption(
                 "Computer Use needs a vision model and a Chromium-family browser. Fara1.5 is Microsoft Research's native computer-use agent family; OpenAI-compatible vision models can also be used with their adapter.",
                 cx,
@@ -1808,8 +1855,8 @@ impl Desktop {
         let setup = &self.panel["setup"];
         let permissions = &setup["os_permissions"];
         if !permissions.is_object() {
-            return section_card(cx)
-                .child(heading("Desktop OS permissions"))
+            return settings_card(cx)
+                .child(card_heading("Desktop OS permissions"))
                 .child(caption(
                     "OS permission status is reported by the local daemon host. Connect to this computer or refresh to check screen capture and input injection access.",
                     cx,
@@ -1830,8 +1877,8 @@ impl Desktop {
                 crate::ember::Tone::Neutral
             }
         };
-        let mut card = section_card(cx)
-            .child(heading("Desktop OS permissions"))
+        let mut card = settings_card(cx)
+            .child(card_heading("Desktop OS permissions"))
             .child(caption(
                 "Screen capture and input injection must be granted before a desktop Computer Use task can run or continue.",
                 cx,

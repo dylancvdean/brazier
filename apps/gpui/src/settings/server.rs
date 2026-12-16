@@ -184,8 +184,8 @@ impl Desktop {
                     cx.notify()
                 }))
         };
-        let network = section_card(cx)
-            .child(heading("Network access"))
+        let network = settings_card(cx)
+            .child(card_heading("Network access"))
             .child(caption("Serve local models to any app that speaks the OpenAI API.", cx))
             .child(switch("enabled", "Enable network server", enabled, false))
             .child(caption("Serves the OpenAI-compatible API on the port below.", cx))
@@ -252,8 +252,8 @@ impl Desktop {
             )));
 
         let mut auth =
-            section_card(cx)
-                .child(heading("Authentication"))
+            settings_card(cx)
+                .child(card_heading("Authentication"))
                 .child(switch(
                     "require_api_key",
                     "Require API key",
@@ -373,8 +373,8 @@ impl Desktop {
                 );
         }
         let jit_loading = draft["jit_loading"] == true;
-        let loading = section_card(cx)
-            .child(heading("Model loading"))
+        let loading = settings_card(cx)
+            .child(card_heading("Model loading"))
             .when(self.settings.original["jit_loading"].is_boolean(), |card| {
                 card.child(
                     crate::ember::toggle("jit-loading")
@@ -430,11 +430,11 @@ impl Desktop {
                     .collect()
             })
             .unwrap_or_default();
-        let mut body = section_card(cx).child(
+        let mut body = settings_card(cx).child(
             row()
                 .justify_between()
                 .gap_2()
-                .child(heading("API keys"))
+                .child(card_heading("API keys"))
                 .child(caption(
                     format!(
                         "{} active",

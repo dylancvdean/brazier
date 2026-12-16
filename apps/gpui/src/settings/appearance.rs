@@ -182,8 +182,8 @@ impl Desktop {
         );
         body = body
             .child(
-                section_card(cx)
-                    .child(heading("Accent color").mt_0())
+                settings_card(cx)
+                    .child(card_heading("Accent color").mt_0())
                     .child(caption(
                         "Theme follows your system appearance; the accent color is saved for this computer.",
                         cx,
@@ -191,8 +191,8 @@ impl Desktop {
                     .child(swatches),
             )
             .child(
-                section_card(cx)
-                    .child(heading("Automatic chat titles").mt_0())
+                settings_card(cx)
+                    .child(card_heading("Automatic chat titles").mt_0())
                     .child(modes)
                     .child(
                         div()
@@ -201,7 +201,7 @@ impl Desktop {
                             .child(help),
                     ),
             )
-            .child(heading("Desktop updates").mt_0());
+            .child(card_heading("Desktop updates").mt_0());
         self.updater.panel(body, cx)
     }
 }

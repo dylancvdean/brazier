@@ -865,8 +865,8 @@ impl Desktop {
             .as_str()
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
-        section_card(cx)
-            .child(heading("Schedule"))
+        settings_card(cx)
+            .child(card_heading("Schedule"))
             .child(caption("Cadence presets", cx))
             .child(
                 row()
@@ -1045,8 +1045,8 @@ impl Desktop {
                 let abs = minutes.abs();
                 format!("UTC{sign}{:02}:{:02}", abs / 60, abs % 60)
             });
-        section_card(cx)
-            .child(heading("When to run"))
+        settings_card(cx)
+            .child(card_heading("When to run"))
             .child(caption(
                 format!("System time zone: {timezone} ({offset_label}) · derived from the host (read-only)"),
                 cx,
@@ -1178,8 +1178,8 @@ impl Desktop {
             ("16 GiB", gib_to_mib(16.0)),
             ("32 GiB", gib_to_mib(32.0)),
         ];
-        section_card(cx)
-            .child(heading("Resource limits"))
+        settings_card(cx)
+            .child(card_heading("Resource limits"))
             .child(caption(
                 "Presets convert GiB to MiB for the host. Custom MiB values remain editable.",
                 cx,
@@ -1315,13 +1315,13 @@ impl Desktop {
             };
             let cancel_tab = form.tab;
             let mut editor = column().gap(px(space::MD)).w_full().child(
-                section_card(cx)
+                settings_card(cx)
                     .child(
                         row()
                             .justify_between()
                             .gap_2()
                             .flex_wrap()
-                            .child(heading(record.title(create)))
+                            .child(card_heading(record.title(create)))
                             .child(
                                 control("close-automation-editor", "Cancel", false, cx).on_click(
                                     cx.listener(move |v, _, window, cx| {
@@ -1514,7 +1514,7 @@ impl Desktop {
                 };
                 body = body.child(actions);
                 if data["admin_access"]["defaults"].is_object() {
-                    body = body.child(heading("Member access and quotas")).child(
+                    body = body.child(card_heading("Member access and quotas")).child(
                         self.automation_editor(
                             "access",
                             "Member defaults…",
@@ -1745,7 +1745,7 @@ impl Desktop {
                         }
                     }
                     body = body
-                        .child(heading(format!("{} · {status}", text(&zot["name"]))))
+                        .child(card_heading(format!("{} · {status}", text(&zot["name"]))))
                         .child(bar);
                     for (j, goal) in entries(&data["goals"])
                         .iter()
@@ -1856,7 +1856,7 @@ impl Desktop {
                                 .filter(|ms| *ms > 0)
                                 .map(crate::foundation::format_datetime_millis)
                         });
-                    let mut job_card = section_card(cx)
+                    let mut job_card = settings_card(cx)
                         .gap(px(space::SM))
                         .child(
                             row()
@@ -1915,7 +1915,7 @@ impl Desktop {
             }
             3 => {
                 body = body
-                    .child(heading("Dreaming"))
+                    .child(card_heading("Dreaming"))
                     .child(hint(
                         "Consolidate recent conversations into saved memories. Ask first lets you review what will be considered before running; Automatic runs on the configured interval.",
                         cx,
@@ -1951,7 +1951,7 @@ impl Desktop {
                     body = body.child(caption("Last attempt: never", cx));
                 }
                 body = body.child(
-                    section_card(cx)
+                    settings_card(cx)
                         .child(self.model_setting("dream_model", "Dreaming model", cx))
                         .child(caption(
                             "Dreaming uses the configured model, or the host default chat model when Automatic.",
@@ -2158,7 +2158,7 @@ impl Desktop {
                         .justify_between()
                         .gap_2()
                         .flex_wrap()
-                        .child(heading("Recent Activity"))
+                        .child(card_heading("Recent Activity"))
                         .child(
                             row()
                                 .gap_2()

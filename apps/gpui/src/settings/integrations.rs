@@ -329,8 +329,8 @@ impl Desktop {
         if let Some(existing) = &self.settings.editing {
             let fields = schema::fields(section);
             let creating = existing.is_null();
-            let mut card = section_card(cx)
-                .child(heading(if creating {
+            let mut card = settings_card(cx)
+                .child(card_heading(if creating {
                     if mcp {
                         "Add MCP server"
                     } else {
@@ -462,8 +462,8 @@ impl Desktop {
                 },
                 cx,
             ));
-        body = body.child(section_card(cx)
-            .child(heading(if mcp { "Tool servers" } else { "OpenAI-compatible servers" }))
+        body = body.child(settings_card(cx)
+            .child(card_heading(if mcp { "Tool servers" } else { "OpenAI-compatible servers" }))
             .child(caption(if mcp {
                 format!("Add tools over standard input and output. Commands run on {}.", self.host)
             } else {
@@ -478,8 +478,8 @@ impl Desktop {
             let exists = entries(&self.panel["data"])
                 .iter()
                 .any(|server| server["id"] == "blender");
-            body = body.child(section_card(cx)
-                .child(heading("Server recipes"))
+            body = body.child(settings_card(cx)
+                .child(card_heading("Server recipes"))
                 .child(caption("Blender Bridge · control an open Blender scene, edit materials, render and export.", cx))
                 .child(caption("Install blender-mcp-server and enable the Blender MCP Bridge add-on before starting the server. The recipe only fills the form.", cx))
                 .child(self.edit_integration("blender", if exists { "Already Configured" } else { "Use Blender Recipe…" },
@@ -508,8 +508,8 @@ impl Desktop {
             let plain_http = !mcp && base_url.starts_with("http://");
             let tools = entries(&server["tools"]);
             let tools_open = self.settings.server_tools_open.as_deref() == Some(id.as_str());
-            let mut card = section_card(cx)
-                .child(heading(format!(
+            let mut card = settings_card(cx)
+                .child(card_heading(format!(
                     "{name} · {}",
                     if enabled { "Enabled" } else { "Disabled" }
                 )))
@@ -658,8 +658,8 @@ impl Desktop {
             body = body.child(card.child(buttons.flex_wrap()));
         }
         if mcp {
-            let mut tools = section_card(cx)
-                .child(heading("Built-in tools"))
+            let mut tools = settings_card(cx)
+                .child(card_heading("Built-in tools"))
                 .child(caption("These tools do not require an MCP server.", cx))
                 .child(task(
                     "configure-chat-tools",
