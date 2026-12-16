@@ -34,7 +34,7 @@ options=(!strip !debug)
 _pkgver="${pkgver//_/-}"
 source=(
   "Brazier.AppImage::https://github.com/dylancvdean/brazier/releases/download/v${_pkgver}/Brazier.AppImage"
-  "brazier.png::https://raw.githubusercontent.com/dylancvdean/brazier/v${_pkgver}/apps/desktop/build/icon.png"
+  "assets/brazier-icon.png"
   "LICENSE::https://raw.githubusercontent.com/dylancvdean/brazier/v${_pkgver}/LICENSE"
   "THIRD_PARTY_NOTICES.md::https://raw.githubusercontent.com/dylancvdean/brazier/v${_pkgver}/THIRD_PARTY_NOTICES.md"
 )
@@ -48,8 +48,8 @@ sha256sums=(
 
 package() {
   install -Dm755 "${srcdir}/Brazier.AppImage" "${pkgdir}/opt/${pkgname}/Brazier.AppImage"
-  install -Dm644 "${srcdir}/brazier.png" "${pkgdir}/usr/share/pixmaps/brazier.png"
-  install -Dm644 "${srcdir}/brazier.png" "${pkgdir}/usr/share/icons/hicolor/1024x1024/apps/brazier.png"
+  install -Dm644 "${srcdir}/brazier-icon.png" "${pkgdir}/usr/share/pixmaps/brazier.png"
+  install -Dm644 "${srcdir}/brazier-icon.png" "${pkgdir}/usr/share/icons/hicolor/1024x1024/apps/brazier.png"
   install -Dm644 "${srcdir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm644 "${srcdir}/THIRD_PARTY_NOTICES.md" \
     "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_NOTICES.md"

@@ -3,8 +3,8 @@
 The daemon-hosted runtime supports structured tool calls, text-encoded tool
 calls (Qwen/Hermes, XML, Harmony, Mistral, and known-tool fenced JSON), and
 manual approvals and model review. It separates inline reasoning from visible
-text when a model does not provide a reasoning channel. Electron and native
-clients use these same endpoints.
+text when a model does not provide a reasoning channel. The desktop client uses
+these same endpoints.
 
 A run asks the model configured on an existing agent session to answer a new
 prompt. The daemon runs the model loop and executes tools through its existing
@@ -188,9 +188,9 @@ by a committed message.
 
 Within v1, clients should use the run/sequence pair for identity, tolerate
 additive fields and skip unknown event types while still advancing their
-cursor. Events and runs live as long as their session. Older Electron versions
-that use the lower-level tool broker should not run agents on the same session
-as clients using the daemon-hosted runtime.
+cursor. Events and runs live as long as their session. Clients that use the
+lower-level tool broker should not run agents on the same session as clients
+using the daemon-hosted runtime.
 
 With the data-directory lock and discovery from [PR #117](https://github.com/dylancvdean/brazier/pull/117),
 `brazierd` enforces one daemon per data directory. It holds an exclusive lock

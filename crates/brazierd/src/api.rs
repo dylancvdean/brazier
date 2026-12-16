@@ -262,10 +262,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Origins the browser UI is served from during development.
-///
-/// `null` is the origin of a `file://` page, which is what the packaged
-/// renderer is; the two localhost ports are `electron-vite dev`.
+/// Legacy browser origins kept for compatibility with earlier desktop clients.
 const DEFAULT_ORIGINS: [&str; 3] = ["null", "http://localhost:5173", "http://127.0.0.1:5173"];
 
 /// Turn configured origin strings into header values, refusing what cannot work.

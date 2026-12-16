@@ -4,7 +4,7 @@ For iOS TestFlight builds from `master`, see the
 [mobile cloud build setup](../apps/mobile/README.md#testflight-with-xcode-cloud).
 Mobile builds use Xcode Cloud and are independent of the desktop release tags below.
 
-Release tags must match the root package, Cargo workspace and native macOS
+Release tags must match the root package, Cargo workspace and GPUI installer
 versions. The workflow verifies the exact tagged commit and builds these packages.
 
 - **Brazier.dmg** contains the Apple Silicon GPUI app and the verified daemon and safety helper. Apple Developer ID signing and notarization are mandatory.
@@ -17,6 +17,8 @@ versions. The workflow verifies the exact tagged commit and builds these package
 Linux and Windows use electron-builder only to wrap a prepackaged directory.
 The directory comes from `apps/gpui/stage.mjs` and contains Rust executables and
 license files. The Arch source package installs the same binaries directly.
+The installer metadata preserves the historical package name and application
+ID so existing installations keep their identity.
 Windows and AppImage GPUI builds verify the Ed25519 signature in `gpui.json.sig`
 against the public key in `apps/gpui/update-key.txt`. The release workflow signs
 `gpui.json` with the Sparkle signing key, binding the version to each package's
@@ -45,8 +47,7 @@ production public key. CI supplies `SPARKLE_PUBLIC_KEY` from the repository vari
 `MACOS_NATIVE_SPARKLE_PUBLIC_KEY`. Keep the default in sync with that variable.
 The release step requires `SPARKLE_PRIVATE_KEY` from the secret
 `MACOS_NATIVE_SPARKLE_PRIVATE_KEY` and verifies the archive signature against the
-embedded public key before writing the appcast. Both macOS apps use the same signing
-pair with separate feeds. Test installation and relaunch with two signed builds
+embedded public key before writing the appcast. Test installation and relaunch with two signed builds
 and increasing build numbers.
 
 ## Release credentials

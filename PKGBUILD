@@ -60,8 +60,8 @@ package() {
   # Ship an ordinary source copy. Settings installs the explicitly authorized,
   # root-owned setgid copy at /usr/lib/brazier-input-guard only on request.
   install -Dm755 target/release/brazier-input-guard "${pkgdir}/usr/lib/${pkgname}/brazier-input-guard"
-  install -Dm644 apps/desktop/build/icon.png "${pkgdir}/usr/share/pixmaps/${pkgname}.png"
-  install -Dm644 apps/desktop/build/icon.png "${pkgdir}/usr/share/icons/hicolor/1024x1024/apps/${pkgname}.png"
+  install -Dm644 assets/brazier-icon.png "${pkgdir}/usr/share/pixmaps/${pkgname}.png"
+  install -Dm644 assets/brazier-icon.png "${pkgdir}/usr/share/icons/hicolor/1024x1024/apps/${pkgname}.png"
   install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm644 THIRD_PARTY_NOTICES.md "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_NOTICES.md"
   install -Dm644 target/THIRD_PARTY_LICENSES.txt "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_LICENSES.txt"

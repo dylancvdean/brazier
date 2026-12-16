@@ -41,7 +41,7 @@ releaseDate: '${new Date().toISOString()}'
 writeFileSync(join(output, 'BrazierNative-appcast.xml'), nativeMigrationAppcast({ version, build }))
 
 if (process.env.SPARKLE_PRIVATE_KEY) {
-  const signer = fileURLToPath(new URL('../macos/.build/artifacts/sparkle/Sparkle/bin/sign_update', import.meta.url))
+  const signer = fileURLToPath(new URL('dist/.sparkle/bin/sign_update', import.meta.url))
   const signature = execFileSync(signer, ['--ed-key-file', '-', '-p', archive], {
     input: process.env.SPARKLE_PRIVATE_KEY.trim() + '\n', encoding: 'utf8'
   }).trim()

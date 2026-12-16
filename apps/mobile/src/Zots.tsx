@@ -507,7 +507,7 @@ export function Zots({
 
     {!selectedAgent ? <View style={styles.empty}>
       <Text style={styles.heading}>No active Zots</Text>
-      <Text style={styles.emptyText}>Enable Zots on {hostName} in the desktop or macOS app to chat with them here.</Text>
+      <Text style={styles.emptyText}>Enable Zots on {hostName} in the desktop app to chat with them here.</Text>
     </View> : tab === 'chat' ? <>
       {messages.length === 0 && !sending ? <Pressable accessible={false} style={styles.empty} onPress={Keyboard.dismiss}>
         <Text style={styles.heading}>{selectedAgent.name}</Text>

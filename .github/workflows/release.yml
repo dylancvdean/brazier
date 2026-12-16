@@ -44,10 +44,11 @@ jobs:
           case "$tag" in v*) ;; *) echo "Release tags must start with v" >&2; exit 1;; esac
           root_version="$(node -p 'require("./package.json").version')"
           gpui_version="$(awk -F '"' '/^version = / {print $2;exit}' Cargo.toml)"
+          installer_version="$(node -p 'require("./apps/gpui/package.json").version')"
           expected_root="v$root_version"
           expected_gpui="v$gpui_version"
-          if [ "$tag" != "$expected_root" ] || [ "$tag" != "$expected_gpui" ]; then
-            echo "Tag/version mismatch: tag=$tag, root=$expected_root, GPUI=$expected_gpui" >&2
+          if [ "$tag" != "$expected_root" ] || [ "$tag" != "$expected_gpui" ] || [ "$tag" != "v$installer_version" ]; then
+            echo "Tag/version mismatch: tag=$tag, root=$expected_root, GPUI=$expected_gpui, installer=v$installer_version" >&2
             exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -206,7 +207,7 @@ jobs:
           node scripts/third-party-licenses.mjs gpui target/THIRD_PARTY_LICENSES.txt
           node apps/gpui/stage.mjs
       - name: Wrap the native folder as an AppImage
-        run: pnpm --filter @brazier/desktop exec electron-builder --prepackaged "$GPUI_STAGE" --linux AppImage --x64 --publish never
+        run: pnpm --filter @brazier/gpui exec electron-builder --prepackaged "$GPUI_STAGE" --linux AppImage --x64 --publish never
       - uses: ./.github/actions/check-gpui-installers
         with:
           commit: ${{ needs.validate.outputs.commit }}
@@ -214,8 +215,8 @@ jobs:
         with:
           name: appimage-release
           path: |
-            apps/desktop/dist/Brazier.AppImage
-            apps/desktop/dist/latest-linux.yml
+            apps/gpui/dist/Brazier.AppImage
+            apps/gpui/dist/latest-linux.yml
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
@@ -280,10 +281,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           if ($env:WINDOWS_SIGNED -eq 'true') {
             ./apps/gpui/sign-windows.ps1
-            pnpm --filter @brazier/desktop exec electron-builder --prepackaged "$env:GPUI_STAGE" --win nsis --x64 --publish never --config.forceCodeSigning=true
+            pnpm --filter @brazier/gpui exec electron-builder --prepackaged "$env:GPUI_STAGE" --win nsis --x64 --publish never --config.forceCodeSigning=true
           } else {
-            pnpm --filter @brazier/desktop exec electron-builder --prepackaged "$env:GPUI_STAGE" --win nsis --x64 --publish never
-            if (Test-Path 'apps/desktop/dist/latest.yml') { Remove-Item 'apps/desktop/dist/latest.yml' }
+            pnpm --filter @brazier/gpui exec electron-builder --prepackaged "$env:GPUI_STAGE" --win nsis --x64 --publish never
+            if (Test-Path 'apps/gpui/dist/latest.yml') { Remove-Item 'apps/gpui/dist/latest.yml' }
           }
       - uses: ./.github/actions/check-gpui-installers
         with:
@@ -299,7 +300,7 @@ jobs:
         with:
           name: windows-release
           path: |
-            apps/desktop/dist/Brazier-Setup.exe
+            apps/gpui/dist/Brazier-Setup.exe
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:

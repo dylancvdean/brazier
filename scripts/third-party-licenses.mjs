@@ -2,7 +2,6 @@
 // npm packages a workspace package depends on, and the native components listed beside the mobile app.
 // The desktop list also holds its build tools, since the bundler does not say which packages reach the output.
 //
-//   node scripts/third-party-licenses.mjs desktop <out.txt>   crates + every @brazier/desktop package, as text
 //   node scripts/third-party-licenses.mjs mobile <out.json>   @brazier/mobile run-time packages + native components, as JSON
 //
 // Components with the same licence text share one entry. Run after `pnpm install`.
@@ -56,9 +55,9 @@ function crates(binaries) {
   });
 }
 
-/** The npm packages a workspace package depends on: all of them, or only its run-time dependencies. */
-function packages(filter, scope) {
-  const listed = JSON.parse(run('pnpm', ['--filter', filter, 'licenses', 'list', ...(scope === 'runtime' ? ['--prod'] : []), '--json']));
+/** The npm run-time dependencies distributed with the mobile app. */
+function mobilePackages() {
+  const listed = JSON.parse(run('pnpm', ['--filter', '@brazier/mobile', 'licenses', 'list', '--prod', '--json']));
   return Object.values(listed).flat().flatMap((item) => (item.paths ?? []).map((path, index) => ({
     name: item.name, version: item.versions?.[index] ?? item.versions?.[0] ?? '', license: item.license ?? 'see text',
     source: item.homepage ?? '', text: textIn(path),
@@ -88,14 +87,12 @@ function grouped(components) {
 }
 
 const [target, output] = process.argv.slice(2);
-if (!output || (target !== 'gpui' && target !== 'desktop' && target !== 'mobile')) {
-  console.error('usage: third-party-licenses.mjs gpui|desktop|mobile <output file>');
+if (!output || (target !== 'gpui' && target !== 'mobile')) {
+  console.error('usage: third-party-licenses.mjs gpui|mobile <output file>');
   process.exit(2);
 }
-const groups = grouped(target === 'gpui' ? crates(['brazier', 'brazierd', 'brazier-safety', 'brazier-input-guard']) : target === 'desktop'
-  // The desktop bundler compiles devDependencies (React, KaTeX, Inter, ...) into the application, so they all count.
-  ? [...crates(['brazierd', 'brazier-safety', 'brazier-input-guard']), ...packages('@brazier/desktop', 'all')]
-  : [...packages('@brazier/mobile', 'runtime'), ...native()]);
+const groups = grouped(target === 'gpui' ? crates(['brazier', 'brazierd', 'brazier-safety', 'brazier-input-guard'])
+  : [...mobilePackages(), ...native()]);
 const count = groups.reduce((total, group) => total + group.components.length, 0);
 if (target === 'mobile') {
   writeFileSync(output, `${JSON.stringify(groups)}\n`);
@@ -103,7 +100,7 @@ if (target === 'mobile') {
   const rule = '='.repeat(78);
   writeFileSync(output, [
     `Third-party software distributed with Brazier or used to build it (${count} components).`,
-    target === 'gpui' ? 'GPUI desktop' : 'Electron and Chromium notices are in LICENSES.chromium.html beside the application.',
+    'GPUI desktop',
     ...groups.map((group) => [rule, ...group.components.map((item) =>
       `${item.name} ${item.version} (${item.license})${item.source ? ` ${item.source}` : ''}`), rule, '', group.text].join('\n')),
   ].join('\n\n') + '\n');

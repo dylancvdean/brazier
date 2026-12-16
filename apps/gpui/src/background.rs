@@ -50,7 +50,7 @@ fn icon() -> anyhow::Result<Vec<u8>> {
     #[cfg(target_os = "macos")]
     let artwork = include_bytes!("../assets/menu-bar.png");
     #[cfg(not(target_os = "macos"))]
-    let artwork = include_bytes!("../../desktop/build/icon.png");
+    let artwork = include_bytes!("../../../assets/brazier-icon.png");
     Ok(image::load_from_memory(artwork)?
         .thumbnail(44, 44)
         .into_rgba8()

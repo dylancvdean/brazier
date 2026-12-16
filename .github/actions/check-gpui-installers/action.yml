@@ -10,7 +10,7 @@ runs:
     - name: Verify the Electron migration feed against the GPUI AppImage
       if: runner.os == 'Linux'
       shell: bash
-      run: node apps/desktop/scripts/check-appimage-update.mjs
+      run: node apps/gpui/check-appimage-update.mjs
     - name: Smoke-test the AppImage
       if: runner.os == 'Linux'
       shell: bash
@@ -24,12 +24,12 @@ runs:
         sudo apt-get update
         sudo apt-get install -y xvfb
         mkdir -p "$RUNNER_TEMP/qualification-results"
-        chmod +x apps/desktop/dist/Brazier.AppImage
+        chmod +x apps/gpui/dist/Brazier.AppImage
         # Exercise the same installed profile twice. The second process must
         # not overlap a daemon/worker left behind by the first clean quit.
         for launch in 1 2; do
           echo "AppImage package smoke launch $launch of 2"
-          xvfb-run -a apps/desktop/dist/Brazier.AppImage
+          xvfb-run -a apps/gpui/dist/Brazier.AppImage
         done
     - name: Install and smoke-test the NSIS package
       if: runner.os == 'Windows'
@@ -46,7 +46,7 @@ runs:
         # product name. Choose an isolated install root instead of guessing
         # LocalAppData/Programs/Brazier. NSIS requires /D last and unquoted.
         $installRoot = Join-Path $env:RUNNER_TEMP 'Brazier Installed Smoke'
-        $installer = Start-Process -Wait -PassThru -FilePath 'apps/desktop/dist/Brazier-Setup.exe' -ArgumentList "/S /D=$installRoot"
+        $installer = Start-Process -Wait -PassThru -FilePath 'apps/gpui/dist/Brazier-Setup.exe' -ArgumentList "/S /D=$installRoot"
         if ($installer.ExitCode -ne 0) { throw "NSIS installer exited with $($installer.ExitCode)" }
         $installed = Join-Path $installRoot 'brazier.exe'
         if (-not (Test-Path $installed)) {
@@ -68,7 +68,7 @@ runs:
         $env:BRAZIER_PARENT = $process.Id
         $env:BRAZIER_ROOT = $installRoot
         $env:BRAZIER_SETUP = Join-Path $env:RUNNER_TEMP 'Brazier Update.exe'
-        Copy-Item 'apps/desktop/dist/Brazier-Setup.exe' $env:BRAZIER_SETUP
+        Copy-Item 'apps/gpui/dist/Brazier-Setup.exe' $env:BRAZIER_SETUP
         $env:BRAZIER_SHA512 = (Get-FileHash $env:BRAZIER_SETUP -Algorithm SHA512).Hash
         if (!(Test-Path (Join-Path $installRoot 'Uninstall Brazier.exe'))) { throw 'Missing uninstaller' }
         powershell.exe -NoProfile -NonInteractive -Command (Get-Content -Raw apps/gpui/install-update.ps1)

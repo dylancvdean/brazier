@@ -19,10 +19,10 @@ export function checkAppImageUpdate(version, manifest, image) {
 }
 
 if (import.meta.main) {
-  const { version } = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'))
+  const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'))
   checkAppImageUpdate(
     version,
-    readFileSync(new URL('../dist/latest-linux.yml', import.meta.url), 'utf8'),
-    readFileSync(new URL('../dist/Brazier.AppImage', import.meta.url))
+    readFileSync(new URL('dist/latest-linux.yml', import.meta.url), 'utf8'),
+    readFileSync(new URL('dist/Brazier.AppImage', import.meta.url))
   )
 }

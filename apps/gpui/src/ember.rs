@@ -1,4 +1,4 @@
-//! Shared workspace chrome, matching BrazierMac/App/Theme.swift.
+//! Shared workspace chrome.
 use super::*;
 use gpui_kit::component::FocusTrapElement;
 use gpui_kit::component::Sizable;

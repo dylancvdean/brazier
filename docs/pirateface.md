@@ -1,6 +1,6 @@
 # Pirate Face
 
-Both desktop UIs offer Hugging Face / Pirate Face under **Download Models**.
+The desktop app offers Hugging Face / Pirate Face under **Download Models**.
 Download the model list once, then search it offline and use **Update Model List**
 to fetch a newer build. The daemon downloads the official
 `pirateface/magnet-index` torrent. Dated additions and removal lists are applied
@@ -55,21 +55,10 @@ Some model licenses require acceptance on Pirate Face. Accept those terms on
 the model page and save your community key from Pirate Face Settings. The key is
 stored privately on the host and sent only to Pirate Face. Public models need no
 account. Peer sharing exposes your public IP address and uses upload bandwidth;
-both UIs show this before joining a model swarm.
+the app shows this before joining a model swarm.
 
 Integration references:
 
 - https://pirateface.co/skill.md
 - https://pirateface.co/skills/pirateface-community-seeding/SKILL.md
 - https://github.com/pirateface/pirateface_cli (`pirateface/index/mirror.py` and `shards.py`)
-
-# Experimental voice builds
-
-Voice is disabled by default. Its implementation is retained. Enable it at build
-time with `cargo build -p brazierd --features voice` and
-`BRAZIER_ENABLE_VOICE=1 pnpm --filter @brazier/desktop build` or
-`BRAZIER_ENABLE_VOICE=1 swift build --package-path apps/macos`.
-
-Default builds hide Voice navigation, onboarding, recommendations, and settings,
-and reject `/api/v1/voice/*` requests even if a previous version enabled the mode.
-Chat audio attachments and transcription remain available.

@@ -855,7 +855,8 @@ async fn chat_empty_states_distinguish_setup_choose_model_and_offline(cx: &mut T
         });
         w.render_frame(cx);
         assert!(w.try_find("choose-model-empty").is_some());
-        w.click("setup", cx);
+        assert!(w.try_find("setup").is_none());
+        w.click("choose-model-empty", cx);
         assert!(view.read(cx).picker == Some(Picker::Models));
         assert!(requests.try_recv().is_err());
         view.update(cx, |v, cx| {
@@ -1079,7 +1080,9 @@ async fn chat_drafts_clear_when_switching_hosts(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn chat_tools_panel_groups_and_disables_for_text_only_models(cx: &mut TestAppContext) {
+async fn chat_tools_panel_groups_and_disables_tools_but_not_recall_for_text_only_models(
+    cx: &mut TestAppContext,
+) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Chat;
@@ -1102,6 +1105,8 @@ async fn chat_tools_panel_groups_and_disables_for_text_only_models(cx: &mut Test
         assert!(w.try_find(("tool-network", 1usize)).is_some());
         w.click(("tool", 1usize), cx);
         assert!(view.read(cx).options.tools.is_empty());
+        w.click("recall", cx);
+        assert!(!view.read(cx).options.memory);
         w.click("recall", cx);
         assert!(view.read(cx).options.memory);
         assert!(requests.try_recv().is_err());
@@ -3056,7 +3061,7 @@ async fn agent_stream_events_update_live_text_tools_and_approvals(cx: &mut TestA
 
 #[gpui_kit::test]
 async fn computer_auto_advances_browser_steps_and_pauses_for_approval(cx: &mut TestAppContext) {
-    in_workspace(cx, |view, requests, _w, cx| {
+    in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Steps("browser".into());
             v.panel = json!({
@@ -3076,10 +3081,24 @@ async fn computer_auto_advances_browser_steps_and_pauses_for_approval(cx: &mut T
         ));
 
         view.update(cx, |v, cx| {
-            v.busy = false;
             v.panel["proposal"] = json!({"type":"visit_url","url":"https://example.com"});
             v.computer.auto_armed = true;
             v.advance_computer_auto(cx);
+        });
+        assert!(requests.try_recv().is_err());
+
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::OperationFinished(
+                    v.connection_generation,
+                    1,
+                    crate::session::JobKind::Desktop,
+                    "browser".into(),
+                    Ok(()),
+                ),
+                w,
+                cx,
+            );
         });
         assert!(matches!(
             requests.try_recv(),
@@ -3087,11 +3106,20 @@ async fn computer_auto_advances_browser_steps_and_pauses_for_approval(cx: &mut T
         ));
 
         view.update(cx, |v, cx| {
-            v.busy = false;
             v.panel["proposal"] = json!(null);
             v.panel["pending"] = json!({"approval_id":"a"});
             v.computer.auto_armed = true;
-            v.advance_computer_auto(cx);
+            v.receive(
+                Event::OperationFinished(
+                    v.connection_generation,
+                    2,
+                    crate::session::JobKind::Desktop,
+                    "browser".into(),
+                    Ok(()),
+                ),
+                w,
+                cx,
+            );
         });
         assert!(requests.try_recv().is_err());
 
@@ -4885,11 +4913,9 @@ async fn manage_filter_hides_admin_entries_and_errors_are_humanized(cx: &mut Tes
         let server = index_of(Page::Preferences(crate::settings::Section::Server));
         view.update(cx, |v, cx| {
             v.hosts.access = json!({
-                "access": {
-                    "can_administer_users": false,
-                    "can_manage": false,
-                    "role": "member"
-                }
+                "can_administer_users": false,
+                "can_manage": false,
+                "role": "member"
             });
             v.page = Page::Models;
             v.manage_page = Page::Models;
@@ -5207,7 +5233,7 @@ async fn downloads_show_setup_cancel_progress_clear_count_and_stale_badge(cx: &m
 
 #[gpui_kit::test]
 async fn build_page_requires_trust_for_a_fork_before_enabling_build(cx: &mut TestAppContext) {
-    in_workspace(cx, |view, _requests, w, cx| {
+    in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Build;
             v.panel = json!({});
@@ -5216,7 +5242,7 @@ async fn build_page_requires_trust_for_a_fork_before_enabling_build(cx: &mut Tes
                 "architecture": "aarch64",
                 "targets": [{"id":"cpu","name":"CPU","available":true,"detail":"Compatible fallback"}]
             });
-            v.build.prefill(
+            v.prefill_build(
                 "llama.cpp",
                 "https://github.com/someone/llama.cpp",
                 "main",
@@ -5227,6 +5253,10 @@ async fn build_page_requires_trust_for_a_fork_before_enabling_build(cx: &mut Tes
             v.manage.build_trusted = false;
             cx.notify();
         });
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Visit(Page::Build)))
+        ));
         w.render_frame(cx);
         assert!(w.try_find("build-trust").is_some());
         assert!(!view.read(cx).manage.build_trusted);

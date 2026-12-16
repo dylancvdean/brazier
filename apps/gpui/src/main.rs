@@ -480,7 +480,7 @@ impl Desktop {
         if self.connections.devices["session"]["access"].is_object() {
             return self.connections.devices["session"]["access"].clone();
         }
-        Value::Null
+        self.hosts.access.clone()
     }
 
     pub fn can_manage(&self) -> bool {
@@ -2621,10 +2621,14 @@ impl Desktop {
     }
 
     fn has_unsaved_edits(&self, cx: &App) -> bool {
+        self.has_unsaved_editor_edits(cx)
+            || matches!(self.page, Page::Preferences(section) if self.settings.dirty(section, cx))
+    }
+
+    fn has_unsaved_editor_edits(&self, cx: &App) -> bool {
         (matches!(self.page, Page::Profile(_)) && self.editor.dirty(cx))
             || (self.picker == Some(Picker::Inference)
                 && self.inference.as_ref().is_some_and(|state| state.dirty(cx)))
-            || matches!(self.page, Page::Preferences(section) if self.settings.dirty(section, cx))
     }
 
     fn open_confirm(&mut self, action: ConfirmAction, window: &mut Window, cx: &mut Context<Self>) {
@@ -2703,7 +2707,7 @@ impl Desktop {
                 | shell::Entry::Chat(_)
                 | shell::Entry::OpenInference
         );
-        if !leaves || !self.has_unsaved_edits(cx) {
+        if !leaves || !self.has_unsaved_editor_edits(cx) {
             return false;
         }
         self.open_confirm(
@@ -2720,7 +2724,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if page == self.page || !self.has_unsaved_edits(cx) {
+        if page == self.page || !self.has_unsaved_editor_edits(cx) {
             return false;
         }
         self.open_confirm(ConfirmAction::Unsaved(PendingNav::Page(page)), window, cx);
@@ -2752,22 +2756,25 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.has_unsaved_edits(cx) {
+        if self.has_unsaved_editor_edits(cx) {
+            self.open_confirm(
+                ConfirmAction::Unsaved(PendingNav::HostJob(Box::new(job))),
+                window,
+                cx,
+            );
+        } else if let Page::Preferences(section) = self.page
+            && self.settings.dirty(section, cx)
+        {
+            self.settings.pending = Some(settings::PendingLeave::Job(Box::new(job)));
+            cx.notify();
+        } else {
             return false;
         }
-        self.open_confirm(
-            ConfirmAction::Unsaved(PendingNav::HostJob(Box::new(job))),
-            window,
-            cx,
-        );
         true
     }
 
     pub(crate) fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if (matches!(self.page, Page::Profile(_)) && self.editor.dirty(cx))
-            || (self.picker == Some(Picker::Inference)
-                && self.inference.as_ref().is_some_and(|state| state.dirty(cx)))
-        {
+        if self.has_unsaved_editor_edits(cx) {
             self.open_confirm(ConfirmAction::Unsaved(PendingNav::Quit), window, cx);
             cx.stop_propagation();
             return;

@@ -16,10 +16,10 @@ Every result is JSON with `schema_version: 1`, `commit`, `kind`, and a stable
 host/artifact identity. Voice results also contain corpus provenance, microphone
 class, and the measured fields named in `voice_budgets`. Package results record
 that the installed artifact started its bundled daemon, contained the Computer
-safety helper, loaded the Pi worker and its dependency closure, opened and
-deleted a no-model agent session, stopped the worker, and waited for the daemon
-to exit. The AppImage release job repeats that entire smoke with the same data
-and Electron profile, so Linux qualification also proves a clean second launch.
+safety helper, loaded the agent worker, opened and deleted a no-model agent
+session, stopped the worker, and waited for the daemon to exit. The AppImage
+release job repeats the smoke test with the same data directory to verify a
+clean second launch.
 The Windows report additionally proves that the installed
 AppContainer launcher passed its real junction/tool-access isolation probe.
 

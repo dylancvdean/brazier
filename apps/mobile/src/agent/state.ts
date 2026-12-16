@@ -1,11 +1,11 @@
 /**
  * The Agent screen's view of one session, as a pure reduction of the events the
- * shared agent core emits. It mirrors the desktop's `AgentMode` reducer.
+ * agent core emits.
  */
 import type {
   AgentApproval, AgentEvent, AgentMessage, AgentPermissionMode, AgentPermissionSettings, AgentRunSummary,
   ExecutionLocation, SandboxDescription, ToolExecutionRecord,
-} from '../../../desktop/src/agent/core/types';
+} from './core/types';
 
 export type { AgentApproval, AgentEvent, AgentMessage, AgentPermissionMode, AgentRunSummary };
 

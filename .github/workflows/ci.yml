@@ -159,9 +159,9 @@ jobs:
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == Linux ]]; then
-            pnpm --filter @brazier/desktop exec electron-builder --prepackaged "$GPUI_STAGE" --linux AppImage --x64 --publish never
+            pnpm --filter @brazier/gpui exec electron-builder --prepackaged "$GPUI_STAGE" --linux AppImage --x64 --publish never
           else
-            pnpm --filter @brazier/desktop exec electron-builder --prepackaged "$GPUI_STAGE" --win nsis --x64 --publish never
+            pnpm --filter @brazier/gpui exec electron-builder --prepackaged "$GPUI_STAGE" --win nsis --x64 --publish never
           fi
       - uses: ./.github/actions/check-gpui-installers
         if: runner.os != 'macOS'

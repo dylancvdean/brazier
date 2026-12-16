@@ -4,13 +4,23 @@ cd "$(dirname "$0")/../.."
 profile="${1:-debug}"
 export BRAZIER_MAC_BUNDLE=1
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
-unset BRAZIER_SPARKLE_DIR
+sparkle_dir=
 if [[ "$profile" == release ]]; then
     # Pin the production verification key for local release bundles too.
     SPARKLE_PUBLIC_KEY="${SPARKLE_PUBLIC_KEY:-$(cat apps/gpui/update-key.txt)}"
     [[ "$SPARKLE_PUBLIC_KEY" =~ ^[A-Za-z0-9+/]{43}=$ ]] || { echo "Invalid Sparkle public key" >&2; exit 1; }
-    swift package --package-path apps/macos --force-resolved-versions resolve
-    export BRAZIER_SPARKLE_DIR="$PWD/apps/macos/.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64"
+    sparkle_dir="$PWD/apps/gpui/dist/.sparkle"
+    mkdir -p "$sparkle_dir"
+    sparkle_archive="$(mktemp "$sparkle_dir/Sparkle.XXXXXXXX")"
+    trap 'rm -f "$sparkle_archive"' EXIT
+    curl --fail --silent --show-error --location --retry 3 --output "$sparkle_archive" \
+        https://github.com/sparkle-project/Sparkle/releases/download/2.9.6/Sparkle-for-Swift-Package-Manager.zip
+    printf '%s  %s\n' 8d5fb41d960b43f4a68aa14126bf62b098544ec8d191cdcc73eb14e63a8e7606 "$sparkle_archive" | shasum -a 256 -c -
+    rm -rf "$sparkle_dir/Sparkle.xcframework" "$sparkle_dir/bin"
+    ditto -x -k "$sparkle_archive" "$sparkle_dir"
+    export BRAZIER_SPARKLE_DIR="$sparkle_dir/Sparkle.xcframework/macos-arm64_x86_64"
+else
+    unset BRAZIER_SPARKLE_DIR
 fi
 case "$profile" in
     debug) cargo build --locked -p brazier -p brazierd --features brazierd/voice -p brazier-safety ;;
@@ -61,7 +71,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 PLIST
 if [[ -n "${BRAZIER_SPARKLE_DIR:-}" ]]; then
     ditto "$BRAZIER_SPARKLE_DIR/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
-    install -m 644 "$BRAZIER_SPARKLE_DIR/../../LICENSE" "$app/Contents/Resources/Sparkle-LICENSE"
+    install -m 644 "$sparkle_dir/LICENSE" "$app/Contents/Resources/Sparkle-LICENSE"
     plutil -insert SUPublicEDKey -string "$SPARKLE_PUBLIC_KEY" "$app/Contents/Info.plist"
     plutil -insert SUFeedURL -string https://github.com/dylancvdean/brazier/releases/latest/download/Brazier-appcast.xml "$app/Contents/Info.plist"
 fi

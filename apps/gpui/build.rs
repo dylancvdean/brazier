@@ -16,18 +16,12 @@ fn main() {
     }
     assert_eq!(env::var("CARGO_CFG_TARGET_OS").unwrap(), "macos");
     println!("cargo:rustc-cfg=mac_bundle");
-    let mut sources = vec![
-        "ScannerBridge.swift",
-        "../macos/Sources/BrazierMac/Connections/PairingScanner.swift",
-    ];
+    let mut sources = vec!["ScannerBridge.swift", "PairingScanner.swift"];
     let mut swiftc = Command::new("swiftc");
     if let Ok(frameworks) = env::var("BRAZIER_SPARKLE_DIR") {
-        sources.extend([
-            "SparkleBridge.swift",
-            "../macos/Sources/BrazierMac/App/UpdaterDisplay.swift",
-        ]);
+        sources.extend(["SparkleBridge.swift", "UpdaterDisplay.swift"]);
         swiftc.args(["-F", &frameworks]);
-        println!("cargo:rerun-if-changed=../macos/Package.resolved");
+        println!("cargo:rerun-if-changed=bundle.sh");
         println!("cargo:rustc-cfg=sparkle");
         println!("cargo:rustc-link-search=framework={frameworks}");
         println!("cargo:rustc-link-lib=framework=Sparkle");
