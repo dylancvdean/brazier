@@ -30,8 +30,10 @@ pub enum QueuedWork {
     Gguf(DownloadRequest),
     /// An MLX snapshot for `mlx-lm` / `mlx-vlm`.
     Mlx(MlxDownloadRequest),
-    /// A PersonaPlex / Moshi snapshot.
-    Personaplex(MlxDownloadRequest),
+    /// A vLLM-Omni or Fish MLX voice snapshot. `personaplex` is accepted as a
+    /// legacy tag so old queued jobs deserialize and fail cleanly.
+    #[serde(alias = "personaplex")]
+    Voice(MlxDownloadRequest),
     /// A streaming-ASR snapshot.
     StreamingAsr(MlxDownloadRequest),
     /// A curated or custom stable-diffusion.cpp bundle.
@@ -48,7 +50,7 @@ impl QueuedWork {
         match self {
             Self::Gguf(_) => "gguf",
             Self::Mlx(_) => "mlx",
-            Self::Personaplex(_) => "personaplex",
+            Self::Voice(_) => "voice",
             Self::StreamingAsr(_) => "streaming-asr",
             Self::SdcppBundle(_) => "sdcpp-bundle",
             Self::RecipeModel(_) => "recipe-model",
@@ -61,7 +63,7 @@ impl QueuedWork {
     pub fn repo_id(&self) -> String {
         match self {
             Self::Gguf(request) => request.repo_id.clone(),
-            Self::Mlx(request) | Self::Personaplex(request) | Self::StreamingAsr(request) => {
+            Self::Mlx(request) | Self::Voice(request) | Self::StreamingAsr(request) => {
                 request.repo_id.clone()
             }
             Self::SdcppBundle(bundle) => bundle
@@ -79,7 +81,7 @@ impl QueuedWork {
     pub fn filename(&self) -> String {
         match self {
             Self::Gguf(request) => request.filename.clone(),
-            Self::Mlx(_) | Self::Personaplex(_) | Self::StreamingAsr(_) => "snapshot".to_owned(),
+            Self::Mlx(_) | Self::Voice(_) | Self::StreamingAsr(_) => "snapshot".to_owned(),
             Self::SdcppBundle(bundle) => format!("{} files", bundle.components.len()),
             Self::RecipeModel(bundle) => format!("{} files", bundle.files.len()),
             Self::Wikipedia(request) => request.filename.clone(),
@@ -96,7 +98,7 @@ impl QueuedWork {
                 .next()
                 .unwrap_or(&request.filename)
                 .to_owned(),
-            Self::Mlx(request) | Self::Personaplex(request) | Self::StreamingAsr(request) => {
+            Self::Mlx(request) | Self::Voice(request) | Self::StreamingAsr(request) => {
                 request.repo_id.clone()
             }
             Self::SdcppBundle(bundle) => bundle.label.clone(),
@@ -109,7 +111,7 @@ impl QueuedWork {
     pub fn revision(&self) -> String {
         match self {
             Self::Gguf(request) => request.revision.clone(),
-            Self::Mlx(request) | Self::Personaplex(request) | Self::StreamingAsr(request) => {
+            Self::Mlx(request) | Self::Voice(request) | Self::StreamingAsr(request) => {
                 request.revision.clone()
             }
             Self::SdcppBundle(_) => "main".to_owned(),
@@ -355,7 +357,7 @@ async fn run_work(
         )
         .await
         .map(|_| ()),
-        QueuedWork::Personaplex(request) => download::download_personaplex_snapshot_with_progress(
+        QueuedWork::Voice(request) => download::download_voice_snapshot_with_progress(
             http,
             data_dir,
             request,

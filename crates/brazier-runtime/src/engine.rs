@@ -934,7 +934,7 @@ impl Runtime {
         Ok(true)
     }
 
-    /// Lock the voice runtime state (PersonaPlex sessions).
+    /// Lock the voice runtime state (realtime voice sessions).
     pub async fn voice_state(&self) -> tokio::sync::MutexGuard<'_, VoiceState> {
         self.voice.lock().await
     }
@@ -1225,11 +1225,11 @@ impl Runtime {
         Ok(path)
     }
 
-    /// Pin a PersonaPlex / Moshi Python interpreter and persist the choice.
+    /// Pin a vLLM-Omni / Fish MLX voice Python interpreter and persist the choice.
     pub async fn activate_voice(&self, path: PathBuf) -> anyhow::Result<PathBuf> {
         anyhow::ensure!(
             path.is_file(),
-            "PersonaPlex Python not found: {}",
+            "Voice Python interpreter not found: {}",
             path.display()
         );
         let runnable = {
@@ -1240,7 +1240,7 @@ impl Runtime {
         };
         anyhow::ensure!(
             runnable,
-            "{} failed an import check for PersonaPlex (Moshi or MLX)",
+            "{} failed an import check for vLLM-Omni or Fish MLX",
             path.display()
         );
         let mut settings = self.settings.lock().await;
@@ -1625,8 +1625,8 @@ impl Runtime {
     ///
     /// The only dispatch point: an entry's engine decides which slot it fills,
     /// and an engine with no slot is refused rather than falling through. A
-    /// missing arm here previously pinned a PersonaPlex virtualenv interpreter
-    /// as the llama-server binary, which then failed on the next chat request.
+    /// missing arm here previously pinned a voice virtualenv interpreter as the
+    /// llama-server binary, which then failed on the next chat request.
     pub async fn activate_runtime_entry(
         &self,
         entry: &runtimes::RuntimeEntry,
@@ -4369,13 +4369,13 @@ mod tests {
         assert!(!models.iter().any(|model| model.id == "brazier/mock"));
     }
 
-    /// The regression that made this check exist: activating a PersonaPlex
-    /// build pinned its virtualenv `python` as the llama-server binary, and the
-    /// next chat request ran `python -m <model>.gguf`.
+    /// The regression that made this check exist: activating a voice build
+    /// pinned its virtualenv `python` as the llama-server binary, and the next
+    /// chat request ran `python -m <model>.gguf`.
     #[tokio::test]
     async fn refuses_to_pin_something_that_is_not_llama_server() {
         let dir = tempdir().unwrap();
-        let venv = dir.path().join("personaplex-mlx/builds/main-1/venv/bin");
+        let venv = dir.path().join("vllm-omni/builds/main-1/venv/bin");
         std::fs::create_dir_all(&venv).unwrap();
         let python = venv.join("python");
         std::fs::write(&python, b"#!/bin/sh\nexit 0\n").unwrap();
@@ -4570,7 +4570,7 @@ mod tests {
             crate::whisper::ENGINE,
             "streaming-asr",
             crate::sdcpp::ENGINE,
-            voice::ENGINE,
+            voice::ENGINE_VLLM_OMNI,
         ];
 
         for engine in engines {
@@ -4591,7 +4591,9 @@ mod tests {
                     crate::sdcpp::ENGINE => {
                         settings.sdcpp_binary = Some(path.display().to_string())
                     }
-                    voice::ENGINE => settings.voice_python = Some(path.display().to_string()),
+                    voice::ENGINE_VLLM_OMNI => {
+                        settings.voice_python = Some(path.display().to_string())
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -4603,7 +4605,7 @@ mod tests {
                 crate::whisper::ENGINE => runtime.whisper.lock().await.binary = Some(path.clone()),
                 "streaming-asr" => runtime.streaming_asr.lock().await.python = Some(path.clone()),
                 crate::sdcpp::ENGINE => runtime.sdcpp.lock().await.binary = Some(path.clone()),
-                voice::ENGINE => runtime.voice.lock().await.python = Some(path.clone()),
+                voice::ENGINE_VLLM_OMNI => runtime.voice.lock().await.python = Some(path.clone()),
                 _ => unreachable!(),
             }
 
@@ -4632,7 +4634,7 @@ mod tests {
                 crate::whisper::ENGINE => active.whisper,
                 "streaming-asr" => active.streaming_asr,
                 crate::sdcpp::ENGINE => active.sdcpp,
-                voice::ENGINE => active.voice,
+                voice::ENGINE_VLLM_OMNI => active.voice,
                 _ => unreachable!(),
             };
             assert_eq!(still_active, None, "{engine} remained active");

@@ -581,7 +581,7 @@ request and result contract and a real consumer test.
 
 | Change | Integration point | Acceptance check |
 |---|---|---|
-| Built-in registry | Keep the public `runtimes::engine_for_model_id` entry point. Look up the inventory slot separately from the model namespace so WhisperKit and PersonaPlex MLX keep their existing activation behavior. | Existing bindings resolve, including external library ids. Unknown engines cannot activate a slot. Remote models still resolve through their connection. |
+| Built-in registry | Keep the public `runtimes::engine_for_model_id` entry point. Look up the inventory slot separately from the model namespace so WhisperKit and shared voice engines keep their existing activation behavior. | Existing bindings resolve, including external library ids. Unknown engines cannot activate a slot. Remote models still resolve through their connection. |
 | Manifest and install plan | Add versioned manifest types and validation to the runtime. Use the same validator in the CLI and daemon. Resolve a local recipe on the inference host, using the existing build-plan machinery for source steps. | A fixture produces a reviewable plan. Changing an artifact, variant, launch argument or requested credential invalidates approval. If another install changes the current version after review, the stale plan requires fresh approval. |
 | Model selection and download | Add the installed recipe catalog and plan endpoints, then a recipe job in `download_queue.rs`. Persist the resolved selection before fetching. Expose a model descriptor once the complete bundle verifies. | Restart during a multi-file download, finish it, and select another quant sharing a component. Assert the exact files and transferred bytes for each job. |
 | Chat adapter | Resolve an installed `ext:` id in `Runtime::resolve_model`. Pass its verified bundle and effective settings to a supervised process and feed the existing chat stream and residency paths. | Drive a deterministic worker through the public chat endpoint. Exercise load, streamed content, cancellation, process exit, restart and idle unload. Unknown recipe ids fail before spawn. |
@@ -601,8 +601,8 @@ against the wrapper and its child process. The pinned recipes are [Strata](../en
 - In-process plugins (dylib, WASM). Process isolation is the point.
 - Sandboxing extension engines by default (see [Trust model](#trust-model)).
 - Hosting third-party binaries, or auditing third-party engine code.
-- Third-party realtime full-duplex voice engines. PersonaPlex stays built-in
-  until BEP has a streaming audio channel worth standardizing.
+- Third-party realtime full-duplex voice engines. vLLM-Omni and Fish MLX stay
+  built-in until BEP has a streaming audio channel worth standardizing.
 
 ## Open questions
 

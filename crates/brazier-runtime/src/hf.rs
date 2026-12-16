@@ -124,15 +124,6 @@ fn compatible(tags: &[String], engine: &str) -> bool {
                     || tag.contains("qwen-image")
             })
         }
-        "personaplex" => {
-            tags_contain_any(tags, &["audio-to-audio", "text-to-speech", "speech"])
-                || tags.iter().any(|tag| {
-                    let tag = tag.to_ascii_lowercase();
-                    tag.contains("personaplex")
-                        || tag.contains("moshi")
-                        || tag.contains("speech-to-speech")
-                })
-        }
         "fish-mlx" => {
             mlx_lm_tags(tags)
                 && (tags_contain_any(
@@ -289,7 +280,7 @@ fn engine_filter_tag(engine: &str) -> Option<&'static str> {
         "mlx-lm" | "mlx-vlm" | "fish-mlx" => Some("mlx"),
         "whisper.cpp" | "streaming-asr" => Some("automatic-speech-recognition"),
         "stable-diffusion.cpp" => Some("text-to-image"),
-        "personaplex" | "vllm-omni" => Some("text-to-speech"),
+        "vllm-omni" => Some("text-to-speech"),
         _ => None,
     }
 }
@@ -597,11 +588,11 @@ fn is_mlx_snapshot_file(path: &str) -> bool {
         || lower.ends_with("tokenizer.model")
 }
 
-/// Weights, configs, tokenizers, and voice bundles for PersonaPlex / Moshi snapshots.
+/// Weights, configs, tokenizers, and voice bundles for voice model snapshots.
 ///
-/// Unlike MLX snapshots, these repos ship large `.safetensors` weights, SentencePiece
-/// models, and compressed voice packs (`.tgz`) — not a pure JSON+safetensors layout.
-fn is_personaplex_snapshot_file(path: &str) -> bool {
+/// Unlike MLX snapshots, these repos ship large `.safetensors` weights, tokenizer
+/// models, and occasional bundles (`.tgz`) — not a pure JSON+safetensors layout.
+fn is_voice_snapshot_file(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     let name = lower.rsplit('/').next().unwrap_or(&lower);
     if name.starts_with('.') || name == "license" {
@@ -646,8 +637,8 @@ pub async fn list_mlx_snapshot_files(
         .collect())
 }
 
-/// List files needed for a PersonaPlex / Moshi snapshot download.
-pub async fn list_personaplex_snapshot_files(
+/// List files needed for a vLLM-Omni voice snapshot download.
+pub async fn list_voice_snapshot_files(
     client: &reqwest::Client,
     data_dir: &std::path::Path,
     repo_id: &str,
@@ -656,7 +647,7 @@ pub async fn list_personaplex_snapshot_files(
     let files = list_repo_files(client, data_dir, repo_id, revision).await?;
     Ok(files
         .into_iter()
-        .filter(|file| is_personaplex_snapshot_file(&file.path))
+        .filter(|file| is_voice_snapshot_file(&file.path))
         .collect())
 }
 
@@ -667,7 +658,7 @@ fn is_fish_mlx_snapshot_file(path: &str) -> bool {
     if lower.contains("__pycache__/") || lower.ends_with(".pyc") {
         return false;
     }
-    if is_personaplex_snapshot_file(path) {
+    if is_voice_snapshot_file(path) {
         return true;
     }
     let name = lower.rsplit('/').next().unwrap_or(&lower);
@@ -843,15 +834,13 @@ mod tests {
     }
 
     #[test]
-    fn personaplex_snapshot_keeps_weights_voices_and_tokenizers() {
-        assert!(is_personaplex_snapshot_file("model.safetensors"));
-        assert!(is_personaplex_snapshot_file("config.json"));
-        assert!(is_personaplex_snapshot_file("tokenizer_spm_32k_3.model"));
-        assert!(is_personaplex_snapshot_file("voices.tgz"));
-        assert!(is_personaplex_snapshot_file("dist.tgz"));
-        assert!(!is_personaplex_snapshot_file("README.md"));
-        assert!(!is_personaplex_snapshot_file("figures/results.png"));
-        // MLX filter must not be used for PersonaPlex: it drops .tgz voice packs.
+    fn voice_snapshot_keeps_weights_voices_and_tokenizers() {
+        assert!(is_voice_snapshot_file("model.safetensors"));
+        assert!(is_voice_snapshot_file("config.json"));
+        assert!(is_voice_snapshot_file("tokenizer.model"));
+        assert!(is_voice_snapshot_file("voices.tgz"));
+        assert!(!is_voice_snapshot_file("README.md"));
+        assert!(!is_voice_snapshot_file("figures/results.png"));
         assert!(!is_mlx_snapshot_file("voices.tgz"));
     }
 

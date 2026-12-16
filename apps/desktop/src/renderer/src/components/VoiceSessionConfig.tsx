@@ -59,7 +59,7 @@ import { errorText } from '../errorText'
 type Props = {
   target: VoiceSessionTarget
   models: LocalModel[]
-  /** PersonaPlex model chosen in this workspace. */
+  /** Duplex voice model chosen in this workspace. */
   voiceModelId: string
   onVoiceModelChange: (modelId: string) => void
   /** Chat model, shared with the rest of the app. */
@@ -253,10 +253,11 @@ export function VoiceSessionConfig(props: Props): React.JSX.Element {
   const [adapters, setAdapters] = useState<Adapter[]>([])
 
   const needsTranscripts = props.target !== 'neither'
-  const voiceModels = props.models.filter((model) => model.id.startsWith('personaplex:'))
+  const voiceModels = props.models.filter((model) => model.operations?.includes('realtime-voice'))
   const chatModels = props.models.filter(
     (model) =>
-      !model.id.startsWith('personaplex:') &&
+      !model.id.startsWith('vllm-omni:') &&
+      !model.id.startsWith('fish-mlx:') &&
       !model.id.startsWith('whisper:') &&
       !model.id.startsWith('streaming-asr:') &&
       !model.id.startsWith('sdcpp-')
@@ -267,7 +268,7 @@ export function VoiceSessionConfig(props: Props): React.JSX.Element {
   const refreshRuntimes = useCallback(async () => {
     try {
       const response = await listRuntimes()
-      setRuntimes(response.data.filter((entry) => entry.engine.startsWith('personaplex')))
+      setRuntimes(response.data.filter((entry) => entry.engine === 'vllm-omni' || entry.engine === 'fish-mlx'))
     } catch (cause) {
       onError(errorText(cause))
     }
@@ -455,14 +456,14 @@ export function VoiceSessionConfig(props: Props): React.JSX.Element {
   return (
     <div className="voice-config">
       <section className="voice-config-group">
-        <span className="section-label">PersonaPlex runtime</span>
+        <span className="section-label">Voice runtime</span>
         {runtimes.length === 0 ? (
           <>
             <p className="voice-notice">
               None built yet.
               {window.brazier.platform === 'darwin'
-                ? ' PersonaPlex MLX needs a Hugging Face token and the nvidia/personaplex-7b-v1 license.'
-                : ' PersonaPlex needs Linux with CUDA.'}
+                ? ' Fish MLX needs a local Fish Realtime1-Mini snapshot and Fish Audio license consent.'
+                : ' vLLM-Omni needs Linux with CUDA.'}
             </p>
             {props.onOpenManage ? (
               <div className="mode-empty-actions compact">
@@ -541,7 +542,7 @@ export function VoiceSessionConfig(props: Props): React.JSX.Element {
         <section className="voice-config-group">
           <span className="section-label">Transcription</span>
           <p className="voice-notice">
-            PersonaPlex reports only its own speech, so what you say is transcribed separately.
+            What you say is transcribed separately for the transcript pane.
           </p>
           <div className="voice-target-choices" role="radiogroup" aria-label="Transcription engine">
             {(['auto', 'whisper.cpp', 'streaming-asr'] as AsrPreference[]).map((option) => {

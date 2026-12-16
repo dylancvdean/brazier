@@ -1592,8 +1592,8 @@ fn bundle_manifest_sha256(bundle: &crate::sdcpp_catalog::Bundle) -> String {
     hex::encode(digest.finalize())
 }
 
-/// Download a Hugging Face snapshot for PersonaPlex / Moshi.
-pub async fn download_personaplex_snapshot_with_progress(
+/// Download a Hugging Face snapshot for a vLLM-Omni or Fish MLX voice model.
+pub async fn download_voice_snapshot_with_progress(
     client: &reqwest::Client,
     data_dir: &Path,
     request: MlxDownloadRequest,
@@ -1605,7 +1605,7 @@ pub async fn download_personaplex_snapshot_with_progress(
     let is_vllm_omni = request.engine == crate::voice::ENGINE_VLLM_OMNI;
     let is_fish_mlx = request.engine == crate::voice::ENGINE_FISH_MLX;
     anyhow::ensure!(
-        request.engine == crate::voice::ENGINE || is_vllm_omni || is_fish_mlx,
+        is_vllm_omni || is_fish_mlx,
         "unsupported voice snapshot engine `{}`",
         request.engine
     );
@@ -1627,23 +1627,18 @@ pub async fn download_personaplex_snapshot_with_progress(
         )
         .await?
     } else {
-        crate::hf::list_personaplex_snapshot_files(
-            client,
-            data_dir,
-            &request.repo_id,
-            &request.revision,
-        )
-        .await?
+        crate::hf::list_voice_snapshot_files(client, data_dir, &request.repo_id, &request.revision)
+            .await?
     };
     anyhow::ensure!(
         !files.is_empty(),
-        "no PersonaPlex snapshot files were found for {}",
+        "no voice snapshot files were found for {}",
         request.repo_id
     );
     progress(ProgressEvent::phase(
         "start",
         format!(
-            "Downloading {} PersonaPlex files for {}",
+            "Downloading {} voice files for {}",
             files.len(),
             request.repo_id
         ),
@@ -1665,10 +1660,8 @@ pub async fn download_personaplex_snapshot_with_progress(
         ));
         let destination = if is_vllm_omni {
             crate::voice::vllm_omni_download_destination(data_dir, &request.repo_id, &file.path)?
-        } else if is_fish_mlx {
-            crate::voice::fish_mlx_download_destination(data_dir, &request.repo_id, &file.path)?
         } else {
-            crate::voice::download_destination(data_dir, &request.repo_id, &file.path)?
+            crate::voice::fish_mlx_download_destination(data_dir, &request.repo_id, &file.path)?
         };
         let bytes = download_file_to_with_opts(
             FileDownload {
@@ -1702,17 +1695,11 @@ pub async fn download_personaplex_snapshot_with_progress(
             crate::voice::vllm_omni_model_id_for_repo(&request.repo_id)?,
             crate::voice::ENGINE_VLLM_OMNI,
         )
-    } else if is_fish_mlx {
+    } else {
         (
             crate::voice::fish_mlx_download_root(data_dir, &request.repo_id)?,
             crate::voice::fish_mlx_model_id_for_repo(&request.repo_id)?,
             crate::voice::ENGINE_FISH_MLX,
-        )
-    } else {
-        (
-            crate::voice::download_root(data_dir, &request.repo_id)?,
-            crate::voice::model_id_for_repo(&request.repo_id)?,
-            crate::voice::ENGINE,
         )
     };
     progress(ProgressEvent::phase(

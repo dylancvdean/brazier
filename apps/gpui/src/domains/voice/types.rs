@@ -12,9 +12,8 @@ pub enum VoicePhase {
 #[derive(Clone, Debug)]
 pub struct LiveSessionConfig {
     pub voice_model: String,
-    /// Rendered persona + bounded context prompt sent to the voice backend.
+    /// Persona / system instructions sent to the voice backend.
     pub persona: String,
-    pub speaker: String,
     /// Recreate the live session after this long; 0 disables renewal.
     pub max_duration_ms: u64,
 }
@@ -48,8 +47,6 @@ pub enum VoiceEvent {
         playback_muted: bool,
     },
     UserTranscript(String),
-    /// Live partial transcript progress; display-only and never routed as a turn.
-    UserTranscriptPartial(String),
     ToolCall {
         call_id: String,
         name: String,
@@ -62,8 +59,8 @@ pub enum VoiceEvent {
         ok: bool,
     },
     Notice(String),
-    /// Informational routing/renewal/status text shown in the voice panel.
-    RouteStatus(String),
+    /// Informational renewal/status text shown in the voice panel.
+    Status(String),
     /// Local VAD detected that the user spoke over model playback.
     BargeIn,
     /// Live VAD diagnostics used by the hardware qualification report.

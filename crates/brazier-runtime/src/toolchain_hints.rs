@@ -483,7 +483,7 @@ pub fn toolchain_status_for(needs: Option<ToolchainNeeds>) -> serde_json::Value 
             "uv",
             command_on_path("uv"),
             ToolchainPackage::Uv,
-            "Creating Python environments for MLX, streaming ASR, PersonaPlex, and computer use",
+            "Creating Python environments for MLX, streaming ASR, voice, and computer use",
         ),
         tool(
             "ffmpeg",

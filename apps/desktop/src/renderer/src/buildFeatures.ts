@@ -1,7 +1,10 @@
-declare const __BRAZIER_VOICE_ENABLED__: boolean
-
-/** Replaced by electron-vite at build time. Experimental voice is opt-in. */
-export const VOICE_ENABLED = typeof __BRAZIER_VOICE_ENABLED__ !== 'undefined' && __BRAZIER_VOICE_ENABLED__
+/**
+ * The legacy Electron voice UI speaks the removed PersonaPlex/Moshi binary
+ * protocol. Hide it until the renderer gains a direct OpenAI Realtime duplex
+ * transport; the daemon rejects clients that do not advertise
+ * `openai-realtime-duplex`.
+ */
+export const VOICE_ENABLED = false
 export function voiceModeAvailable(mode: string): boolean {
   return mode !== 'voice' || VOICE_ENABLED
 }

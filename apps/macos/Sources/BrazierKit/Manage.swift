@@ -103,7 +103,7 @@ public struct LocalModel: Decodable, Identifiable, Sendable, Equatable {
         if outputs.contains("video") { return .video }
         if outputs.contains("image") { return .image }
         if outputs.contains("audio") && (capabilities?.input_modalities.contains("audio") ?? false) &&
-            (engine == "personaplex" || engine == "personaplex-mlx") { return .voice }
+            (engine == "vllm-omni" || engine == "fish-mlx") { return .voice }
         if engine == "whisper.cpp" || engine == "streaming-asr" || engine == "whisperkit" { return .transcription }
         return .text
     }
@@ -179,7 +179,7 @@ public struct HuggingFaceAccessRequest: Decodable, Identifiable, Sendable {
 /// How Discover browses and downloads one kind of model.
 public enum DiscoverEngine: String, CaseIterable, Identifiable, Sendable {
     case llama = "llama.cpp", mlxText = "mlx-lm", mlxVision = "mlx-vlm", whisper = "whisper.cpp",
-         streamingASR = "streaming-asr", diffusion = "stable-diffusion.cpp", personaplex
+         streamingASR = "streaming-asr", diffusion = "stable-diffusion.cpp"
 
     public var id: String { rawValue }
 
@@ -191,7 +191,6 @@ public enum DiscoverEngine: String, CaseIterable, Identifiable, Sendable {
         case .whisper: "ASR · whisper.cpp"
         case .streamingASR: "ASR · streaming"
         case .diffusion: "Gen · sd.cpp"
-        case .personaplex: "Voice · PersonaPlex"
         }
     }
 
@@ -203,7 +202,6 @@ public enum DiscoverEngine: String, CaseIterable, Identifiable, Sendable {
         case .whisper: "Whisper speech-to-text weights (ggml/gguf) for local audio transcription."
         case .streamingASR: "Nemotron ASR Streaming snapshots for low-latency chunked transcription (Transformers)."
         case .diffusion: "Image (SD/Flux/Qwen) and video (Wan/LTX) checkpoints for sd-cli generation."
-        case .personaplex: "PersonaPlex / Moshi speech-to-speech snapshots for realtime Voice mode."
         }
     }
 
@@ -214,7 +212,6 @@ public enum DiscoverEngine: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .mlxText, .mlxVision: "mlx"
         case .streamingASR: "streaming-asr"
-        case .personaplex: "personaplex"
         default: nil
         }
     }
@@ -336,8 +333,8 @@ public struct BuildPlan: Equatable, Sendable {
     public var name: String
 
     public static let engines: [String] = [
-        "llama.cpp", "mlx-lm", "mlx-vlm", "vllm", "whisper.cpp", "streaming-asr",
-        "stable-diffusion.cpp", "personaplex", "personaplex-mlx", "whisperkit"
+        "llama.cpp", "mlx-lm", "mlx-vlm", "vllm", "vllm-omni", "fish-mlx", "whisper.cpp",
+        "streaming-asr", "stable-diffusion.cpp", "whisperkit"
     ]
 
     public static let defaults: [String: (repository: String, revision: String)] = [
@@ -345,26 +342,28 @@ public struct BuildPlan: Equatable, Sendable {
         "mlx-lm": ("https://github.com/ml-explore/mlx-lm", "main"),
         "mlx-vlm": ("https://github.com/Blaizzy/mlx-vlm", "main"),
         "vllm": ("https://github.com/vllm-project/vllm", "main"),
+        "vllm-omni": ("https://github.com/vllm-project/vllm-omni", "main"),
+        "fish-mlx": ("https://github.com/ml-explore/mlx-lm", "bundled"),
         "whisper.cpp": ("https://github.com/ggml-org/whisper.cpp", "master"),
         "streaming-asr": ("https://github.com/huggingface/transformers", "bundled"),
         "stable-diffusion.cpp": ("https://github.com/leejet/stable-diffusion.cpp", ""),
-        "personaplex": ("https://github.com/NVIDIA/personaplex", "main"),
-        "personaplex-mlx": ("https://github.com/mu-hashmi/personaplex-mlx", "main"),
         "whisperkit": ("https://github.com/argmaxinc/argmax-oss-swift", "main")
     ]
 
     static let platforms: [String: [String]] = [
         "mlx-lm": ["macos-arm64"], "mlx-vlm": ["macos-arm64"],
         "vllm": ["linux-x64", "linux-arm64", "macos-arm64"],
+        "vllm-omni": ["linux-x64", "linux-arm64"],
+        "fish-mlx": ["macos-arm64"],
         "streaming-asr": ["macos-arm64", "macos-x64", "linux-x64", "linux-arm64"],
-        "personaplex": ["linux-x64"], "personaplex-mlx": ["macos-arm64"],
         "whisperkit": ["macos-arm64"]
     ]
 
     public static func label(_ engine: String) -> String {
         switch engine {
         case "vllm": "Language · vLLM (experimental)"
-        case "personaplex-mlx": "Voice · PersonaPlex MLX"
+        case "vllm-omni": "Voice · vLLM-Omni (Fish Realtime1-Mini)"
+        case "fish-mlx": "Voice · Fish MLX (experimental)"
         case "whisperkit": "ASR · WhisperKit"
         default: DiscoverEngine(rawValue: engine)?.label ?? engine
         }
@@ -498,8 +497,7 @@ public struct ModelSettingField: Identifiable, Sendable, Equatable {
             .init("flash_attention", "Flash attention", .toggle), .init("initial_prompt", "Initial prompt", .longText)
         ])]
         case .voice: return [("Voice", [
-            .init("persona_text", "Persona", .longText), .init("voice_id", "Voice", .text),
-            .init("voice_prompt_path", "Voice prompt file", .text), .init("quantization", "Quantization bits", .integer)
+            .init("persona_text", "Persona", .longText)
         ])]
         }
     }

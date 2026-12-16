@@ -325,8 +325,7 @@ impl Desktop {
                             })),
                     )
                 } else {
-                    let usable = id.starts_with("personaplex:")
-                        || id.starts_with("vllm-omni:")
+                    let usable = id.starts_with("vllm-omni:")
                         || id.starts_with("fish-mlx:")
                         || id.starts_with("sdcpp-image:")
                         || id.starts_with("sdcpp-video:");
@@ -479,10 +478,7 @@ impl Desktop {
             return;
         }
         self.picker = None;
-        if model_id.starts_with("personaplex:")
-            || model_id.starts_with("vllm-omni:")
-            || model_id.starts_with("fish-mlx:")
-        {
+        if model_id.starts_with("vllm-omni:") || model_id.starts_with("fish-mlx:") {
             self.voice_model = model_id;
             if Page::Voice.available_in_build() {
                 if self.page == Page::Voice {
@@ -1387,11 +1383,7 @@ impl Desktop {
         }
         for (i, entry) in voice_models.iter().enumerate() {
             let kind = text(&entry["kind"]);
-            if kind == "vllm-omni"
-                || kind == "fish-mlx"
-                || kind == "personaplex"
-                || kind == "streaming-asr"
-            {
+            if kind == "vllm-omni" || kind == "fish-mlx" || kind == "streaming-asr" {
                 let mut label_row = row().gap_2().items_center().child(
                     div()
                         .font_weight(FontWeight::MEDIUM)
@@ -1999,7 +1991,6 @@ impl Desktop {
             "stable-diffusion.cpp" => "Curated image and video model bundles for stable-diffusion.cpp.",
             "vllm-omni" => "vLLM-Omni multimodal and realtime voice models.",
             "fish-mlx" => "Fish Audio MLX realtime voice models.",
-            "personaplex" => "PersonaPlex realtime voice models.",
             _ => "",
         };
         body = body

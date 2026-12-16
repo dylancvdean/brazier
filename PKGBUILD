@@ -17,7 +17,7 @@ makedepends=('cargo' 'git' 'nodejs' 'rust')
 # Host packages Brazier uses when building or preparing engine runtimes from
 # the app. None are required just to launch the UI against a prebuilt runtime.
 optdepends=(
-  'git: clone engine sources for llama.cpp, whisper.cpp, stable-diffusion.cpp, vLLM, and PersonaPlex builds'
+  'git: clone engine sources for llama.cpp, whisper.cpp, stable-diffusion.cpp, vLLM, vLLM-Omni, and Fish MLX builds'
   'cmake: configure CMake-based engine builds (llama.cpp, whisper.cpp, stable-diffusion.cpp)'
   'base-devel: C/C++ toolchain (gcc, make, pkgconf, …) for compiling engine sources'
   'cuda: NVIDIA CUDA toolkit for CUDA builds of llama.cpp, whisper.cpp, stable-diffusion.cpp, and vLLM'
@@ -28,7 +28,7 @@ optdepends=(
   'vulkan-icd-loader: Vulkan loader for Vulkan engine builds'
   'spirv-headers: SPIR-V headers for Vulkan engine builds'
   'glslang: SPIR-V shader tooling for Vulkan engine builds'
-  'uv: create Python environments for vLLM, streaming ASR, and PersonaPlex'
+  'uv: create Python environments for vLLM, vLLM-Omni, Fish MLX, and streaming ASR'
   'ffmpeg: sample video frames for vision models and convert audio for transcription'
   'polkit: authorize installation of the optional Wayland emergency-key fallback'
 )

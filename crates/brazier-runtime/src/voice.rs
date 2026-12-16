@@ -1,20 +1,12 @@
-//! Moshi-protocol and PersonaPlex full-duplex realtime voice engine.
+//! Full-duplex realtime voice engines with native tool calling.
 //!
-//! Manages the isolated Python environment and `moshi.server` process. The
-//! WebSocket itself is proxied from the HTTP layer, not here.
+//! Brazier supports native tool-support duplex multimodal models only:
+//! vLLM-Omni (Fish Realtime1-Mini) and the experimental Fish MLX worker. Both
+//! speak the OpenAI Realtime duplex WebSocket protocol (`/v1/realtime?duplex=1`).
+//! The HTTP layer proxies the WebSocket, not this module.
 //!
-//! ## Moshi WebSocket wire protocol
-//!
-//! Once connected to `/api/chat`, every message is a binary WebSocket frame
-//! whose first byte is a tag identifying the frame kind:
-//!
-//! | tag    | direction         | payload                                        |
-//! |--------|-------------------|-------------------------------------------------|
-//! | `0x00` | server -> client  | handshake, sent once as the first frame         |
-//! | `0x01` | bidirectional     | Opus-encoded audio                              |
-//! | `0x02` | server -> client  | UTF-8 text (inner monologue / transcript delta) |
-//!
-//! See [`protocol`] for the tag constants.
+//! Older PersonaPlex / Moshi checkpoints are no longer supported. Persisted
+//! settings that still name them are ignored gracefully.
 
 use std::{
     collections::HashMap,
@@ -33,9 +25,6 @@ use crate::{
     types::{ModelCapabilities, ModelDescriptor},
 };
 
-pub const ENGINE: &str = "personaplex";
-/// Apple Silicon MLX port (`mu-hashmi/personaplex-mlx`); same Moshi wire protocol.
-pub const ENGINE_MLX: &str = "personaplex-mlx";
 /// vLLM-Omni full-duplex realtime voice server (e.g. Fish Realtime1-Mini).
 pub const ENGINE_VLLM_OMNI: &str = "vllm-omni";
 /// Experimental Apple Silicon MLX realtime voice server for Fish Realtime1-Mini.
@@ -63,17 +52,9 @@ pub fn is_fish_model_repo(repo_id: &str) -> bool {
         || lower.starts_with("mlx-community/fish-audio-s2-pro")
 }
 
-/// Weight quantization the MLX backend runs at; 4-bit is the practical
-/// default for on-device Apple Silicon.
-const MLX_QUANTIZATION: u8 = 4;
-
 /// Which Python package backs a given voice interpreter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VoiceBackend {
-    /// NVIDIA PersonaPlex / Kyutai `moshi.server` (Linux CUDA).
-    Moshi,
-    /// `personaplex_mlx.local_web` (macOS Apple Silicon).
-    Mlx,
     /// `vllm_omni` full-duplex OpenAI Realtime server (`vllm serve --omni`).
     VllmOmni,
     /// Experimental `brazier_fish_mlx` Apple Silicon MLX OpenAI Realtime server.
@@ -83,47 +64,27 @@ pub enum VoiceBackend {
 impl VoiceBackend {
     pub fn engine_name(self) -> &'static str {
         match self {
-            Self::Moshi => ENGINE,
-            Self::Mlx => ENGINE_MLX,
             Self::VllmOmni => ENGINE_VLLM_OMNI,
             Self::FishMlx => ENGINE_FISH_MLX,
         }
     }
 
     pub fn wire_protocol(self) -> &'static str {
-        match self {
-            Self::Moshi | Self::Mlx => "moshi",
-            Self::VllmOmni | Self::FishMlx => "openai-realtime-duplex",
-        }
+        "openai-realtime-duplex"
     }
 
     pub fn supports_native_tools(self) -> bool {
-        matches!(self, Self::VllmOmni | Self::FishMlx)
+        true
     }
 
     pub fn is_openai_realtime_duplex(self) -> bool {
-        matches!(self, Self::VllmOmni | Self::FishMlx)
+        true
     }
 }
 
-/// Moshi WebSocket wire protocol frame type tags (first byte of every frame).
-pub mod protocol {
-    /// Server -> client handshake, sent once as the first frame after connect.
-    pub const HANDSHAKE: u8 = 0x00;
-    /// Bidirectional Opus-encoded audio frame.
-    pub const AUDIO: u8 = 0x01;
-    /// Server -> client UTF-8 text frame (inner monologue / transcript delta).
-    pub const TEXT: u8 = 0x02;
-}
-
 // ---------------------------------------------------------------------------
-// Model store: `personaplex:{owner}/{name}` snapshots under
-// `data_dir/models/personaplex/`.
+// Model store: `{engine}:{owner}/{name}` snapshots.
 // ---------------------------------------------------------------------------
-
-pub fn models_root(data_dir: &Path) -> PathBuf {
-    data_dir.join("models").join("personaplex")
-}
 
 pub fn vllm_omni_models_root(data_dir: &Path) -> PathBuf {
     data_dir.join("models").join("vllm-omni")
@@ -131,14 +92,6 @@ pub fn vllm_omni_models_root(data_dir: &Path) -> PathBuf {
 
 pub fn fish_mlx_models_root(data_dir: &Path) -> PathBuf {
     data_dir.join("models").join("fish-mlx")
-}
-
-/// Stable model id for a downloaded PersonaPlex/Moshi snapshot.
-///
-/// Format: `personaplex:{owner}/{name}`.
-pub fn model_id_for_repo(repo_id: &str) -> anyhow::Result<String> {
-    models_store::validate_repo_id(repo_id)?;
-    Ok(format!("{ENGINE}:{repo_id}"))
 }
 
 /// Stable model id for a vLLM-Omni voice model (e.g. Fish Realtime1-Mini).
@@ -181,13 +134,13 @@ pub fn repo_id_for_fish_mlx_model_id(model_id: &str) -> anyhow::Result<&str> {
     Ok(repo_id)
 }
 
-/// Resolve a `personaplex:...`, `vllm-omni:...`, or `fish-mlx:...` model id to an on-disk snapshot directory.
+/// Resolve a `vllm-omni:...` or `fish-mlx:...` model id to an on-disk snapshot directory.
 pub fn path_for_model_id(data_dir: &Path, model_id: &str) -> anyhow::Result<PathBuf> {
     if let Some(repo_id) = model_id.strip_prefix(&format!("{ENGINE_VLLM_OMNI}:")) {
         models_store::validate_repo_id(repo_id)?;
         let path = vllm_omni_models_root(data_dir).join(repo_id);
         anyhow::ensure!(
-            path.is_dir() && directory_is_personaplex_model(&path),
+            path.is_dir() && directory_is_voice_model(&path),
             "vLLM-Omni model not found: {model_id}"
         );
         return Ok(path);
@@ -196,26 +149,12 @@ pub fn path_for_model_id(data_dir: &Path, model_id: &str) -> anyhow::Result<Path
         models_store::validate_repo_id(repo_id)?;
         let path = fish_mlx_models_root(data_dir).join(repo_id);
         anyhow::ensure!(
-            path.is_dir() && directory_is_personaplex_model(&path),
+            path.is_dir() && directory_is_voice_model(&path),
             "Fish MLX model not found: {model_id}"
         );
         return Ok(path);
     }
-    let repo_id = model_id
-        .strip_prefix(&format!("{ENGINE}:"))
-        .ok_or_else(|| anyhow::anyhow!("not a voice model id: {model_id}"))?;
-    models_store::validate_repo_id(repo_id)?;
-    let path = models_root(data_dir).join(repo_id);
-    anyhow::ensure!(
-        path.is_dir() && directory_is_personaplex_model(&path),
-        "PersonaPlex model not found: {model_id}"
-    );
-    Ok(path)
-}
-
-pub fn download_root(data_dir: &Path, repo_id: &str) -> anyhow::Result<PathBuf> {
-    models_store::validate_repo_id(repo_id)?;
-    Ok(models_root(data_dir).join(repo_id))
+    anyhow::bail!("unsupported voice model id: {model_id}")
 }
 
 pub fn vllm_omni_download_root(data_dir: &Path, repo_id: &str) -> anyhow::Result<PathBuf> {
@@ -226,21 +165,6 @@ pub fn vllm_omni_download_root(data_dir: &Path, repo_id: &str) -> anyhow::Result
 pub fn fish_mlx_download_root(data_dir: &Path, repo_id: &str) -> anyhow::Result<PathBuf> {
     models_store::validate_repo_id(repo_id)?;
     Ok(fish_mlx_models_root(data_dir).join(repo_id))
-}
-
-/// Destination path for one file inside a PersonaPlex/Moshi snapshot.
-///
-/// Unlike the GGUF store, Moshi checkpoints ship `config.json`, tokenizer,
-/// and `.safetensors`/`.pt` weight files, so filenames are validated as
-/// plain relative paths rather than requiring a specific extension.
-pub fn download_destination(
-    data_dir: &Path,
-    repo_id: &str,
-    filename: &str,
-) -> anyhow::Result<PathBuf> {
-    models_store::validate_repo_id(repo_id)?;
-    models_store::validate_relative_path(filename)?;
-    Ok(models_root(data_dir).join(repo_id).join(filename))
 }
 
 pub fn vllm_omni_download_destination(
@@ -273,8 +197,8 @@ fn is_fish_mlx_companion_repo(repo_id: &str) -> bool {
     lower == FISH_REALTIME_MLX_TALKER_REPO || lower.starts_with("mlx-community/fish-audio-s2-pro")
 }
 
-/// Heuristic check that a directory holds a usable Moshi/PersonaPlex checkpoint.
-pub fn directory_is_personaplex_model(dir: &Path) -> bool {
+/// Heuristic check that a directory holds a usable voice model snapshot.
+pub fn directory_is_voice_model(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }
@@ -289,19 +213,13 @@ pub fn directory_is_personaplex_model(dir: &Path) -> bool {
         })
 }
 
-/// List on-disk PersonaPlex/Moshi and vLLM-Omni voice snapshots.
+/// List on-disk vLLM-Omni and Fish MLX voice snapshots.
 pub fn list_models(data_dir: &Path) -> anyhow::Result<Vec<ModelDescriptor>> {
     let mut models = Vec::new();
 
-    for (root, engine, native_tools, skip_companions) in [
-        (models_root(data_dir), ENGINE, false, false),
-        (
-            vllm_omni_models_root(data_dir),
-            ENGINE_VLLM_OMNI,
-            true,
-            true,
-        ),
-        (fish_mlx_models_root(data_dir), ENGINE_FISH_MLX, true, true),
+    for (root, engine, skip_companions) in [
+        (vllm_omni_models_root(data_dir), ENGINE_VLLM_OMNI, true),
+        (fish_mlx_models_root(data_dir), ENGINE_FISH_MLX, true),
     ] {
         if !root.exists() {
             continue;
@@ -319,7 +237,7 @@ pub fn list_models(data_dir: &Path) -> anyhow::Result<Vec<ModelDescriptor>> {
                 if !model_dir.path().is_dir() {
                     continue;
                 }
-                if !directory_is_personaplex_model(&model_dir.path()) {
+                if !directory_is_voice_model(&model_dir.path()) {
                     continue;
                 }
                 let name = model_dir.file_name().to_string_lossy().into_owned();
@@ -332,10 +250,8 @@ pub fn list_models(data_dir: &Path) -> anyhow::Result<Vec<ModelDescriptor>> {
                 }
                 let id = if engine == ENGINE_VLLM_OMNI {
                     vllm_omni_model_id_for_repo(&repo_id)?
-                } else if engine == ENGINE_FISH_MLX {
-                    fish_mlx_model_id_for_repo(&repo_id)?
                 } else {
-                    model_id_for_repo(&repo_id)?
+                    fish_mlx_model_id_for_repo(&repo_id)?
                 };
                 let size = dir_size(&model_dir.path()).unwrap_or(0);
                 models.push(ModelDescriptor {
@@ -347,8 +263,8 @@ pub fn list_models(data_dir: &Path) -> anyhow::Result<Vec<ModelDescriptor>> {
                         input_modalities: vec!["audio".into()],
                         output_modalities: vec!["audio".into(), "text".into()],
                         streaming: true,
-                        tools: native_tools,
-                        reasoning: native_tools,
+                        tools: true,
+                        reasoning: true,
                         max_context_length: None,
                         reasoning_modes: Vec::new(),
                         harmony: false,
@@ -380,82 +296,12 @@ fn dir_size(path: &Path) -> anyhow::Result<u64> {
     Ok(total)
 }
 
-// ---------------------------------------------------------------------------
-// Local snapshot -> PersonaPlex-MLX launch flags.
-//
-// `personaplex_mlx.local_web` treats `--hf-repo` strictly as a Hugging Face
-// repo id (it is handed to `huggingface_hub.hf_hub_download`), so a local
-// snapshot directory cannot be passed there. Instead the repo id the snapshot
-// came from is passed as `--hf-repo` and every asset already on disk is wired
-// up through the explicit per-file flags.
-// ---------------------------------------------------------------------------
-
-/// Hugging Face repo id implied by a snapshot directory laid out as
-/// `.../{owner}/{name}` (how [`download_root`] stores them).
-fn repo_id_from_snapshot_dir(dir: &Path) -> Option<String> {
-    let name = dir.file_name()?.to_str()?;
-    let owner = dir.parent()?.file_name()?.to_str()?;
-    let repo_id = format!("{owner}/{name}");
-    models_store::validate_repo_id(&repo_id).ok()?;
-    Some(repo_id)
-}
-
-/// Language-model weight file to load, preferring a pre-quantized variant
-/// matching `quantized` so MLX skips the quantize-after-load pass.
-fn snapshot_lm_weight(dir: &Path, quantized: u8) -> Option<PathBuf> {
-    let prequantized = dir.join(format!("model.q{quantized}.safetensors"));
-    if prequantized.is_file() {
-        return Some(prequantized);
-    }
-    let full = dir.join("model.safetensors");
-    full.is_file().then_some(full)
-}
-
-/// Mimi audio-tokenizer checkpoint (`tokenizer-{hash}-checkpoint{n}.safetensors`).
-fn snapshot_mimi_weight(dir: &Path) -> Option<PathBuf> {
-    dir.read_dir()
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| {
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default();
-            name.starts_with("tokenizer-") && name.ends_with(".safetensors")
-        })
-}
-
-/// Directory of built-in voice prompts, extracting `voices.tgz` on first use.
-///
-/// Returns `None` when the snapshot has no voices archive, in which case the
-/// server falls back to downloading it from `--hf-repo`.
-fn snapshot_voice_prompt_dir(dir: &Path) -> Option<PathBuf> {
-    let voices = dir.join("voices");
-    if voices.is_dir() {
-        return Some(voices);
-    }
-    let archive = dir.join("voices.tgz");
-    if !archive.is_file() {
-        return None;
-    }
-    let file = std::fs::File::open(&archive).ok()?;
-    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
-    // The archive already contains a single top-level `voices/` directory.
-    tar.unpack(dir).ok()?;
-    voices.is_dir().then_some(voices)
-}
-
 /// Resolve a preferred model id/path, falling back to the first on-disk snapshot.
 pub fn resolve_model_path(data_dir: &Path, preferred: Option<&str>) -> Option<PathBuf> {
-    if let Some(id) = preferred {
-        if let Ok(path) = path_for_model_id(data_dir, id) {
-            return Some(path);
-        }
-        let as_path = PathBuf::from(id);
-        if as_path.is_dir() && directory_is_personaplex_model(&as_path) {
-            return Some(as_path);
-        }
+    if let Some(id) = preferred
+        && let Ok(path) = path_for_model_id(data_dir, id)
+    {
+        return Some(path);
     }
     list_models(data_dir)
         .ok()?
@@ -471,7 +317,7 @@ pub fn resolve_model_path(data_dir: &Path, preferred: Option<&str>) -> Option<Pa
 /// Resolve the Python interpreter to use for realtime voice.
 ///
 /// Prefers an explicit override, then the most recent completed source build
-/// for `vllm-omni`, `personaplex`, or `personaplex-mlx`.
+/// for `vllm-omni` or `fish-mlx`.
 pub fn resolve_python(data_dir: &Path, override_path: Option<&str>) -> Option<PathBuf> {
     resolve_python_for_model(data_dir, override_path, None)
 }
@@ -479,8 +325,9 @@ pub fn resolve_python(data_dir: &Path, override_path: Option<&str>) -> Option<Pa
 /// Resolve the Python interpreter matching a requested voice model id.
 ///
 /// When `model_id` is a `vllm-omni:...` model, prefer an interpreter that
-/// provides `vllm_omni`; when it is a `personaplex:...` model, prefer Moshi or
-/// PersonaPlex-MLX.
+/// provides `vllm_omni`; when it is a `fish-mlx:...` model, prefer
+/// `brazier_fish_mlx`. Stale overrides (including removed PersonaPlex
+/// interpreters) are ignored so persisted settings fail gracefully.
 pub fn resolve_python_for_model(
     data_dir: &Path,
     override_path: Option<&str>,
@@ -488,21 +335,20 @@ pub fn resolve_python_for_model(
 ) -> Option<PathBuf> {
     let want_vllm_omni = model_id.is_some_and(is_vllm_omni_model_id);
     let want_fish_mlx = model_id.is_some_and(is_fish_mlx_model_id);
-    let want_personaplex = model_id.is_some_and(|id| id.starts_with(&format!("{ENGINE}:")));
 
     if let Some(path) = override_path
         .map(PathBuf::from)
         .filter(|path| path.is_file())
     {
-        if !want_vllm_omni && !want_fish_mlx && !want_personaplex {
-            return Some(path);
-        }
         let backend = detect_backend(&path);
-        if (want_vllm_omni && backend == Some(VoiceBackend::VllmOmni))
-            || (want_fish_mlx && backend == Some(VoiceBackend::FishMlx))
-            || (want_personaplex
-                && matches!(backend, Some(VoiceBackend::Moshi | VoiceBackend::Mlx)))
-        {
+        let matches = if want_vllm_omni {
+            backend == Some(VoiceBackend::VllmOmni)
+        } else if want_fish_mlx {
+            backend == Some(VoiceBackend::FishMlx)
+        } else {
+            backend.is_some()
+        };
+        if matches {
             return Some(path);
         }
     }
@@ -511,10 +357,8 @@ pub fn resolve_python_for_model(
         &[ENGINE_VLLM_OMNI]
     } else if want_fish_mlx {
         &[ENGINE_FISH_MLX]
-    } else if want_personaplex {
-        &[ENGINE, ENGINE_MLX]
     } else {
-        &[ENGINE_VLLM_OMNI, ENGINE_FISH_MLX, ENGINE, ENGINE_MLX]
+        &[ENGINE_VLLM_OMNI, ENGINE_FISH_MLX]
     };
 
     for engine in engines {
@@ -525,12 +369,7 @@ pub fn resolve_python_for_model(
             }
         }
     }
-
-    // Fall back to the explicit override if no matching engine build exists yet
-    // so callers get a clear backend mismatch error rather than "missing".
-    override_path
-        .map(PathBuf::from)
-        .filter(|path| path.is_file())
+    None
 }
 
 fn python_has_module(python: &Path, module: &str) -> bool {
@@ -546,13 +385,9 @@ fn python_has_module(python: &Path, module: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// Detect whether a Python env provides Moshi, PersonaPlex-MLX, vLLM-Omni, or Fish-MLX.
+/// Detect whether a Python env provides vLLM-Omni or Fish-MLX.
 pub fn detect_backend(python: &Path) -> Option<VoiceBackend> {
-    if python_has_module(python, "moshi") {
-        Some(VoiceBackend::Moshi)
-    } else if python_has_module(python, "personaplex_mlx") {
-        Some(VoiceBackend::Mlx)
-    } else if python_has_module(python, "vllm_omni") {
+    if python_has_module(python, "vllm_omni") {
         Some(VoiceBackend::VllmOmni)
     } else if python_has_module(python, "brazier_fish_mlx") {
         Some(VoiceBackend::FishMlx)
@@ -569,26 +404,22 @@ pub fn python_appears_runnable(python: &Path) -> bool {
 /// Whether realtime speech-to-speech looks usable with the given (already
 /// resolved) Python interpreter and, optionally, a local model snapshot.
 ///
-/// A model is not strictly required: both Moshi and PersonaPlex-MLX can fetch
-/// a default checkpoint via Hugging Face when no local snapshot is selected.
+/// vLLM-Omni can fetch its default checkpoint on first launch; Fish MLX
+/// requires a downloaded local snapshot.
 pub fn realtime_voice_available(python: Option<&Path>, model: Option<&Path>) -> bool {
     let Some(python) = python else {
         return false;
     };
-    if !python_appears_runnable(python) {
-        return false;
+    match detect_backend(python) {
+        Some(VoiceBackend::VllmOmni) => model.is_none_or(Path::is_dir),
+        Some(VoiceBackend::FishMlx) => model.is_some_and(Path::is_dir),
+        None => false,
     }
-    model.is_none_or(Path::is_dir)
 }
 
 // ---------------------------------------------------------------------------
 // Server lifecycle.
 // ---------------------------------------------------------------------------
-
-/// Build the client-facing WebSocket proxy URL for a running Moshi/MLX server.
-pub fn proxy_ws_url(port: u16) -> String {
-    format!("ws://127.0.0.1:{port}/api/chat")
-}
 
 /// Build the client-facing WebSocket proxy URL for a running vLLM-Omni duplex server.
 pub fn vllm_omni_proxy_ws_url(port: u16, model_ref: Option<&str>) -> String {
@@ -615,51 +446,13 @@ pub struct VoiceLaunchOptions {
     pub model_ref: Option<String>,
     /// vLLM-Omni deployment config filename or path (defaults to Fish S2-Pro duplex).
     pub deploy_config: Option<String>,
-    /// Persona / system-style text prompt (MLX `--text-prompt`; ignored by Moshi CLI).
-    pub persona_text: Option<String>,
-    /// Optional reference voice clip path (MLX `--voice-prompt`).
-    pub voice_prompt: Option<PathBuf>,
-    /// Built-in voice id when no clip is provided (MLX `--voice`, default NATF2).
-    pub voice_id: Option<String>,
     /// Hugging Face token for gated model downloads on first run.
     pub hf_token: Option<String>,
-    /// Weight quantisation in bits (MLX `-q`); 4 is the on-device default.
-    pub quantization: Option<u8>,
     /// Arguments appended to the server's command line verbatim.
     pub extra_args: Vec<String>,
 }
 
-impl VoiceLaunchOptions {
-    /// Lay a model's configured voice settings under whatever the session asked
-    /// for, so a session that names nothing still starts the model the way it
-    /// was configured.
-    pub fn with_profile(mut self, profile: Option<&crate::model_settings::VoiceProfile>) -> Self {
-        let Some(profile) = profile else { return self };
-        if self
-            .persona_text
-            .as_deref()
-            .map(str::trim)
-            .is_none_or(str::is_empty)
-        {
-            self.persona_text = profile.persona_text.clone();
-        }
-        if self.voice_prompt.is_none() {
-            self.voice_prompt = profile
-                .voice_prompt_path
-                .as_deref()
-                .map(PathBuf::from)
-                .filter(|path| path.is_file());
-        }
-        if self.voice_id.is_none() {
-            self.voice_id = profile.voice_id.clone();
-        }
-        self.quantization = self.quantization.or(profile.quantization);
-        self.extra_args.extend(profile.extra_args.iter().cloned());
-        self
-    }
-}
-
-/// A running Moshi, PersonaPlex-MLX, or vLLM-Omni voice process bound to loopback.
+/// A running vLLM-Omni or Fish-MLX voice process bound to loopback.
 pub struct VoiceServer {
     child: Child,
     pub base_url: String,
@@ -689,7 +482,7 @@ impl VoiceServer {
         );
         let backend = detect_backend(python).ok_or_else(|| {
             anyhow::anyhow!(
-                "{} does not provide `vllm_omni`, `brazier_fish_mlx`, `moshi`, or `personaplex_mlx`",
+                "{} does not provide `vllm_omni` or `brazier_fish_mlx`",
                 python.display()
             )
         })?;
@@ -718,84 +511,9 @@ impl VoiceServer {
             command.env("HUGGING_FACE_HUB_TOKEN", token);
         }
 
-        let mut served_model_ref = options.model_ref.clone();
+        let served_model_ref;
 
         match backend {
-            VoiceBackend::Moshi => {
-                command
-                    .arg("-m")
-                    .arg("moshi.server")
-                    .arg("--host")
-                    .arg("127.0.0.1")
-                    .arg("--port")
-                    .arg(port.to_string());
-                if let Some(path) = model_path {
-                    command.arg("--hf-repo").arg(path);
-                }
-            }
-            VoiceBackend::Mlx => {
-                let persona = options
-                    .persona_text
-                    .as_deref()
-                    .filter(|value| !value.trim().is_empty())
-                    .unwrap_or("You are a helpful assistant.");
-                command
-                    .arg("-m")
-                    .arg("personaplex_mlx.local_web")
-                    .arg("--host")
-                    .arg("127.0.0.1")
-                    .arg("--port")
-                    .arg(port.to_string())
-                    .arg("--no-browser")
-                    .arg("--text-prompt")
-                    .arg(persona)
-                    // 4-bit is the practical default for on-device Apple Silicon.
-                    .arg("-q")
-                    .arg(options.quantization.unwrap_or(MLX_QUANTIZATION).to_string())
-                    // Clients talk to the WS proxy, never the bundled web UI;
-                    // skipping it also avoids a `dist.tgz` download on startup.
-                    .arg("--static")
-                    .arg("none");
-                if let Some(path) = options.voice_prompt.as_ref() {
-                    command.arg("--voice-prompt").arg(path);
-                } else {
-                    let voice = options
-                        .voice_id
-                        .as_deref()
-                        .filter(|value| !value.trim().is_empty())
-                        .unwrap_or("NATF2");
-                    command.arg("--voice").arg(voice);
-                }
-                if let Some(dir) = model_path {
-                    // `--hf-repo` must stay a repo id (the server downloads
-                    // through it, and the 7B config fallback keys off its
-                    // exact value); local files are passed file by file.
-                    if let Some(repo_id) = repo_id_from_snapshot_dir(dir) {
-                        command.arg("--hf-repo").arg(repo_id);
-                    }
-                    let config = dir.join("config.json");
-                    if config.is_file() {
-                        command.arg("--lm-config").arg(config);
-                    }
-                    let tokenizer = dir.join("tokenizer_spm_32k_3.model");
-                    if tokenizer.is_file() {
-                        command.arg("--tokenizer").arg(tokenizer);
-                    }
-                    // The weight file has to match the quantisation asked for,
-                    // or the server loads one precision and is told another.
-                    if let Some(weight) =
-                        snapshot_lm_weight(dir, options.quantization.unwrap_or(MLX_QUANTIZATION))
-                    {
-                        command.arg("--moshi-weight").arg(weight);
-                    }
-                    if let Some(weight) = snapshot_mimi_weight(dir) {
-                        command.arg("--mimi-weight").arg(weight);
-                    }
-                    if let Some(voices) = snapshot_voice_prompt_dir(dir) {
-                        command.arg("--voice-prompt-dir").arg(voices);
-                    }
-                }
-            }
             VoiceBackend::VllmOmni => {
                 let model_arg = model_path
                     .map(|path| path.to_string_lossy().into_owned())
@@ -859,7 +577,7 @@ impl VoiceServer {
                         .parent()
                         .and_then(Path::parent)
                         .map(|root| root.join(FISH_REALTIME_MLX_TALKER_REPO))
-                        .filter(|path| directory_is_personaplex_model(path))
+                        .filter(|path| directory_is_voice_model(path))
                 {
                     command.arg("--talker").arg(talker_dir);
                 }
@@ -871,8 +589,6 @@ impl VoiceServer {
         }
 
         let module = match backend {
-            VoiceBackend::Moshi => "moshi.server",
-            VoiceBackend::Mlx => "personaplex_mlx.local_web",
             VoiceBackend::VllmOmni => "vllm.entrypoints.cli.main serve --omni",
             VoiceBackend::FishMlx => "brazier_fish_mlx",
         };
@@ -884,25 +600,12 @@ impl VoiceServer {
 
         let base_url = format!("http://127.0.0.1:{port}");
         let timeout_secs = match backend {
-            VoiceBackend::Moshi => 180,
-            VoiceBackend::Mlx | VoiceBackend::FishMlx => 600,
+            VoiceBackend::FishMlx => 600,
             VoiceBackend::VllmOmni => 900,
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-        if backend.is_openai_realtime_duplex() {
-            wait_until_http_healthy(&mut child, &base_url, deadline, &stderr_output, stderr_task)
-                .await?;
-        } else {
-            wait_until_listening(
-                &mut child,
-                port,
-                &base_url,
-                deadline,
-                &stderr_output,
-                stderr_task,
-            )
+        wait_until_http_healthy(&mut child, &base_url, deadline, &stderr_output, stderr_task)
             .await?;
-        }
 
         Ok(Self {
             child,
@@ -924,12 +627,7 @@ impl VoiceServer {
 
     /// WebSocket URL clients should be proxied to for realtime chat.
     pub fn proxy_url(&self) -> String {
-        match self.backend {
-            VoiceBackend::Moshi | VoiceBackend::Mlx => proxy_ws_url(self.port()),
-            VoiceBackend::VllmOmni | VoiceBackend::FishMlx => {
-                vllm_omni_proxy_ws_url(self.port(), self.model_ref.as_deref())
-            }
-        }
+        vllm_omni_proxy_ws_url(self.port(), self.model_ref.as_deref())
     }
 
     pub fn is_running(&mut self) -> bool {
@@ -938,7 +636,7 @@ impl VoiceServer {
 
     pub async fn stop(&mut self) -> anyhow::Result<()> {
         if self.child.try_wait()?.is_none() {
-            self.child.start_kill().context("kill PersonaPlex server")?;
+            self.child.start_kill().context("kill voice server")?;
             let _ = self.child.wait().await;
         }
         Ok(())
@@ -951,7 +649,7 @@ impl Drop for VoiceServer {
     }
 }
 
-/// Poll `GET /health` until the vLLM-Omni server reports ready (or exits/times out).
+/// Poll `GET /health` until the voice server reports ready (or exits/times out).
 async fn wait_until_http_healthy(
     child: &mut Child,
     base_url: &str,
@@ -962,17 +660,17 @@ async fn wait_until_http_healthy(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .build()
-        .context("build vLLM-Omni health client")?;
+        .context("build voice health client")?;
     let health_url = format!("{base_url}/health");
     loop {
-        if let Some(status) = child.try_wait().context("poll vLLM-Omni voice server")? {
+        if let Some(status) = child.try_wait().context("poll voice server")? {
             let _ = stderr_task.await;
             let bytes = stderr_output
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .clone();
             let stderr = String::from_utf8_lossy(&bytes).into_owned();
-            anyhow::bail!("vLLM-Omni voice server exited during startup with {status}: {stderr}");
+            anyhow::bail!("voice server exited during startup with {status}: {stderr}");
         }
         if let Ok(response) = client.get(&health_url).send().await
             && response.status().is_success()
@@ -982,48 +680,9 @@ async fn wait_until_http_healthy(
         if tokio::time::Instant::now() > deadline {
             let _ = child.start_kill();
             let _ = child.wait().await;
-            anyhow::bail!("vLLM-Omni voice server health check timed out at {health_url}");
+            anyhow::bail!("voice server health check timed out at {health_url}");
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-}
-
-/// Poll until the server accepts a loopback TCP connection (or exits/times out).
-///
-/// A bare TCP connect is used rather than an HTTP health endpoint because
-/// Moshi does not define one; the same port also answers plain HTTP for the
-/// bundled web UI, so a GET to `base_url` would work equally well once the
-/// process is listening.
-async fn wait_until_listening(
-    child: &mut Child,
-    port: u16,
-    base_url: &str,
-    deadline: tokio::time::Instant,
-    stderr_output: &Arc<std::sync::Mutex<Vec<u8>>>,
-    stderr_task: tokio::task::JoinHandle<Result<(), std::io::Error>>,
-) -> anyhow::Result<()> {
-    loop {
-        if let Some(status) = child.try_wait().context("poll PersonaPlex server")? {
-            let _ = stderr_task.await;
-            let bytes = stderr_output
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .clone();
-            let stderr = String::from_utf8_lossy(&bytes).into_owned();
-            anyhow::bail!("PersonaPlex server exited during startup with {status}: {stderr}");
-        }
-        if tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_ok()
-        {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() > deadline {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            anyhow::bail!("PersonaPlex server health check timed out at {base_url}");
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
@@ -1043,9 +702,7 @@ pub struct VoiceSession {
     stream_tickets: Arc<VoiceStreamTickets>,
     /// System-prompt-like description of the persona/character to speak as.
     pub persona_text: String,
-    /// Optional reference audio clip used to condition the voice.
-    pub voice_prompt: Option<PathBuf>,
-    /// Handle to the underlying `moshi.server` process backing this session.
+    /// Handle to the underlying voice server process backing this session.
     pub server: Arc<Mutex<VoiceServer>>,
 }
 
@@ -1120,7 +777,6 @@ pub struct VoiceSessionRequest<'a> {
     pub model_path: Option<&'a Path>,
     pub model_ref: Option<String>,
     pub persona_text: String,
-    pub voice_prompt: Option<PathBuf>,
     pub hf_token: Option<String>,
     pub profile: Option<&'a crate::model_settings::VoiceProfile>,
 }
@@ -1148,20 +804,19 @@ impl SessionManager {
             guard.is_none(),
             "a realtime voice session is already active; end it before starting another"
         );
+        let extra_args = request
+            .profile
+            .map(|profile| profile.extra_args.clone())
+            .unwrap_or_default();
         let server = VoiceServer::start(
             request.python,
             request.model_path,
             VoiceLaunchOptions {
                 model_ref: request.model_ref,
                 deploy_config: None,
-                persona_text: Some(request.persona_text.clone()),
-                voice_prompt: request.voice_prompt.clone(),
-                voice_id: None,
                 hf_token: request.hf_token,
-                quantization: None,
-                extra_args: Vec::new(),
-            }
-            .with_profile(request.profile),
+                extra_args,
+            },
         )
         .await?;
         let session = VoiceSession {
@@ -1169,7 +824,6 @@ impl SessionManager {
             owner_client_id: request.owner_client_id,
             stream_tickets: Arc::default(),
             persona_text: request.persona_text,
-            voice_prompt: request.voice_prompt,
             server: Arc::new(Mutex::new(server)),
         };
         *guard = Some(session.clone());
@@ -1225,126 +879,77 @@ mod tests {
     fn write_snapshot(root: &Path, repo_id: &str) -> PathBuf {
         let dir = root.join(repo_id);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("config.json"), r#"{"model_type":"moshi"}"#).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"fish"}"#).unwrap();
         std::fs::write(dir.join("model.safetensors"), b"weights").unwrap();
         dir
     }
 
     #[test]
-    fn model_ids_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = models_root(dir.path());
-        write_snapshot(&root, "kyutai/moshika-pytorch-bf16");
-
-        let id = model_id_for_repo("kyutai/moshika-pytorch-bf16").unwrap();
-        assert_eq!(id, "personaplex:kyutai/moshika-pytorch-bf16");
-
-        let resolved = path_for_model_id(dir.path(), &id).unwrap();
-        assert_eq!(resolved, root.join("kyutai/moshika-pytorch-bf16"));
-
-        let models = list_models(dir.path()).unwrap();
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].engine, ENGINE);
-        assert!(models[0].capabilities.streaming);
-        assert_eq!(
-            models[0].capabilities.audio_input.as_deref(),
-            Some("native")
-        );
-    }
-
-    #[test]
-    fn rejects_ids_from_other_engines() {
+    fn rejects_ids_from_other_engines_and_removed_personaplex() {
         let dir = tempfile::tempdir().unwrap();
         assert!(path_for_model_id(dir.path(), "streaming-asr:kyutai/moshika").is_err());
+        assert!(path_for_model_id(dir.path(), "personaplex:nvidia/personaplex-7b-v1").is_err());
+        assert!(path_for_model_id(dir.path(), "personaplex-mlx:nvidia/personaplex-7b-v1").is_err());
         assert!(path_for_model_id(dir.path(), "kyutai/moshika").is_err());
+        assert!(vllm_omni_model_id_for_repo("just-a-name").is_err());
     }
 
     #[test]
     fn rejects_path_traversal_in_model_id() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(path_for_model_id(dir.path(), "personaplex:/abs/path").is_err());
-        assert!(path_for_model_id(dir.path(), "personaplex:owner/name/extra").is_err());
-        assert!(model_id_for_repo("just-a-name").is_err());
-        assert!(model_id_for_repo("owner/name/extra").is_err());
+        assert!(path_for_model_id(dir.path(), "vllm-omni:/abs/path").is_err());
+        assert!(path_for_model_id(dir.path(), "vllm-omni:owner/name/extra").is_err());
+        assert!(path_for_model_id(dir.path(), "fish-mlx:/abs/path").is_err());
+        assert!(path_for_model_id(dir.path(), "fish-mlx:owner/name/extra").is_err());
+        assert!(vllm_omni_model_id_for_repo("just-a-name").is_err());
     }
 
     #[test]
     fn rejects_invalid_download_filenames() {
         let dir = tempfile::tempdir().unwrap();
         assert!(
-            download_destination(dir.path(), "kyutai/moshika", "../escape.safetensors").is_err()
+            vllm_omni_download_destination(
+                dir.path(),
+                "fishaudio/realtime1-mini-thinker",
+                "../escape.safetensors"
+            )
+            .is_err()
         );
-        assert!(download_destination(dir.path(), "kyutai/moshika", "/abs.safetensors").is_err());
-        assert!(download_destination(dir.path(), "kyutai/moshika", "config.json").is_ok());
-        assert!(download_destination(dir.path(), "kyutai/moshika", "model.safetensors").is_ok());
+        assert!(
+            fish_mlx_download_destination(dir.path(), "pratikgx/model", "/abs.safetensors")
+                .is_err()
+        );
+        assert!(
+            vllm_omni_download_destination(dir.path(), "fishaudio/model", "config.json").is_ok()
+        );
+        assert!(
+            fish_mlx_download_destination(dir.path(), "pratikgx/model", "model.safetensors")
+                .is_ok()
+        );
     }
 
     #[test]
     fn missing_model_id_does_not_resolve() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(path_for_model_id(dir.path(), "personaplex:kyutai/does-not-exist").is_err());
+        assert!(path_for_model_id(dir.path(), "vllm-omni:fishaudio/does-not-exist").is_err());
         assert!(
-            resolve_model_path(dir.path(), Some("personaplex:kyutai/does-not-exist")).is_none()
+            resolve_model_path(dir.path(), Some("vllm-omni:fishaudio/does-not-exist")).is_none()
+        );
+        assert!(path_for_model_id(dir.path(), "personaplex:nvidia/personaplex-7b-v1").is_err());
+        assert!(
+            resolve_model_path(dir.path(), Some("personaplex:nvidia/personaplex-7b-v1")).is_none()
         );
     }
 
     #[test]
     fn resolve_model_path_falls_back_to_first_snapshot() {
         let dir = tempfile::tempdir().unwrap();
-        let root = models_root(dir.path());
-        let snapshot = write_snapshot(&root, "kyutai/moshiko-pytorch-bf16");
-        assert_eq!(resolve_model_path(dir.path(), None), Some(snapshot));
-    }
-
-    #[test]
-    fn snapshot_dir_yields_its_repo_id() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = models_root(dir.path());
-        let snapshot = write_snapshot(&root, "nvidia/personaplex-7b-v1");
+        let root = vllm_omni_models_root(dir.path());
+        let snapshot = write_snapshot(&root, FISH_REALTIME_THINKER_REPO);
         assert_eq!(
-            repo_id_from_snapshot_dir(&snapshot).as_deref(),
-            Some("nvidia/personaplex-7b-v1")
+            resolve_model_path(dir.path(), Some("personaplex:nvidia/personaplex-7b-v1")),
+            Some(snapshot)
         );
-        assert!(repo_id_from_snapshot_dir(Path::new("/")).is_none());
-    }
-
-    #[test]
-    fn snapshot_weights_prefer_prequantized() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = models_root(dir.path());
-        let snapshot = write_snapshot(&root, "nvidia/personaplex-7b-v1");
-        assert_eq!(
-            snapshot_lm_weight(&snapshot, 4),
-            Some(snapshot.join("model.safetensors"))
-        );
-
-        std::fs::write(snapshot.join("model.q4.safetensors"), b"quantized").unwrap();
-        assert_eq!(
-            snapshot_lm_weight(&snapshot, 4),
-            Some(snapshot.join("model.q4.safetensors"))
-        );
-        // A different bit width must not pick up the q4 file.
-        assert_eq!(
-            snapshot_lm_weight(&snapshot, 8),
-            Some(snapshot.join("model.safetensors"))
-        );
-
-        assert!(snapshot_mimi_weight(&snapshot).is_none());
-        let mimi = snapshot.join("tokenizer-e351c8d8-checkpoint125.safetensors");
-        std::fs::write(&mimi, b"mimi").unwrap();
-        assert_eq!(snapshot_mimi_weight(&snapshot), Some(mimi));
-    }
-
-    #[test]
-    fn voice_prompt_dir_is_absent_without_an_archive() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = models_root(dir.path());
-        let snapshot = write_snapshot(&root, "nvidia/personaplex-7b-v1");
-        assert!(snapshot_voice_prompt_dir(&snapshot).is_none());
-
-        let voices = snapshot.join("voices");
-        std::fs::create_dir_all(&voices).unwrap();
-        assert_eq!(snapshot_voice_prompt_dir(&snapshot), Some(voices));
     }
 
     #[test]
@@ -1359,11 +964,6 @@ mod tests {
             Some(Path::new("/nonexistent/python")),
             None
         ));
-    }
-
-    #[test]
-    fn builds_moshi_proxy_ws_url() {
-        assert_eq!(proxy_ws_url(8998), "ws://127.0.0.1:8998/api/chat");
     }
 
     #[test]
@@ -1434,12 +1034,5 @@ mod tests {
         assert!(valid_voice_ws_ticket(&ticket, &ticket));
         assert!(!valid_voice_ws_ticket(&ticket, &"b".repeat(64)));
         assert!(!valid_voice_ws_ticket(&ticket, &ticket[..63]));
-    }
-
-    #[test]
-    fn protocol_tags_match_moshi_wire_format() {
-        assert_eq!(protocol::HANDSHAKE, 0x00);
-        assert_eq!(protocol::AUDIO, 0x01);
-        assert_eq!(protocol::TEXT, 0x02);
     }
 }

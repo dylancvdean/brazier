@@ -315,16 +315,9 @@ function voiceGroups(): FieldGroup[] {
   return [{
     title: 'Persona and voice', open: true,
     fields: [
-      text('persona_text', 'Persona', { multiline: true, hint: 'How this model is told to behave when a session starts.' }),
-      text('voice_id', 'Built-in voice', { placeholder: 'NATF2', hint: 'The voice id the model speaks in when no clip is given.' }),
-      text('voice_prompt_path', 'Reference clip', { placeholder: 'Path to a clip on the host',
-        hint: 'A clip clones its voice, and takes precedence over the id above. The file must already be on the host.' }),
+      text('persona_text', 'Persona', { multiline: true, hint: 'Instructions sent to the native-tool duplex voice model when a session starts.' }),
     ],
-  }, {
-    title: 'Loading',
-    fields: [select('quantization', 'Quantisation', ['4', '8', '16'], { numeric: true, defaultLabel: 'Default · 4-bit',
-      hint: 'Weight precision in bits. 4 is the on-device default; 8 costs memory for fidelity.' })],
-  }, engineArguments('the PersonaPlex server')];
+  }, engineArguments('the vLLM-Omni or Fish MLX voice server')];
 }
 
 /** The groups of fields a model takes, chosen by its kind and by the engine that runs it. */
@@ -342,7 +335,7 @@ export function modelKindFor(modelId: string): ModelKind {
   if (modelId.startsWith('sdcpp-image:')) return 'image';
   if (modelId.startsWith('sdcpp-video:')) return 'video';
   if (modelId.startsWith('whisper:') || modelId.startsWith('streaming-asr:')) return 'transcription';
-  if (modelId.startsWith('personaplex:')) return 'voice';
+  if (modelId.startsWith('vllm-omni:') || modelId.startsWith('fish-mlx:')) return 'voice';
   return 'text';
 }
 

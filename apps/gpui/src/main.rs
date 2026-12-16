@@ -278,9 +278,6 @@ struct Desktop {
     voice_text: String,
     voice_model: String,
     voice_config: domains::voice::config::VoiceConfig,
-    voice_agent_session: Option<String>,
-    voice_agent_context: Vec<Value>,
-    voice_utterance_seq: u64,
     voice: domains::voice::VoiceState,
     dictating: bool,
     media_cancel: Option<&'static str>,
@@ -347,13 +344,9 @@ impl Desktop {
     }
 
     fn coordinator_mut(&mut self, key: &str) -> &mut coordinator::SessionCoordinator {
-        let config = self.voice_config.clone();
-        let coordinator = self
-            .coordinators
+        self.coordinators
             .entry(key.to_owned())
-            .or_insert_with(|| coordinator::SessionCoordinator::new(config.clone()));
-        coordinator.set_config(config);
-        coordinator
+            .or_insert_with(coordinator::SessionCoordinator::new)
     }
 
     fn prepare_chat_coordinator(&mut self) -> String {
@@ -392,26 +385,12 @@ impl Desktop {
         for effect in effects {
             match effect {
                 Effect::ShowStatus(Some(status)) => {
-                    if self.voice_live || self.page == Page::Voice {
-                        self.voice.notice = status.clone();
-                        if status.contains("PersonaPlex-only") {
-                            self.voice.route_status = status.clone();
-                        }
-                    } else {
-                        self.notice = status;
-                    }
+                    self.notice = status;
                 }
                 Effect::ShowStatus(None) => {
-                    if self.voice_live || self.page == Page::Voice {
-                        self.voice.notice.clear();
-                    } else {
-                        self.notice.clear();
-                    }
+                    self.notice.clear();
                 }
-                Effect::ChatResponseStarted {
-                    correlation_id,
-                    text,
-                } => {
+                Effect::ChatResponseStarted { correlation_id, .. } => {
                     if let Some(pending) = self.pending_chat_jobs.remove(&correlation_id) {
                         let id = uuid::Uuid::parse_str(&correlation_id)
                             .unwrap_or_else(|_| uuid::Uuid::new_v4());
@@ -423,8 +402,6 @@ impl Desktop {
                             Some(pending.coordinator_key),
                             pending.revision,
                         );
-                    } else {
-                        self.spawn_voice_chat_for_text(&text, &correlation_id);
                     }
                 }
                 Effect::ChatResponseCancelled { .. } => {}
@@ -433,7 +410,7 @@ impl Desktop {
                     text,
                     ..
                 } => {
-                    self.submit_voice_agent_effect(&correlation_id, &text);
+                    self.submit_agent_effect(&correlation_id, &text);
                 }
                 Effect::AgentCancel { correlation_id, .. } => {
                     if let Some((session, run)) =
@@ -444,15 +421,11 @@ impl Desktop {
                         let generation = self.connection_generation;
                         self.runtime.spawn(async move {
                             let result =
-                                domains::voice::requests::cancel_agent_run(&client, &session, &run)
+                                domains::agents::requests::cancel_run(&client, &session, &run)
                                     .await;
-                            let event = Event::Voice(match result {
-                                Ok(()) => domains::voice::types::VoiceEvent::RouteStatus(
-                                    "Agent task cancellation requested".into(),
-                                ),
-                                Err(error) => domains::voice::types::VoiceEvent::Notice(format!(
-                                    "Could not cancel the agent task: {error:#}"
-                                )),
+                            let event = Event::Status(match result {
+                                Ok(()) => "Agent task cancellation requested".into(),
+                                Err(error) => format!("Could not cancel the agent task: {error:#}"),
                             });
                             let _ = events.unbounded_send(Event::Scoped(
                                 generation,
@@ -466,18 +439,12 @@ impl Desktop {
                     approval, decision, ..
                 } => {
                     let allow = decision == "approve";
-                    let run = self
-                        .find_agent_run_for_correlation(&approval.correlation_id)
-                        .or_else(|| {
-                            self.voice.active_agent.clone().and_then(|(session, run)| {
-                                self.voice_agent_session.clone().map(|_| (session, run))
-                            })
-                        });
-                    self.voice.pending_approval = None;
                     let correlation = approval.correlation_id.clone();
                     let approval_id = approval.approval_id.clone();
                     let location = approval.execution_location.clone();
-                    let Some((session, run)) = run else {
+                    let Some((session, run)) =
+                        self.find_agent_run_for_correlation(&approval.correlation_id)
+                    else {
                         self.fail_coordinator_response(
                             &correlation,
                             "No host connection is available to answer the approval.",
@@ -485,8 +452,10 @@ impl Desktop {
                         continue;
                     };
                     let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
-                        self.voice.notice =
-                            "No host connection is available to answer the approval.".into();
+                        self.fail_coordinator_response(
+                            &correlation,
+                            "No host connection is available to answer the approval.",
+                        );
                         continue;
                     };
                     let approval_value = json!({
@@ -496,7 +465,7 @@ impl Desktop {
                     let events = self.events_tx.clone();
                     let generation = self.connection_generation;
                     self.runtime.spawn(async move {
-                        let result = domains::voice::requests::decide_agent_approval(
+                        let result = domains::agents::requests::decide_approval(
                             &client,
                             &session,
                             &run,
@@ -515,26 +484,11 @@ impl Desktop {
                         ));
                     });
                 }
-                Effect::VoiceStopSpeaking => {
-                    self.voice.playback_muted = true;
-                    self.foreground_control(Job::Voice(
-                        domains::voice::types::VoiceJob::StopSpeaking(true),
-                    ));
-                }
-                Effect::VoiceSetModelAudioEnabled(enabled) => {
-                    self.voice.playback_muted = !enabled;
-                    self.foreground_control(Job::Voice(
-                        domains::voice::types::VoiceJob::StopSpeaking(!enabled),
-                    ));
-                }
                 Effect::AppendMessage { .. }
                 | Effect::PatchMessage { .. }
                 | Effect::MarkMessageCancelled { .. }
                 | Effect::PersistSummary { .. }
-                | Effect::ChatResponsePartial { .. }
-                | Effect::VoiceStartSession { .. }
-                | Effect::VoiceEndSession
-                | Effect::VoiceUpdateContext { .. } => {}
+                | Effect::ChatResponsePartial { .. } => {}
             }
         }
     }
@@ -680,36 +634,11 @@ impl Desktop {
             .map(|(key, _)| key.clone())
     }
 
-    fn ensure_agent_coordinator(&mut self, session: &str) -> String {
-        let key = Self::agent_coordinator_key(session);
-        let config = self.voice_config.clone();
-        if let Some(coordinator) = self.coordinators.get_mut(&key) {
-            coordinator.set_config(config);
-            coordinator.set_agent_session(Some(session.to_owned()));
-            return key;
-        }
-        let mut coordinator = coordinator::SessionCoordinator::new(config);
-        coordinator.attach(
-            &format!("agent:{session}"),
-            Vec::new(),
-            None,
-            Some(session.to_owned()),
-        );
-        self.coordinators.insert(key.clone(), coordinator);
-        key
-    }
-
     fn find_agent_run_for_correlation(&self, correlation: &str) -> Option<(String, String)> {
         self.agent_correlations
             .iter()
             .find(|(_, value)| value.as_str() == correlation)
             .map(|((session, run), _)| (session.clone(), run.clone()))
-            .or_else(|| {
-                self.voice
-                    .active_agent
-                    .clone()
-                    .filter(|_| self.voice_agent_session.is_some())
-            })
     }
 
     fn fail_coordinator_response(&mut self, correlation: &str, error: &str) {
@@ -725,73 +654,25 @@ impl Desktop {
         self.apply_coordinator_effects(effects);
     }
 
-    fn spawn_voice_chat_for_text(&mut self, text: &str, correlation_id: &str) {
-        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
-            self.fail_coordinator_response(
-                correlation_id,
-                "No host connection is available to route this voice turn.",
-            );
-            return;
-        };
-        let model = if !self.model.is_empty() {
-            self.model.clone()
-        } else {
-            self.models
-                .iter()
-                .filter(|model| crate::panels::chat_model(model))
-                .map(|model| session::text(&model["id"]))
-                .next()
-                .unwrap_or_default()
-        };
-        if model.is_empty() {
-            self.fail_coordinator_response(
-                correlation_id,
-                "Choose a chat model before sending spoken turns to Chat.",
-            );
-            return;
-        }
-        let target = self.edit_parent.clone().or_else(|| self.leaf.clone());
-        let mut options = self.chat_turn_options();
-        options.clear_attachments();
-        let job = Job::Send {
-            chat: self.chat.clone(),
-            model,
-            prompt: text.to_owned(),
-            options,
-            branching: target.is_some(),
-            history: crate::session::branch(&self.messages, target.as_deref()),
-        };
-        crate::session::spawn_voice_chat_tracked(
-            client,
-            job,
-            self.events_tx.clone(),
-            Some(correlation_id.to_owned()),
-            Some(self.connection_generation),
-        );
-        self.voice.route_status = format!("Sent to Chat: “{text}”");
-        self.voice.notice.clear();
-    }
-
-    fn submit_voice_agent_effect(&mut self, correlation_id: &str, text: &str) {
+    fn submit_agent_effect(&mut self, correlation_id: &str, text: &str) {
         let Some(key) = self.coordinator_key_with_correlation(correlation_id) else {
             return;
         };
         let session = self
             .coordinators
             .get(&key)
-            .and_then(|coordinator| coordinator.snapshot().agent_session_id)
-            .or_else(|| self.voice_agent_session.clone());
+            .and_then(|coordinator| coordinator.snapshot().agent_session_id);
         let Some(session) = session else {
             self.fail_coordinator_response(
                 correlation_id,
-                "Voice is set to reach the agent, but no agent session is bound.",
+                "No agent session is bound to this conversation.",
             );
             return;
         };
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             self.fail_coordinator_response(
                 correlation_id,
-                "No host connection is available to route this voice turn.",
+                "No host connection is available to submit this agent turn.",
             );
             return;
         };
@@ -799,10 +680,16 @@ impl Desktop {
         let prompt = text.to_owned();
         let correlation = correlation_id.to_owned();
         let generation = self.connection_generation;
-        self.voice.route_status = format!("Sent to Agent: “{text}”");
-        self.voice.notice.clear();
         self.runtime.spawn(async move {
-            match domains::voice::requests::submit_agent_prompt(&client, &session, &prompt).await {
+            let result = domains::agents::requests::try_followup(
+                &client,
+                &session,
+                uuid::Uuid::new_v4(),
+                &prompt,
+            )
+            .await
+            .map(|value| value.unwrap_or(Value::Null));
+            match result {
                 Ok(run) => {
                     let _ = events.unbounded_send(Event::Scoped(
                         generation,
@@ -814,10 +701,7 @@ impl Desktop {
                     let _ = events.unbounded_send(Event::Scoped(
                         generation,
                         0,
-                        Box::new(Event::AgentSubmitFailed(
-                            correlation,
-                            format!("Could not route voice turn to Agent: {error:#}"),
-                        )),
+                        Box::new(Event::AgentSubmitFailed(correlation, format!("{error:#}"))),
                     ));
                 }
             }
@@ -1089,9 +973,6 @@ impl Desktop {
             voice_text: String::new(),
             voice_model: String::new(),
             voice_config: Default::default(),
-            voice_agent_session: None,
-            voice_agent_context: Vec::new(),
-            voice_utterance_seq: 0,
             voice: Default::default(),
             dictating: false,
             media_cancel: None,
@@ -1388,7 +1269,6 @@ impl Desktop {
     fn reset_chat(&mut self, private: bool, window: &mut Window, cx: &mut Context<Self>) {
         if private {
             if let Some(mut coordinator) = self.coordinators.remove("private") {
-                coordinator.end_voice_session();
                 let effects = coordinator.drain_effects();
                 self.apply_coordinator_effects(effects);
             }
@@ -1396,7 +1276,6 @@ impl Desktop {
                 self.turn_coordinator_key = None;
             }
         } else if let Some(mut coordinator) = self.coordinators.remove("new-chat") {
-            coordinator.end_voice_session();
             let effects = coordinator.drain_effects();
             self.apply_coordinator_effects(effects);
             if self.turn_coordinator_key.as_deref() == Some("new-chat") {
@@ -1481,21 +1360,6 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         if self.page != Page::Agent(session.to_owned()) {
-            if self.page == Page::Voice || self.voice_live {
-                self.apply_voice_agent_event(session, run, &event);
-                let kind = text(&event["type"]);
-                if matches!(
-                    kind.as_str(),
-                    "run-completed" | "run-failed" | "run-cancelled" | "run-interrupted"
-                ) && self
-                    .agent_stream
-                    .as_ref()
-                    .is_some_and(|(_, s, r, _)| s == session && r == run)
-                {
-                    self.abort_agent_stream();
-                }
-                cx.notify();
-            }
             return;
         }
         let sequence = event["sequence"].as_i64().unwrap_or_default();
@@ -2204,9 +2068,6 @@ impl Desktop {
             JobKind::Voice => {
                 self.voice_live = false;
                 self.voice.on_done();
-                for coordinator in self.coordinators.values_mut() {
-                    coordinator.note_voice_off();
-                }
             }
             JobKind::Dictate => self.dictating = false,
             JobKind::Generate | JobKind::Media => self.media_cancel = None,
@@ -2283,9 +2144,8 @@ impl Desktop {
 
     fn coordinate_agent_started(&mut self, session: &str, run: &str, prompt: &str) {
         let key = Self::agent_coordinator_key(session);
-        let config = self.voice_config.clone();
         if !self.coordinators.contains_key(&key) {
-            let mut coordinator = coordinator::SessionCoordinator::new(config.clone());
+            let mut coordinator = coordinator::SessionCoordinator::new();
             coordinator.attach(
                 &format!("agent:{session}"),
                 Vec::new(),
@@ -2294,34 +2154,14 @@ impl Desktop {
             );
             self.coordinators.insert(key.clone(), coordinator);
         }
-        let existing = self.coordinators.get(&key).and_then(|coordinator| {
-            coordinator
-                .snapshot()
-                .responses
-                .iter()
-                .find(|response| {
-                    response.owner == coordinator::ResponseOwner::Agent
-                        && response.user_text == prompt
-                        && response.origin_source == coordinator::MessageSource::UserVoice
-                        && matches!(
-                            response.status,
-                            coordinator::ResponseStatus::Pending
-                                | coordinator::ResponseStatus::Running
-                        )
-                })
-                .map(|response| response.correlation_id.clone())
-        });
-        let correlation = existing.unwrap_or_else(|| {
-            let correlation = uuid::Uuid::new_v4().to_string();
-            let coordinator = self.coordinators.get_mut(&key).expect("inserted");
-            coordinator.set_agent_session(Some(session.to_owned()));
-            coordinator.track_external_agent_started(
-                &correlation,
-                prompt,
-                coordinator::MessageSource::UserText,
-            );
-            correlation
-        });
+        let correlation = uuid::Uuid::new_v4().to_string();
+        let coordinator = self.coordinators.get_mut(&key).expect("inserted");
+        coordinator.set_agent_session(Some(session.to_owned()));
+        coordinator.track_external_agent_started(
+            &correlation,
+            prompt,
+            coordinator::MessageSource::UserText,
+        );
         self.agent_correlations
             .insert((session.to_owned(), run.to_owned()), correlation);
     }
@@ -2629,9 +2469,6 @@ impl Desktop {
                         self.panel = data;
                         self.auto_approve_agent_computer(cx);
                     }
-                    if self.voice_agent_session.as_deref() == Some(id.as_str()) {
-                        self.voice_agent_context = panels::entries(&self.panel["data"]).to_vec();
-                    }
                     let live = self.panel["runs"]
                         .as_array()
                         .and_then(|runs| {
@@ -2653,11 +2490,7 @@ impl Desktop {
             }
             Event::AgentEvent(host, session, run, event) => {
                 if host == self.connection_generation {
-                    let live_text = if !self.agent_live_text.is_empty() {
-                        self.agent_live_text.clone()
-                    } else {
-                        self.voice.agent_text.clone()
-                    };
+                    let live_text = self.agent_live_text.clone();
                     self.coordinate_agent_event(&session, &run, &event, &live_text);
                     self.apply_agent_event(&session, &run, event, cx);
                 }
@@ -2797,8 +2630,6 @@ impl Desktop {
                 self.agent_outcome = None;
                 self.fields.agent_settings.enabled_tools = None;
                 self.fields.agent_settings.worktree = None;
-                self.voice_agent_session = Some(id.clone());
-                self.voice_agent_context.clear();
                 self.page = Page::Agent(id);
                 self.panel = serde_json::json!({"data":[],"runs":[]});
             }
@@ -2856,29 +2687,7 @@ impl Desktop {
                 }
             }
             Event::Voice(ev) => {
-                let transcript = match &ev {
-                    domains::voice::types::VoiceEvent::UserTranscript(line) => Some(line.clone()),
-                    _ => None,
-                };
-                let barge_in = matches!(ev, domains::voice::types::VoiceEvent::BargeIn);
                 self.handle_voice_event(ev);
-                if barge_in {
-                    self.handle_voice_barge_in(cx);
-                }
-                if let Some(line) = transcript {
-                    self.route_voice_transcript(&line, cx);
-                }
-            }
-            Event::VoiceTurnFinished(correlation_id, result) => {
-                if let Some(key) = self.coordinator_key_with_correlation(&correlation_id) {
-                    let effects = if let Some(coordinator) = self.coordinators.get_mut(&key) {
-                        coordinator.finish_external_response(&correlation_id, result.map(|_| None));
-                        coordinator.drain_effects()
-                    } else {
-                        Vec::new()
-                    };
-                    self.apply_coordinator_effects(effects);
-                }
             }
             Event::AgentSubmitFailed(correlation_id, error) => {
                 let Some(key) = self.coordinator_key_with_correlation(&correlation_id) else {
@@ -2890,9 +2699,7 @@ impl Desktop {
                 } else {
                     Vec::new()
                 };
-                if self.voice_live || self.page == Page::Voice {
-                    self.voice.notice = error;
-                }
+                self.notice = error;
                 self.apply_coordinator_effects(effects);
             }
             Event::AgentApprovalDecided(correlation_id, approval_id, result) => {
@@ -2901,44 +2708,14 @@ impl Desktop {
                 };
                 let failed = result.is_err();
                 let error_text = result.as_ref().err().map(|e| format!("{e:#}"));
-                let (effects, restored) = if let Some(coordinator) = self.coordinators.get_mut(&key)
-                {
+                let effects = if let Some(coordinator) = self.coordinators.get_mut(&key) {
                     coordinator.complete_approval_decision(&approval_id, result);
-                    (
-                        coordinator.drain_effects(),
-                        coordinator.snapshot().pending_approval,
-                    )
+                    coordinator.drain_effects()
                 } else {
-                    (Vec::new(), None)
+                    Vec::new()
                 };
-                if failed && let Some(pending) = restored {
-                    let (session, run) = self
-                        .find_agent_run_for_correlation(&correlation_id)
-                        .or_else(|| self.voice.active_agent.clone())
-                        .unwrap_or_default();
-                    if !session.is_empty() && !run.is_empty() {
-                        self.voice.pending_approval = Some(domains::voice::VoiceApproval {
-                            session,
-                            run,
-                            approval: json!({
-                                "id": pending.approval_id,
-                                "summary": pending.summary,
-                                "tool": pending.tool,
-                                "risk": pending.risk,
-                                "environment": pending.environment,
-                                "execution_location": pending.execution_location,
-                            }),
-                        });
-                    }
-                    if let Some(error) = error_text {
-                        self.voice.notice = format!("Could not answer the approval: {error}");
-                    }
-                } else if !failed && (self.voice_live || self.page == Page::Voice) {
-                    self.voice.route_status = if self.voice.pending_approval.is_none() {
-                        "Allowed the agent action".into()
-                    } else {
-                        self.voice.route_status.clone()
-                    };
+                if failed && let Some(error) = error_text {
+                    self.notice = format!("Could not answer the approval: {error}");
                 }
                 self.apply_coordinator_effects(effects);
             }
@@ -3065,7 +2842,6 @@ impl Desktop {
                 self.generation = domains::generate::State::new(window, cx);
                 self.voice_model.clear();
                 self.voice_text.clear();
-                self.voice_utterance_seq = 0;
                 self.draft.update(cx, |s, cx| s.set_value("", window, cx));
                 self.search.update(cx, |s, cx| s.set_value("", window, cx));
                 self.repo.update(cx, |s, cx| s.set_value("", window, cx));
@@ -3421,8 +3197,6 @@ impl Desktop {
                     self.computer.auto_armed = false;
                 }
                 if let Some(id) = agent_page {
-                    self.voice_agent_session = Some(id.clone());
-                    self.voice_agent_context = panels::entries(&self.panel["data"]).to_vec();
                     self.auto_approve_agent_computer(cx);
                     let live = self.panel["runs"]
                         .as_array()

@@ -63,16 +63,6 @@ const BUILTINS: &[BuiltinEngine] = &[
         slot: RuntimeSlot::SdCpp,
     },
     BuiltinEngine {
-        id: voice::ENGINE,
-        namespaces: &["personaplex"],
-        slot: RuntimeSlot::Voice,
-    },
-    BuiltinEngine {
-        id: voice::ENGINE_MLX,
-        namespaces: &[],
-        slot: RuntimeSlot::Voice,
-    },
-    BuiltinEngine {
         id: voice::ENGINE_VLLM_OMNI,
         namespaces: &["vllm-omni"],
         slot: RuntimeSlot::Voice,
@@ -110,8 +100,15 @@ mod tests {
             Some(whisperkit::ENGINE)
         );
         assert_eq!(runtime_slot(whisperkit::ENGINE), Some(RuntimeSlot::Whisper));
-        assert_eq!(builtin_for_model("personaplex:voice"), Some(voice::ENGINE));
-        assert_eq!(runtime_slot(voice::ENGINE_MLX), Some(RuntimeSlot::Voice));
+        assert_eq!(
+            builtin_for_model("vllm-omni:voice"),
+            Some(voice::ENGINE_VLLM_OMNI)
+        );
+        assert_eq!(
+            runtime_slot(voice::ENGINE_FISH_MLX),
+            Some(RuntimeSlot::Voice)
+        );
+        assert_eq!(builtin_for_model("personaplex:voice"), None);
         assert_eq!(runtime_slot("unknown"), None);
     }
 

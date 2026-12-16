@@ -41,10 +41,8 @@ type Props = {
   /** Whether the browser can capture and encode audio at all. */
   audioSupported: boolean
   /**
-   * Which ASR interfaces the daemon reports as usable. PersonaPlex reports only
-   * its own speech, so with none of them a spoken turn never becomes text and
-   * nothing reaches the conversation — except with `neither`, which needs no
-   * transcript at all.
+   * Which ASR interfaces the daemon reports as usable for the legacy transcript
+   * path. Direct duplex models report their own user transcripts.
    */
   asrAvailable: { batch: boolean; streaming: boolean }
   persona: string
@@ -617,7 +615,7 @@ export function VoiceMode(props: Props): React.JSX.Element {
             </div>
             <h2>Talk to it</h2>
             <p className="mode-empty">
-              Full-duplex speech with PersonaPlex. Use headphones so it doesn’t hear itself.
+              Full-duplex speech with Fish Realtime1-Mini. Use headphones so it doesn’t hear itself.
             </p>
 
             {props.realtimeAvailable && !props.audioSupported ? (

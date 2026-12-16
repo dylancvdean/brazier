@@ -1272,9 +1272,9 @@ export async function cancelBuildJob(jobId: string): Promise<void> {
   })
 }
 
-/** Queue a multi-file snapshot download (MLX, PersonaPlex, streaming ASR). */
+/** Queue a multi-file snapshot download (MLX, voice, streaming ASR). */
 export async function queueSnapshotDownload(
-  kind: 'mlx' | 'personaplex' | 'streaming-asr',
+  kind: 'mlx' | 'streaming-asr' | 'vllm-omni' | 'fish-mlx',
   repoId: string,
   engine?: string
 ): Promise<{ job_id: string }> {
@@ -2139,24 +2139,6 @@ export async function downloadStreamingAsrModel(
   return result
 }
 
-export async function downloadPersonaplexModel(
-  repoId: string,
-  onProgress: (event: ProgressEvent) => void,
-  revision = 'main'
-): Promise<DownloadResult> {
-  const final = await readProgressSse(
-    '/api/v1/models/download/personaplex?stream=true',
-    {
-      method: 'POST',
-      body: JSON.stringify({ repo_id: repoId, engine: 'personaplex', revision })
-    },
-    onProgress
-  )
-  const result = final.result as DownloadResult | undefined
-  if (!result?.model_id) throw new Error('Download completed without a model id.')
-  return result
-}
-
 export type ManagedLlamaTargetStatus = {
   target: string
   installed: boolean
@@ -2409,7 +2391,7 @@ export type BundleRecommendation = {
 export type VoiceRecommendationModel = {
   id: string
   label: string
-  /** `personaplex` or `whisper`. */
+  /** `vllm-omni`, `fish-mlx`, `whisper`, etc. */
   kind: string
   repo_id: string
   /** This snapshot requires a Hugging Face token and accepted access terms. */

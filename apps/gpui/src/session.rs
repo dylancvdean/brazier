@@ -331,7 +331,6 @@ pub enum Event {
     Ready,
     Saved(String),
     StreamFinished(String, Result<()>),
-    VoiceTurnFinished(String, Result<()>),
     AgentApprovalDecided(String, String, Result<()>),
     AgentSubmitFailed(String, String),
     #[allow(dead_code)]
@@ -1850,81 +1849,6 @@ async fn run_stream_job(
     }
     .await;
     let _ = events.unbounded_send(Event::StreamFinished(chat_id, result));
-}
-
-/// Run a live-voice-routed chat turn on its own task so it can execute while
-/// the foreground voice session owns the main job queue. Only events that
-/// preserve chat persistence and the active conversation snapshot are
-/// forwarded; chat "typing" status and draft/delta events are dropped so the
-/// Voice screen and composer are not disturbed.
-#[allow(dead_code)]
-pub fn spawn_voice_chat(
-    api: std::sync::Arc<Daemon>,
-    job: Job,
-    events: Events,
-) -> tokio::task::AbortHandle {
-    spawn_voice_chat_tracked(api, job, events, None, None)
-}
-
-/// Like `spawn_voice_chat`, optionally reporting the coordinator correlation
-/// id back so shared turn ownership can finish and drain the next queued turn.
-pub fn spawn_voice_chat_tracked(
-    api: std::sync::Arc<Daemon>,
-    job: Job,
-    events: Events,
-    correlation_id: Option<String>,
-    host_generation: Option<u64>,
-) -> tokio::task::AbortHandle {
-    tokio::spawn(async move {
-        let (tx, mut rx) = futures::channel::mpsc::unbounded::<Event>();
-        let forward = events.clone();
-        let forwarder = tokio::spawn(async move {
-            let send = |event: Event| {
-                let event = match host_generation {
-                    Some(generation) => Event::Scoped(generation, 0, Box::new(event)),
-                    None => event,
-                };
-                let _ = forward.unbounded_send(event);
-            };
-            while let Some(event) = rx.next().await {
-                match event {
-                    Event::StreamFinished(_, result) => {
-                        let status = match &result {
-                            Ok(()) => crate::domains::voice::types::VoiceEvent::RouteStatus(
-                                "Chat answered.".into(),
-                            ),
-                            Err(error) => crate::domains::voice::types::VoiceEvent::Notice(
-                                format!("Chat voice turn failed: {error:#}"),
-                            ),
-                        };
-                        send(Event::Voice(status));
-                        if let Some(correlation_id) = correlation_id.clone() {
-                            send(Event::VoiceTurnFinished(correlation_id, result));
-                        }
-                    }
-                    Event::Created(..) | Event::Snapshot(..) | Event::Library(..) => {
-                        send(event);
-                    }
-                    Event::StreamThread(id, messages) | Event::Thread(id, messages) => {
-                        send(Event::Snapshot(id, messages, false));
-                    }
-                    _ => {}
-                }
-            }
-        });
-        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        run_stream_job(
-            api.as_ref().background_client(),
-            None,
-            ChatComputerSession::default(),
-            job,
-            tx,
-            cancel_rx,
-        )
-        .await;
-        let _ = forwarder.await;
-    })
-    .abort_handle()
 }
 
 pub(crate) async fn user_content(

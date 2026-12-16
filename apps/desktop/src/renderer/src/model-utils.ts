@@ -6,7 +6,8 @@ export function modelEngine(model: LocalModel | undefined): string {
   if (model.id.startsWith('sdcpp-image:') || model.id.startsWith('sdcpp-video:')) {
     return 'stable-diffusion.cpp'
   }
-  if (model.id.startsWith('personaplex:')) return 'personaplex'
+  if (model.id.startsWith('vllm-omni:')) return 'vllm-omni'
+  if (model.id.startsWith('fish-mlx:')) return 'fish-mlx'
   if (model.id.startsWith('whisper:')) return 'whisper.cpp'
   if (model.id.startsWith('streaming-asr:')) return 'streaming-asr'
   if (model.id.startsWith('remote:')) return 'remote'
@@ -27,8 +28,10 @@ export function engineLabel(engine: string): string {
       return 'ASR · streaming'
     case 'stable-diffusion.cpp':
       return 'Gen · sd.cpp'
-    case 'personaplex':
-      return 'Voice · PersonaPlex'
+    case 'vllm-omni':
+      return 'Voice · vLLM-Omni'
+    case 'fish-mlx':
+      return 'Voice · Fish MLX'
     case 'remote':
       return 'Remote'
     default:
@@ -50,7 +53,9 @@ export function engineBadgeClass(engine: string): string {
       return 'engine-badge whisper'
     case 'stable-diffusion.cpp':
       return 'engine-badge gguf'
-    case 'personaplex':
+    case 'vllm-omni':
+      return 'engine-badge mlx-lm'
+    case 'fish-mlx':
       return 'engine-badge mlx-lm'
     case 'remote':
       return 'engine-badge remote'
@@ -66,10 +71,12 @@ export function isChatModel(model: LocalModel | undefined): boolean {
     engine !== 'whisper.cpp' &&
     engine !== 'streaming-asr' &&
     engine !== 'stable-diffusion.cpp' &&
-    engine !== 'personaplex' &&
+    engine !== 'vllm-omni' &&
+    engine !== 'fish-mlx' &&
     !model?.id.startsWith('sdcpp-image:') &&
     !model?.id.startsWith('sdcpp-video:') &&
-    !model?.id.startsWith('personaplex:') &&
+    !model?.id.startsWith('vllm-omni:') &&
+    !model?.id.startsWith('fish-mlx:') &&
     !model?.id.startsWith('whisper:') &&
     !model?.id.startsWith('streaming-asr:')
   )
@@ -104,7 +111,9 @@ export function isVideoGenModel(model: LocalModel | undefined): boolean {
 
 export function isVoiceModel(model: LocalModel | undefined): boolean {
   if (model?.operations) return model.operations.includes('realtime-voice')
-  return Boolean(model?.id.startsWith('personaplex:'))
+  return Boolean(
+    model?.id.startsWith('vllm-omni:') || model?.id.startsWith('fish-mlx:')
+  )
 }
 
 /**
@@ -225,7 +234,7 @@ export function modelKindFor(modelId: string): ModelKind {
   if (modelId.startsWith('whisper:') || modelId.startsWith('streaming-asr:')) {
     return 'transcription'
   }
-  if (modelId.startsWith('personaplex:')) return 'voice'
+  if (modelId.startsWith('vllm-omni:') || modelId.startsWith('fish-mlx:')) return 'voice'
   return 'text'
 }
 
@@ -251,8 +260,11 @@ export function modelLibraryKey(modelId: string): string {
   if (modelId.startsWith('sdcpp-video:')) {
     return modelId.slice('sdcpp-video:'.length)
   }
-  if (modelId.startsWith('personaplex:')) {
-    return modelId.slice('personaplex:'.length)
+  if (modelId.startsWith('vllm-omni:')) {
+    return modelId.slice('vllm-omni:'.length)
+  }
+  if (modelId.startsWith('fish-mlx:')) {
+    return modelId.slice('fish-mlx:'.length)
   }
   if (modelId.startsWith('whisper:')) {
     return modelId.slice('whisper:'.length)
@@ -328,10 +340,10 @@ export function modelDisplayName(
     }
   }
 
-  if (modelId.startsWith('personaplex:')) {
+  if (modelId.startsWith('vllm-omni:') || modelId.startsWith('fish-mlx:')) {
     const key = modelLibraryKey(modelId)
     const name = key.split('/').at(-1) || key
-    const label = engineText || 'Voice · PersonaPlex'
+    const label = engineText || 'Voice'
     return {
       title: name,
       subtitle: `${label} · Local library`
@@ -435,8 +447,11 @@ export function resolveLocalModelPath(
   if (modelId.startsWith('sdcpp-video:')) {
     return joinParts(dataDir, `models/sdcpp/video/${modelId.slice('sdcpp-video:'.length)}`)
   }
-  if (modelId.startsWith('personaplex:')) {
-    return joinParts(dataDir, `models/personaplex/${modelId.slice('personaplex:'.length)}`)
+  if (modelId.startsWith('vllm-omni:')) {
+    return joinParts(dataDir, `models/vllm-omni/${modelId.slice('vllm-omni:'.length)}`)
+  }
+  if (modelId.startsWith('fish-mlx:')) {
+    return joinParts(dataDir, `models/fish-mlx/${modelId.slice('fish-mlx:'.length)}`)
   }
   if (modelId.startsWith('whisper:')) {
     return joinParts(dataDir, `models/whisper/${modelId.slice('whisper:'.length)}`)

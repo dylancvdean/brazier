@@ -169,7 +169,7 @@ pub struct Tier {
 pub struct VoiceModel {
     pub id: String,
     pub label: String,
-    /// `vllm-omni`, `fish-mlx`, `personaplex`, or `whisper`.
+    /// `vllm-omni`, `fish-mlx`, or `whisper`.
     pub kind: String,
     pub repo_id: String,
     /// This snapshot requires a Hugging Face token and accepted access terms.
@@ -241,8 +241,7 @@ pub struct VoiceRecommendation {
     pub license: Option<VoiceLicense>,
     #[serde(default)]
     pub models: Vec<VoiceModel>,
-    /// Additional eligible voice stacks for this host (for example an
-    /// experimental MLX option shown alongside PersonaPlex on Apple Silicon).
+    /// Additional eligible voice stacks for this host.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alternatives: Vec<VoiceRecommendation>,
 }
@@ -854,13 +853,22 @@ mod tests {
         let catalog: Catalog = serde_json::from_str(CATALOG).unwrap();
         let sizes: Vec<u32> = catalog.tiers.iter().map(|tier| tier.min_gb).collect();
         assert_eq!(sizes, vec![8, 16, 24, 32, 48, 64, 96, 192]);
-        let personaplex = catalog
-            .voice
-            .as_ref()
-            .and_then(|voice| voice.models.iter().find(|model| model.id == "personaplex"))
-            .expect("the shipped voice recommendation includes PersonaPlex");
-        assert_eq!(personaplex.repo_id, "nvidia/personaplex-7b-v1");
-        assert!(personaplex.gated);
+        assert!(
+            catalog.voice.is_none(),
+            "removed PersonaPlex fallback stays absent"
+        );
+        assert!(
+            catalog
+                .voice_tiers
+                .iter()
+                .any(|tier| tier.id == "fish-realtime1-mini")
+        );
+        assert!(
+            catalog
+                .voice_tiers
+                .iter()
+                .any(|tier| tier.id == "fish-realtime1-mini-mlx")
+        );
     }
 
     #[test]
@@ -933,32 +941,26 @@ mod tests {
         assert_eq!(voice.models[0].kind, "vllm-omni");
         assert_eq!(voice.models[0].repo_id, "fishaudio/realtime1-mini-thinker");
 
-        // 24 GB Linux CUDA host falls back to PersonaPlex (requires HF token).
+        // 24 GB Linux CUDA host no longer has a PersonaPlex fallback.
         let small_linux = make_hw("linux", Some(24), 128, true);
         assert!(catalog.voice_for(&small_linux, false).is_none());
-        let fallback = catalog
-            .voice_for(&small_linux, true)
-            .expect("PersonaPlex fallback with HF token");
-        assert_eq!(fallback.models[0].id, "personaplex");
+        assert!(catalog.voice_for(&small_linux, true).is_none());
 
-        // 192 GB macOS Apple Silicon unified memory keeps PersonaPlex primary
-        // when HF token is set and also surfaces experimental Fish MLX.
+        // 192 GB macOS Apple Silicon unified memory offers experimental Fish MLX.
         let mut big_mac = make_hw("macos", None, 192, false);
         big_mac.architecture = "aarch64";
         let mac_voice = catalog
             .voice_for(&big_mac, true)
-            .expect("macOS offers PersonaPlex + experimental Fish MLX");
-        assert_eq!(mac_voice.models[0].id, "personaplex");
-        assert!(!mac_voice.experimental);
-        assert_eq!(mac_voice.alternatives.len(), 1);
-        assert!(mac_voice.alternatives[0].experimental);
+            .expect("macOS offers experimental Fish MLX");
         assert_eq!(
-            mac_voice.alternatives[0].models[0].id,
+            mac_voice.models[0].id,
             "fish-realtime1-mini-thinker-mlx-4bit"
         );
-        assert_eq!(mac_voice.alternatives[0].models[0].kind, "fish-mlx");
+        assert!(mac_voice.experimental);
+        assert_eq!(mac_voice.models[0].kind, "fish-mlx");
+        assert!(mac_voice.alternatives.is_empty());
 
-        // Without an HF token, 32 GB+ Apple Silicon still recommends experimental Fish MLX.
+        // 32 GB+ Apple Silicon recommends experimental Fish MLX.
         let mut mac_32 = make_hw("macos", None, 32, false);
         mac_32.architecture = "aarch64";
         let mac_32_voice = catalog

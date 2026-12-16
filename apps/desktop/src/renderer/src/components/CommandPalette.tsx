@@ -77,13 +77,13 @@ export const MANAGE_PALETTE_ENTRIES: readonly ManagePaletteDescriptor[] = [
   {
     section: 'discover',
     title: 'Manage · Download models',
-    subtitle: 'Search Hugging Face for GGUF, MLX, sd.cpp, Whisper, and PersonaPlex',
+    subtitle: 'Search Hugging Face for GGUF, MLX, vLLM, sd.cpp, and Whisper',
     keywords: ['download', 'discover', 'huggingface', 'hf', 'hub', 'flux', 'wan', 'whisper']
   },
   {
     section: 'runtimes',
     title: 'Manage · Runtimes',
-    subtitle: 'Install or compile llama.cpp, MLX, vLLM, sd.cpp, Whisper, PersonaPlex',
+    subtitle: 'Install or compile llama.cpp, MLX, vLLM, sd.cpp, and Whisper',
     keywords: [
       'runtimes',
       'llama.cpp',
@@ -153,8 +153,8 @@ export const MANAGE_PALETTE_ENTRIES: readonly ManagePaletteDescriptor[] = [
   {
     section: 'voice',
     title: 'Manage · Voice',
-    subtitle: 'Default PersonaPlex voice model and standing persona',
-    keywords: ['voice', 'personaplex', 'moshi', 'persona', 'speech', 'microphone']
+    subtitle: 'Default voice model and persona',
+    keywords: ['voice', 'fish', 'persona', 'speech', 'microphone']
   },
   {
     section: 'websearch',

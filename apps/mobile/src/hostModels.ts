@@ -108,7 +108,8 @@ export const defaultDiscoverEngine = (hardware: HostHardware | null): DiscoverEn
 export function modelEngine(model: Pick<HostModel, 'id' | 'engine' | 'owned_by'>): string {
   if (model.engine) return model.engine;
   if (model.id.startsWith('sdcpp-image:') || model.id.startsWith('sdcpp-video:')) return 'stable-diffusion.cpp';
-  if (model.id.startsWith('personaplex:')) return 'personaplex';
+  if (model.id.startsWith('vllm-omni:')) return 'vllm-omni';
+  if (model.id.startsWith('fish-mlx:')) return 'fish-mlx';
   if (model.id.startsWith('whisper:')) return 'whisper.cpp';
   if (model.id.startsWith('streaming-asr:')) return 'streaming-asr';
   if (model.id.startsWith('remote:')) return 'remote';
@@ -117,7 +118,7 @@ export function modelEngine(model: Pick<HostModel, 'id' | 'engine' | 'owned_by'>
 
 const ENGINE_LABELS: Record<string, string> = {
   'mlx-lm': 'MLX · text', 'mlx-vlm': 'MLX · vision', 'llama.cpp': 'GGUF', 'whisper.cpp': 'ASR · whisper',
-  'streaming-asr': 'ASR · streaming', 'stable-diffusion.cpp': 'Gen · sd.cpp', personaplex: 'Voice · PersonaPlex', remote: 'Remote',
+  'streaming-asr': 'ASR · streaming', 'stable-diffusion.cpp': 'Gen · sd.cpp', 'vllm-omni': 'Voice · vLLM-Omni', 'fish-mlx': 'Voice · Fish MLX', remote: 'Remote',
 };
 export const engineLabel = (engine: string) => ENGINE_LABELS[engine] ?? engine;
 
@@ -128,7 +129,7 @@ export function modelLibraryKey(id: string): string {
     return rest.includes('/') ? rest.slice(rest.indexOf('/') + 1) : rest;
   }
   return id.replace(/^(?:gguf-ext|mlx-vlm-ext|mlx-ext):\d+:/, '')
-    .replace(/^(?:gguf|mlx-vlm|mlx|sdcpp-image|sdcpp-video|personaplex|whisper|streaming-asr):/, '');
+    .replace(/^(?:gguf|mlx-vlm|mlx|sdcpp-image|sdcpp-video|vllm-omni|fish-mlx|whisper|streaming-asr):/, '');
 }
 
 const withoutShard = (name: string) => name.replace(/-\d{1,5}-of-\d{1,5}(?=\.gguf$)/i, '');
@@ -205,7 +206,7 @@ export function deleteWarning(model: HostModel, hostName: string): string {
   }
   if (isExternalModel(model)) return `This deletes the file from ${hostName}\u2019s disk. Brazier did not download it.`;
   if (model.id.startsWith('gguf:')) return `This deletes the model from ${hostName}\u2019s disk, with all its shards and an orphaned projector.`;
-  if (/^(?:mlx|mlx-vlm|streaming-asr|sdcpp-image|sdcpp-video|personaplex):/.test(model.id)) {
+  if (/^(?:mlx|mlx-vlm|streaming-asr|sdcpp-image|sdcpp-video|vllm-omni|fish-mlx):/.test(model.id)) {
     return `This deletes the model\u2019s folder from ${hostName}\u2019s disk.`;
   }
   return `This deletes the model from ${hostName}\u2019s disk.`;

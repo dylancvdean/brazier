@@ -191,8 +191,6 @@ async fn queue_hub(api: &Daemon, repo: String, engine: &str, files: Vec<String>)
         "mlx-lm" | "mlx-vlm" => Some("mlx"),
         "streaming-asr" => Some("streaming-asr"),
         #[cfg(voice_enabled)]
-        "personaplex" => Some("personaplex"),
-        #[cfg(voice_enabled)]
         "vllm-omni" => Some("vllm-omni"),
         #[cfg(voice_enabled)]
         "fish-mlx" => Some("fish-mlx"),
@@ -801,7 +799,7 @@ pub(crate) async fn execute(
             ensure!(
                 matches!(
                     kind.as_str(),
-                    "mlx" | "streaming-asr" | "personaplex" | "vllm-omni" | "fish-mlx"
+                    "mlx" | "streaming-asr" | "vllm-omni" | "fish-mlx"
                 ),
                 "Unknown snapshot"
             );

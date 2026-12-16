@@ -1469,7 +1469,7 @@ impl Desktop {
                 "zots" => "Primary Zot and any named persistent agents allowed on this host.",
                 "agent" => "Workspace tasks that edit files and run commands.",
                 "generate" => "Image and video generation with sd.cpp models.",
-                "voice" => "Realtime speech with PersonaPlex or vLLM-Omni voice models.",
+                "voice" => "Realtime speech with vLLM-Omni or Fish MLX native-tool voice models.",
                 "computer" => "Supervised browser and desktop tasks.",
                 _ => "",
             };

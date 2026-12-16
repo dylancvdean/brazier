@@ -16,8 +16,6 @@ const WHISPER_CPP: &str = include_str!("../../../engine-recipes/whisper.cpp.json
 const WHISPERKIT: &str = include_str!("../../../engine-recipes/whisperkit.json");
 const STREAMING_ASR: &str = include_str!("../../../engine-recipes/streaming-asr.json");
 const SDCPP: &str = include_str!("../../../engine-recipes/stable-diffusion.cpp.json");
-const PERSONAPLEX: &str = include_str!("../../../engine-recipes/personaplex.json");
-const PERSONAPLEX_MLX: &str = include_str!("../../../engine-recipes/personaplex-mlx.json");
 const STREAMING_ASR_PYPROJECT: &str = include_str!("../python/streaming_asr_pkg/pyproject.toml");
 const STREAMING_ASR_INIT: &str =
     include_str!("../python/streaming_asr_pkg/brazier_streaming_asr/__init__.py");
@@ -30,14 +28,7 @@ const FISH_MLX_MAIN: &str = include_str!("../python/fish_mlx_pkg/brazier_fish_ml
 pub fn is_python_engine(engine: &str) -> bool {
     matches!(
         engine,
-        "mlx-lm"
-            | "mlx-vlm"
-            | "vllm"
-            | "vllm-omni"
-            | "fish-mlx"
-            | "streaming-asr"
-            | "personaplex"
-            | "personaplex-mlx"
+        "mlx-lm" | "mlx-vlm" | "vllm" | "vllm-omni" | "fish-mlx" | "streaming-asr"
     )
 }
 
@@ -147,8 +138,6 @@ pub fn recipe(engine: &str) -> anyhow::Result<BuildRecipe> {
         "whisperkit" => WHISPERKIT,
         "streaming-asr" => STREAMING_ASR,
         "stable-diffusion.cpp" => SDCPP,
-        "personaplex" => PERSONAPLEX,
-        "personaplex-mlx" => PERSONAPLEX_MLX,
         _ => anyhow::bail!("unsupported engine recipe: {engine}"),
     };
     Ok(serde_json::from_str(source)?)

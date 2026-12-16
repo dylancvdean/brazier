@@ -325,9 +325,9 @@ public struct BrazierClient: Sendable {
             try await data("/api/v1/models/download/queue", method: "POST", body: .object([
                 "repo_id": .string(model.repo_id), "filename": .string(filename), "engine": .string("whisper.cpp")
             ]))
-        } else if model.kind == "personaplex" {
-            try await data("/api/v1/models/download/queue/snapshot/personaplex", method: "POST",
-                           body: .object(["repo_id": .string(model.repo_id)]))
+        } else if model.kind == "vllm-omni" || model.kind == "fish-mlx" {
+            try await data("/api/v1/models/download/queue/snapshot/\(model.kind)", method: "POST",
+                           body: .object(["repo_id": .string(model.repo_id), "engine": .string(model.kind)]))
         }
     }
 
@@ -460,9 +460,7 @@ public struct BrazierClient: Sendable {
                                              resolvingAgainstBaseURL: false)
         else { throw BrazierError.response("Invalid voice stream path.") }
         components.scheme = origin.scheme == "https" ? "wss" : "ws"
-        components.queryItems = [.init(name: "text_prompt", value: prompt),
-                                 .init(name: "voice_prompt", value: voice.voice_prompt ?? "NATF2.pt")]
-        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        let _ = prompt
         guard let url = components.url else { throw BrazierError.response("Invalid voice stream URL.") }
         var request = URLRequest(url: url)
         if let protocolName = voice.ws_protocol {

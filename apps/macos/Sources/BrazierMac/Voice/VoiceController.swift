@@ -79,7 +79,7 @@ final class VoiceController {
         async let list = try? client.models()
         async let capabilities: JSONValue = client.request("/api/v1/capabilities")
         async let settings: JSONValue? = try? client.request("/api/v1/runtime/settings")
-        models = await (list ?? []).filter { $0.operations?.contains("realtime-voice") ?? $0.id.hasPrefix("personaplex:") }
+        models = await (list ?? []).filter { $0.operations?.contains("realtime-voice") ?? ($0.id.hasPrefix("vllm-omni:") || $0.id.hasPrefix("fish-mlx:")) }
         let defaults = await settings
         voiceModel = models.first { $0.id == defaults?["default_voice_model"]?.string }?.id ?? models.first?.id ?? ""
         persona = defaults?["default_voice_persona"]?.string ?? ""
@@ -96,7 +96,7 @@ final class VoiceController {
         let id = UUID()
         epoch = id
         starting = true
-        status = "Starting PersonaPlex…"
+        status = "Starting voice…"
         error = nil
         modelText = ""
         transcript = ""
@@ -250,7 +250,7 @@ final class VoiceController {
             }
         } catch {
             guard epoch == id, !Task.isCancelled else { return }
-            self.error = "PersonaPlex connection closed: \(error.localizedDescription)"
+            self.error = "Voice connection closed: \(error.localizedDescription)"
             await stop(client)
         }
     }
@@ -399,7 +399,7 @@ final class VoiceController {
             return
         }
         guard routing.shouldRoute(transcript, taskActive: agentBusy) else {
-            routeStatus = "Kept with PersonaPlex"; return
+            routeStatus = "Kept with the voice model"; return
         }
         switch destination {
         case .local: break

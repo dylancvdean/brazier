@@ -82,7 +82,8 @@ export function resolveCompletedJobModel(
     `gguf:${job.repo_id}/${job.filename}`,
     `mlx:${job.repo_id}`,
     `mlx-vlm:${job.repo_id}`,
-    `personaplex:${job.repo_id}`,
+    `vllm-omni:${job.repo_id}`,
+    `fish-mlx:${job.repo_id}`,
     `sdcpp-image:${job.repo_id}`,
     `sdcpp-video:${job.repo_id}`
   ]

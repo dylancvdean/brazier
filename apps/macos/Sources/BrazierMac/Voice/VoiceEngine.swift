@@ -88,7 +88,7 @@ final class VoiceOpus {
         guard let compressed = AVAudioFormat(streamDescription: &format),
               let encoder = AVAudioConverter(from: pcm, to: compressed),
               let decoder = AVAudioConverter(from: compressed, to: pcm)
-        else { throw BrazierError.response("This Mac does not provide the Opus encoder and decoder required by PersonaPlex.") }
+        else { throw BrazierError.response("This Mac does not provide the Opus encoder and decoder required for the legacy voice transport.") }
         opus = compressed
         self.encoder = encoder
         self.decoder = decoder

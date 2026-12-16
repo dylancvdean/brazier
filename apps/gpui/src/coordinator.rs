@@ -9,10 +9,6 @@
 //! metrics. I/O and adapter calls are expressed as [`CoordinatorEffect`] values
 //! drained by the host, so the state machine stays deterministic and testable.
 
-use crate::domains::voice::config::{VoiceConfig, VoiceSessionTarget};
-use crate::domains::voice::routing::{
-    self, ContextMessage, TaskState as ContextTaskState, VoiceContext, VoiceContextInput,
-};
 use anyhow::Result as AnyResult;
 use brazier_protocol::execution_location::ExecutionLocation;
 use serde_json::{Value, json};
@@ -954,64 +950,6 @@ pub enum AgentCoordinatorEvent {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum CoordinatorVoiceEvent {
-    UserSpeechStarted {
-        utterance_id: String,
-    },
-    CaptureLevel {
-        frames: u64,
-        peak: f32,
-        status: String,
-        gate: f32,
-        noise_floor: f32,
-        vad: String,
-        speech_probability: Option<f32>,
-        vad_queue_lag_ms: f64,
-        vad_inference_ms: f64,
-        vad_inference_p95_ms: f64,
-        vad_queue_lag_p95_ms: f64,
-        vad_processed_windows: u64,
-    },
-    TranscriptionStarted {
-        utterance_id: String,
-    },
-    TranscriptionMeasured {
-        utterance_id: String,
-        engine: String,
-        round_trip_ms: f64,
-        waited_ms: f64,
-        engine_ms: Option<f64>,
-        audio_seconds: f64,
-        started_at_pause: bool,
-    },
-    TranscriptionEmpty {
-        utterance_id: String,
-        reason: Option<String>,
-    },
-    UtteranceDiscarded {
-        utterance_id: String,
-    },
-    UserTranscriptPartial {
-        utterance_id: String,
-        text: String,
-    },
-    UserTranscriptFinal {
-        utterance_id: String,
-        text: String,
-    },
-    ModelText {
-        text: String,
-    },
-    SessionError {
-        error: String,
-        fatal: bool,
-    },
-    SessionLimitApproaching {
-        reason: String,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq)]
 pub enum CoordinatorEffect {
     AppendMessage {
         conversation_id: String,
@@ -1058,27 +996,10 @@ pub enum CoordinatorEffect {
         note: Option<String>,
         via: String,
     },
-    VoiceStopSpeaking,
-    VoiceSetModelAudioEnabled(bool),
-    VoiceStartSession {
-        generation: u64,
-        context: VoiceContext,
-        renewal_reason: Option<String>,
-        previous_voice_session_id: Option<String>,
-    },
-    VoiceEndSession,
-    VoiceUpdateContext {
-        context: VoiceContext,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum ApprovalCompletion {
-    Spoken {
-        pending: PendingApproval,
-        decision: String,
-        via: String,
-    },
     Ui {
         pending: PendingApproval,
         decision: String,
@@ -1091,8 +1012,6 @@ enum ApprovalCompletion {
 
 pub struct SessionCoordinator {
     pub events: SessionEventLog,
-    config: VoiceConfig,
-    persona: String,
     chat_available: bool,
 
     conversation_id: Option<String>,
@@ -1121,7 +1040,6 @@ pub struct SessionCoordinator {
     renewal_generation: Option<(u64, String, Option<String>)>,
     voice_generation: u64,
     attach_generation: u64,
-    persona_plex_held_for_routing: bool,
     voice_output_stopped: bool,
     approval_completions: Vec<ApprovalCompletion>,
 
@@ -1143,23 +1061,10 @@ struct TranscriptionTotals {
     started_at_pause: u64,
 }
 
-#[derive(Default)]
-pub struct CoordinatorBuilder {
-    config: VoiceConfig,
-    persona: Option<String>,
-    chat_available: bool,
-}
-
 impl SessionCoordinator {
-    pub fn new(config: VoiceConfig) -> Self {
-        Self::with_persona(config, "You are a helpful assistant.")
-    }
-
-    pub fn with_persona(config: VoiceConfig, persona: &str) -> Self {
+    pub fn new() -> Self {
         Self {
             events: SessionEventLog::default(),
-            config,
-            persona: persona.to_owned(),
             chat_available: true,
             conversation_id: None,
             agent_session_id: None,
@@ -1186,7 +1091,6 @@ impl SessionCoordinator {
             renewal_generation: None,
             voice_generation: 0,
             attach_generation: 0,
-            persona_plex_held_for_routing: false,
             voice_output_stopped: false,
             approval_completions: Vec::new(),
             clock: 0,
@@ -1197,6 +1101,8 @@ impl SessionCoordinator {
             effects: Vec::new(),
         }
     }
+
+    // --- Test / host control seams -----------------------------------------
 
     // --- Test / host control seams -----------------------------------------
 
@@ -1214,33 +1120,6 @@ impl SessionCoordinator {
 
     pub fn set_chat_available(&mut self, available: bool) {
         self.chat_available = available;
-    }
-
-    pub fn set_persona(&mut self, persona: &str) {
-        self.persona = persona.to_owned();
-    }
-
-    pub fn config(&self) -> &VoiceConfig {
-        &self.config
-    }
-
-    pub fn set_config(&mut self, config: VoiceConfig) {
-        let previous = self.config.clone();
-        let prompt_changed = (previous.voice_session_target == VoiceSessionTarget::Neither)
-            != (config.voice_session_target == VoiceSessionTarget::Neither)
-            || previous.voice_background_routing != config.voice_background_routing;
-        let target_changed = previous.voice_session_target != config.voice_session_target;
-        self.config = config;
-        if prompt_changed {
-            if self.voice_session_id.is_some() {
-                self.apply_audio_ownership();
-                self.request_renewal("voice routing settings changed");
-            } else {
-                self.apply_audio_ownership();
-            }
-        } else if target_changed {
-            self.apply_audio_ownership();
-        }
     }
 
     pub fn set_agent_session(&mut self, session_id: Option<String>) {
@@ -1304,9 +1183,6 @@ impl SessionCoordinator {
         self.voice_model_text.clear();
         self.last_spoken_text = None;
         self.hearing = Hearing::Idle;
-        if matches!(self.voice_status, VoiceStatus::Live | VoiceStatus::Starting) {
-            self.request_renewal("conversation changed");
-        }
     }
 
     pub fn attach_generation(&self) -> u64 {
@@ -1323,24 +1199,6 @@ impl SessionCoordinator {
         for message in &mut self.messages {
             message.conversation_id = conversation_id.to_owned();
         }
-    }
-
-    /// Mark the coordinator's voice view live for hosts whose audio session is
-    /// managed outside this state machine.
-    pub fn note_voice_live(&mut self) {
-        if self.voice_status != VoiceStatus::Live {
-            self.voice_status = VoiceStatus::Live;
-            if self.voice_session_id.is_none() {
-                self.voice_session_id = Some("desktop-voice".into());
-            }
-        }
-    }
-
-    pub fn note_voice_off(&mut self) {
-        self.voice_status = VoiceStatus::Off;
-        self.voice_session_id = None;
-        self.hearing = Hearing::Idle;
-        self.partial_transcript.clear();
     }
 
     /// Register an agent run the host already submitted externally (GPUI's
@@ -1415,7 +1273,6 @@ impl SessionCoordinator {
         self.streaming_text.clear();
         self.partial_transcript.clear();
         self.hearing = Hearing::Idle;
-        self.release_persona_plex_routing_hold();
         if let Some(active) = active {
             let owner = self.response(&active).map(|response| response.owner);
             if let Some(response) = self.response_mut(&active)
@@ -1586,7 +1443,6 @@ impl SessionCoordinator {
 
     fn submit_turn(&mut self, input: SubmitTurn) -> Option<String> {
         let Some(conversation_id) = self.conversation_id.clone() else {
-            self.release_persona_plex_routing_hold();
             self.report(Some(
                 "No conversation is open, so that turn was not recorded.".into(),
             ));
@@ -1644,7 +1500,6 @@ impl SessionCoordinator {
 
         let owner = self.owner_for(input.source);
         let Some(owner) = owner else {
-            self.release_persona_plex_routing_hold();
             self.report(Some(
                 "Voice is set to reach the agent, but no agent session is bound to this conversation. Start a task in Agent mode, or change what voice is connected to."
                     .into(),
@@ -1753,19 +1608,12 @@ impl SessionCoordinator {
         });
     }
 
-    fn owner_for(&self, source: MessageSource) -> Option<ResponseOwner> {
-        let bound = self.agent_session_id.is_some();
-        if source != MessageSource::UserVoice {
-            return Some(if bound {
-                ResponseOwner::Agent
-            } else {
-                ResponseOwner::Chat
-            });
-        }
-        if self.config.voice_session_target == VoiceSessionTarget::Agent {
-            return bound.then_some(ResponseOwner::Agent);
-        }
-        Some(ResponseOwner::Chat)
+    fn owner_for(&self, _source: MessageSource) -> Option<ResponseOwner> {
+        Some(if self.agent_session_id.is_some() {
+            ResponseOwner::Agent
+        } else {
+            ResponseOwner::Chat
+        })
     }
 
     // --- Chat responder / external completion ------------------------------
@@ -1809,7 +1657,6 @@ impl SessionCoordinator {
             // Late failure with no known response still clears a matching active slot.
             if self.active_correlation_id.as_deref() == Some(correlation_id) {
                 self.streaming_text.clear();
-                self.release_persona_plex_routing_hold();
                 self.finish_active(correlation_id);
             }
             return;
@@ -1851,7 +1698,6 @@ impl SessionCoordinator {
             task.updated_at = self.clock;
         }
         self.streaming_text.clear();
-        self.release_persona_plex_routing_hold();
         self.report(Some(error.to_owned()));
         self.emit(
             SessionEventType::AgentFailed,
@@ -1948,7 +1794,6 @@ impl SessionCoordinator {
             task.updated_at = self.clock;
         }
         self.report(None);
-        self.release_persona_plex_routing_hold();
         self.finish_active(correlation_id);
     }
 
@@ -1957,7 +1802,6 @@ impl SessionCoordinator {
             return;
         }
         self.active_correlation_id = None;
-        self.release_persona_plex_routing_hold();
         self.drain_queue();
     }
 
@@ -1967,7 +1811,6 @@ impl SessionCoordinator {
                 return;
             }
             let Some(next) = self.queue.pop_front() else {
-                self.maybe_renew();
                 return;
             };
             let skip = self.response(&next.correlation_id).is_none_or(|response| {
@@ -2113,7 +1956,6 @@ impl SessionCoordinator {
                     }),
                     None,
                 );
-                self.ask_for_approval();
             }
             AgentCoordinatorEvent::ApprovalResolved {
                 correlation_id,
@@ -2240,7 +2082,6 @@ impl SessionCoordinator {
                     task.active_tool = None;
                     task.updated_at = self.clock;
                 }
-                self.release_persona_plex_routing_hold();
                 self.streaming_text.clear();
                 self.finish_active(&correlation_id);
             }
@@ -2254,329 +2095,6 @@ impl SessionCoordinator {
     pub fn agent_run_cancelled(&mut self, correlation_id: &str) {
         self.on_agent_event(AgentCoordinatorEvent::RunCancelled {
             correlation_id: correlation_id.to_owned(),
-        });
-    }
-
-    // --- Voice events ------------------------------------------------------
-
-    pub fn on_voice_event(&mut self, event: CoordinatorVoiceEvent) {
-        match event {
-            CoordinatorVoiceEvent::UserSpeechStarted { .. } => {
-                self.voice_output_stopped = false;
-                self.hearing = Hearing::Speaking;
-                self.last_spoken_text = None;
-                if self.config.interrupt_cancels_agent
-                    && let Some(active) = self.active_correlation_id.clone()
-                {
-                    self.metrics_state.agent_tasks_cancelled_by_interruption += 1;
-                    self.cancel_agent_task(Some(&active));
-                }
-            }
-            CoordinatorVoiceEvent::CaptureLevel {
-                frames,
-                peak,
-                status,
-                gate,
-                noise_floor,
-                vad,
-                speech_probability,
-                vad_queue_lag_ms,
-                vad_inference_ms,
-                vad_inference_p95_ms,
-                vad_queue_lag_p95_ms,
-                vad_processed_windows,
-            } => {
-                self.capture = CaptureSnapshot {
-                    frames,
-                    peak,
-                    status,
-                    gate,
-                    noise_floor,
-                    vad,
-                    speech_probability,
-                    vad_queue_lag_ms,
-                    vad_inference_ms,
-                    vad_inference_p95_ms,
-                    vad_queue_lag_p95_ms,
-                    vad_processed_windows,
-                };
-            }
-            CoordinatorVoiceEvent::TranscriptionStarted { .. } => {
-                self.hearing = Hearing::Transcribing;
-            }
-            CoordinatorVoiceEvent::TranscriptionMeasured {
-                utterance_id,
-                engine,
-                round_trip_ms,
-                waited_ms,
-                engine_ms,
-                audio_seconds,
-                started_at_pause,
-            } => {
-                let totals = if let Some((_, totals)) = self
-                    .transcription
-                    .iter_mut()
-                    .find(|(name, _)| name == &engine)
-                {
-                    totals
-                } else {
-                    self.transcription
-                        .push((engine.clone(), TranscriptionTotals::default()));
-                    &mut self.transcription.last_mut().expect("just pushed").1
-                };
-                totals.utterances += 1;
-                totals.last_ms = round_trip_ms;
-                totals.total_ms += round_trip_ms;
-                totals.total_waited_ms += waited_ms;
-                totals.total_audio_seconds += audio_seconds;
-                if started_at_pause {
-                    totals.started_at_pause += 1;
-                }
-                self.metrics_state.transcript_wait_ms.push(waited_ms);
-                self.emit(
-                    SessionEventType::UserVoiceTranscribed,
-                    &utterance_id,
-                    EventSource::Voice,
-                    json!({
-                        "engine": engine,
-                        "roundTripMs": round_trip_ms,
-                        "waitedMs": waited_ms,
-                        "engineMs": engine_ms,
-                        "audioSeconds": (audio_seconds * 100.0).round() / 100.0,
-                        "startedAtPause": started_at_pause,
-                    }),
-                    None,
-                );
-            }
-            CoordinatorVoiceEvent::TranscriptionEmpty { reason, .. } => {
-                self.hearing = Hearing::Idle;
-                self.release_persona_plex_routing_hold();
-                if reason.as_deref() == Some("echo") {
-                    return;
-                }
-                self.report(Some(
-                    "That came back with no words even after short-speech recovery. Try it once more or switch ASR engines."
-                        .into(),
-                ));
-            }
-            CoordinatorVoiceEvent::UtteranceDiscarded { .. } => {
-                self.hearing = Hearing::Idle;
-                self.release_persona_plex_routing_hold();
-            }
-            CoordinatorVoiceEvent::UserTranscriptPartial { text, .. } => {
-                self.partial_transcript = text.clone();
-                if self.mute_on_route_enabled()
-                    && routing::should_route_voice_to_background(
-                        &text,
-                        self.config.voice_background_routing,
-                        self.active_correlation_id.is_some(),
-                    )
-                {
-                    self.hold_persona_plex_for_routing();
-                }
-                let correlation = self
-                    .active_correlation_id
-                    .clone()
-                    .unwrap_or_else(|| "none".into());
-                self.emit(
-                    SessionEventType::UserVoicePartial,
-                    &correlation,
-                    EventSource::Voice,
-                    json!({ "text": text }),
-                    None,
-                );
-            }
-            CoordinatorVoiceEvent::UserTranscriptFinal { utterance_id, text } => {
-                if is_echo_of_spoken_text(&text, self.last_spoken_text.as_deref()) {
-                    self.hearing = Hearing::Idle;
-                    self.partial_transcript.clear();
-                    self.release_persona_plex_routing_hold();
-                    return;
-                }
-                self.metrics_state.transcript_texts.push(text.clone());
-                self.on_transcript_final(&utterance_id, &text);
-            }
-            CoordinatorVoiceEvent::ModelText { text } => {
-                self.on_voice_model_text(&text);
-            }
-            CoordinatorVoiceEvent::SessionError { error, fatal } => {
-                self.hearing = Hearing::Idle;
-                if !fatal {
-                    self.release_persona_plex_routing_hold();
-                }
-                self.on_voice_session_error(&error, fatal);
-            }
-            CoordinatorVoiceEvent::SessionLimitApproaching { reason } => {
-                self.request_renewal(&reason);
-            }
-        }
-    }
-
-    fn on_transcript_final(&mut self, utterance_id: &str, text: &str) {
-        if self.voice_status != VoiceStatus::Live {
-            return;
-        }
-        let trimmed = text.trim();
-        self.hearing = Hearing::Idle;
-        self.partial_transcript.clear();
-        if trimmed.is_empty() {
-            self.release_persona_plex_routing_hold();
-            return;
-        }
-        let dedupe_key = format!("utterance:{utterance_id}");
-        let published = self.emit(
-            SessionEventType::UserVoiceFinal,
-            utterance_id,
-            EventSource::Voice,
-            json!({ "text": trimmed }),
-            Some(&dedupe_key),
-        );
-        if !published {
-            self.diagnose(
-                DiagnosticEventType::DuplicateIgnored,
-                utterance_id,
-                EventSource::Voice,
-                None,
-            );
-            return;
-        }
-        if is_too_thin_to_submit(trimmed) {
-            self.release_persona_plex_routing_hold();
-            self.report(Some(format!("Ignored “{trimmed}” — too little to act on.")));
-            return;
-        }
-        let task_active = self.active_correlation_id.is_some();
-        let intent = classify_utterance(trimmed, task_active);
-        if let Some(pending) = self.pending_approval.clone() {
-            let lower = trimmed.to_lowercase();
-            let words = utterance_words(&lower);
-            let explicit_voice_silence = intent == UtteranceIntent::StopSpeaking
-                && (has_any_phrase(
-                    &words,
-                    &["talking", "speaking", "reading", "quiet", "shut up"],
-                ));
-            let explicit_task_cancel = intent == UtteranceIntent::CancelTask
-                && has_any_phrase(&words, &["task", "job", "that", "it", "everything"]);
-            if explicit_voice_silence || explicit_task_cancel {
-                self.apply_control(intent, trimmed);
-                return;
-            }
-            let _ = pending;
-            self.answer_approval(trimmed);
-            return;
-        }
-        if is_control_intent(intent) {
-            self.apply_control(intent, trimmed);
-            return;
-        }
-        if self.config.voice_session_target == VoiceSessionTarget::Neither {
-            self.release_persona_plex_routing_hold();
-            self.partial_transcript.clear();
-            return;
-        }
-        let routes_to_background = self.config.voice_session_target == VoiceSessionTarget::Agent
-            || routing::should_route_voice_to_background(
-                trimmed,
-                self.config.voice_background_routing,
-                task_active,
-            );
-        if !routes_to_background {
-            self.release_persona_plex_routing_hold();
-            self.report(Some(format!(
-                "PersonaPlex-only: “{trimmed}” — background model not called."
-            )));
-            return;
-        }
-        self.hold_persona_plex_for_routing();
-        let correlation_id = self.new_id("turn");
-        self.turn_started_at
-            .insert(correlation_id.clone(), self.clock);
-        if intent == UtteranceIntent::Correction {
-            self.supersede_queued(&correlation_id);
-        }
-        let supersedes = if intent == UtteranceIntent::Correction {
-            self.active_correlation_id.clone()
-        } else {
-            None
-        };
-        self.submit_turn(SubmitTurn {
-            correlation_id,
-            text: trimmed.to_owned(),
-            source: MessageSource::UserVoice,
-            utterance_id: Some(utterance_id.to_owned()),
-            supersedes,
-            interrupt: false,
-            record_user_message: true,
-        });
-    }
-
-    fn ask_for_approval(&mut self) {
-        let Some(pending) = self.pending_approval.clone() else {
-            return;
-        };
-        let Some(response) = self.response(&pending.correlation_id) else {
-            return;
-        };
-        if response.origin_source != MessageSource::UserVoice {
-            return;
-        }
-        self.report(Some(format!(
-            "Waiting for you to allow on {}: {}",
-            pending.execution_location.daemon_display_name, pending.summary
-        )));
-    }
-
-    pub fn answer_approval(&mut self, text: &str) {
-        let Some(pending) = self.pending_approval.clone() else {
-            return;
-        };
-        let verdict = classify_confirmation(text);
-        if verdict == Confirmation::Unclear {
-            self.metrics_state.approvals_unclear += 1;
-            let correlation = pending.correlation_id.clone();
-            self.emit(
-                SessionEventType::ApprovalUnclear,
-                &correlation,
-                EventSource::Voice,
-                json!({ "text": text }),
-                None,
-            );
-            self.report(Some(format!(
-                "That was not a yes or a no, so nothing has run. On {}: {}. Say yes to allow it, or no to stop.",
-                pending.execution_location.daemon_display_name, pending.summary
-            )));
-            return;
-        }
-        let decision = if verdict == Confirmation::Affirmative {
-            self.metrics_state.approvals_spoken_approved += 1;
-            "approve"
-        } else {
-            self.metrics_state.approvals_spoken_denied += 1;
-            "deny"
-        };
-        self.pending_approval = None;
-        self.emit(
-            SessionEventType::ApprovalDecided,
-            &pending.correlation_id,
-            EventSource::Voice,
-            json!({
-                "approvalId": pending.approval_id,
-                "decision": decision,
-                "text": text
-            }),
-            None,
-        );
-        let note = format!("Spoken answer: “{text}”");
-        self.approval_completions.push(ApprovalCompletion::Spoken {
-            pending: pending.clone(),
-            decision: decision.to_owned(),
-            via: format!("voice (“{text}”)"),
-        });
-        self.effect(CoordinatorEffect::AgentDecideApproval {
-            approval: pending,
-            decision: decision.to_owned(),
-            note: Some(note),
-            via: "voice".into(),
         });
     }
 
@@ -2613,8 +2131,7 @@ impl SessionCoordinator {
     pub fn complete_approval_decision(&mut self, approval_id: &str, result: AnyResult<()>) {
         let Some(index) = self.approval_completions.iter().position(|completion| {
             let pending = match completion {
-                ApprovalCompletion::Spoken { pending, .. }
-                | ApprovalCompletion::Ui { pending, .. } => pending,
+                ApprovalCompletion::Ui { pending, .. } => pending,
             };
             pending.approval_id == approval_id
         }) else {
@@ -2624,11 +2141,6 @@ impl SessionCoordinator {
         match result {
             Ok(()) => {
                 let (pending, decision, via) = match completion {
-                    ApprovalCompletion::Spoken {
-                        pending,
-                        decision,
-                        via,
-                    } => (pending, decision, via),
                     ApprovalCompletion::Ui { pending, decision } => {
                         let via = "the UI".to_owned();
                         (pending, decision, via)
@@ -2662,8 +2174,7 @@ impl SessionCoordinator {
             Err(cause) => {
                 let message = format!("{cause:#}");
                 let pending = match completion {
-                    ApprovalCompletion::Spoken { pending, .. }
-                    | ApprovalCompletion::Ui { pending, .. } => pending,
+                    ApprovalCompletion::Ui { pending, .. } => pending,
                 };
                 if approval_settled_error(&message) {
                     self.pending_approval = None;
@@ -2673,120 +2184,6 @@ impl SessionCoordinator {
                 }
             }
         }
-    }
-
-    fn apply_control(&mut self, intent: UtteranceIntent, text: &str) {
-        if intent == UtteranceIntent::StopSpeaking {
-            self.cancel_voice_output();
-            return;
-        }
-        let target = self.active_correlation_id.clone();
-        self.cancel_voice_output();
-        if self.pending_approval.is_some() {
-            self.pending_approval = None;
-        }
-        if let Some(target) = target {
-            self.cancel_agent_task(Some(&target));
-            if let Some(conversation_id) = self.conversation_id.clone() {
-                let id = self.new_id("msg");
-                let message = ConversationMessage {
-                    id,
-                    conversation_id,
-                    role: ConversationRole::System,
-                    source: MessageSource::System,
-                    content: format!("Cancelled at your request (“{text}”)."),
-                    created_at: self.clock,
-                    correlation_id: Some(target),
-                    status: MessageStatus::Final,
-                    metadata: Value::Null,
-                };
-                self.record_message(message.clone());
-                self.effect(CoordinatorEffect::AppendMessage {
-                    conversation_id: self.conversation_id.clone().unwrap_or_default(),
-                    message,
-                });
-            }
-        }
-    }
-
-    fn supersede_queued(&mut self, by_superseding_id: &str) {
-        if self.queue.is_empty() {
-            return;
-        }
-        let superseded = std::mem::take(&mut self.queue);
-        for turn in superseded {
-            if let Some(response) = self.response_mut(&turn.correlation_id) {
-                response.status = ResponseStatus::Superseded;
-            }
-            self.patch_message(
-                &turn.user_message_id,
-                Some(MessageStatus::Superseded),
-                json!({ "queued": false, "supersededBy": by_superseding_id }),
-            );
-        }
-    }
-
-    fn on_voice_model_text(&mut self, text: &str) {
-        self.voice_model_text.push_str(text);
-        let overflow = self.voice_model_text.chars().count().saturating_sub(2000);
-        if overflow > 0 {
-            let tail: String = self.voice_model_text.chars().skip(overflow).collect();
-            self.voice_model_text = tail;
-        }
-        self.last_spoken_text = Some(self.voice_model_text.clone());
-        let agent_owns_turn = self
-            .active_correlation_id
-            .as_ref()
-            .and_then(|correlation| self.response(correlation))
-            .is_some_and(|response| response.owner == ResponseOwner::Agent);
-        if agent_owns_turn {
-            self.metrics_state.voice_claims_rejected += 1;
-            let correlation = self
-                .active_correlation_id
-                .clone()
-                .unwrap_or_else(|| "none".into());
-            self.diagnose(
-                DiagnosticEventType::VoiceClaimRejected,
-                &correlation,
-                EventSource::Voice,
-                Some("unbacked_voice_claim"),
-            );
-        }
-    }
-
-    fn on_voice_session_error(&mut self, error: &str, fatal: bool) {
-        self.voice_error = Some(error.to_owned());
-        let correlation = self
-            .active_correlation_id
-            .clone()
-            .unwrap_or_else(|| "none".into());
-        self.diagnose(
-            DiagnosticEventType::VoiceSessionError,
-            &correlation,
-            EventSource::Voice,
-            Some(if fatal {
-                "voice_fatal"
-            } else {
-                "voice_recoverable"
-            }),
-        );
-        if fatal {
-            self.voice_generation = self.voice_generation.wrapping_add(1);
-            self.voice_status = VoiceStatus::Error;
-            self.hearing = Hearing::Idle;
-            self.effect(CoordinatorEffect::VoiceEndSession);
-            self.voice_session_id = None;
-            self.pending_renewal = None;
-            self.renewal_generation = None;
-        }
-        self.report(Some(format!("Voice mode: {error}")));
-    }
-
-    // --- Cancellation ------------------------------------------------------
-
-    pub fn cancel_voice_output(&mut self) {
-        self.voice_output_stopped = true;
-        self.effect(CoordinatorEffect::VoiceStopSpeaking);
     }
 
     pub fn cancel_current_response(&mut self, correlation_id: Option<&str>) -> bool {
@@ -2846,7 +2243,6 @@ impl SessionCoordinator {
             task.updated_at = self.clock;
         }
         self.streaming_text.clear();
-        self.release_persona_plex_routing_hold();
         match response.map(|response| response.owner) {
             Some(ResponseOwner::Agent) => {
                 self.effect(CoordinatorEffect::AgentCancel {
@@ -2919,267 +2315,8 @@ impl SessionCoordinator {
             task.updated_at = self.clock;
         }
         self.streaming_text.clear();
-        self.release_persona_plex_routing_hold();
         self.finish_active(&target);
         true
-    }
-
-    // --- Audio ownership ---------------------------------------------------
-
-    fn mute_on_route_enabled(&self) -> bool {
-        self.config.voice_session_target != VoiceSessionTarget::Neither
-    }
-
-    fn apply_audio_ownership(&mut self) {
-        if !self.mute_on_route_enabled() {
-            self.persona_plex_held_for_routing = false;
-        }
-        if self.persona_plex_held_for_routing {
-            self.effect(CoordinatorEffect::VoiceSetModelAudioEnabled(false));
-            return;
-        }
-        if self.voice_output_stopped {
-            return;
-        }
-        self.effect(CoordinatorEffect::VoiceSetModelAudioEnabled(true));
-    }
-
-    fn hold_persona_plex_for_routing(&mut self) {
-        if !self.mute_on_route_enabled() {
-            return;
-        }
-        self.persona_plex_held_for_routing = true;
-        self.effect(CoordinatorEffect::VoiceSetModelAudioEnabled(false));
-    }
-
-    fn release_persona_plex_routing_hold(&mut self) {
-        if !self.persona_plex_held_for_routing {
-            return;
-        }
-        self.persona_plex_held_for_routing = false;
-        if !self.voice_output_stopped {
-            self.effect(CoordinatorEffect::VoiceSetModelAudioEnabled(true));
-        }
-    }
-
-    // --- Voice session lifecycle -------------------------------------------
-
-    pub fn start_voice_session(&mut self) -> Option<u64> {
-        if matches!(self.voice_status, VoiceStatus::Starting | VoiceStatus::Live) {
-            return None;
-        }
-        self.voice_generation = self.voice_generation.wrapping_add(1);
-        let generation = self.voice_generation;
-        self.voice_status = VoiceStatus::Starting;
-        self.persona_plex_held_for_routing = false;
-        self.voice_output_stopped = false;
-        self.voice_error = None;
-        self.pending_renewal = None;
-        self.renewal_generation = None;
-        self.hearing = Hearing::Idle;
-        let context = self.build_context(None);
-        self.effect(CoordinatorEffect::VoiceStartSession {
-            generation,
-            context,
-            renewal_reason: None,
-            previous_voice_session_id: None,
-        });
-        Some(generation)
-    }
-
-    pub fn voice_started(&mut self, generation: u64, session_id: &str, started_at: u64) {
-        if generation != self.voice_generation {
-            self.effect(CoordinatorEffect::VoiceEndSession);
-            return;
-        }
-        let renewal = self
-            .renewal_generation
-            .take()
-            .filter(|(renewal_generation, _, _)| *renewal_generation == generation);
-        self.voice_session_id = Some(session_id.to_owned());
-        self.voice_started_at = started_at;
-        self.voice_status = VoiceStatus::Live;
-        self.apply_audio_ownership();
-        if let Some((_, reason, previous)) = renewal {
-            self.metrics_state.voice_session_renewals += 1;
-            let correlation = self
-                .active_correlation_id
-                .clone()
-                .unwrap_or_else(|| "none".into());
-            self.emit(
-                SessionEventType::VoiceSessionRenewed,
-                &correlation,
-                EventSource::Coordinator,
-                json!({
-                    "reason": reason,
-                    "previousVoiceSessionId": previous,
-                    "voiceSessionId": session_id,
-                }),
-                None,
-            );
-        }
-        if self.pending_renewal.is_some() {
-            self.maybe_renew();
-        }
-    }
-
-    pub fn voice_start_failed(&mut self, generation: u64, error: &str) {
-        if generation != self.voice_generation {
-            return;
-        }
-        self.voice_status = VoiceStatus::Error;
-        self.voice_session_id = None;
-        self.voice_error = Some(error.to_owned());
-        self.report(Some(format!("Voice mode: {error}")));
-    }
-
-    pub fn end_voice_session(&mut self) {
-        self.voice_generation = self.voice_generation.wrapping_add(1);
-        self.pending_renewal = None;
-        self.renewal_generation = None;
-        let had_session =
-            self.voice_session_id.is_some() || self.voice_status == VoiceStatus::Starting;
-        if !had_session && self.voice_status == VoiceStatus::Off {
-            return;
-        }
-        self.effect(CoordinatorEffect::VoiceEndSession);
-        self.voice_session_id = None;
-        self.persona_plex_held_for_routing = false;
-        self.voice_output_stopped = false;
-        self.hearing = Hearing::Idle;
-        self.partial_transcript.clear();
-        self.voice_status = VoiceStatus::Off;
-        self.voice_error = None;
-    }
-
-    pub fn refresh_voice_context(&mut self, directive: Option<&str>) {
-        if self.voice_session_id.is_none() {
-            return;
-        }
-        let context = self.build_context(directive);
-        self.effect(CoordinatorEffect::VoiceUpdateContext { context });
-    }
-
-    pub fn tick(&mut self) {
-        if self.voice_session_id.is_none() || self.voice_status != VoiceStatus::Live {
-            return;
-        }
-        if self.renewal_generation.is_some() {
-            return;
-        }
-        if self.clock.saturating_sub(self.voice_started_at)
-            >= self.config.voice_session_max_duration_ms
-        {
-            self.request_renewal("voice session duration limit");
-        }
-    }
-
-    pub fn set_voice_started_at(&mut self, started_at: u64) {
-        self.voice_started_at = started_at;
-    }
-
-    pub fn request_renewal(&mut self, reason: &str) {
-        self.pending_renewal = Some(reason.to_owned());
-        self.maybe_renew();
-    }
-
-    fn at_safe_boundary(&self) -> bool {
-        self.active_correlation_id.is_none() && self.queue.is_empty()
-    }
-
-    fn maybe_renew(&mut self) {
-        if self.renewal_generation.is_some() {
-            return;
-        }
-        let Some(reason) = self.pending_renewal.clone() else {
-            return;
-        };
-        if self.voice_session_id.is_none() || !self.at_safe_boundary() {
-            return;
-        }
-        self.pending_renewal = None;
-        let previous = self.voice_session_id.take();
-        self.voice_generation = self.voice_generation.wrapping_add(1);
-        let generation = self.voice_generation;
-        self.update_summary(None);
-        self.hearing = Hearing::Idle;
-        self.partial_transcript.clear();
-        self.effect(CoordinatorEffect::VoiceEndSession);
-        self.renewal_generation = Some((generation, reason.clone(), previous.clone()));
-        let context = self.build_context(None);
-        self.effect(CoordinatorEffect::VoiceStartSession {
-            generation,
-            context,
-            renewal_reason: Some(reason),
-            previous_voice_session_id: previous,
-        });
-    }
-
-    pub fn renewal_pending(&self) -> bool {
-        self.pending_renewal.is_some() || self.renewal_generation.is_some()
-    }
-
-    /// Re-run a deferred renewal after a host-side completion that may have
-    /// opened a safe boundary (drainQueue also calls this automatically).
-    pub fn flush_pending_renewal(&mut self) {
-        self.maybe_renew();
-    }
-
-    // --- Summary & context -------------------------------------------------
-
-    pub fn update_summary(&mut self, agent_summary: Option<&str>) -> String {
-        let messages: Vec<ContextMessage> = self.messages.iter().map(message_to_context).collect();
-        let task = self.task.as_ref().map(task_to_context);
-        let summary = routing::summarize_for_voice(
-            &messages,
-            self.config.voice_context_summary_limit_chars as usize,
-            agent_summary,
-            task.as_ref(),
-        );
-        if summary != self.summary {
-            self.summary = summary;
-            if let Some(conversation_id) = self.conversation_id.clone() {
-                self.effect(CoordinatorEffect::PersistSummary {
-                    conversation_id,
-                    summary: self.summary.clone(),
-                });
-            }
-            let correlation = self
-                .active_correlation_id
-                .clone()
-                .unwrap_or_else(|| "none".into());
-            self.emit(
-                SessionEventType::SessionSummaryUpdated,
-                &correlation,
-                EventSource::Coordinator,
-                json!({ "length": self.summary.chars().count() }),
-                None,
-            );
-        }
-        self.summary.clone()
-    }
-
-    pub fn context(&self, directive: Option<&str>) -> VoiceContext {
-        self.build_context(directive)
-    }
-
-    fn build_context(&self, directive: Option<&str>) -> VoiceContext {
-        let messages: Vec<ContextMessage> = self.messages.iter().map(message_to_context).collect();
-        let task = self.task.as_ref().map(task_to_context);
-        let current_status = self
-            .task
-            .as_ref()
-            .map(|task| task.status.as_str().to_owned())
-            .unwrap_or_else(|| "idle".into());
-        routing::build_voice_context(VoiceContextInput {
-            persona_instructions: &self.persona,
-            conversation_summary: &self.summary,
-            messages: &messages,
-            task: task.as_ref(),
-            response_directive: directive,
-            current_status: Some(&current_status),
-            config: &self.config,
-        })
     }
 
     pub fn summary(&self) -> &str {
@@ -3338,107 +2475,14 @@ fn merge_metadata(base: &mut Value, patch: &Value) {
     }
 }
 
-fn message_to_context(message: &ConversationMessage) -> ContextMessage {
-    ContextMessage {
-        role: match message.role {
-            ConversationRole::User => "user".into(),
-            ConversationRole::Assistant => "assistant".into(),
-            ConversationRole::Tool => "tool".into(),
-            ConversationRole::System => "system".into(),
-        },
-        content: message.content.clone(),
-        final_status: message.status == MessageStatus::Final,
-        assistant_voice: message.source == MessageSource::AssistantVoice,
-        source: Some(message.source.as_str().to_owned()),
-    }
-}
-
-fn task_to_context(task: &TaskState) -> ContextTaskState {
-    ContextTaskState {
-        label: task.label.clone(),
-        status: task.status.as_str().to_owned(),
-        active_tool: task.active_tool.clone(),
-        confirmed_results: task.confirmed_results.clone(),
-    }
-}
-
-// Keep the builder type referenced without forcing callers to use it; the host
-// mostly constructs coordinators with `SessionCoordinator::new`.
-impl CoordinatorBuilder {
-    pub fn new(config: VoiceConfig) -> Self {
-        Self {
-            config,
-            persona: None,
-            chat_available: true,
-        }
-    }
-
-    pub fn persona(mut self, persona: &str) -> Self {
-        self.persona = Some(persona.to_owned());
-        self
-    }
-
-    pub fn build(self) -> SessionCoordinator {
-        let mut coordinator = SessionCoordinator::with_persona(
-            self.config,
-            self.persona
-                .as_deref()
-                .unwrap_or("You are a helpful assistant."),
-        );
-        coordinator.set_chat_available(self.chat_available);
-        coordinator
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::voice::config::{VoiceBackgroundRouting, VoiceConfig, VoiceSessionTarget};
-    use anyhow::anyhow;
 
-    fn config() -> VoiceConfig {
-        VoiceConfig {
-            voice_session_target: VoiceSessionTarget::Chat,
-            voice_background_routing: VoiceBackgroundRouting::Always,
-            ..Default::default()
-        }
-    }
-
-    fn location() -> ExecutionLocation {
-        ExecutionLocation {
-            kind: brazier_protocol::execution_location::ExecutionLocationKind::Daemon,
-            daemon_instance_id: "daemon-remote-1".into(),
-            daemon_display_name: "Lab GPU".into(),
-            platform: "linux".into(),
-            arch: "x64".into(),
-        }
-    }
-
-    fn harness(config: VoiceConfig) -> SessionCoordinator {
-        let mut coordinator =
-            SessionCoordinator::with_persona(config, "You are a helpful assistant.");
+    fn harness() -> SessionCoordinator {
+        let mut coordinator = SessionCoordinator::new();
         coordinator.attach("conv-1", Vec::new(), None, Some("agent-1".into()));
         coordinator
-    }
-
-    fn live_with(overrides: impl FnOnce(&mut VoiceConfig)) -> SessionCoordinator {
-        let mut cfg = config();
-        overrides(&mut cfg);
-        if cfg.voice_session_target == VoiceSessionTarget::Chat {
-            cfg.voice_session_target = VoiceSessionTarget::Agent;
-        }
-        let mut coordinator = harness(cfg);
-        let generation = coordinator.start_voice_session().expect("start voice");
-        coordinator.voice_started(generation, "voice-1", coordinator.now());
-        coordinator.drain_effects();
-        coordinator
-    }
-
-    fn speak(coordinator: &mut SessionCoordinator, utterance_id: &str, text: &str) {
-        coordinator.on_voice_event(CoordinatorVoiceEvent::UserTranscriptFinal {
-            utterance_id: utterance_id.into(),
-            text: text.into(),
-        });
     }
 
     fn submitted_agents(effects: &[CoordinatorEffect]) -> Vec<(String, String, MessageSource)> {
@@ -3456,1083 +2500,71 @@ mod tests {
             .collect()
     }
 
-    fn agent_starts(coordinator: &mut SessionCoordinator) -> Vec<(String, String)> {
-        let effects = coordinator.drain_effects();
-        submitted_agents(&effects)
-            .into_iter()
-            .map(|(correlation_id, text, _)| (correlation_id, text))
-            .collect()
-    }
-
-    fn complete_agent(
-        coordinator: &mut SessionCoordinator,
-        correlation_id: &str,
-        text: &str,
-    ) -> Vec<CoordinatorEffect> {
-        coordinator.on_agent_event(AgentCoordinatorEvent::RunStarted {
-            correlation_id: correlation_id.into(),
-        });
-        coordinator.on_agent_event(AgentCoordinatorEvent::ResponseFinal {
-            correlation_id: correlation_id.into(),
-            text: text.into(),
-        });
-        coordinator.drain_effects()
-    }
-
-    fn assistant_messages(coordinator: &SessionCoordinator) -> Vec<ConversationMessage> {
-        coordinator
-            .snapshot()
-            .messages
-            .into_iter()
-            .filter(|message| message.role == ConversationRole::Assistant)
-            .collect()
-    }
-
     #[test]
-    fn classifier_confirmation_parity() {
-        for text in [
-            "Yes", "yeah", "Yep.", "go ahead", "Do it!", "Approve", "okay",
-        ] {
-            assert_eq!(
-                classify_confirmation(text),
-                Confirmation::Affirmative,
-                "{text}"
-            );
-        }
-        for text in [
-            "No",
-            "nope",
-            "Stop.",
-            "cancel",
-            "don't",
-            "never mind",
-            "wait",
-        ] {
-            assert_eq!(
-                classify_confirmation(text),
-                Confirmation::Negative,
-                "{text}"
-            );
-        }
-        assert_eq!(classify_confirmation("No, stop."), Confirmation::Negative);
-        assert_eq!(
-            classify_confirmation("yes, go ahead"),
-            Confirmation::Affirmative
-        );
-        assert_eq!(
-            classify_confirmation("no, cancel that"),
-            Confirmation::Unclear
-        );
-        assert_eq!(
-            classify_confirmation("Um, yes please"),
-            Confirmation::Affirmative
-        );
-        assert_eq!(
-            classify_confirmation("uh no thanks"),
-            Confirmation::Negative
-        );
-        for text in [
-            "yes but not the second one",
-            "yes if it is only the build directory",
-            "well I think so",
-            "sure, after you show me the diff",
-            "delete the temp files instead",
-            "no wait yes",
-        ] {
-            assert_eq!(classify_confirmation(text), Confirmation::Unclear, "{text}");
-        }
-        assert_eq!(classify_confirmation(""), Confirmation::Unclear);
-        assert_eq!(classify_confirmation("   "), Confirmation::Unclear);
-    }
-
-    #[test]
-    fn classifier_interruption_parity() {
-        for text in [
-            "Stop talking.",
-            "Be quiet",
-            "That's enough",
-            "stop",
-            "Hold on",
-            "Shut up!",
-        ] {
-            assert_eq!(
-                classify_utterance(text, true),
-                UtteranceIntent::StopSpeaking,
-                "{text}"
-            );
-        }
-        for text in [
-            "Never mind, cancel that.",
-            "Cancel that",
-            "Forget it",
-            "Stop the build",
-            "Abort the run",
-            "Don't bother",
-            "Stop working on that",
-        ] {
-            assert_eq!(
-                classify_utterance(text, true),
-                UtteranceIntent::CancelTask,
-                "{text}"
-            );
-        }
-        for text in [
-            "No, I meant the Vulkan backend.",
-            "Actually, check the docs instead.",
-            "That's not right",
-            "Not the Metal one, the Vulkan one",
-        ] {
-            assert_eq!(
-                classify_utterance(text, true),
-                UtteranceIntent::Correction,
-                "{text}"
-            );
-        }
-        for text in [
-            "While that runs, what time is the meeting?",
-            "How's it going?",
-            "Is it done yet?",
-            "Any progress?",
-        ] {
-            assert_eq!(
-                classify_utterance(text, true),
-                UtteranceIntent::FollowUp,
-                "{text}"
-            );
-        }
-        assert_eq!(
-            classify_utterance("Why did the build stop working last week?", false),
-            UtteranceIntent::NewRequest
-        );
-        assert_eq!(
-            classify_utterance("Can you explain how cancellation works?", false),
-            UtteranceIntent::NewRequest
-        );
-        assert_eq!(
-            classify_utterance("What cancels a download?", false),
-            UtteranceIntent::NewRequest
-        );
-        assert_eq!(
-            classify_utterance("What time is the standup?", false),
-            UtteranceIntent::NewRequest
-        );
-        assert_eq!(
-            classify_utterance("What time is the standup?", true),
-            UtteranceIntent::FollowUp
-        );
-        assert!(is_control_intent(UtteranceIntent::StopSpeaking));
-        assert!(is_control_intent(UtteranceIntent::CancelTask));
-        assert!(!is_control_intent(UtteranceIntent::Correction));
-        assert_eq!(classify_utterance("   ", false), UtteranceIntent::FollowUp);
-    }
-
-    #[test]
-    fn echo_guard_and_thin_transcripts() {
-        let spoken = "One test failed: the oggOpus muxer test in the audio suite.";
-        assert!(is_echo_of_spoken_text(
-            "one test failed the oggopus muxer test",
-            Some(spoken)
-        ));
-        assert!(is_echo_of_spoken_text(
-            "ONE TEST FAILED THE OGGOPUS MUXER TEST!",
-            Some(spoken)
-        ));
-        assert!(!is_echo_of_spoken_text("Why did it fail?", Some(spoken)));
-        assert!(!is_echo_of_spoken_text(
-            "Show me the oggOpus muxer test",
-            Some(spoken)
-        ));
-        assert!(!is_echo_of_spoken_text(
-            "You said one test failed in the oggOpus muxer test, so please open that file and explain what the audio suite is checking there.",
-            Some(spoken)
-        ));
-        assert!(!is_echo_of_spoken_text("Stop talking.", Some(spoken)));
-        assert!(!is_echo_of_spoken_text(
-            "No, I meant the Vulkan backend.",
-            Some(spoken)
-        ));
-        assert!(!is_echo_of_spoken_text("anything at all", None));
-        assert!(!is_echo_of_spoken_text("anything at all", Some("")));
-        assert!(!is_echo_of_spoken_text("", Some(spoken)));
-        assert!(!is_echo_of_spoken_text("test test test test", Some(spoken)));
-
-        for text in [
-            "", " ", ".", "a", "uh", "um", "hmm", "uh um", "Mm-hmm", "...",
-        ] {
-            assert!(is_too_thin_to_submit(text), "{text}");
-        }
-        for text in ["yes", "No.", "stop", "One.", "Vulkan", "the docs"] {
-            assert!(!is_too_thin_to_submit(text), "{text}");
-        }
-    }
-
-    #[test]
-    fn speculative_transcript_exact_audio_match() {
-        let snapshot = SpeculativeTranscript {
-            utterance_id: "utt-1".into(),
-            voiced_frames: 25,
-            sample_count: 14400,
-        };
-        let closed = |id: &str, frames, samples| ClosedUtterance {
-            id: id.into(),
-            voiced_frames: frames,
-            sample_count: samples,
-        };
-        assert!(covers_utterance(
-            Some(&snapshot),
-            &closed("utt-1", 25, 14400)
-        ));
-        assert!(!covers_utterance(
-            Some(&snapshot),
-            &closed("utt-1", 40, 21600)
-        ));
-        assert!(!covers_utterance(
-            Some(&snapshot),
-            &closed("utt-2", 25, 14400)
-        ));
-        assert!(!covers_utterance(
-            Some(&snapshot),
-            &closed("utt-1", 25, 19200)
-        ));
-        assert!(!covers_utterance(None, &closed("utt-1", 25, 14400)));
-    }
-
-    #[test]
-    fn spoken_question_answers_through_agent_once() {
-        let mut c = live_with(|_| {});
-        speak(&mut c, "utt-1", "Which test is failing?");
-        let started = agent_starts(&mut c);
-        assert_eq!(started.len(), 1);
-        let correlation = started[0].0.clone();
-        complete_agent(&mut c, &correlation, "The voice adapter test is failing.");
-        let snapshot = c.snapshot();
-        let sources: Vec<_> = snapshot.messages.iter().map(|m| m.source).collect();
-        assert_eq!(
-            sources,
-            vec![MessageSource::UserVoice, MessageSource::AssistantAgent]
-        );
-        assert_eq!(assistant_messages(&c).len(), 1);
-        assert_eq!(snapshot.responses[0].status, ResponseStatus::Delivered);
-        assert_eq!(
-            snapshot.responses[0].authoritative_message_id,
-            Some(snapshot.messages[1].id.clone())
-        );
-    }
-
-    #[test]
-    fn mutes_personaplex_while_background_turn_runs_and_unmutes_on_answer() {
-        let mut c = live_with(|_| {});
-        speak(&mut c, "utt-1", "Run the tests and tell me what broke.");
+    fn typed_chat_routes_to_chat_without_agent_binding() {
+        let mut c = SessionCoordinator::new();
+        c.attach("conv-1", Vec::new(), None, None);
+        c.submit_text("Hello", false);
         let effects = c.drain_effects();
         assert!(
             effects
                 .iter()
-                .any(|e| matches!(e, CoordinatorEffect::VoiceSetModelAudioEnabled(false)))
+                .any(|effect| matches!(effect, CoordinatorEffect::ChatResponseStarted { .. }))
         );
-        let correlation = submitted_agents(&effects)[0].0.clone();
+        c.chat_completed("turn-1", "Hi!");
+        let snapshot = c.snapshot();
+        assert_eq!(snapshot.responses[0].owner, ResponseOwner::Chat);
+        assert_eq!(snapshot.messages[1].source, MessageSource::AssistantChat);
+    }
 
+    #[test]
+    fn typed_text_with_agent_binding_submits_agent_turn() {
+        let mut c = harness();
+        c.submit_text("Check the Vulkan backend.", false);
+        let started = submitted_agents(&c.drain_effects());
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].1, "Check the Vulkan backend.");
+        assert_eq!(started[0].2, MessageSource::UserText);
+        let correlation = started[0].0.clone();
         c.on_agent_event(AgentCoordinatorEvent::RunStarted {
             correlation_id: correlation.clone(),
         });
-        c.on_agent_event(AgentCoordinatorEvent::ToolStarted {
-            correlation_id: correlation.clone(),
-            tool_call_id: "c1".into(),
-            tool: "shell".into(),
-        });
-        assert!(
-            c.drain_effects()
-                .iter()
-                .all(|e| !matches!(e, CoordinatorEffect::VoiceSetModelAudioEnabled(true)))
-        );
-        c.on_agent_event(AgentCoordinatorEvent::ToolCompleted {
-            correlation_id: correlation.clone(),
-            tool_call_id: "c1".into(),
-            tool: "shell".into(),
-            outcome: "1 test failed".into(),
-        });
-        assert_eq!(
-            c.snapshot().task.unwrap().confirmed_results,
-            vec!["1 test failed"]
-        );
-
         c.on_agent_event(AgentCoordinatorEvent::ResponseFinal {
             correlation_id: correlation,
-            text: "One test failed: oggOpus.".into(),
+            text: "Vulkan builds cleanly.".into(),
         });
-        let effects = c.drain_effects();
-        assert!(
-            effects
-                .iter()
-                .any(|e| matches!(e, CoordinatorEffect::VoiceSetModelAudioEnabled(true)))
-        );
-        assert_eq!(
-            c.snapshot().messages.last().unwrap().content,
-            "One test failed: oggOpus."
-        );
-    }
-
-    #[test]
-    fn typed_input_routes_to_same_agent_without_speaking_and_falls_back_to_chat() {
-        let mut c = live_with(|cfg| {
-            cfg.voice_background_routing = VoiceBackgroundRouting::Always;
-        });
-        c.submit_text("Check the Vulkan backend.", false);
-        let started = agent_starts(&mut c);
-        assert_eq!(started[0].1, "Check the Vulkan backend.");
-        complete_agent(&mut c, &started[0].0, "Vulkan builds cleanly.");
         let snapshot = c.snapshot();
         assert_eq!(snapshot.messages[0].source, MessageSource::UserText);
-        assert_eq!(assistant_messages(&c).len(), 1);
-
-        let mut no_agent = SessionCoordinator::new(config());
-        no_agent.set_agent_session(None);
-        no_agent.attach("conv-1", Vec::new(), None, None);
-        no_agent.submit_text("Hello there.", false);
-        let effects = no_agent.drain_effects();
-        assert!(
-            effects
-                .iter()
-                .any(|e| matches!(e, CoordinatorEffect::ChatResponseStarted { .. }))
-        );
-        assert_eq!(no_agent.snapshot().responses[0].owner, ResponseOwner::Chat);
-        no_agent.chat_completed("turn-1", "Hi!");
-        assert_eq!(
-            no_agent.snapshot().messages[1].source,
-            MessageSource::AssistantChat
-        );
+        assert_eq!(snapshot.messages[1].source, MessageSource::AssistantAgent);
+        assert_eq!(snapshot.responses[0].status, ResponseStatus::Delivered);
     }
 
     #[test]
-    fn voice_destination_routing_matches_coordinator_policy() {
-        let mut auto = harness(VoiceConfig {
-            voice_session_target: VoiceSessionTarget::Chat,
-            voice_background_routing: VoiceBackgroundRouting::Auto,
-            ..Default::default()
-        });
-        let generation = auto.start_voice_session().unwrap();
-        auto.voice_started(generation, "voice-1", 0);
-        auto.drain_effects();
-        speak(&mut auto, "utt-1", "How are you?");
-        assert!(submitted_agents(&auto.drain_effects()).is_empty());
-        assert!(auto.snapshot().messages.is_empty());
-        assert!(
-            auto.snapshot()
-                .notice
-                .unwrap()
-                .contains("background model not called")
-        );
-
-        let mut explicit = harness(VoiceConfig {
-            voice_session_target: VoiceSessionTarget::Chat,
-            voice_background_routing: VoiceBackgroundRouting::Explicit,
-            ..Default::default()
-        });
-        explicit.set_agent_session(None);
-        let generation = explicit.start_voice_session().unwrap();
-        explicit.voice_started(generation, "voice-1", 0);
-        explicit.drain_effects();
-        speak(
-            &mut explicit,
-            "utt-1",
-            "Could you explain why that approach would be safer than the alternative?",
-        );
-        assert!(
-            explicit
-                .drain_effects()
-                .iter()
-                .all(|e| !matches!(e, CoordinatorEffect::ChatResponseStarted { .. }))
-        );
-        assert!(explicit.snapshot().messages.is_empty());
-        speak(&mut explicit, "utt-2", "Check the repository");
-        assert!(
-            explicit
-                .drain_effects()
-                .iter()
-                .any(|e| matches!(e, CoordinatorEffect::ChatResponseStarted { .. }))
-        );
-
-        let mut neither = live_with(|cfg| {
-            cfg.voice_session_target = VoiceSessionTarget::Neither;
-            cfg.voice_background_routing = VoiceBackgroundRouting::Always;
-        });
-        speak(&mut neither, "utt-1", "Just talking.");
-        assert!(neither.drain_effects().is_empty());
-        assert!(neither.snapshot().messages.is_empty());
-
-        let mut agent_only = live_with(|cfg| {
-            cfg.voice_session_target = VoiceSessionTarget::Agent;
-        });
-        agent_only.set_agent_session(None);
-        speak(&mut agent_only, "utt-1", "Run the tests.");
-        assert!(assistant_messages(&agent_only).is_empty());
-        assert_eq!(
-            agent_only.snapshot().messages.last().unwrap().status,
-            MessageStatus::Failed
-        );
-        assert!(
-            agent_only
-                .snapshot()
-                .notice
-                .unwrap()
-                .contains("no agent session")
-        );
-    }
-
-    #[test]
-    fn mute_on_route_opens_and_closes_around_speculative_transcripts() {
-        // Keep the explicit Chat target here rather than live_with's Agent default.
-        let mut c = {
-            let mut cfg = config();
-            cfg.voice_session_target = VoiceSessionTarget::Chat;
-            cfg.voice_background_routing = VoiceBackgroundRouting::Auto;
-            let mut coordinator = harness(cfg);
-            let generation = coordinator.start_voice_session().unwrap();
-            coordinator.voice_started(generation, "voice-1", 0);
-            coordinator.drain_effects();
-            coordinator
-        };
-        c.on_voice_event(CoordinatorVoiceEvent::UserSpeechStarted {
-            utterance_id: "utt-1".into(),
-        });
-        assert!(
-            c.drain_effects()
-                .iter()
-                .all(|e| !matches!(e, CoordinatorEffect::VoiceSetModelAudioEnabled(false)))
-        );
-        c.on_voice_event(CoordinatorVoiceEvent::UserTranscriptPartial {
-            utterance_id: "utt-1".into(),
-            text: "Run the tests".into(),
-        });
-        assert!(
-            c.drain_effects()
-                .iter()
-                .any(|e| matches!(e, CoordinatorEffect::VoiceSetModelAudioEnabled(false)))
-        );
-        speak(&mut c, "utt-1", "How are you?");
-        let effects = c.drain_effects();
-        assert!(
-            effects
-                .iter()
-                .any(|e| matches!(e, CoordinatorEffect::VoiceSetModelAudioEnabled(true)))
-        );
-
-        c.on_voice_event(CoordinatorVoiceEvent::UserTranscriptPartial {
-            utterance_id: "utt-2".into(),
-            text: "Run the tests".into(),
-        });
-        c.drain_effects();
-        c.on_voice_event(CoordinatorVoiceEvent::TranscriptionEmpty {
-            utterance_id: "utt-2".into(),
-            reason: None,
-        });
-        assert!(
-            c.drain_effects()
-                .iter()
-                .any(|e| matches!(e, CoordinatorEffect::VoiceSetModelAudioEnabled(true)))
-        );
-
-        let mut neither = live_with(|cfg| {
-            cfg.voice_session_target = VoiceSessionTarget::Neither;
-            cfg.voice_background_routing = VoiceBackgroundRouting::Auto;
-        });
-        neither.on_voice_event(CoordinatorVoiceEvent::UserSpeechStarted {
-            utterance_id: "u".into(),
-        });
-        neither.on_voice_event(CoordinatorVoiceEvent::UserTranscriptPartial {
-            utterance_id: "u".into(),
-            text: "Run the tests".into(),
-        });
-        assert!(
-            neither
-                .drain_effects()
-                .iter()
-                .all(|e| !matches!(e, CoordinatorEffect::VoiceSetModelAudioEnabled(false)))
-        );
-    }
-
-    #[test]
-    fn interruption_controls_are_separate_and_cancel_targets_the_right_turn() {
-        let mut c = live_with(|_| {});
-        speak(&mut c, "utt-1", "Start the long job.");
-        let correlation = agent_starts(&mut c)[0].0.clone();
+    fn agent_approval_resolves_from_ui_and_records_decision() {
+        let mut c = harness();
+        c.set_clock(1_000);
+        c.submit_text("Clean up the build directory.", false);
+        let correlation = submitted_agents(&c.drain_effects())[0].0.clone();
         c.on_agent_event(AgentCoordinatorEvent::RunStarted {
             correlation_id: correlation.clone(),
         });
-        c.drain_effects();
-
-        speak(&mut c, "utt-2", "Stop talking.");
-        let effects = c.drain_effects();
-        assert!(
-            effects
-                .iter()
-                .any(|e| matches!(e, CoordinatorEffect::VoiceStopSpeaking))
-        );
-        assert!(
-            effects
-                .iter()
-                .all(|e| !matches!(e, CoordinatorEffect::AgentCancel { .. }))
-        );
-        assert_eq!(
-            c.snapshot().active_correlation_id.as_deref(),
-            Some(correlation.as_str())
-        );
-        assert!(agent_starts(&mut c).is_empty());
-
-        speak(&mut c, "utt-3", "Never mind, cancel that.");
-        let effects = c.drain_effects();
-        assert!(effects.iter().any(|e| matches!(e, CoordinatorEffect::AgentCancel { correlation_id, .. } if correlation_id == &correlation)));
-        assert!(c.snapshot().active_correlation_id.is_none());
-        assert_eq!(
-            c.snapshot().messages.last().unwrap().role,
-            ConversationRole::System
-        );
-    }
-
-    #[test]
-    fn correction_supersedes_queued_turns_without_touching_active() {
-        let mut c = live_with(|_| {});
-        speak(&mut c, "utt-1", "Check the Metal backend.");
-        let first = agent_starts(&mut c)[0].0.clone();
-        c.on_agent_event(AgentCoordinatorEvent::RunStarted {
-            correlation_id: first.clone(),
-        });
-        c.drain_effects();
-
-        speak(&mut c, "utt-2", "And also check the docs.");
-        c.drain_effects();
-        assert_eq!(c.snapshot().queue.len(), 1);
-        speak(&mut c, "utt-3", "No, I meant the Vulkan backend.");
-        let effects = c.drain_effects();
-        assert!(
-            effects
-                .iter()
-                .all(|e| !matches!(e, CoordinatorEffect::AgentCancel { .. }))
-        );
-        assert_eq!(
-            c.snapshot().active_correlation_id.as_deref(),
-            Some(first.as_str())
-        );
-        let snapshot = c.snapshot();
-        let queued = snapshot
-            .messages
-            .iter()
-            .find(|m| m.content.contains("the docs"))
-            .unwrap();
-        assert_eq!(queued.status, MessageStatus::Superseded);
-        assert!(
-            c.snapshot()
-                .messages
-                .iter()
-                .any(|m| m.content.contains("Vulkan"))
-        );
-        assert_eq!(
-            c.snapshot()
-                .messages
-                .iter()
-                .filter(|m| m.role == ConversationRole::User)
-                .count(),
-            3
-        );
-    }
-
-    #[test]
-    fn stale_cancellation_ignored_and_barge_in_configurable() {
-        let mut c = live_with(|cfg| {
-            cfg.interrupt_cancels_agent = true;
-        });
-        speak(&mut c, "utt-1", "Kick off the build.");
-        let first = agent_starts(&mut c)[0].0.clone();
-        c.on_agent_event(AgentCoordinatorEvent::RunStarted {
-            correlation_id: first.clone(),
-        });
-        complete_agent(&mut c, &first, "First answer.");
-        speak(&mut c, "utt-2", "Second question.");
-        let second = agent_starts(&mut c)[0].0.clone();
-        c.on_agent_event(AgentCoordinatorEvent::RunStarted {
-            correlation_id: second.clone(),
-        });
-        c.drain_effects();
-        assert!(!c.cancel_agent_task(Some(&first)));
-        assert!(
-            c.drain_effects()
-                .iter()
-                .all(|e| !matches!(e, CoordinatorEffect::AgentCancel { .. }))
-        );
-        assert_eq!(
-            c.snapshot().active_correlation_id.as_deref(),
-            Some(second.as_str())
-        );
-
-        c.on_voice_event(CoordinatorVoiceEvent::UserSpeechStarted {
-            utterance_id: "utt-3".into(),
-        });
-        let effects = c.drain_effects();
-        assert!(effects.iter().any(|e| matches!(e, CoordinatorEffect::AgentCancel { correlation_id, .. } if correlation_id == &second)));
-        assert_eq!(c.metrics().agent_tasks_cancelled_by_interruption, 1);
-    }
-
-    #[test]
-    fn queueing_runs_one_agent_turn_at_a_time_and_interrupt_ahead() {
-        let mut c = live_with(|_| {});
-        speak(&mut c, "utt-1", "One.");
-        let first = agent_starts(&mut c)[0].0.clone();
-        speak(&mut c, "utt-2", "Two.");
-        c.drain_effects();
-        assert_eq!(c.snapshot().queue.len(), 1);
-        let effects = complete_agent(&mut c, &first, "Answer one.");
-        let started = submitted_agents(&effects);
-        assert_eq!(started.len(), 1);
-        assert_eq!(started[0].1, "Two.");
-        assert_eq!(c.snapshot().queue.len(), 0);
-
-        let mut typed = live_with(|_| {});
-        typed.submit_text("First.", false);
-        let first_corr = agent_starts(&mut typed)[0].0.clone();
-        typed.submit_text("Second.", false);
-        typed.submit_text("Urgent.", true);
-        let effects = typed.drain_effects();
-        assert!(effects.iter().any(|e| matches!(e, CoordinatorEffect::AgentCancel { correlation_id, .. } if correlation_id == &first_corr)));
-        let started = submitted_agents(&effects);
-        assert_eq!(started.last().unwrap().1, "Urgent.");
-        assert_eq!(
-            typed
-                .snapshot()
-                .queue
-                .iter()
-                .map(|t| t.text.as_str())
-                .collect::<Vec<_>>(),
-            vec!["Second."]
-        );
-    }
-
-    #[test]
-    fn clear_queued_turns_keeps_running_and_failed_response_drains_queue() {
-        let mut c = live_with(|_| {});
-        c.submit_text("First.", false);
-        let first = agent_starts(&mut c)[0].0.clone();
-        c.submit_text("Second.", false);
-        c.clear_queued_turns();
-        assert_eq!(c.snapshot().queue.len(), 0);
-        assert_eq!(c.snapshot().responses[1].status, ResponseStatus::Cancelled);
-        c.agent_run_cancelled(&first);
-        assert!(agent_starts(&mut c).is_empty());
-
-        let mut failed = live_with(|_| {});
-        failed.submit_text("First.", false);
-        let first = agent_starts(&mut failed)[0].0.clone();
-        failed.submit_text("Second.", false);
-        failed.on_agent_event(AgentCoordinatorEvent::RunFailed {
-            correlation_id: first,
-            error: "daemon unavailable".into(),
-        });
-        let effects = failed.drain_effects();
-        assert!(effects.iter().any(
-            |e| matches!(e, CoordinatorEffect::AgentSubmit { text, .. } if text == "Second.")
-        ));
-        assert!(
-            failed
-                .snapshot()
-                .notice
-                .unwrap()
-                .contains("daemon unavailable")
-        );
-        assert_eq!(
-            failed.snapshot().responses[0].status,
-            ResponseStatus::Failed
-        );
-    }
-
-    #[test]
-    fn voice_session_renewal_config_change_duration_and_safe_boundary() {
-        let mut c = live_with(|cfg| {
-            cfg.voice_session_target = VoiceSessionTarget::Agent;
-            cfg.voice_background_routing = VoiceBackgroundRouting::Auto;
-        });
-        assert!(
-            c.context(None)
-                .behavioral_rules
-                .join(" ")
-                .contains("lightweight turns")
-        );
-        let mut new_config = c.config().clone();
-        new_config.voice_session_target = VoiceSessionTarget::Agent;
-        new_config.voice_background_routing = VoiceBackgroundRouting::Always;
-        c.set_config(new_config);
-        let effects = c.drain_effects();
-        assert!(
-            effects
-                .iter()
-                .any(|e| matches!(e, CoordinatorEffect::VoiceEndSession))
-        );
-        let renewal = effects.iter().find_map(|e| match e {
-            CoordinatorEffect::VoiceStartSession {
-                generation,
-                renewal_reason,
-                ..
-            } => Some((*generation, renewal_reason.clone())),
-            _ => None,
-        });
-        let (generation, reason) = renewal.expect("renewal start");
-        assert_eq!(reason.as_deref(), Some("voice routing settings changed"));
-        c.voice_started(generation, "voice-2", c.now());
-        assert_eq!(c.metrics().voice_session_renewals, 1);
-        assert_eq!(
-            c.events
-                .events_of_type(SessionEventType::VoiceSessionRenewed)
-                .len(),
-            1
-        );
-        assert!(
-            c.context(None)
-                .behavioral_rules
-                .join(" ")
-                .contains("background assistant")
-        );
-
-        // Duration limit defers until active turn completes.
-        let mut deferred = live_with(|cfg| {
-            cfg.voice_session_max_duration_ms = 1_000;
-        });
-        speak(&mut deferred, "utt-1", "Start something long.");
-        let correlation = agent_starts(&mut deferred)[0].0.clone();
-        deferred.on_agent_event(AgentCoordinatorEvent::RunStarted {
+        c.on_agent_event(AgentCoordinatorEvent::ApprovalRequired {
             correlation_id: correlation.clone(),
+            approval_id: "apv-1".into(),
+            tool: "shell_run".into(),
+            summary: "Run rm -rf build".into(),
+            risk: "destructive".into(),
+            environment: "host".into(),
+            execution_location: ExecutionLocation::daemon("d1", "Lab GPU"),
         });
-        deferred.drain_effects();
-        deferred.advance_clock(1_500);
-        deferred.tick();
-        assert!(deferred.renewal_pending());
-        assert!(
-            deferred
-                .drain_effects()
-                .iter()
-                .all(|e| !matches!(e, CoordinatorEffect::VoiceEndSession))
-        );
-        deferred.on_agent_event(AgentCoordinatorEvent::ResponseFinal {
-            correlation_id: correlation,
-            text: "Finished.".into(),
-        });
-        let effects = deferred.drain_effects();
-        assert!(
-            effects
-                .iter()
-                .any(|e| matches!(e, CoordinatorEffect::VoiceEndSession))
-        );
-        assert!(effects.iter().any(|e| matches!(e, CoordinatorEffect::VoiceStartSession { renewal_reason: Some(reason), .. } if reason == "voice session duration limit")));
-
-        // Confirmed tool results and summary survive renewal.
-        let mut context = live_with(|cfg| {
-            cfg.voice_session_target = VoiceSessionTarget::Agent;
-        });
-        speak(&mut context, "utt-1", "Remember this task.");
-        let corr = agent_starts(&mut context)[0].0.clone();
-        context.on_agent_event(AgentCoordinatorEvent::RunStarted {
-            correlation_id: corr.clone(),
-        });
-        context.on_agent_event(AgentCoordinatorEvent::ToolCompleted {
-            correlation_id: corr.clone(),
-            tool_call_id: "c1".into(),
-            tool: "shell".into(),
-            outcome: "oggOpus failed".into(),
-        });
-        complete_agent(&mut context, &corr, "Noted: the failing oggOpus test.");
-        context.drain_effects();
-        context.update_summary(None);
-        let summary = context.summary().to_owned();
-        assert!(summary.contains("oggOpus"));
-        let effects = context.drain_effects();
-        assert!(
-            effects
-                .iter()
-                .any(|e| matches!(e, CoordinatorEffect::PersistSummary { .. }))
-        );
-    }
-
-    #[test]
-    fn voice_lifecycle_abort_error_and_late_transcript() {
-        let mut c = harness(config());
-        let generation = c.start_voice_session().unwrap();
-        assert_eq!(c.snapshot().voice_status, VoiceStatus::Starting);
-        c.end_voice_session();
-        assert_eq!(c.snapshot().voice_status, VoiceStatus::Off);
-        c.voice_started(generation, "stale", 0);
-        assert!(
-            c.drain_effects()
-                .iter()
-                .any(|e| matches!(e, CoordinatorEffect::VoiceEndSession))
-        );
-        assert!(c.snapshot().voice_session_id.is_none());
-
-        let mut live = live_with(|_| {});
-        let correlation = {
-            speak(&mut live, "utt-1", "Keep going without me.");
-            agent_starts(&mut live)[0].0.clone()
-        };
-        live.on_agent_event(AgentCoordinatorEvent::RunStarted {
-            correlation_id: correlation.clone(),
-        });
-        live.on_voice_event(CoordinatorVoiceEvent::SessionError {
-            error: "PersonaPlex process exited.".into(),
-            fatal: true,
-        });
-        assert_eq!(live.snapshot().voice_status, VoiceStatus::Error);
-        assert!(
-            live.drain_effects()
-                .iter()
-                .any(|e| matches!(e, CoordinatorEffect::VoiceEndSession))
-        );
-        live.on_agent_event(AgentCoordinatorEvent::ResponseFinal {
-            correlation_id: correlation,
-            text: "Still finished the job.".into(),
-        });
-        assert_eq!(
-            assistant_messages(&live)[0].content,
-            "Still finished the job."
-        );
-
-        let mut ended = live_with(|_| {});
-        ended.end_voice_session();
-        ended.drain_effects();
-        speak(&mut ended, "utt-late", "This should not submit.");
-        assert!(ended.drain_effects().is_empty());
-    }
-
-    #[test]
-    fn attach_behaviour_and_conversation_summary() {
-        let mut c = live_with(|_| {});
-        speak(&mut c, "utt-1", "Keep going.");
-        let correlation = agent_starts(&mut c)[0].0.clone();
-        c.attach("conv-1", Vec::new(), None, Some("agent-1".into()));
-        assert_eq!(
-            c.snapshot().active_correlation_id.as_deref(),
-            Some(correlation.as_str())
-        );
-        c.attach("conv-2", Vec::new(), None, Some("agent-2".into()));
-        let effects = c.drain_effects();
-        assert!(effects.iter().any(|e| matches!(e, CoordinatorEffect::AgentCancel { correlation_id, .. } if correlation_id == &correlation)));
-        assert!(c.snapshot().active_correlation_id.is_none());
-        assert_eq!(c.snapshot().conversation_id.as_deref(), Some("conv-2"));
-
-        let mut restored = SessionCoordinator::new(config());
-        restored.attach(
-            "conv-1",
-            vec![ConversationMessage {
-                id: "msg-old".into(),
-                conversation_id: "conv-1".into(),
-                role: ConversationRole::User,
-                source: MessageSource::UserVoice,
-                content: "Earlier, by voice.".into(),
-                created_at: 0,
-                correlation_id: None,
-                status: MessageStatus::Final,
-                metadata: Value::Null,
-            }],
-            Some("Investigating a failing test.".into()),
-            Some("agent-1".into()),
-        );
-        assert_eq!(
-            restored.snapshot().agent_session_id.as_deref(),
-            Some("agent-1")
-        );
-        assert_eq!(restored.snapshot().messages.len(), 1);
-        let generation = restored.start_voice_session().unwrap();
-        let effects = restored.drain_effects();
-        let context = effects.iter().find_map(|e| match e {
-            CoordinatorEffect::VoiceStartSession { context, .. } => Some(context.clone()),
-            _ => None,
-        });
-        assert_eq!(
-            context.unwrap().conversation_summary,
-            "Investigating a failing test."
-        );
-        let _ = generation;
-    }
-
-    #[test]
-    fn duplicate_transcript_response_and_partial_display() {
-        let mut c = live_with(|_| {});
-        speak(&mut c, "utt-1", "Only once, please.");
-        speak(&mut c, "utt-1", "Only once, please.");
-        assert_eq!(agent_starts(&mut c).len(), 1);
-        assert_eq!(c.snapshot().queue.len(), 0);
-        assert_eq!(c.metrics().duplicate_events_ignored, 1);
-
-        let mut final_dup = live_with(|_| {});
-        speak(&mut final_dup, "utt-1", "Answer me.");
-        let correlation = agent_starts(&mut final_dup)[0].0.clone();
-        final_dup.on_agent_event(AgentCoordinatorEvent::RunStarted {
-            correlation_id: correlation.clone(),
-        });
-        final_dup.on_agent_event(AgentCoordinatorEvent::ResponseFinal {
-            correlation_id: correlation.clone(),
-            text: "The answer.".into(),
-        });
-        final_dup.on_agent_event(AgentCoordinatorEvent::ResponseFinal {
-            correlation_id: correlation,
-            text: "The answer.".into(),
-        });
-        final_dup.drain_effects();
-        assert_eq!(assistant_messages(&final_dup).len(), 1);
-        assert_eq!(final_dup.metrics().duplicate_events_ignored, 1);
-
-        let mut partial = live_with(|_| {});
-        partial.on_voice_event(CoordinatorVoiceEvent::UserTranscriptPartial {
-            utterance_id: "utt-1".into(),
-            text: "delete every".into(),
-        });
-        partial.on_voice_event(CoordinatorVoiceEvent::UserTranscriptPartial {
-            utterance_id: "utt-1".into(),
-            text: "delete everything?".into(),
-        });
-        assert_eq!(partial.snapshot().partial_transcript, "delete everything?");
-        assert!(
-            partial
-                .drain_effects()
-                .iter()
-                .all(|e| !matches!(e, CoordinatorEffect::AgentSubmit { .. }))
-        );
-        speak(
-            &mut partial,
-            "utt-1",
-            "Tell me about everything in the repository.",
-        );
-        let started = agent_starts(&mut partial);
-        assert_eq!(started[0].1, "Tell me about everything in the repository.");
-        assert_eq!(partial.snapshot().partial_transcript, "");
-    }
-
-    #[test]
-    fn trust_boundary_rejects_voice_claims_and_echo() {
-        let mut c = live_with(|_| {});
-        speak(&mut c, "utt-1", "Did the build pass?");
-        let correlation = agent_starts(&mut c)[0].0.clone();
-        c.on_agent_event(AgentCoordinatorEvent::RunStarted {
-            correlation_id: correlation,
-        });
-        c.drain_effects();
-        c.on_voice_event(CoordinatorVoiceEvent::ModelText {
-            text: "Yes, the build passed!".into(),
-        });
-        assert!(assistant_messages(&c).is_empty());
-        assert_eq!(c.metrics().voice_claims_rejected, 1);
-        assert!(c.snapshot().voice_model_text.contains("the build passed"));
-
-        let mut echo = live_with(|_| {});
-        echo.on_voice_event(CoordinatorVoiceEvent::ModelText {
-            text: "one test failed the oggopus muxer test".into(),
-        });
-        echo.drain_effects();
-        speak(
-            &mut echo,
-            "utt-echo",
-            "One test failed the oggOpus muxer test!",
-        );
-        assert!(echo.drain_effects().is_empty());
-        assert!(echo.snapshot().messages.is_empty());
-    }
-
-    #[test]
-    fn failure_flows_surface_notice_and_keep_conversation_clean() {
-        let mut c = live_with(|_| {});
-        speak(&mut c, "utt-1", "Run the build.");
-        let correlation = agent_starts(&mut c)[0].0.clone();
-        c.on_agent_event(AgentCoordinatorEvent::RunStarted {
-            correlation_id: correlation.clone(),
-        });
-        c.on_agent_event(AgentCoordinatorEvent::ToolFailed {
-            correlation_id: correlation.clone(),
-            tool_call_id: "c1".into(),
-            tool: "shell".into(),
-            error: "exit 1".into(),
-        });
-        assert_eq!(
-            c.events.events_of_type(SessionEventType::ToolFailed).len(),
-            1
-        );
-        c.on_agent_event(AgentCoordinatorEvent::RunFailed {
-            correlation_id: correlation,
-            error: "The model engine crashed.".into(),
-        });
-        assert!(assistant_messages(&c).is_empty());
-        assert!(
-            c.snapshot()
-                .notice
-                .unwrap()
-                .contains("The model engine crashed")
-        );
-        assert_eq!(c.snapshot().responses[0].status, ResponseStatus::Failed);
-        assert_eq!(
-            c.snapshot().messages.last().unwrap().status,
-            MessageStatus::Failed
-        );
-        assert!(c.snapshot().active_correlation_id.is_none());
-
-        let mut submit_fail = live_with(|_| {});
-        speak(&mut submit_fail, "utt-1", "Try anyway.");
-        let correlation = agent_starts(&mut submit_fail)[0].0.clone();
-        submit_fail.agent_submit_failed(&correlation, "The agent worker is not running.");
-        assert_eq!(
-            submit_fail.snapshot().responses[0].status,
-            ResponseStatus::Failed
-        );
-        assert!(submit_fail.snapshot().active_correlation_id.is_none());
-        assert!(submit_fail.snapshot().messages.last().unwrap().status == MessageStatus::Failed);
-    }
-
-    #[test]
-    fn spoken_confirmation_approvals_fail_closed_and_record_decisions() {
-        let hold = |cfg: Option<fn(&mut VoiceConfig)>| {
-            let mut c = match cfg {
-                Some(f) => live_with(f),
-                None => live_with(|_| {}),
-            };
-            c.set_clock(1_000);
-            speak(&mut c, "utt-1", "Clean up the build directory.");
-            let correlation = agent_starts(&mut c)[0].0.clone();
-            c.on_agent_event(AgentCoordinatorEvent::RunStarted {
-                correlation_id: correlation.clone(),
-            });
-            c.on_agent_event(AgentCoordinatorEvent::ApprovalRequired {
-                correlation_id: correlation.clone(),
-                approval_id: "apv-1".into(),
-                tool: "shell_run".into(),
-                summary: "Run rm -rf build in /work/brazier".into(),
-                risk: "destructive".into(),
-                environment: "host".into(),
-                execution_location: location(),
-            });
-            c.drain_effects();
-            (c, correlation)
-        };
-
-        let (mut c, _) = hold(None);
-        assert!(c.snapshot().notice.unwrap().contains("Run rm -rf build"));
         assert_eq!(c.snapshot().pending_approval.unwrap().approval_id, "apv-1");
-        assert_eq!(
-            c.snapshot().pending_approval.unwrap().execution_location,
-            location()
-        );
-
-        speak(&mut c, "utt-2", "Yes");
+        c.resolve_approval("approve");
         let effects = c.drain_effects();
-        let decision = effects.iter().find_map(|e| match e {
-            CoordinatorEffect::AgentDecideApproval {
-                approval,
-                decision,
-                note,
-                ..
-            } => Some((approval.approval_id.clone(), decision.clone(), note.clone())),
-            _ => None,
-        });
-        assert_eq!(
-            decision,
-            Some((
-                "apv-1".into(),
-                "approve".into(),
-                Some("Spoken answer: “Yes”".into())
-            ))
-        );
-        assert!(c.snapshot().pending_approval.is_none());
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            CoordinatorEffect::AgentDecideApproval { approval, decision, .. }
+                if approval.approval_id == "apv-1" && decision == "approve"
+        )));
         c.complete_approval_decision("apv-1", Ok(()));
         c.drain_effects();
         assert!(
@@ -4541,181 +2573,30 @@ mod tests {
                 .last()
                 .unwrap()
                 .content
-                .contains("Allowed by voice")
+                .contains("Allowed by the UI")
         );
-        assert_eq!(c.metrics().approvals_spoken_approved, 1);
-        assert_eq!(
-            c.snapshot()
-                .messages
-                .iter()
-                .filter(|m| m.role == ConversationRole::User)
-                .count(),
-            1
-        );
-
-        let (mut deny, _) = hold(None);
-        speak(&mut deny, "utt-2", "No, stop.");
-        let effects = deny.drain_effects();
-        assert!(effects.iter().any(|e| matches!(e, CoordinatorEffect::AgentDecideApproval { decision, .. } if decision == "deny")));
-        deny.complete_approval_decision("apv-1", Ok(()));
-        deny.drain_effects();
-        assert!(
-            deny.snapshot()
-                .messages
-                .last()
-                .unwrap()
-                .content
-                .contains("Refused by voice")
-        );
-        assert_eq!(deny.metrics().approvals_spoken_denied, 1);
-
-        let (mut unclear, _) = hold(None);
-        speak(&mut unclear, "utt-2", "yes but only the temp files");
-        assert!(
-            unclear
-                .drain_effects()
-                .iter()
-                .all(|e| !matches!(e, CoordinatorEffect::AgentDecideApproval { .. }))
-        );
-        assert_eq!(
-            unclear.snapshot().pending_approval.unwrap().approval_id,
-            "apv-1"
-        );
-        assert!(
-            unclear
-                .snapshot()
-                .notice
-                .unwrap()
-                .contains("not a yes or a no")
-        );
-        assert_eq!(unclear.metrics().approvals_unclear, 1);
-
-        let (mut failed, _) = hold(None);
-        speak(&mut failed, "utt-2", "Yes");
-        failed.drain_effects();
-        failed.complete_approval_decision("apv-1", Err(anyhow!("daemon unreachable")));
-        assert_eq!(
-            failed.snapshot().pending_approval.unwrap().approval_id,
-            "apv-1"
-        );
-        assert!(
-            failed
-                .snapshot()
-                .notice
-                .unwrap()
-                .contains("daemon unreachable")
-        );
-
-        let (mut expired, _) = hold(None);
-        speak(&mut expired, "utt-2", "Yes");
-        expired.drain_effects();
-        expired.complete_approval_decision("apv-1", Err(anyhow!("approval already decided")));
-        assert!(expired.snapshot().pending_approval.is_none());
-
-        let (mut manual, _) = hold(None);
-        manual.resolve_approval("deny");
-        let effects = manual.drain_effects();
-        assert!(effects.iter().any(|e| matches!(e, CoordinatorEffect::AgentDecideApproval { decision, via, .. } if decision == "deny" && via == "the UI")));
-        manual.complete_approval_decision("apv-1", Ok(()));
-        manual.drain_effects();
-        assert!(
-            manual
-                .snapshot()
-                .messages
-                .last()
-                .unwrap()
-                .content
-                .contains("Refused by the UI")
-        );
-
-        // cancel that cancels the held task instead of answering approval
-        let (mut cancelled, correlation) = hold(None);
-        speak(&mut cancelled, "utt-2", "Cancel that.");
-        let effects = cancelled.drain_effects();
-        assert!(
-            effects
-                .iter()
-                .all(|e| !matches!(e, CoordinatorEffect::AgentDecideApproval { .. }))
-        );
-        assert!(effects.iter().any(|e| matches!(e, CoordinatorEffect::AgentCancel { correlation_id, .. } if correlation_id == &correlation)));
-        assert!(cancelled.snapshot().pending_approval.is_none());
     }
 
     #[test]
-    fn observability_metrics_transcription_and_diagnostics() {
-        let mut c = live_with(|_| {});
-        c.set_clock(1_000);
-        speak(&mut c, "utt-1", "How long did that take?");
-        let correlation = agent_starts(&mut c)[0].0.clone();
-        c.advance_clock(120);
-        c.on_agent_event(AgentCoordinatorEvent::RunStarted {
-            correlation_id: correlation.clone(),
-        });
-        assert_eq!(c.metrics().transcript_to_agent_start_ms, vec![120]);
+    fn queueing_runs_one_agent_turn_at_a_time() {
+        let mut c = harness();
+        c.submit_text("One.", false);
+        let first = submitted_agents(&c.drain_effects())[0].0.clone();
+        c.submit_text("Two.", false);
         c.drain_effects();
-
-        let mut costs = live_with(|_| {});
-        costs.on_voice_event(CoordinatorVoiceEvent::TranscriptionMeasured {
-            utterance_id: "utt-1".into(),
-            engine: "whisper.cpp".into(),
-            round_trip_ms: 400.0,
-            waited_ms: 20.0,
-            engine_ms: Some(380.0),
-            audio_seconds: 2.0,
-            started_at_pause: true,
+        assert_eq!(c.snapshot().queue.len(), 1);
+        c.on_agent_event(AgentCoordinatorEvent::RunStarted {
+            correlation_id: first.clone(),
         });
-        costs.on_voice_event(CoordinatorVoiceEvent::TranscriptionMeasured {
-            utterance_id: "utt-2".into(),
-            engine: "whisper.cpp".into(),
-            round_trip_ms: 600.0,
-            waited_ms: 600.0,
-            engine_ms: Some(560.0),
-            audio_seconds: 2.0,
-            started_at_pause: false,
+        c.on_agent_event(AgentCoordinatorEvent::ResponseFinal {
+            correlation_id: first,
+            text: "Answer one.".into(),
         });
-        costs.on_voice_event(CoordinatorVoiceEvent::TranscriptionMeasured {
-            utterance_id: "utt-3".into(),
-            engine: "streaming-asr".into(),
-            round_trip_ms: 180.0,
-            waited_ms: 180.0,
-            engine_ms: Some(150.0),
-            audio_seconds: 2.0,
-            started_at_pause: false,
-        });
-        costs.drain_effects();
-        let snapshot = costs.snapshot();
-        assert_eq!(
-            snapshot.transcription,
-            vec![
-                TranscriptionCost {
-                    engine: "whisper.cpp".into(),
-                    utterances: 2,
-                    last_ms: 600.0,
-                    average_ms: 500,
-                    average_wait_ms: 310,
-                    started_at_pause: 1,
-                    real_time_factor: 0.25,
-                },
-                TranscriptionCost {
-                    engine: "streaming-asr".into(),
-                    utterances: 1,
-                    last_ms: 180.0,
-                    average_ms: 180,
-                    average_wait_ms: 180,
-                    started_at_pause: 0,
-                    real_time_factor: 0.09,
-                },
-            ]
-        );
-        assert_eq!(costs.metrics().transcript_wait_ms, vec![20.0, 600.0, 180.0]);
-        assert!(!costs.diagnostics().is_empty());
-        assert_eq!(
-            costs
-                .events
-                .events_of_type(SessionEventType::UserVoiceTranscribed)
-                .len(),
-            3
-        );
+        let effects = c.drain_effects();
+        let started = submitted_agents(&effects);
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].1, "Two.");
+        assert_eq!(c.snapshot().queue.len(), 0);
     }
 
     #[test]
@@ -4738,53 +2619,5 @@ mod tests {
             log.remember(&format!("key-{index}"));
         }
         assert!(!log.has_seen("key"));
-    }
-
-    #[test]
-    fn hearing_state_and_voice_session_tick_reset() {
-        let mut c = live_with(|cfg| {
-            cfg.voice_session_max_duration_ms = 1_000;
-        });
-        c.on_voice_event(CoordinatorVoiceEvent::UserSpeechStarted {
-            utterance_id: "utt-mid".into(),
-        });
-        c.on_voice_event(CoordinatorVoiceEvent::UserTranscriptPartial {
-            utterance_id: "utt-mid".into(),
-            text: "half-finished".into(),
-        });
-        c.on_voice_event(CoordinatorVoiceEvent::TranscriptionStarted {
-            utterance_id: "utt-mid".into(),
-        });
-        assert_eq!(c.snapshot().hearing, Hearing::Transcribing);
-        assert_eq!(c.snapshot().partial_transcript, "half-finished");
-        c.advance_clock(1_500);
-        c.tick();
-        let effects = c.drain_effects();
-        let generation = effects
-            .iter()
-            .find_map(|e| match e {
-                CoordinatorEffect::VoiceStartSession { generation, .. } => Some(*generation),
-                _ => None,
-            })
-            .expect("renewal start");
-        c.voice_started(generation, "voice-2", c.now());
-        assert_eq!(c.snapshot().voice_status, VoiceStatus::Live);
-        assert_eq!(c.snapshot().hearing, Hearing::Idle);
-        assert_eq!(c.snapshot().partial_transcript, "");
-
-        c.on_voice_event(CoordinatorVoiceEvent::TranscriptionEmpty {
-            utterance_id: "utt-echo".into(),
-            reason: Some("echo".into()),
-        });
-        assert!(c.snapshot().notice.is_none());
-        assert_eq!(c.snapshot().hearing, Hearing::Idle);
-        c.on_voice_event(CoordinatorVoiceEvent::UserSpeechStarted {
-            utterance_id: "u2".into(),
-        });
-        assert_eq!(c.snapshot().hearing, Hearing::Speaking);
-        c.on_voice_event(CoordinatorVoiceEvent::UtteranceDiscarded {
-            utterance_id: "u2".into(),
-        });
-        assert_eq!(c.snapshot().hearing, Hearing::Idle);
     }
 }

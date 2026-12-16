@@ -161,7 +161,8 @@ extension LocalModel {
         if id.hasPrefix("mlx-vlm:") { return Self.joinPath(root: dataDir, relative: "models/mlx/\(id.dropFirst(8))") }
         if id.hasPrefix("sdcpp-image:") { return Self.joinPath(root: dataDir, relative: "models/sdcpp/image/\(id.dropFirst(12))") }
         if id.hasPrefix("sdcpp-video:") { return Self.joinPath(root: dataDir, relative: "models/sdcpp/video/\(id.dropFirst(12))") }
-        if id.hasPrefix("personaplex:") { return Self.joinPath(root: dataDir, relative: "models/personaplex/\(id.dropFirst(12))") }
+        if id.hasPrefix("vllm-omni:") { return Self.joinPath(root: dataDir, relative: "models/vllm-omni/\(id.dropFirst(10))") }
+        if id.hasPrefix("fish-mlx:") { return Self.joinPath(root: dataDir, relative: "models/fish-mlx/\(id.dropFirst(9))") }
         if id.hasPrefix("whisper:") { return Self.joinPath(root: dataDir, relative: "models/whisper/\(id.dropFirst(8))") }
         if id.hasPrefix("streaming-asr:") { return Self.joinPath(root: dataDir, relative: "models/streaming-asr/\(id.dropFirst(14))") }
         return nil

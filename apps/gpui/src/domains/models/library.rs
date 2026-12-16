@@ -40,7 +40,6 @@ fn model_path(id: &str, settings: &Value, data: &Path) -> Option<PathBuf> {
                 "mlx" | "mlx-vlm" => "mlx",
                 "sdcpp-image" => "sdcpp/image",
                 "sdcpp-video" => "sdcpp/video",
-                "personaplex" => "personaplex",
                 "vllm-omni" => "vllm-omni",
                 "fish-mlx" => "fish-mlx",
                 "whisper" => "whisper",

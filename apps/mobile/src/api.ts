@@ -403,8 +403,8 @@ export async function claimInvite(fetch: Request, input: InviteInput, preview: P
 function isChatModel(model: Model): boolean {
   if (model.operations) return model.operations.includes('chat');
   const engine = model.engine || model.owned_by?.replace(/^brazier:/, '') || '';
-  return !['whisper.cpp', 'streaming-asr', 'stable-diffusion.cpp', 'personaplex'].includes(engine) &&
-    !['sdcpp-image:', 'sdcpp-video:', 'personaplex:', 'whisper:', 'streaming-asr:']
+  return !['whisper.cpp', 'streaming-asr', 'stable-diffusion.cpp', 'vllm-omni', 'fish-mlx'].includes(engine) &&
+    !['sdcpp-image:', 'sdcpp-video:', 'vllm-omni:', 'fish-mlx:', 'whisper:', 'streaming-asr:']
       .some((prefix) => model.id.startsWith(prefix)) &&
     (!model.capabilities || model.capabilities.output_modalities.includes('text'));
 }

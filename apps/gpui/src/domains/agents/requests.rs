@@ -481,3 +481,44 @@ mod tests {
         Ok(())
     }
 }
+
+/// Answer an agent tool approval from a coordinator/UI decision.
+pub async fn decide_approval(
+    api: &Daemon,
+    session: &str,
+    run: &str,
+    approval: &Value,
+    allow: bool,
+) -> Result<()> {
+    let approval_id = segment(approval["id"].as_str().context("Missing approval")?)?;
+    let path = format!(
+        "{}/{}/runs/{}/approvals/{approval_id}",
+        AGENTS,
+        segment(session)?,
+        segment(run)?
+    );
+    post(
+        api,
+        &path,
+        json!({
+            "decision": if allow { "approve" } else { "deny" },
+            "scope": "once",
+            "expected_execution_location": approval["execution_location"],
+        }),
+    )
+    .await
+}
+
+pub async fn cancel_run(api: &Daemon, session: &str, run: &str) -> Result<()> {
+    post(
+        api,
+        &format!(
+            "{}/{}/runs/{}/cancel",
+            AGENTS,
+            segment(session)?,
+            segment(run)?
+        ),
+        json!({}),
+    )
+    .await
+}

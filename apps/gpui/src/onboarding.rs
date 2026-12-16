@@ -922,10 +922,7 @@ impl Desktop {
             }
             for (i, model) in entries(&stack["models"]).iter().enumerate() {
                 let kind = text(&model["kind"]);
-                if !matches!(
-                    kind.as_str(),
-                    "vllm-omni" | "fish-mlx" | "personaplex" | "streaming-asr"
-                ) {
+                if !matches!(kind.as_str(), "vllm-omni" | "fish-mlx" | "streaming-asr") {
                     continue;
                 }
                 let needs_license = (kind == "vllm-omni" || kind == "fish-mlx") && license_needed;
