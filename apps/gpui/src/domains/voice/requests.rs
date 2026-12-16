@@ -168,7 +168,7 @@ async fn transcribe_wav_with(
             Ok(empty) => {
                 let fallback = resolve_asr_fallback(preference, available, primary);
                 if let Some(engine) = fallback
-                    && let Ok(text) = request_transcription(api, wav, Some(engine)).await
+                    && let Ok(text) = request_transcription(api, wav, engine).await
                     && !text.trim().is_empty()
                 {
                     return Ok(text);
@@ -178,7 +178,7 @@ async fn transcribe_wav_with(
             Err(primary_error) => {
                 let fallback = resolve_asr_fallback(preference, available, primary);
                 return match fallback {
-                    Some(engine) => request_transcription(api, wav, Some(engine)).await,
+                    Some(engine) => request_transcription(api, wav, engine).await,
                     None => Err(primary_error),
                 };
             }
@@ -191,7 +191,7 @@ async fn transcribe_wav_with(
         Ok(empty) => {
             let fallback = resolve_asr_fallback(preference, available, primary);
             if let Some(engine) = fallback {
-                request_transcription(api, wav, Some(engine))
+                request_transcription(api, wav, engine)
                     .await
                     .or(Ok(empty))
             } else {
@@ -201,7 +201,7 @@ async fn transcribe_wav_with(
         Err(primary_error) => {
             let fallback = resolve_asr_fallback(preference, available, primary);
             match fallback {
-                Some(engine) => request_transcription(api, wav, Some(engine))
+                Some(engine) => request_transcription(api, wav, engine)
                     .await
                     .or(Err(primary_error)),
                 None => Err(primary_error),
@@ -278,12 +278,21 @@ where
     let mut buffer = String::new();
     let mut partial = String::new();
     let mut done_text: Option<String> = None;
+    let mut current_event: Option<String> = None;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("Streaming transcription interrupted")?;
         buffer.push_str(&String::from_utf8_lossy(&chunk));
         while let Some(pos) = buffer.find('\n') {
             let line = buffer[..pos].trim_end_matches('\r').to_owned();
             buffer.drain(..=pos);
+            if line.is_empty() {
+                current_event = None;
+                continue;
+            }
+            if let Some(event_name) = line.strip_prefix("event:") {
+                current_event = Some(event_name.trim().to_owned());
+                continue;
+            }
             let Some(data) = line.strip_prefix("data:") else {
                 continue;
             };
@@ -294,6 +303,17 @@ where
             let Ok(payload) = serde_json::from_str::<Value>(data) else {
                 continue;
             };
+            if current_event.as_deref() == Some("error")
+                || payload["type"].as_str() == Some("error")
+                || payload.get("error").is_some_and(|e| !e.is_null())
+            {
+                let message = payload["error"]["message"]
+                    .as_str()
+                    .or_else(|| payload["error"].as_str())
+                    .or_else(|| payload["message"].as_str())
+                    .unwrap_or("Streaming transcription failed");
+                anyhow::bail!("{message}");
+            }
             match payload["type"].as_str() {
                 Some("transcription.delta") => {
                     if let Some(delta) = payload["text"].as_str()
@@ -318,12 +338,6 @@ where
                         duration_ms: payload["duration_ms"].as_u64(),
                     });
                     done_text = Some(done);
-                }
-                Some("error") => {
-                    let message = payload["error"]["message"]
-                        .as_str()
-                        .unwrap_or("Streaming transcription failed");
-                    anyhow::bail!("{message}");
                 }
                 _ => {}
             }

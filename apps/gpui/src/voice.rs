@@ -157,19 +157,21 @@ impl CaptureVad {
         now: Instant,
         events: &UnboundedSender<Event>,
         playback: &PlaybackState,
-    ) {
+    ) -> bool {
         let captured = self.frame(frame, input, output, now);
         if let Some(error) = captured.fallback_error {
             let _ = events.unbounded_send(Event::Voice(VoiceEvent::Notice(format!(
                 "Speech detector unavailable; using the less selective energy fallback: {error}"
             ))));
         }
+        let barge_in = captured.barge_in.is_some();
         if let Some(latency) = captured.barge_in {
             playback.interrupt_now();
             let _ = events.unbounded_send(Event::Voice(VoiceEvent::BargeIn));
             let _ = events.unbounded_send(Event::Voice(VoiceEvent::InterruptLatency(latency)));
         }
         self.emit_capture(events, now);
+        barge_in
     }
 
     fn flush(&mut self, now: Instant) {
@@ -562,6 +564,8 @@ async fn talk_vllm_omni(
                     audio.playback_state.muted.store(stop, Ordering::Relaxed);
                     if stop {
                         audio.playback_state.interrupt_now();
+                        let cancel = json!({ "type": "response.cancel" });
+                        ws.send(Message::Text(cancel.to_string().into())).await?;
                     }
                 }
                 _ => break Ok(TalkOutcome::Ended),
@@ -581,14 +585,17 @@ async fn talk_vllm_omni(
                 let frame = frame.context("Microphone disconnected")?;
                 let now = Instant::now();
                 let input_level = rms(&frame);
-                capture.process_frame(
+                if capture.process_frame(
                     &frame,
                     input_level,
                     audio.playback_state.level(),
                     now,
                     events,
                     &audio.playback_state,
-                );
+                ) {
+                    let cancel = json!({ "type": "response.cancel" });
+                    ws.send(Message::Text(cancel.to_string().into())).await?;
+                }
                 append_pcm_16k(&mut pcm_16k_buf, &frame);
                 while pcm_16k_buf.len() >= VLLM_OMNI_PCM_CHUNK_BYTES {
                     let chunk: Vec<u8> = pcm_16k_buf.drain(..VLLM_OMNI_PCM_CHUNK_BYTES).collect();
@@ -625,11 +632,14 @@ async fn talk_vllm_omni(
                     }
                 });
                 ws.send(Message::Text(item_event.to_string().into())).await?;
-                // Fish Realtime1-Mini uses client_response_create continuation after tool output.
-                let cont_event = json!({ "type": "response.create" });
-                ws.send(Message::Text(cont_event.to_string().into())).await?;
-                if renew_requested && active_tools == 0 {
-                    break Ok(TalkOutcome::Renew);
+                // Wait until all parallel tool calls have submitted their outputs
+                // before requesting a continuation turn.
+                if active_tools == 0 {
+                    let cont_event = json!({ "type": "response.create" });
+                    ws.send(Message::Text(cont_event.to_string().into())).await?;
+                    if renew_requested {
+                        break Ok(TalkOutcome::Renew);
+                    }
                 }
             }
             msg = ws.next() => match msg.context("Voice disconnected")?? {

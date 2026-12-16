@@ -143,20 +143,24 @@ pub fn resolve_asr_engine(
 
 /// The alternate installed interface used when the primary attempt fails or
 /// returns empty text.
+///
+/// Returns `None` when no fallback interface is available, `Some(None)` to fall
+/// back to the default Whisper batch engine, or `Some(Some("streaming-asr"))`
+/// to fall back to Nemotron streaming.
 pub fn resolve_asr_fallback(
     preference: AsrPreference,
     available: AsrAvailability,
     primary: Option<&str>,
-) -> Option<&'static str> {
+) -> Option<Option<&'static str>> {
     if !available.batch || !available.streaming {
         return None;
     }
     let resolved = resolve_asr_engine(preference, available);
     let primary = primary.or(resolved);
     if primary == Some("streaming-asr") {
-        None
+        Some(None)
     } else {
-        Some("streaming-asr")
+        Some(Some("streaming-asr"))
     }
 }
 
@@ -236,11 +240,11 @@ mod tests {
     fn fallback_is_only_configured_when_both_interfaces_are_installed() {
         assert_eq!(
             resolve_asr_fallback(AsrPreference::Auto, BOTH, None),
-            Some("streaming-asr")
+            Some(Some("streaming-asr"))
         );
         assert_eq!(
             resolve_asr_fallback(AsrPreference::Auto, BOTH, Some("streaming-asr")),
-            None
+            Some(None)
         );
         assert_eq!(
             resolve_asr_fallback(AsrPreference::Auto, WHISPER_ONLY, None),
@@ -253,7 +257,7 @@ mod tests {
         assert_eq!(resolve_asr_fallback(AsrPreference::Auto, NEITHER, None), None);
         assert_eq!(
             resolve_asr_fallback(AsrPreference::WhisperCpp, BOTH, None),
-            Some("streaming-asr")
+            Some(Some("streaming-asr"))
         );
     }
 }

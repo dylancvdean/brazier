@@ -429,7 +429,7 @@ fn desktop_start_blocker(
 
 impl Desktop {
     pub(crate) fn advance_computer_auto(&mut self, cx: &mut Context<Self>) {
-        if !self.computer.auto_loop || self.busy || !self.computer.auto_armed {
+        if !self.computer.auto_loop || self.desktop_busy() || !self.computer.auto_armed {
             return;
         }
         let Page::Steps(id) = self.page.clone() else {
@@ -451,7 +451,9 @@ impl Desktop {
         let steps = entries(&self.panel["steps"]);
         let last = steps.last();
         if self.computer.auto_session.as_deref() != Some(id.as_str()) {
-            if last.is_some_and(|step| step["role"] == "user") {
+            if last.is_some_and(|step| step["role"] == "user")
+                || self.panel["proposal"].is_object()
+            {
                 self.computer.auto_session = Some(id.clone());
             } else {
                 self.computer.auto_armed = false;
@@ -1787,8 +1789,11 @@ impl Desktop {
                             .child(
                                 control("deny", "Deny", false, cx)
                                     .danger()
-                                    .disabled(self.busy)
+                                    .disabled(self.desktop_busy())
                                     .on_click(cx.listener(move |v, _, _, cx| {
+                                        if v.desktop_busy() {
+                                            return;
+                                        }
                                         v.start(Job::Work(deny.clone()));
                                         cx.notify();
                                     })),
@@ -1796,8 +1801,11 @@ impl Desktop {
                             .when(location_verified, |t| {
                                 t.child(
                                     control("approve", "Approve once", true, cx)
-                                        .disabled(self.busy)
+                                        .disabled(self.desktop_busy())
                                         .on_click(cx.listener(move |v, _, _, cx| {
+                                            if v.desktop_busy() {
+                                                return;
+                                            }
                                             v.start(Job::Work(approve_button.clone()));
                                             cx.notify();
                                         })),
@@ -2107,7 +2115,8 @@ impl Desktop {
             };
             let right_coords = coords.clone();
             let scroll_coords = coords.clone();
-            let interactive = !pending && !self.busy && image_width > 0. && image_height > 0.;
+            let interactive =
+                !pending && !self.desktop_busy() && image_width > 0. && image_height > 0.;
             viewport = viewport.child(
                 div()
                     .when(split, |d| d.relative().flex_1().min_h_0())
@@ -2217,12 +2226,12 @@ impl Desktop {
             );
         }
         if !pending
-            && !self.busy
+            && !self.desktop_busy()
             && self.preview.as_ref().is_some_and(|(key, _)| key == id)
         {
             viewport = viewport.child(hint("Click or type to drive the browser", cx));
         }
-        if !pending && self.busy {
+        if !pending && self.desktop_busy() {
             viewport = viewport.child(
                 row()
                     .gap_1()

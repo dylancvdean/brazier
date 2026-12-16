@@ -50,6 +50,16 @@ pub(crate) async fn load(api: &Daemon, section: Section) -> Result<Value> {
             let settings = &mut data["settings"];
             settings["key_saved"] = json!(settings["notify_webhook_url"].is_string());
             settings["notify_webhook_url"].take();
+            if let Ok(enriched) = get(api, "/api/v1/automations/jobs").await
+                && enriched["data"].is_array()
+            {
+                data["jobs"] = enriched["data"].clone();
+            }
+        }
+        Voice => {
+            if let Ok(caps) = get(api, "/api/v1/capabilities").await {
+                data["features"] = caps["features"].clone();
+            }
         }
         Engine => data["hardware"] = get(api, "/api/v1/hardware").await?,
         Chat => {

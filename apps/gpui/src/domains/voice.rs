@@ -1127,6 +1127,10 @@ impl Desktop {
             && !self.muted
             && !(self.voice.output_level > 0.01 && !self.voice.playback_muted)
             && self.voice.pending_tool_count() == 0
+            && matches!(
+                self.voice.status_line.as_str(),
+                "" | "Listening" | "Hearing you…" | "Connecting…" | "Speaking…" | "Interrupted"
+            )
         {
             self.voice.status_line = if self.voice.input_level > 0.015 {
                 "Hearing you…".into()

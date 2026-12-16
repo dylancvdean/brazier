@@ -388,6 +388,8 @@ struct Desktop {
     rename_chat: Entity<InputState>,
     rename_chat_id: Option<String>,
     searching: bool,
+    desktop_in_flight: usize,
+    agent_in_flight: usize,
     search_request: u64,
     last_search_query: String,
     draft_nonempty: bool,
@@ -1377,6 +1379,8 @@ impl Desktop {
             notice_timestamp: 0,
             last_status_seen: String::new(),
             last_notice_seen: String::new(),
+            desktop_in_flight: 0,
+            agent_in_flight: 0,
             menu_bar,
             appearance,
             new_title: None,
@@ -2608,6 +2612,14 @@ impl Desktop {
         }
     }
 
+    pub(crate) fn desktop_busy(&self) -> bool {
+        self.busy || self.desktop_in_flight > 0
+    }
+
+    pub(crate) fn agent_busy(&self) -> bool {
+        self.busy || self.agent_in_flight > 0
+    }
+
     fn has_unsaved_edits(&self, cx: &App) -> bool {
         (matches!(self.page, Page::Profile(_)) && self.editor.dirty(cx))
             || (self.picker == Some(Picker::Inference)
@@ -3450,6 +3462,13 @@ impl Desktop {
         if exclusive {
             self.busy = sent;
         }
+        if sent {
+            match kind {
+                session::JobKind::Desktop => self.desktop_in_flight += 1,
+                session::JobKind::Agent => self.agent_in_flight += 1,
+                _ => {}
+            }
+        }
         if starts_generation {
             self.generation.running = sent;
             self.generation.stopping = false;
@@ -3709,8 +3728,10 @@ impl Desktop {
                 }
             }
             JobKind::Desktop => {
+                self.desktop_in_flight = self.desktop_in_flight.saturating_sub(1);
                 self.decision = None;
-                if self.page == Page::Control {
+                let was_control = self.page == Page::Control;
+                if was_control {
                     self.page = Page::Computer;
                     self.panel = Value::Null;
                 }
@@ -3721,7 +3742,12 @@ impl Desktop {
                 {
                     self.preview = None;
                 }
-                self.computer.auto_session = None;
+                if failed || was_control {
+                    self.computer.auto_session = None;
+                }
+            }
+            JobKind::Agent => {
+                self.agent_in_flight = self.agent_in_flight.saturating_sub(1);
             }
             JobKind::Navigate => {
                 if let Some(page) = &self.loading_page
@@ -4732,6 +4758,11 @@ impl Desktop {
                 self.manage.build_trusted = false;
                 self.manage.build_error_plan = None;
                 self.tools_request = false;
+                self.desktop_in_flight = 0;
+                self.agent_in_flight = 0;
+                for note in &self.fields.agent_notes {
+                    note.update(cx, |input, cx| input.set_value("", window, cx));
+                }
                 self.image_cache.clear();
                 self.image_loading.clear();
                 self.manage.integration_status.clear();
@@ -5218,6 +5249,18 @@ impl Desktop {
                     } else {
                         None
                     };
+                let previous_computer_sessions =
+                    if matches!(self.page, Page::Control | Page::Steps(_)) {
+                        self.panel["sessions"].clone()
+                    } else {
+                        Value::Null
+                    };
+                let previous_computer_permissions =
+                    if matches!(self.page, Page::Control | Page::Steps(_)) {
+                        self.panel["permissions"].clone()
+                    } else {
+                        Value::Null
+                    };
                 let preserve_discover_panel =
                     page == Page::Discover && data.is_null() && self.panel["engine"].is_string();
                 self.page = page;
@@ -5244,18 +5287,16 @@ impl Desktop {
                         }
                     }
                 }
-                let previous_computer_sessions = if self.page == Page::Control {
-                    self.panel["sessions"].clone()
-                } else {
-                    Value::Null
-                };
                 if !preserve_discover_panel {
                     let mut data = data;
-                    if self.page == Page::Control
-                        && data["sessions"].is_null()
-                        && !previous_computer_sessions.is_null()
-                    {
-                        data["sessions"] = previous_computer_sessions;
+                    if matches!(self.page, Page::Control | Page::Steps(_)) {
+                        if data["sessions"].is_null() && !previous_computer_sessions.is_null() {
+                            data["sessions"] = previous_computer_sessions;
+                        }
+                        if data["permissions"].is_null() && !previous_computer_permissions.is_null()
+                        {
+                            data["permissions"] = previous_computer_permissions;
+                        }
                     }
                     self.panel = data;
                 }
@@ -5764,6 +5805,8 @@ impl Desktop {
                 };
                 self.loading_page = None;
                 self.busy = false;
+                self.desktop_in_flight = 0;
+                self.agent_in_flight = 0;
                 self.foreground_controls = None;
                 self.controls.clear();
                 let failed = result.is_err();

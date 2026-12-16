@@ -456,7 +456,6 @@ pub(super) enum Record {
 }
 
 impl Record {
-    #[allow(dead_code)]
     pub(super) fn save_label(self, create: bool) -> &'static str {
         match (self, create) {
             (Self::Job, true) => "Create Task",
@@ -1187,7 +1186,7 @@ impl Desktop {
             ))
             .child(row_for(
                 "Minimum free memory",
-                "GiB",
+                "MiB",
                 "min_free_memory_mb",
                 min_mem_presets,
                 true,
@@ -1195,7 +1194,7 @@ impl Desktop {
             ))
             .child(row_for(
                 "Maximum model size",
-                "GiB",
+                "MiB",
                 "max_background_memory_mb",
                 max_model_presets,
                 true,
@@ -1824,19 +1823,39 @@ impl Desktop {
                         .as_str()
                         .or_else(|| job["zot"]["name"].as_str())
                         .filter(|name| !name.is_empty())
+                        .or_else(|| {
+                            job["agent_id"].as_str().and_then(|aid| {
+                                entries(&data["agents"])
+                                    .iter()
+                                    .find(|a| a["id"].as_str() == Some(aid))
+                                    .and_then(|a| a["name"].as_str())
+                            })
+                        })
                         .unwrap_or("Standalone");
                     let effective_model = job["effective_model"]
                         .as_str()
+                        .or_else(|| job["model"].as_str())
                         .filter(|model| !model.is_empty())
                         .map(crate::ember::model_name)
                         .unwrap_or_else(|| "Host default chat model".into());
-                    let tool_count = job["tool_count"]
-                        .as_u64()
-                        .unwrap_or_else(|| entries(&job["effective_tools"]).len() as u64);
+                    let tool_count = job["tool_count"].as_u64().unwrap_or_else(|| {
+                        let effective = entries(&job["effective_tools"]);
+                        if !effective.is_empty() {
+                            effective.len() as u64
+                        } else {
+                            entries(&job["allowed_tools"]).len() as u64
+                        }
+                    });
                     let next_run = job["next_run_at_local"]
                         .as_str()
                         .filter(|next| !next.is_empty())
-                        .map(str::to_owned);
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            job["next_run_at_ms"]
+                                .as_i64()
+                                .filter(|ms| *ms > 0)
+                                .map(crate::foundation::format_datetime_millis)
+                        });
                     let mut job_card = section_card(cx)
                         .gap(px(space::SM))
                         .child(

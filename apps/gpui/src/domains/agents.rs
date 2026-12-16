@@ -620,22 +620,21 @@ impl Desktop {
         let mut actions = row().gap_2().flex_wrap().child(
             control(("decision-deny", index), "Deny", false, cx)
                 .danger()
-                .disabled(self.busy)
+                .disabled(self.agent_busy())
                 .tooltip("Deny this action. An optional note is shared with the agent.")
                 .on_click(cx.listener({
                     let session = decide_session.clone();
                     let run = decide_run.clone();
                     let approval = decide_approval.clone();
                     let approval_key = approval_key.clone();
-                    move |v, _, _, cx| {
-                        let note = v
-                            .fields
-                            .agent_note_for(&approval_key)
-                            .read(cx)
-                            .value()
-                            .trim()
-                            .to_owned();
+                    move |v, _, window, cx| {
+                        if v.agent_busy() {
+                            return;
+                        }
+                        let note_entity = v.fields.agent_note_for(&approval_key).clone();
+                        let note = note_entity.read(cx).value().trim().to_owned();
                         let note = (!note.is_empty()).then_some(note);
+                        note_entity.update(cx, |input, cx| input.set_value("", window, cx));
                         v.start(Job::Work(A::Decide(
                             session.clone(),
                             run.clone(),
@@ -661,7 +660,7 @@ impl Desktop {
                     false,
                     cx,
                 )
-                .disabled(self.busy)
+                .disabled(self.agent_busy())
                 .tooltip(if computer {
                     "Allow computer use for this task session until it ends."
                 } else {
@@ -672,6 +671,9 @@ impl Desktop {
                     let run = decide_run.clone();
                     let approval = decide_approval.clone();
                     move |v, _, _, cx| {
+                        if v.agent_busy() {
+                            return;
+                        }
                         v.start(Job::Work(A::Decide(
                             session.clone(),
                             run.clone(),
@@ -696,13 +698,16 @@ impl Desktop {
                 true,
                 cx,
             )
-            .disabled(self.busy)
+            .disabled(self.agent_busy())
             .tooltip("Allow only this action. Future actions will ask again.")
             .on_click(cx.listener({
                 let session = decide_session.clone();
                 let run = decide_run.clone();
                 let approval = decide_approval.clone();
                 move |v, _, _, cx| {
+                    if v.agent_busy() {
+                        return;
+                    }
                     v.start(Job::Work(A::Decide(
                         session.clone(),
                         run.clone(),
@@ -1898,7 +1903,7 @@ impl Desktop {
             .iter()
             .map(|image| image.data_url.clone())
             .collect();
-        if self.busy || self.agent_options_pending() {
+        if self.agent_busy() || self.agent_options_pending() {
             return;
         }
         if task.is_empty() && images.is_empty() {

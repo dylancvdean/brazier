@@ -182,7 +182,7 @@ pub struct ZotsState {
     pub activity_loading_more: bool,
     turns: HashMap<String, ZotTurn>,
     stream_generation: u64,
-    stream_abort: Option<tokio::task::AbortHandle>,
+    stream_aborts: HashMap<String, (u64, tokio::task::AbortHandle)>,
     detail_request: u64,
     pub error: Option<String>,
     pub show_quiet: bool,
@@ -239,7 +239,7 @@ impl ZotsState {
             activity_loading_more: false,
             turns: HashMap::new(),
             stream_generation: 0,
-            stream_abort: None,
+            stream_aborts: HashMap::new(),
             detail_request: 0,
             error: None,
             show_quiet: false,
@@ -658,7 +658,7 @@ impl Desktop {
 
     pub fn stop_zot_stream(&mut self, cx: &mut Context<Self>) {
         self.zots.stream_generation = self.zots.stream_generation.wrapping_add(1);
-        if let Some(abort) = self.zots.stream_abort.take() {
+        for (_, (_, abort)) in self.zots.stream_aborts.drain() {
             abort.abort();
         }
         let had_turn = !self.zots.turns.is_empty();
@@ -734,13 +734,20 @@ impl Desktop {
             .await?;
             read_zot_stream(resp, tx).await
         });
-        self.zots.stream_abort = Some(handle.abort_handle());
+        self.zots
+            .stream_aborts
+            .insert(agent_id.clone(), (stream, handle.abort_handle()));
 
         cx.spawn(async move |this, cx| {
             while let Some(delta) = rx.next().await {
                 if this
                     .update(cx, |v, cx| {
-                        if v.connection_generation == host && v.zots.stream_generation == stream {
+                        let current_stream = v
+                            .zots
+                            .stream_aborts
+                            .get(&agent_id)
+                            .is_some_and(|(gen_id, _)| *gen_id == stream);
+                        if v.connection_generation == host && current_stream {
                             let selected = v.zots.selected_id.as_deref() == Some(&agent_id);
                             let follow = selected && v.zot_is_near_bottom();
                             if let Some(turn) = v.zots.turns.get_mut(&agent_id) {
@@ -761,10 +768,15 @@ impl Desktop {
             }
             let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
-                if v.connection_generation != host || v.zots.stream_generation != stream {
+                let current_stream = v
+                    .zots
+                    .stream_aborts
+                    .get(&agent_id)
+                    .is_some_and(|(gen_id, _)| *gen_id == stream);
+                if v.connection_generation != host || !current_stream {
                     return;
                 }
-                v.zots.stream_abort = None;
+                v.zots.stream_aborts.remove(&agent_id);
                 v.zots.turns.remove(&agent_id);
                 if v.zots.selected_id.as_deref() != Some(&agent_id) {
                     return;
@@ -850,7 +862,7 @@ impl Desktop {
             (
                 agent["is_primary"] != true,
                 agent["status"] == "retired",
-                agent["created_at_ms"].as_i64().unwrap_or_default(),
+                agent["created_at"].as_str().unwrap_or_default().to_owned(),
             )
         });
         let access = &self.panel["access"];
@@ -866,7 +878,10 @@ impl Desktop {
             let id = text(&agent["id"]);
             let name = text(&agent["name"]);
             let status = text(&agent["status"]);
-            let unread = agent["unread_count"].as_u64().unwrap_or(0);
+            let unread = self.panel["unread_counts"][&id]
+                .as_u64()
+                .or_else(|| agent["unread_count"].as_u64())
+                .unwrap_or(0);
             let selected = self.zots.selected_id.as_deref() == Some(id.as_str());
             if status == "retired" {
                 has_retired = true;
@@ -1302,37 +1317,40 @@ impl Desktop {
                 )
                 .child(div().flex_1().min_w_0().text_size(px(12.)).child(message))
                 .child(
-                    task(
-                        "zot-host-recover",
-                        action_label,
-                        if patch.is_null() {
-                            Command::Configure(Change::Automation(
-                                Method::POST,
-                                "resume".into(),
-                                json!({}),
-                            ))
-                        } else {
-                            let (fallback_timezone, fallback_offset) = local_timezone();
-                            let timezone = self.panel["system_timezone"]
+                    control("zot-host-recover", action_label, true, cx)
+                        .disabled(self.busy || self.zots.loading)
+                        .on_click(cx.listener({
+                            let patch = patch.clone();
+                            let system_timezone = self.panel["system_timezone"]
                                 .as_str()
                                 .filter(|zone| !zone.is_empty())
-                                .map(str::to_owned)
-                                .unwrap_or(fallback_timezone);
-                            let offset = self.panel["system_utc_offset_minutes"]
-                                .as_i64()
-                                .unwrap_or(fallback_offset);
-                            let mut body = patch;
-                            body["timezone"] = json!(timezone);
-                            body["utc_offset_minutes"] = json!(offset);
-                            Command::Configure(Change::Automation(
-                                Method::PUT,
-                                "settings".into(),
-                                body,
-                            ))
-                        },
-                        cx,
-                    )
-                    .disabled(self.busy),
+                                .map(str::to_owned);
+                            let system_offset = self.panel["system_utc_offset_minutes"].as_i64();
+                            move |v, _, _, cx| {
+                                if patch.is_null() {
+                                    v.zot_mutate(
+                                        Method::POST,
+                                        "/api/v1/automations/resume".into(),
+                                        json!({}),
+                                        cx,
+                                    );
+                                } else {
+                                    let (fallback_timezone, fallback_offset) = local_timezone();
+                                    let timezone =
+                                        system_timezone.clone().unwrap_or(fallback_timezone);
+                                    let offset = system_offset.unwrap_or(fallback_offset);
+                                    let mut body = patch.clone();
+                                    body["timezone"] = json!(timezone);
+                                    body["utc_offset_minutes"] = json!(offset);
+                                    v.zot_mutate(
+                                        Method::PUT,
+                                        "/api/v1/automations/settings".into(),
+                                        body,
+                                        cx,
+                                    );
+                                }
+                            }
+                        })),
                 )
                 .child(task(
                     "zot-host-automations",
@@ -1378,17 +1396,21 @@ impl Desktop {
                                 .child("No web or extra tools are enabled for this Zot. It can still manage its own tasks, but cannot browse or use host tools."),
                         )
                         .child(
-                            task(
-                                "zot-enable-web-tools",
-                                "Enable web access",
-                                Command::Configure(Change::Automation(
-                                    Method::PATCH,
-                                    format!("agents/{enable_tools_id}"),
-                                    json!({"allowed_tools": DEFAULT_ZOT_TOOLS}),
-                                )),
-                                cx,
-                            )
-                            .disabled(self.busy || self.zots.loading),
+                            control("zot-enable-web-tools", "Enable web access", true, cx)
+                                .disabled(self.busy || self.zots.loading)
+                                .on_click(cx.listener({
+                                    let enable_tools_id = enable_tools_id.clone();
+                                    move |v, _, _, cx| {
+                                        v.zot_mutate(
+                                            Method::PATCH,
+                                            format!(
+                                                "/api/v1/automations/agents/{enable_tools_id}"
+                                            ),
+                                            json!({"allowed_tools": DEFAULT_ZOT_TOOLS}),
+                                            cx,
+                                        );
+                                    }
+                                })),
                         )
                         .child(
                             control("zot-choose-tools", "Choose tools", false, cx).on_click(
@@ -2448,30 +2470,6 @@ impl Desktop {
                                                     json!({}),
                                                     cx,
                                                 );
-                                            },
-                                        )),
-                                    )
-                                })
-                                .when_some(agent["status"].as_str().filter(|s| *s != "completed" && *s != "retired"), |r, _| {
-                                    r.child(
-                                        control(
-                                            "zot-complete-host",
-                                            "Complete Zot",
-                                            false,
-                                            cx,
-                                        )
-                                        .disabled(self.zots.loading)
-                                        .on_click(cx.listener(
-                                            move |v, _, _, cx| {
-                                                let id = v.zots.selected_id.clone().unwrap_or_default();
-                                                if !id.is_empty() {
-                                                    v.zot_mutate(
-                                                        Method::PATCH,
-                                                        format!("/api/v1/automations/agents/{id}"),
-                                                        json!({"status": "completed"}),
-                                                        cx,
-                                                    );
-                                                }
                                             },
                                         )),
                                     )

@@ -251,15 +251,15 @@ impl Form {
         if matches!(section, Mcp | Remote) && self.editing.as_ref().is_some_and(Value::is_null) {
             return "Add Server";
         }
-        if section == Automations && self.record.is_some() {
+        if section == Automations
+            && let Some(record) = self.record
+        {
             let creating = self
                 .editing
                 .as_ref()
                 .and_then(|source| source["id"].as_str())
                 .is_none();
-            if creating {
-                return "Create";
-            }
+            return record.save_label(creating);
         }
         "Save Changes"
     }

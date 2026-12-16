@@ -110,6 +110,12 @@ impl Desktop {
                     self.queue_agent(id, interrupt.then(|| text(&run["id"])), window, cx);
                 }
             } else {
+                if self.agent_busy() {
+                    return;
+                }
+                self.fields
+                    .agent
+                    .update(cx, |input, cx| input.set_value("", window, cx));
                 self.agent_images.clear();
                 self.agent_audio.clear();
                 self.status.clear();
