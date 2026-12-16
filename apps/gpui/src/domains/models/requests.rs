@@ -758,15 +758,10 @@ pub(crate) async fn execute(
             } else {
                 crate::configure::capability_patch(&profile)
             };
-            if reset {
-                // Reset clears local capability overrides too.
-                crate::configure::save_capability_overrides_for(&scope, &id, &patch)?;
-            } else {
-                crate::configure::save_capability_overrides_for(&scope, &id, &patch)?;
-            }
             crate::configure::strip_capability_overrides(&mut profile);
             crate::configure::strip_capability_overrides(&mut original);
             save_profile(api, &id, &profile, &original).await?;
+            crate::configure::save_capability_overrides_for(&scope, &id, &patch)?;
             *notice = if profile.is_null() { "Profile reset" } else { "Model settings saved" }.into();
             Page::Profile(id)
         }

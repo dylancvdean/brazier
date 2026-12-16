@@ -232,7 +232,12 @@ impl State {
             .unwrap_or(&Value::Null);
         let defaults = &bundle["defaults"];
         let integrated = panel["hardware"]["target"] == "integrated"
-            || panel["runtime"]["target"] == "integrated";
+            || panel["runtime"]["target"] == "integrated"
+            || matches!(
+                panel["hardware"]["gpu_kind"].as_str(),
+                Some("amd_apu" | "intel_igpu" | "integrated")
+            )
+            || panel["hardware"]["integrated_gpu"] == true;
         for name in [
             "width",
             "height",

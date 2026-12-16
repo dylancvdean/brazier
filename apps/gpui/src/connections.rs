@@ -145,7 +145,12 @@ impl Connections {
         }
     }
 
-    fn edit(&mut self, profile: Option<&Profile>, w: &mut Window, cx: &mut Context<Desktop>) {
+    pub(crate) fn edit(
+        &mut self,
+        profile: Option<&Profile>,
+        w: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
         self.tab = Tab::Add;
         self.editing = profile.map(|p| p.id.clone());
         self.editing_profile = profile.cloned();
@@ -470,6 +475,25 @@ impl Desktop {
                                 cx.notify();
                             });
                         }).detach();
+                    })),
+            );
+            #[cfg(mac_bundle)]
+            let actions = actions.child(
+                control("scan-invite", "Scan QR Code", false, cx)
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|_, _, w, cx| {
+                        cx.spawn_in(w, async move |view, cx| {
+                            let Some(code) = crate::pairing::scan_qr().await else {
+                                return;
+                            };
+                            let _ = view.update_in(cx, |v, w, cx| {
+                                v.connections
+                                    .code
+                                    .update(cx, |s, cx| s.set_value(code, w, cx));
+                                cx.notify();
+                            });
+                        })
+                        .detach();
                     })),
             );
             let paste = control("paste-invite", "Paste", false, cx)

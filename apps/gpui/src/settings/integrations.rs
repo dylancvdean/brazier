@@ -230,6 +230,23 @@ impl Desktop {
         };
         let body = match integration(section, &existing, self.settings.original.clone(), patch) {
             Ok(Some(Change::Integration(_, _, body))) => body,
+            Ok(None) if existing.is_object() => {
+                // Allow testing an unmodified existing server configuration.
+                match integration(section, &Value::Null, existing.clone(), json!({})) {
+                    Ok(Some(Change::Integration(_, _, body))) => body,
+                    Ok(_) => {
+                        self.settings.draft_test =
+                            Some(json!({"error": "Complete the required fields before testing."}));
+                        cx.notify();
+                        return;
+                    }
+                    Err(error) => {
+                        self.settings.draft_test = Some(json!({"error": error.to_string()}));
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
             Ok(_) => {
                 self.settings.draft_test =
                     Some(json!({"error": "Complete the required fields before testing."}));
@@ -369,7 +386,12 @@ impl Desktop {
             }
             if !mcp {
                 let existing = existing.clone();
-                let test_label = if self.settings.draft_test.is_some() {
+                let test_label = if self
+                    .settings
+                    .draft_test
+                    .as_ref()
+                    .is_some_and(Value::is_null)
+                {
                     "Testing draft…"
                 } else {
                     "Test Draft"

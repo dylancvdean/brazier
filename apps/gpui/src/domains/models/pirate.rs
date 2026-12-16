@@ -141,6 +141,8 @@ impl Form {
             LIMITS.map(|(_, label)| cx.new(|cx| InputState::new(w, cx).placeholder(label)));
         cx.subscribe(&query, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
+        cx.subscribe(&key, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
         Self {
             query,
             key,
@@ -442,7 +444,7 @@ impl Desktop {
                                 if revision.is_empty() {
                                     "main".to_owned()
                                 } else {
-                                    format!("rev {}", &revision[..revision.len().min(12)])
+                                    format!("rev {}", revision.chars().take(12).collect::<String>())
                                 },
                                 if fallback {
                                     "HTTP fallback".to_owned()
@@ -797,9 +799,13 @@ impl Desktop {
                             self.busy
                                 || self.manage.pirate.key.read(cx).value().trim().is_empty(),
                         )
-                        .on_click(cx.listener(|v, _, _w, cx| {
+                        .on_click(cx.listener(|v, _, w, cx| {
                             let key = v.manage.pirate.key.read(cx).value().trim().to_owned();
                             if !key.is_empty() {
+                                v.manage
+                                    .pirate
+                                    .key
+                                    .update(cx, |input, cx| input.set_value("", w, cx));
                                 v.pirate(Operation::Key(key), cx);
                             }
                         })),

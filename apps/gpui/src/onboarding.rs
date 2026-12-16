@@ -216,7 +216,7 @@ impl Desktop {
                 let mut modes = data["modes"].clone();
                 if modes.is_object() && modes["computer"] != true {
                     modes["computer"] = json!(true);
-                    crate::workspace::post(
+                    crate::workspace::put(
                         &client,
                         crate::workspace::MODES,
                         json!({"modes": modes}),
@@ -570,7 +570,7 @@ impl Desktop {
         self.welcome.error = None;
         self.welcome.queued.clear();
         let handle = self.runtime.spawn(async move {
-            let data = checked(client.request(Method::GET, "/api/v1/models/recommendations"))
+            let data = checked(client.request(Method::GET, "/api/v1/recommendations"))
                 .await?
                 .json::<Value>()
                 .await?;
@@ -867,7 +867,6 @@ impl Desktop {
             .on_click(cx.listener(|v, _, _, cx| {
                 if v.host != "This computer" && !v.busy {
                     v.start(Job::Connect(None));
-                    v.welcome_load_background(cx);
                     cx.notify();
                 }
             })),
@@ -1512,13 +1511,16 @@ impl Desktop {
                 );
                 continue;
             }
-            let name = text(&rec["display_name"]);
-            let title = if name.is_empty() {
-                text(&rec["model_name"])
-            } else {
-                name
-            };
-            let detail = text(&rec["reason"]);
+            let title = ["label", "display_name", "model_name"]
+                .into_iter()
+                .find_map(|field| rec[field].as_str().filter(|s| !s.is_empty()))
+                .unwrap_or_default()
+                .to_owned();
+            let detail = ["summary", "reason"]
+                .into_iter()
+                .find_map(|field| rec[field].as_str().filter(|s| !s.is_empty()))
+                .unwrap_or_default()
+                .to_owned();
             let queued_key = format!("{key}:{idx}");
             let queued = w.queued.contains(&queued_key);
             let rec_clone = rec.clone();
@@ -1534,7 +1536,11 @@ impl Desktop {
             if let Some(bytes) = rec["bytes"].as_u64().filter(|b| *b > 0) {
                 meta.push(format!("{:.1} GB", bytes as f64 / 1e9));
             }
-            if let Some(context) = rec["context_length"].as_u64() {
+            if let Some(context) = rec["context_tokens"]
+                .as_u64()
+                .or_else(|| rec["context_length"].as_u64())
+                .filter(|c| *c > 0)
+            {
                 meta.push(format!("{}K context", context / 1024));
             }
             if let Some(repo) = rec["repo_id"].as_str().filter(|r| !r.is_empty()) {

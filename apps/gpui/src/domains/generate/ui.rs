@@ -367,7 +367,10 @@ impl Desktop {
         cx.spawn(async move |view, cx| {
             let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = view.update(cx, |v, cx| {
-                if v.host != host || v.connection_generation != generation {
+                if v.page != Page::Generate
+                    || v.host != host
+                    || v.connection_generation != generation
+                {
                     return;
                 }
                 v.generation.history_loading_more = false;

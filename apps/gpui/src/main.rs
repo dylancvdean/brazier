@@ -4737,6 +4737,7 @@ impl Desktop {
                 self.manage.description_open = None;
                 self.manage.description_loading = None;
                 self.manage.access_requests.clear();
+                self.manage.hf_access_requests.clear();
                 self.manage.access_loaded = false;
                 self.manage.access_loading = false;
                 self.manage.access_error = None;
@@ -5343,8 +5344,10 @@ impl Desktop {
                         }
                     }
                     Page::Discover => {
-                        if !domains::models::discover_engine_supported(self.manage.discover_engine)
-                        {
+                        if !domains::models::discover_engine_supported_for(
+                            self.manage.discover_engine,
+                            &self.manage.hardware,
+                        ) {
                             self.manage.discover_engine = "llama.cpp";
                         }
                         if self.manage.discover_source == manage_extras::DiscoverSource::HuggingFace

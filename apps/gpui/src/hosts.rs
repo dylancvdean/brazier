@@ -204,17 +204,27 @@ pub fn classify_probe_error(raw: &str) -> HostState {
     HostState::Unreachable
 }
 
-async fn ping(api: &Daemon, expected_boot_id: Option<&str>) -> std::result::Result<Value, String> {
-    let path = match expected_boot_id.filter(|id| !id.is_empty()) {
-        Some(id) => format!("/api/v1/daemon/ping?expected_boot_id={id}"),
-        None => "/api/v1/daemon/ping".to_owned(),
-    };
-    let response = checked(
-        api.request(Method::GET, &path)
-            .timeout(Duration::from_secs(10)),
-    )
-    .await
-    .map_err(|error| format!("{error:#}"))?;
+async fn ping(
+    api: &Daemon,
+    expected_boot_id: Option<&str>,
+    expected_instance_id: Option<&str>,
+) -> std::result::Result<Value, String> {
+    let mut query = Vec::new();
+    if let Some(id) = expected_boot_id.filter(|id| !id.is_empty()) {
+        query.push(("expected_boot_id", id));
+    }
+    if let Some(id) = expected_instance_id.filter(|id| !id.is_empty()) {
+        query.push(("expected_instance_id", id));
+    }
+    let mut request = api
+        .request(Method::GET, "/api/v1/daemon/ping")
+        .timeout(Duration::from_secs(10));
+    if !query.is_empty() {
+        request = request.query(&query);
+    }
+    let response = checked(request)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
     response
         .json::<Value>()
         .await
@@ -228,9 +238,13 @@ async fn probe_saved(
     let connected = pairing::reconnect(id)
         .await
         .map_err(|error| format!("{error:#}"))?;
-    ping(&connected.daemon, expected_boot_id)
-        .await
-        .map_err(|error| format!("{error:#}"))
+    ping(
+        &connected.daemon,
+        expected_boot_id,
+        connected.profile.daemon_instance_id.as_deref(),
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))
 }
 
 async fn probe_session(api: &Daemon, path: &str) -> std::result::Result<Value, String> {
@@ -532,9 +546,14 @@ impl Desktop {
             let api = api.background_client();
             let key = active_key.clone();
             let expected_boot = previous_active_boot.clone();
-            let handle = self
-                .runtime
-                .spawn(async move { ping(&api, expected_boot.as_deref()).await });
+            let expected_instance = self
+                .hosts
+                .current
+                .as_ref()
+                .and_then(|profile| profile.daemon_instance_id.clone());
+            let handle = self.runtime.spawn(async move {
+                ping(&api, expected_boot.as_deref(), expected_instance.as_deref()).await
+            });
             cx.spawn(async move |this, cx| {
                 let result = handle
                     .await
@@ -629,13 +648,17 @@ impl Desktop {
         profile_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let probe = self.hosts.probe_generation.wrapping_add(1);
-        self.hosts.probe_generation = probe;
+        let probe = self.hosts.probe_generation;
         let previous_boot = self
             .hosts
             .health
             .get(&key)
             .and_then(|health| health.boot_id.clone());
+        let expected_instance = self
+            .hosts
+            .current
+            .as_ref()
+            .and_then(|profile| profile.daemon_instance_id.clone());
         self.hosts.health.insert(
             key.clone(),
             HostHealth {
@@ -678,12 +701,17 @@ impl Desktop {
                 });
             })
             .detach();
-        } else if let Some(api) = self.queue_client.as_ref().map(|client| client.api()) {
+        } else if let Some(api) = self
+            .queue_client
+            .as_ref()
+            .map(|client| client.api())
+            .filter(|api| key != local_health_key() || api.is_local())
+        {
             let api = api.background_client();
             let health_key = key.clone();
-            let handle = self
-                .runtime
-                .spawn(async move { ping(&api, previous_boot.as_deref()).await });
+            let handle = self.runtime.spawn(async move {
+                ping(&api, previous_boot.as_deref(), expected_instance.as_deref()).await
+            });
             cx.spawn(async move |this, cx| {
                 let result = handle
                     .await
@@ -976,12 +1004,12 @@ impl Desktop {
 
     fn host_context_menu(
         &self,
+        pos: usize,
         option: HostOption,
         content: AnyElement,
         cx: &Context<Self>,
     ) -> AnyElement {
         let weak = cx.weak_entity();
-        let trigger = option.clone();
         let menu_option = option.clone();
         let in_popover = self.picker == Some(Picker::Hosts);
         div()
@@ -992,8 +1020,8 @@ impl Desktop {
             .when(!in_popover, |d| d.w_full())
             .when(in_popover, |d| {
                 d.on_mouse_move(cx.listener(move |v, _, _, cx| {
-                    if v.hosts.selected != trigger.index {
-                        v.hosts.selected = trigger.index;
+                    if v.hosts.selected != pos {
+                        v.hosts.selected = pos;
                         cx.notify();
                     }
                 }))
@@ -1042,11 +1070,14 @@ impl Desktop {
                 }));
                 if let Some(profile) = o.profile.clone() {
                     let id = profile.id.clone();
+                    let edit_profile = profile.clone();
                     items.push(PopupMenuItem::new("Edit Host in Connections…").on_click({
                         let weak = weak.clone();
                         move |_, window, cx| {
+                            let edit_profile = edit_profile.clone();
                             let _ = weak.update(cx, |view, cx| {
                                 view.open_connections(window, cx);
+                                view.connections.edit(Some(&edit_profile), window, cx);
                             });
                         }
                     }));
@@ -1112,13 +1143,13 @@ impl Desktop {
             .max_h(px(260.))
             .gap(px(2.));
         let hosts_picker = self.picker == Some(Picker::Hosts);
-        for option in &options {
-            let highlighted = hosts_picker && self.hosts.selected == option.index;
+        for (pos, option) in options.iter().enumerate() {
+            let highlighted = hosts_picker && self.hosts.selected == pos;
             let button = self.host_row(option, highlighted, cx);
             let button_el = button.on_click(cx.listener({
                 let index = option.index;
                 move |v, _, w, cx| {
-                    v.hosts.selected = index;
+                    v.hosts.selected = pos;
                     v.activate_host(index, w, cx);
                 }
             }));
@@ -1132,6 +1163,7 @@ impl Desktop {
                         .flex_shrink_0()
                         .w_full()
                         .child(div().flex_1().min_w_0().child(self.host_context_menu(
+                            pos,
                             option.clone(),
                             content,
                             cx,
@@ -1139,7 +1171,7 @@ impl Desktop {
                         .child(action),
                 );
             } else {
-                rows = rows.child(self.host_context_menu(option.clone(), content, cx));
+                rows = rows.child(self.host_context_menu(pos, option.clone(), content, cx));
             }
         }
         column()

@@ -644,6 +644,8 @@ impl Editor {
                         let display = field_display(key, value);
                         area.update(cx, |v, cx| v.set_value(display, window, cx));
                     }
+                    cx.subscribe(&area, |_, _, _: &InputEvent, cx| cx.notify())
+                        .detach();
                     areas.insert(key, area);
                     order.push((key, true));
                     continue;
@@ -654,6 +656,8 @@ impl Editor {
                     let display = field_display(key, value);
                     input.update(cx, |v, cx| v.set_value(display, window, cx));
                 }
+                cx.subscribe(&input, |_, _, _: &InputEvent, cx| cx.notify())
+                    .detach();
                 fields.push((key, ty, input));
                 order.push((key, false));
             }
@@ -1106,20 +1110,28 @@ pub const ENGINES: &[(&str, &str, &str)] = &[
     ("whisperkit", "argmaxinc/argmax-oss-swift", "main"),
 ];
 
-fn host_platform() -> &'static str {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "macos-arm64",
-        ("macos", _) => "macos-x64",
-        ("linux", "aarch64") => "linux-arm64",
+pub(crate) fn host_platform_for(hardware: &Value) -> &'static str {
+    let os = hardware["os"].as_str().unwrap_or(std::env::consts::OS);
+    let arch = hardware["architecture"]
+        .as_str()
+        .or_else(|| hardware["arch"].as_str())
+        .unwrap_or(std::env::consts::ARCH);
+    match (
+        os.to_ascii_lowercase().as_str(),
+        arch.to_ascii_lowercase().as_str(),
+    ) {
+        ("macos" | "darwin", "aarch64" | "arm64") => "macos-arm64",
+        ("macos" | "darwin", _) => "macos-x64",
+        ("linux", "aarch64" | "arm64") => "linux-arm64",
         ("linux", _) => "linux-x64",
-        ("windows", "aarch64") => "windows-arm64",
+        ("windows", "aarch64" | "arm64") => "windows-arm64",
         ("windows", _) => "windows-x64",
         _ => "unsupported",
     }
 }
 
-pub(crate) fn build_engine_supported(engine: &str) -> bool {
-    let platform = host_platform();
+pub(crate) fn build_engine_supported_for(engine: &str, hardware: &Value) -> bool {
+    let platform = host_platform_for(hardware);
     match engine {
         "llama.cpp" | "whisper.cpp" | "stable-diffusion.cpp" => platform != "unsupported",
         "mlx-lm" | "mlx-vlm" | "fish-mlx" | "whisperkit" => platform == "macos-arm64",
@@ -1130,20 +1142,26 @@ pub(crate) fn build_engine_supported(engine: &str) -> bool {
     }
 }
 
-pub(crate) fn build_targets_for(engine: &str) -> Vec<&'static str> {
+pub(crate) fn build_targets_for_hardware(engine: &str, hardware: &Value) -> Vec<&'static str> {
+    let platform = host_platform_for(hardware);
     if engine == "vllm" {
-        return if host_platform() == "macos-arm64" {
+        return if platform == "macos-arm64" {
             vec!["metal"]
         } else {
             vec!["cpu", "cuda", "rocm"]
         };
     }
-    match host_platform() {
+    match platform {
         "macos-arm64" | "macos-x64" => vec!["auto", "cpu", "metal"],
         "linux-x64" | "linux-arm64" => vec!["auto", "cpu", "cuda", "rocm", "vulkan", "sycl"],
         "windows-x64" | "windows-arm64" => vec!["auto", "cpu", "cuda", "vulkan"],
         _ => vec!["auto", "cpu"],
     }
+}
+
+#[cfg(test)]
+pub(crate) fn build_targets_for(engine: &str) -> Vec<&'static str> {
+    build_targets_for_hardware(engine, &Value::Null)
 }
 
 pub(crate) fn build_repo_trusted(engine: &str, repository: &str) -> bool {
@@ -1257,9 +1275,15 @@ impl Build {
             state.set_value(name_value.to_owned(), window, cx)
         });
     }
-    fn choose(&mut self, i: usize, window: &mut Window, cx: &mut Context<Desktop>) {
+    fn choose(
+        &mut self,
+        i: usize,
+        hardware: &Value,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
         self.engine = i;
-        let targets = build_targets_for(ENGINES[i].0);
+        let targets = build_targets_for_hardware(ENGINES[i].0, hardware);
         if !targets.contains(&self.target) {
             self.target = targets.first().copied().unwrap_or("auto");
         }
@@ -1278,18 +1302,18 @@ impl Build {
         })
     }
 
-    fn plan(&self, cx: &App) -> Result<Value> {
+    fn plan(&self, hardware: &Value, cx: &App) -> Result<Value> {
         let mut plan = self.source(cx);
         let engine = plan["engine"].as_str().unwrap_or_default();
         ensure!(
-            build_engine_supported(engine),
-            "{engine} is not supported on this platform."
+            build_engine_supported_for(engine, hardware),
+            "{engine} is not supported on this host."
         );
         let target = plan["target"].as_str().unwrap_or_default();
-        let allowed = build_targets_for(engine);
+        let allowed = build_targets_for_hardware(engine, hardware);
         ensure!(
             allowed.contains(&target),
-            "{} is not a valid target for {engine} on this platform.",
+            "{} is not a valid target for {engine} on this host.",
             target
         );
         let url = reqwest::Url::parse(plan["repository"].as_str().unwrap_or_default())
@@ -2444,7 +2468,7 @@ impl Desktop {
             ));
         let mut engine_rows = column().gap_1();
         for (i, (engine, repository, _)) in ENGINES.iter().enumerate() {
-            if !build_engine_supported(engine) {
+            if !build_engine_supported_for(engine, &self.manage.hardware) {
                 continue;
             }
             let mut reason = String::new();
@@ -2461,7 +2485,8 @@ impl Desktop {
                 control(("engine", i), *engine, self.build.engine == i, cx)
                     .tooltip(format!("{engine} · {repository}"))
                     .on_click(cx.listener(move |v, _, w, cx| {
-                        v.build.choose(i, w, cx);
+                        let hw = v.manage.hardware.clone();
+                        v.build.choose(i, &hw, w, cx);
                         v.manage.build_trusted = false;
                         cx.notify()
                     })),
@@ -2475,7 +2500,7 @@ impl Desktop {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let valid_targets = build_targets_for(current_engine);
+        let valid_targets = build_targets_for_hardware(current_engine, &self.manage.hardware);
         let mut target_choices = column().gap_2();
         let mut target_row = row().gap_1().flex_wrap();
         let mut target_details = column().gap_1();
@@ -2693,7 +2718,7 @@ impl Desktop {
                         control("preview-build", "Preview Plan", false, cx)
                             .disabled(self.busy || self.manage.build_running)
                             .on_click(cx.listener(|v, _, _, cx| {
-                                match v.build.plan(cx) {
+                                match v.build.plan(&v.manage.hardware, cx) {
                                     Ok(plan) => v.start(Job::Work(Command::ModelManage(
                                         crate::domains::models::requests::Edit::BuildPlan(plan),
                                     ))),
@@ -2780,7 +2805,7 @@ impl Desktop {
                             "Confirm you trust the source repository first".into()
                         })
                         .on_click(cx.listener(|v, _, _, cx| {
-                            match v.build.plan(cx) {
+                            match v.build.plan(&v.manage.hardware, cx) {
                                 Ok(plan) => {
                                     v.manage.build_error = None;
                                     v.manage.build_error_plan = None;

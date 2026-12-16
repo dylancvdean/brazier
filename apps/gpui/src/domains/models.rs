@@ -1658,6 +1658,7 @@ impl Desktop {
                         })),
                 );
             }
+            let setup_active = setup.is_some_and(|setup| setup["can_cancel"] == true);
             if !entries(&entry["files"]).is_empty() {
                 let gb = entry["bytes"].as_u64().unwrap_or_default() as f64 / 1e9;
                 let mut included = Vec::new();
@@ -1701,7 +1702,6 @@ impl Desktop {
                 } else {
                     format!("Set up {} · {gb:.1} GB{included}", text(&entry["quant"]))
                 };
-                let setup_active = setup.is_some_and(|setup| setup["can_cancel"] == true);
                 card_div = card_div.child(
                     task(
                         key,
@@ -1721,49 +1721,49 @@ impl Desktop {
                 if let Some(setup) = setup {
                     card_div = card_div.child(self.setup_row(setup, true, cx));
                 }
-                if gated_blocked {
-                    card_div = card_div.child(caption(
-                        "Save a Hugging Face token above to install this gated model.",
-                        cx,
-                    ));
-                }
-                if entry["gated"] == true {
-                    let gated_repos: Vec<String> = if key == "image" || key == "video" {
-                        entries(&entry["gated_repos"])
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    } else {
-                        entry["repo_id"]
-                            .as_str()
-                            .filter(|repo| !repo.is_empty())
-                            .map(|repo| vec![repo.to_owned()])
-                            .unwrap_or_default()
-                    };
-                    for (gi, repo) in gated_repos.into_iter().enumerate() {
-                        let url = format!("https://huggingface.co/{repo}");
-                        let repo_click = repo.clone();
-                        card_div = card_div.child(
-                            row()
-                                .gap_2()
-                                .flex_wrap()
-                                .items_center()
-                                .child(caption(format!("Gated repository · {repo}"), cx))
-                                .child(
-                                    control(
-                                        ("recommended-request-access", category_index * 16 + gi),
-                                        "Request access",
-                                        false,
-                                        cx,
-                                    )
-                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                        cx.open_url(&url);
-                                        v.add_access_request(repo_click.clone(), cx);
-                                    })),
-                                ),
-                        );
-                    }
+            }
+            if gated_blocked {
+                card_div = card_div.child(caption(
+                    "Save a Hugging Face token above to install this gated model.",
+                    cx,
+                ));
+            }
+            if entry["gated"] == true {
+                let gated_repos: Vec<String> = if key == "image" || key == "video" {
+                    entries(&entry["gated_repos"])
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                } else {
+                    entry["repo_id"]
+                        .as_str()
+                        .filter(|repo| !repo.is_empty())
+                        .map(|repo| vec![repo.to_owned()])
+                        .unwrap_or_default()
+                };
+                for (gi, repo) in gated_repos.into_iter().enumerate() {
+                    let url = format!("https://huggingface.co/{repo}");
+                    let repo_click = repo.clone();
+                    card_div = card_div.child(
+                        row()
+                            .gap_2()
+                            .flex_wrap()
+                            .items_center()
+                            .child(caption(format!("Gated repository · {repo}"), cx))
+                            .child(
+                                control(
+                                    ("recommended-request-access", category_index * 16 + gi),
+                                    "Request access",
+                                    false,
+                                    cx,
+                                )
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    cx.open_url(&url);
+                                    v.add_access_request(repo_click.clone(), cx);
+                                })),
+                            ),
+                    );
                 }
             }
             let mut bundle_buttons = row().gap_2().flex_wrap();
@@ -1804,7 +1804,13 @@ impl Desktop {
                             A::Recommended(key, part_entry),
                             cx,
                         )
-                        .disabled(self.busy || installed_entry),
+                        .disabled(
+                            self.busy
+                                || installed_entry
+                                || setup_active
+                                || gated_blocked
+                                || entry["unresolved"].is_string(),
+                        ),
                     );
                 }
             }
@@ -2168,11 +2174,21 @@ impl Desktop {
         }
         for (i, s) in entries(&data["sources"]).iter().enumerate() {
             let sid = text(&s["id"]);
-            let skind = s["backend"]
-                .as_str()
-                .or_else(|| s["kind"].as_str())
-                .unwrap_or_default()
-                .to_owned();
+            let is_wikipedia = entries(&data["wikipedia"]["installed"])
+                .iter()
+                .any(|wiki| wiki["id"].as_str() == Some(sid.as_str()))
+                || s["homepage"]
+                    .as_str()
+                    .is_some_and(|url| url.contains(".wikipedia.org"));
+            let skind = if is_wikipedia {
+                "wikipedia".to_owned()
+            } else {
+                s["backend"]
+                    .as_str()
+                    .or_else(|| s["kind"].as_str())
+                    .unwrap_or_default()
+                    .to_owned()
+            };
             let title = text(&s["title"]);
             let status = text(&s["status"]);
             let chunks = s["chunk_count"].as_u64().or_else(|| s["document_count"].as_u64());
@@ -3028,14 +3044,17 @@ impl Desktop {
         if let Page::Files(repo) = &self.page {
             return self.hub_files_panel(body, repo, cx);
         }
-        let engine = if discover_engine_supported(self.manage.discover_engine) {
+        let engine = if discover_engine_supported_for(
+            self.manage.discover_engine,
+            &self.manage.hardware,
+        ) {
             self.manage.discover_engine
         } else {
             "llama.cpp"
         };
         let mut eng_row = row().gap_1().flex_wrap();
         for (ei, &(eng_id, eng_label)) in manage_extras::DISCOVER_ENGINES.iter().enumerate() {
-            if !discover_engine_supported(eng_id) {
+            if !discover_engine_supported_for(eng_id, &self.manage.hardware) {
                 continue;
             }
             eng_row = eng_row.child(
@@ -4123,13 +4142,12 @@ pub(super) enum HubFit {
     Unknown,
 }
 
-pub(crate) fn discover_engine_supported(engine: &str) -> bool {
+pub(crate) fn discover_engine_supported_for(engine: &str, hardware: &Value) -> bool {
+    let platform = crate::configure::host_platform_for(hardware);
     match engine {
-        "mlx-lm" | "mlx-vlm" | "fish-mlx" => {
-            cfg!(all(target_os = "macos", target_arch = "aarch64"))
-        }
-        "vllm-omni" => cfg!(target_os = "linux"),
-        "streaming-asr" => !cfg!(target_os = "windows"),
+        "mlx-lm" | "mlx-vlm" | "fish-mlx" => platform == "macos-arm64",
+        "vllm-omni" => matches!(platform, "linux-x64" | "linux-arm64"),
+        "streaming-asr" => !matches!(platform, "windows-x64" | "windows-arm64"),
         _ => true,
     }
 }

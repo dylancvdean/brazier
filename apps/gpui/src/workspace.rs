@@ -220,6 +220,10 @@ pub(crate) async fn post(api: &Daemon, path: &str, body: Value) -> Result<()> {
     checked(api.request(Method::POST, path).json(&body)).await?;
     Ok(())
 }
+pub(crate) async fn put(api: &Daemon, path: &str, body: Value) -> Result<()> {
+    checked(api.request(Method::PUT, path).json(&body)).await?;
+    Ok(())
+}
 pub(crate) fn segment(s: &str) -> Result<&str> {
     ensure!(
         !s.is_empty()

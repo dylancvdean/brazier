@@ -586,13 +586,6 @@ impl Desktop {
                         ));
                         continue;
                     }
-                    if key == "fallback_model"
-                        && form.record.is_none()
-                        && form.draft["model_selection_policy"].as_str()
-                            != Some("auto_fit_fallback")
-                    {
-                        continue;
-                    }
                     if form.record == Some(automations::Record::Job) {
                         let kind = form.draft["schedule_kind"].as_str().unwrap_or("daily");
                         if (key == "interval_minutes" && kind != "interval")
@@ -744,11 +737,20 @@ impl Desktop {
                             d.child(crate::ember::caption(help, cx))
                         })
                 }
-                Field::Model(key, label) => content
-                    .child(self.model_setting(key, label, cx))
-                    .when_some(schema::help(key), |d, help| {
-                        d.child(crate::ember::caption(help, cx))
-                    }),
+                Field::Model(key, label) => {
+                    if key == "fallback_model"
+                        && form.record.is_none()
+                        && form.draft["model_selection_policy"].as_str()
+                            != Some("auto_fit_fallback")
+                    {
+                        continue;
+                    }
+                    content
+                        .child(self.model_setting(key, label, cx))
+                        .when_some(schema::help(key), |d, help| {
+                            d.child(crate::ember::caption(help, cx))
+                        })
+                }
                 Field::Targets => {
                     let hw = &self.panel["hardware"];
                     let recommended = text(&hw["recommended_target"]);
@@ -978,6 +980,9 @@ impl Desktop {
                 );
             }
             return Some(bar.child(controls));
+        }
+        if section == Server {
+            return None;
         }
         let dirty = self.settings.dirty(section, cx);
         let has_editor = self.settings.has_editor(section);

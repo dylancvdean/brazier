@@ -114,9 +114,6 @@ impl Form {
             || self.inputs.get("server_port").is_some_and(|input| {
                 input.read(cx).value().trim() != display(&self.original["server_port"])
             })
-            || self.inputs.get("client_name").is_some_and(|input| {
-                input.read(cx).value().trim() != display(&self.original["client_name"])
-            })
     }
 }
 

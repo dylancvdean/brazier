@@ -1099,6 +1099,8 @@ impl ManageState {
             .detach();
         let hf_token_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("hf_…").masked(true));
+        cx.subscribe(&hf_token_input, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
         let pirate = crate::domains::models::pirate::Form::new(window, cx);
         let extension_install = ExtensionInstallForm::new(window, cx);
         let state = Self {
@@ -1755,29 +1757,28 @@ impl Desktop {
         let Some(client) = self.queue_client.as_ref().map(|queue| queue.api()) else {
             return;
         };
-        let Ok(segment) = crate::workspace::segment(repo.trim_start_matches('/')) else {
+        let trimmed = repo.trim().trim_start_matches('/').to_owned();
+        let parts: Vec<&str> = trimmed.split('/').collect();
+        if parts.len() != 2
+            || parts.iter().any(|part| {
+                part.is_empty()
+                    || *part == "."
+                    || *part == ".."
+                    || !part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+            })
+        {
             self.manage.access_error = Some("Invalid repository name.".into());
             cx.notify();
             return;
-        };
+        }
         let generation = self.connection_generation;
         self.manage.access_error = None;
         let task = self.runtime.spawn(async move {
-            // Repository paths contain a slash, which the route wildcard accepts.
-            let encoded = repo
-                .split('/')
-                .map(|part| {
-                    part.bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-                        .then_some(part)
-                        .ok_or_else(|| anyhow::anyhow!("Invalid repository name."))
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?
-                .join("/");
-            let _ = segment;
             let response = checked(client.request(
                 Method::DELETE,
-                &format!("/api/v1/huggingface/access/{encoded}"),
+                &format!("/api/v1/huggingface/access/{trimmed}"),
             ))
             .await?
             .json::<Value>()
@@ -1990,6 +1991,14 @@ impl Desktop {
             let _ = this.update(cx, |v, cx| {
                 if v.connection_generation != generation {
                     return;
+                }
+                if let Some(state) = v.manage.runtime_installs.get_mut(&key)
+                    && state.running
+                {
+                    state.running = false;
+                    if !state.done && state.error.is_none() {
+                        state.error = Some("Install stream ended unexpectedly.".into());
+                    }
                 }
                 if v.page == Page::Runtimes && !v.busy {
                     v.start(Job::Work(Command::Visit(Page::Runtimes)));
@@ -2273,7 +2282,9 @@ impl Desktop {
                         if hardware.is_object() {
                             v.manage.hardware = hardware;
                         }
-                        v.manage.hf_access_requests = access_requests;
+                        v.manage.hf_access_requests = access_requests.clone();
+                        v.manage.access_requests = access_requests;
+                        v.manage.access_loaded = true;
                     }
                     if v.apply_adapters(host, request, list) {
                         cx.notify();
@@ -3557,7 +3568,11 @@ impl Desktop {
                 if v.connection_generation == host {
                     v.manage.hf_checking = false;
                     match res {
-                        Ok(requests) => v.manage.hf_access_requests = requests,
+                        Ok(requests) => {
+                            v.manage.hf_access_requests = requests.clone();
+                            v.manage.access_requests = requests;
+                            v.manage.access_loaded = true;
+                        }
                         Err(error) => v.manage.error = Some(format!("{error:#}")),
                     }
                     cx.notify();
@@ -3701,26 +3716,11 @@ impl Desktop {
                 match src {
                     "stored" => "Token saved on host for gated models. Stored locally with owner-only permissions.",
                     "environment" => "Using HF_TOKEN from environment.",
-                    _ => "Optional token for license-gated Hugging Face models. Create one with read access at huggingface.co/settings/tokens.",
+                    _ => "Optional read token for license-gated Hugging Face models. Stored on the selected host only.",
                 },
                 cx,
-            ))
-            .child(
-                row()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        control("open-hf-tokens", "Create a token", false, cx)
-                            .on_click(|_, _, cx| {
-                                cx.open_url("https://huggingface.co/settings/tokens")
-                            }),
-                    )
-                    .child(caption(
-                        "Use a read token. Stored on the selected host only.",
-                        cx,
-                    )),
-            );
-        if !self.manage.hf_access_requests.is_empty() {
+            ));
+        if !self.manage.access_requests.is_empty() {
             card = card
                 .child(
                     row()
@@ -3744,7 +3744,7 @@ impl Desktop {
                     "Accept each model’s terms on Hugging Face. Access is re-checked while this page is open; install once granted.",
                     cx,
                 ));
-            for request in &self.manage.hf_access_requests {
+            for request in &self.manage.access_requests {
                 let status = text(&request["status"]);
                 let repo = text(&request["repo_id"]);
                 let last = request["last_checked_at"]
