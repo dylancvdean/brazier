@@ -6,7 +6,7 @@ use anyhow::Result;
 use futures::channel::mpsc::UnboundedSender;
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedReceiver;
-use crate::workspace::{MODES, get, post, preferences, save, segment};
+use crate::workspace::{MODES, get, post, preferences, segment};
 use crate::daemon::checked;
 use reqwest::Method;
 use serde_json::json;
@@ -20,9 +20,15 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
         Page::Devices => crate::pairing::devices(api).await?,
         Page::Users => {
             let info = get(api, "/api/v1/daemon/info").await?;
-            let users = get(api, crate::pairing::USERS).await?;
-            let clients = api.list("/api/v1/auth/clients").await?;
-            json!({"daemon":info["daemon"], "users":users["data"], "warning":users["agent_access_warning"], "clients":clients})
+            let users = get(api, crate::pairing::USERS).await.ok();
+            let clients = api.list("/api/v1/auth/clients").await.unwrap_or_default();
+            let session = get(api, "/api/v1/auth/session").await.unwrap_or(Value::Null);
+            let mut data = json!({"daemon":info["daemon"], "session":session, "clients":clients});
+            if let Some(users) = users {
+                data["users"] = users["data"].clone();
+                data["warning"] = users["agent_access_warning"].clone();
+            }
+            data
         }
         _ => Value::Null,
     })
@@ -55,15 +61,17 @@ pub(crate) async fn execute(
             )
             .await?;
             let bytes = response.bytes().await?;
-            *notice = if let Some(path) = path {
+            let saved = if let Some(path) = path {
                 let directory = path.parent().ok_or_else(|| anyhow::anyhow!("Choose a folder for the support bundle"))?;
                 let mut file = tempfile::NamedTempFile::new_in(directory)?;
                 std::io::Write::write_all(file.as_file_mut(), &bytes)?;
                 file.persist(&path)?;
-                format!("Saved {}", path.display())
+                path
             } else {
-                save("support.zip", &bytes)?
+                crate::workspace::save_file("support.zip", &bytes)?
             };
+            *notice = format!("Saved {}", saved.display());
+            events.unbounded_send(Event::SupportBundleSaved(saved))?;
             Page::Support
         }
         Access(on) => {
@@ -98,6 +106,13 @@ pub(crate) async fn execute(
                 &format!("/api/v1/auth/{kind}/{}", segment(&id)?),
             ))
             .await?;
+            *notice = match kind {
+                "clients" => "Access revoked.",
+                "users" => "User and their data removed.",
+                "pairings" => "Invitation cancelled.",
+                _ => "Removed.",
+            }
+            .into();
             page
         }
         EditUser(id, patch) => {
@@ -109,6 +124,30 @@ pub(crate) async fn execute(
                 .json(&patch),
             )
             .await?;
+            *notice = "User access updated.".into();
+            Page::Users
+        }
+        RenameUser(id, name) => {
+            checked(
+                api.request(
+                    Method::PATCH,
+                    &format!("{}/{}", crate::pairing::USERS, segment(&id)?),
+                )
+                .json(&json!({"name":name})),
+            )
+            .await?;
+            Page::Users
+        }
+        RevokeUserDevices(id) => {
+            checked(
+                api.request(
+                    Method::POST,
+                    &format!("{}/{}/devices", crate::pairing::USERS, segment(&id)?),
+                )
+                .json(&json!({})),
+            )
+            .await?;
+            *notice = "Revoked all devices for this user.".into();
             Page::Users
         }
         IssueKey(name) => {
@@ -118,6 +157,7 @@ pub(crate) async fn execute(
         }
         AddUser(name) => {
             post(api, crate::pairing::USERS, json!({"name":name})).await?;
+            *notice = "User added.".into();
             Page::Users
         }
         RenameHost(name) => {
@@ -126,6 +166,16 @@ pub(crate) async fn execute(
                     .json(&json!({"name":name})),
             )
             .await?;
+            *notice = "Host name updated.".into();
+            Page::Users
+        }
+        ResetHostName => {
+            checked(
+                api.request(Method::PUT, "/api/v1/daemon/name")
+                    .json(&json!({"name":null,"reset_to_computer_name":true})),
+            )
+            .await?;
+            *notice = "Host name reset to the computer name.".into();
             Page::Users
         }
         Configure(change) => {

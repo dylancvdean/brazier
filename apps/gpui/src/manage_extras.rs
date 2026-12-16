@@ -977,7 +977,14 @@ pub struct ManageState {
     pub vllm_editor: Option<crate::domains::models::vllm::Editor>,
     pub archive_filter: Entity<InputState>,
     pub archive_languages: bool,
+    pub archive_category: Option<String>,
+    pub archive_language: Option<String>,
     pub archive_remove: Option<(&'static str, String)>,
+    pub knowledge_import_open: bool,
+    pub knowledge_importing: bool,
+    pub knowledge_name: Entity<InputState>,
+    pub knowledge_path: Entity<InputState>,
+    pub knowledge_license: Entity<InputState>,
     pub registry_url: Entity<InputState>,
     pub registry_hosts: Entity<InputState>,
     pub hub_public: bool,
@@ -996,6 +1003,8 @@ pub struct ManageState {
     pub discover_engine: &'static str,
     pub hf_token_input: Entity<InputState>,
     pub hf_token_source: String,
+    pub hf_access_requests: Vec<Value>,
+    pub hf_checking: bool,
     pub pirate: crate::domains::models::pirate::Form,
     pub integration_status: std::collections::HashMap<(String, bool, String), (Value, Value)>,
     pub extension_recipes: Vec<Value>,
@@ -1075,6 +1084,15 @@ impl ManageState {
             cx.new(|cx| InputState::new(window, cx).placeholder("https://example.org/index.json"));
         let registry_hosts =
             cx.new(|cx| InputState::new(window, cx).placeholder("downloads.example.org"));
+        let knowledge_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Collection name"));
+        let knowledge_path =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Folder or file path on this host"));
+        let knowledge_license =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Licence or terms (optional)"));
+        for input in [&knowledge_name, &knowledge_path, &knowledge_license] {
+            cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify()).detach();
+        }
         let model_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter models…"));
         cx.subscribe(&model_filter, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
@@ -1089,7 +1107,14 @@ impl ManageState {
             vllm_editor: None,
             archive_filter,
             archive_languages: false,
+            archive_category: None,
+            archive_language: None,
             archive_remove: None,
+            knowledge_import_open: false,
+            knowledge_importing: false,
+            knowledge_name,
+            knowledge_path,
+            knowledge_license,
             registry_url,
             registry_hosts,
             hub_public: false,
@@ -1108,6 +1133,8 @@ impl ManageState {
             discover_engine: "llama.cpp",
             hf_token_input,
             hf_token_source: "none".into(),
+            hf_access_requests: Vec::new(),
+            hf_checking: false,
             pirate,
             integration_status: Default::default(),
             extension_recipes: Vec::new(),
@@ -1216,6 +1243,8 @@ impl ManageState {
             self.archive_filter
                 .update(cx, |input, cx| input.set_value("", w, cx));
             self.archive_languages = false;
+            self.archive_category = None;
+            self.archive_language = None;
         }
         if let Some(registry) = data.get("registry_settings") {
             self.registry_url.update(cx, |input, cx| {
@@ -2243,16 +2272,29 @@ impl Desktop {
             let hardware = crate::workspace::get(&client, "/api/v1/hardware")
                 .await
                 .unwrap_or(Value::Null);
-            (adapters, token_source, hardware)
+            let access = checked(client.request(Method::GET, "/api/v1/huggingface/access"))
+                .await
+                .ok();
+            let access_requests = match access {
+                Some(r) => r
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v["data"].as_array().cloned())
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            (adapters, token_source, hardware, access_requests)
         });
         cx.spawn(async move |this, cx| {
-            if let Ok((list, token_source, hardware)) = handle.await {
+            if let Ok((list, token_source, hardware, access_requests)) = handle.await {
                 let _ = this.update(cx, |v, cx| {
                     if v.connection_generation == host {
                         v.manage.hf_token_source = token_source;
                         if hardware.is_object() {
                             v.manage.hardware = hardware;
                         }
+                        v.manage.hf_access_requests = access_requests;
                     }
                     if v.apply_adapters(host, request, list) {
                         cx.notify();
@@ -3402,54 +3444,176 @@ impl Desktop {
         .detach();
     }
 
-    pub fn import_knowledge_folder(&mut self, cx: &mut Context<Self>) {
+    pub fn open_knowledge_import(&mut self, cx: &mut Context<Self>) {
+        self.manage.knowledge_import_open = true;
+        self.manage.error = None;
+        cx.notify();
+    }
+
+    pub fn close_knowledge_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.manage.knowledge_import_open = false;
+        for input in [
+            self.manage.knowledge_name.clone(),
+            self.manage.knowledge_path.clone(),
+            self.manage.knowledge_license.clone(),
+        ] {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn choose_knowledge_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pick = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: None,
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = pick.await
                 && let Some(dir) = paths.into_iter().next()
             {
-                let _ = this.update(cx, |v, cx| {
-                    let Some(client) = v.queue_client.as_ref().map(|q| q.api()) else {
-                        return;
-                    };
+                let _ = this.update_in(cx, |v, window, cx| {
                     let path_str = dir.display().to_string();
-                    let name = dir
+                    let default_name = dir
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("Local Documents")
                         .to_owned();
-                    let handle = v.runtime.spawn(async move {
-                        checked(
-                            client
-                                .request(Method::POST, "/api/v1/knowledge/imports")
-                                .json(&json!({ "name": name, "path": path_str })),
-                        )
-                        .await?;
-                        anyhow::Ok(())
-                    });
-                    cx.spawn(async move |this, cx| {
-                        let res = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
-                        let _ = this.update(cx, |v, cx| {
-                            match res {
-                                Ok(()) => {
-                                    v.notice = "Document folder imported into Knowledge.".into();
-                                    v.start(Job::Work(Command::Visit(Page::Knowledge)));
-                                }
-                                Err(e) => v.status = format!("{e:#}"),
-                            }
-                            cx.notify();
+                    v.manage
+                        .knowledge_path
+                        .update(cx, |input, cx| input.set_value(path_str, window, cx));
+                    if v.manage
+                        .knowledge_name
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .is_empty()
+                    {
+                        v.manage.knowledge_name.update(cx, |input, cx| {
+                            input.set_value(default_name, window, cx)
                         });
-                    })
-                    .detach();
+                    }
+                    cx.notify();
                 });
             }
         })
         .detach();
+    }
+
+    pub fn submit_knowledge_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.manage.knowledge_name.read(cx).value().trim().to_owned();
+        let path = self.manage.knowledge_path.read(cx).value().trim().to_owned();
+        let license = self.manage.knowledge_license.read(cx).value().trim().to_owned();
+        if name.is_empty() || path.is_empty() || self.manage.knowledge_importing || self.busy {
+            return;
+        }
+        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+            return;
+        };
+        let host = client.generation;
+        self.manage.knowledge_importing = true;
+        self.manage.error = None;
+        let handle = self.runtime.spawn(async move {
+            checked(
+                client
+                    .request(Method::POST, "/api/v1/knowledge/imports")
+                    .json(&json!({ "name": name, "path": path, "license": license })),
+            )
+            .await?;
+            anyhow::Ok(())
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update_in(cx, |v, window, cx| {
+                if v.connection_generation != host {
+                    return;
+                }
+                v.manage.knowledge_importing = false;
+                match res {
+                    Ok(()) => {
+                        v.notice = "Document folder imported into Knowledge.".into();
+                        v.close_knowledge_import(window, cx);
+                        v.start(Job::Work(Command::Visit(Page::Knowledge)));
+                    }
+                    Err(e) => v.manage.error = Some(format!("{e:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn check_hf_access_now(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+            return;
+        };
+        let host = client.generation;
+        self.manage.hf_checking = true;
+        let handle = self.runtime.spawn(async move {
+            let response = checked(
+                client
+                    .request(Method::POST, "/api/v1/huggingface/access/check")
+                    .json(&json!({})),
+            )
+            .await?
+            .json::<Value>()
+            .await?;
+            anyhow::Ok(response["data"].as_array().cloned().unwrap_or_default())
+        });
+        cx.spawn(async move |this, cx| {
+            let res = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |v, cx| {
+                if v.connection_generation == host {
+                    v.manage.hf_checking = false;
+                    match res {
+                        Ok(requests) => v.manage.hf_access_requests = requests,
+                        Err(error) => v.manage.error = Some(format!("{error:#}")),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn save_hf_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let token = self.manage.hf_token_input.read(cx).value().trim().to_owned();
+        if token.is_empty() {
+            return;
+        }
+        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+            return;
+        };
+        let handle = self.runtime.spawn(async move {
+            checked(
+                client
+                    .request(Method::PUT, "/api/v1/huggingface/token")
+                    .json(&json!({ "token": token })),
+            )
+            .await?;
+            anyhow::Ok(())
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update_in(cx, |v, window, cx| {
+                match res {
+                    Ok(()) => {
+                        v.manage.hf_token_source = "stored".into();
+                        v.manage
+                            .hf_token_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        v.notice = "Hugging Face token saved.".into();
+                    }
+                    Err(e) => v.manage.error = Some(format!("{e:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub fn hf_token_card(&self, cx: &Context<Self>) -> Div {
@@ -3461,14 +3625,41 @@ impl Desktop {
             .trim()
             .is_empty();
         let src = self.manage.hf_token_source.as_str();
-        section_card(cx)
-            .child(heading("Hugging Face Token"))
+        let token_state = self.manage.hf_token_input.clone();
+        let mut card = section_card(cx)
+            .child(
+                row()
+                    .justify_between()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(heading("Hugging Face Token"))
+                    .child(
+                        control("hf-create-token", "Create a token on Hugging Face", false, cx)
+                            .on_click(|_, _, cx| {
+                                cx.open_url("https://huggingface.co/settings/tokens");
+                            }),
+                    ),
+            )
             .child(
                 row()
                     .gap_2()
                     .child(
                         div()
                             .flex_1()
+                            .capture_key_down(cx.listener(move |v, event: &KeyDownEvent, w, cx| {
+                                let key = &event.keystroke;
+                                if key.key == "enter"
+                                    && !key.modifiers.shift
+                                    && !key.modifiers.alt
+                                    && !token_state.read(cx).is_composing()
+                                    && !v.manage.loading
+                                    && !v.busy
+                                {
+                                    w.prevent_default();
+                                    cx.stop_propagation();
+                                    v.save_hf_token(w, cx);
+                                }
+                            }))
                             .child(
                                 crate::ember::field(&self.manage.hf_token_input, cx)
                                     .small()
@@ -3479,77 +3670,43 @@ impl Desktop {
                         control("save-hf-token", "Save token", true, cx)
                             .disabled(!has_input || self.manage.loading || self.busy)
                             .on_click(cx.listener(|v, _, window, cx| {
-                                let token =
-                                    v.manage.hf_token_input.read(cx).value().trim().to_owned();
-                                if token.is_empty() {
-                                    return;
-                                }
-                                let Some(client) = v.queue_client.as_ref().map(|q| q.api()) else {
-                                    return;
-                                };
-                                let handle = v.runtime.spawn(async move {
-                                    checked(
-                                        client
-                                            .request(Method::PUT, "/api/v1/huggingface/token")
-                                            .json(&json!({ "token": token })),
-                                    )
-                                    .await?;
-                                    anyhow::Ok(())
-                                });
-                                cx.spawn_in(window, async move |this, cx| {
-                                    let res =
-                                        handle.await.map_err(anyhow::Error::from).and_then(|r| r);
-                                    let _ = this.update_in(cx, |v, window, cx| {
-                                        match res {
-                                            Ok(()) => {
-                                                v.manage.hf_token_source = "stored".into();
-                                                v.manage.hf_token_input.update(cx, |s, cx| {
-                                                    s.set_value("", window, cx)
-                                                });
-                                                v.notice = "Hugging Face token saved.".into();
-                                            }
-                                            Err(e) => v.manage.error = Some(format!("{e:#}")),
-                                        }
-                                        cx.notify();
-                                    });
-                                })
-                                .detach();
+                                v.save_hf_token(window, cx);
                             })),
                     )
                     .when(src == "stored", |r| {
-                        r.child(control("clear-hf-token", "Clear", false, cx)
-                            .disabled(self.busy)
-                            .on_click(
-                            cx.listener(|v, _, _, cx| {
-                                let Some(client) = v.queue_client.as_ref().map(|q| q.api()) else {
-                                    return;
-                                };
-                                let handle = v.runtime.spawn(async move {
-                                    checked(
-                                        client.request(Method::DELETE, "/api/v1/huggingface/token"),
-                                    )
-                                    .await?;
-                                    anyhow::Ok(())
-                                });
-                                cx.spawn(async move |this, cx| {
-                                    if let Ok(Ok(())) = handle.await {
-                                        let _ = this.update(cx, |v, cx| {
-                                            v.manage.hf_token_source = "none".into();
-                                            v.notice = "Hugging Face token cleared.".into();
-                                            cx.notify();
-                                        });
-                                    }
-                                })
-                                .detach();
-                            }),
-                        ))
+                        r.child(
+                            control("clear-hf-token", "Clear", false, cx)
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    let Some(client) = v.queue_client.as_ref().map(|q| q.api()) else {
+                                        return;
+                                    };
+                                    let handle = v.runtime.spawn(async move {
+                                        checked(
+                                            client.request(Method::DELETE, "/api/v1/huggingface/token"),
+                                        )
+                                        .await?;
+                                        anyhow::Ok(())
+                                    });
+                                    cx.spawn(async move |this, cx| {
+                                        if let Ok(Ok(())) = handle.await {
+                                            let _ = this.update(cx, |v, cx| {
+                                                v.manage.hf_token_source = "none".into();
+                                                v.notice = "Hugging Face token cleared.".into();
+                                                cx.notify();
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                })),
+                        )
                     }),
             )
             .child(caption(
                 match src {
                     "stored" => "Token saved on host for gated models. Stored locally with owner-only permissions.",
                     "environment" => "Using HF_TOKEN from environment.",
-                    _ => "Optional token for license-gated Hugging Face models. Create one at huggingface.co/settings/tokens with read access.",
+                    _ => "Optional token for license-gated Hugging Face models. Create one with read access at huggingface.co/settings/tokens.",
                 },
                 cx,
             ))
@@ -3567,7 +3724,71 @@ impl Desktop {
                         "Use a read token. Stored on the selected host only.",
                         cx,
                     )),
-            )
+            );
+        if !self.manage.hf_access_requests.is_empty() {
+            card = card
+                .child(
+                    row()
+                        .justify_between()
+                        .gap_2()
+                        .flex_wrap()
+                        .items_center()
+                        .child(heading("Waiting for access"))
+                        .child(
+                            control(
+                                "check-hf-access",
+                                if self.manage.hf_checking { "Checking…" } else { "Check now" },
+                                false,
+                                cx,
+                            )
+                            .disabled(self.manage.hf_checking || self.busy)
+                            .on_click(cx.listener(|v, _, _, cx| v.check_hf_access_now(cx))),
+                        ),
+                )
+                .child(caption(
+                    "Accept each model’s terms on Hugging Face. Access is re-checked while this page is open; install once granted.",
+                    cx,
+                ));
+            for request in &self.manage.hf_access_requests {
+                let status = text(&request["status"]);
+                let repo = text(&request["repo_id"]);
+                let last = request["last_checked_at"]
+                    .as_u64()
+                    .filter(|v| *v > 0)
+                    .map(|secs| crate::ember::format_datetime_secs(secs as i64))
+                    .unwrap_or_else(|| "Not checked yet".into());
+                let tone = crate::ember::Tone::from_status(&status);
+                card = card.child(
+                    column()
+                        .gap(px(2.))
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            row()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(div().font_weight(FontWeight::MEDIUM).child(repo))
+                                .child(crate::ember::badge(
+                                    if status.is_empty() { "waiting".to_owned() } else { status.clone() },
+                                    tone,
+                                    cx,
+                                )),
+                        )
+                        .child(caption(
+                            format!(
+                                "Last checked · {last}{}",
+                                request["checks_left"]
+                                    .as_u64()
+                                    .map(|left| format!(" · {left} checks left"))
+                                    .unwrap_or_default()
+                            ),
+                            cx,
+                        )),
+                );
+            }
+        }
+        card
     }
 
     pub fn adapters_card(&self, cx: &Context<Self>) -> Div {

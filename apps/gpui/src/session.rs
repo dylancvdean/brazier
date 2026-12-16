@@ -279,6 +279,7 @@ pub enum Event {
     ModelResidency(Value),
     Invitation(Value, std::sync::Arc<gpui_kit::Image>),
     Devices(Value),
+    SupportBundleSaved(std::path::PathBuf),
     Forgotten(String),
     Host(u64, String, Option<crate::pairing::Profile>, Option<String>),
     Turn(u64, uuid::Uuid, Box<Event>),
@@ -356,6 +357,8 @@ type Events = UnboundedSender<Event>;
 pub struct QueueClient {
     pub default_chat: String,
     pub local_control: bool,
+    pub session: Value,
+    pub welcome_completed: bool,
     api: std::sync::Arc<Daemon>,
     runtime: tokio::runtime::Handle,
     events: Events,
@@ -374,6 +377,8 @@ impl QueueClient {
         Box::new(Self {
             default_chat: String::new(),
             local_control: false,
+            session: Value::Null,
+            welcome_completed: true,
             api: std::sync::Arc::new(api),
             runtime,
             events,
@@ -798,12 +803,14 @@ pub async fn refresh(api: &Daemon, events: &Events) -> Result<()> {
 }
 
 async fn library(api: &Daemon, events: &Events) -> Result<Event> {
-    let (chats, models, jobs, modes, default_chat) = tokio::join!(
+    let (chats, models, jobs, modes, default_chat, session, welcome) = tokio::join!(
         api.list(CHATS),
         api.list("/v1/models"),
         api.list("/api/v1/models/downloads"),
         crate::workspace::visit(api, &crate::workspace::Page::Modes),
-        crate::workspace::preferences::default_chat(api)
+        crate::workspace::preferences::default_chat(api),
+        crate::workspace::get(api, "/api/v1/auth/session"),
+        crate::workspace::get(api, "/api/v1/preferences/welcome")
     );
     let downloads = download_list(api, jobs)?;
     Ok(Event::Library(
@@ -815,6 +822,11 @@ async fn library(api: &Daemon, events: &Events) -> Result<Event> {
         Box::new(QueueClient {
             default_chat,
             local_control: api.has_local_control(),
+            session: session.unwrap_or(Value::Null),
+            welcome_completed: welcome
+                .ok()
+                .and_then(|v| v["completed"].as_bool())
+                .unwrap_or(false),
             api: std::sync::Arc::new(api.background_client()),
             runtime: tokio::runtime::Handle::current(),
             events: events.clone(),

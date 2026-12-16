@@ -305,6 +305,13 @@ impl Desktop {
         if !settings.is_object() {
             return card.child(caption("Model-folder settings unavailable.", cx));
         }
+        if let Some(error) = &self.manage.error {
+            card = card.child(crate::ember::notice_kind(
+                error.clone(),
+                crate::ember::NoticeKind::Error,
+                cx,
+            ));
+        }
         for (i, path) in entries(&settings[PATHS]).iter().enumerate() {
             let path = text(path);
             let original = settings.clone();
@@ -317,7 +324,11 @@ impl Desktop {
                     .items_center()
                     .gap(px(space::SM))
                     .p(px(space::SM))
-                    .child(div().flex_1().min_w_0().child(path))
+                    .child(
+                        ember::middle_ellipsis(("library-path", i), path.clone(), cx)
+                            .flex_1()
+                            .min_w_0(),
+                    )
                     .when(local, |line| {
                         line.child(
                             control(("reveal-library", i), "Show Folder", false, cx).on_click(
@@ -334,16 +345,36 @@ impl Desktop {
                     ),
             );
         }
+        let path_state = self.manage.library_path.clone();
+        let original_key = original.clone();
         card = card.child(
             row()
                 .gap(px(space::SM))
                 .flex_wrap()
                 .child(
-                    div().flex_1().child(
-                        crate::ember::field(&self.manage.library_path, cx)
-                            .aria_label("Model folder path")
-                            .disabled(self.busy),
-                    ),
+                    div()
+                        .flex_1()
+                        .capture_key_down(cx.listener(move |v, event: &KeyDownEvent, w, cx| {
+                            let key = &event.keystroke;
+                            if key.key == "enter"
+                                && !key.modifiers.shift
+                                && !key.modifiers.alt
+                                && !path_state.read(cx).is_composing()
+                                && !v.busy
+                            {
+                                let path = v.manage.library_path.read(cx).value();
+                                if !path.trim().is_empty() {
+                                    w.prevent_default();
+                                    cx.stop_propagation();
+                                    v.update_library_path(&original_key, &path, true, cx);
+                                }
+                            }
+                        }))
+                        .child(
+                            crate::ember::field(&self.manage.library_path, cx)
+                                .aria_label("Model folder path")
+                                .disabled(self.busy),
+                        ),
                 )
                 .child(
                     control("add-library-path", "Add Folder", true, cx)

@@ -162,7 +162,7 @@ pub fn fields(section: Section) -> &'static [Field] {
             Choice("whisper_release_channel", "whisper.cpp", CHANNELS),
             Choice("sdcpp_release_channel", "stable-diffusion.cpp", CHANNELS),
             Input("build_jobs", "Parallel build jobs", Integer(1, 65535)),
-            Hint("Loading and hardware changes take effect the next time you load a model."),
+            Hint("Apply & Restart stops and restarts running llama.cpp, MLX or vLLM servers when launch settings change; sampling changes apply to the next message."),
         ],
         Chat => &[Model("default_chat_model", "Default chat and agent model")],
         Agent => &[
@@ -247,11 +247,11 @@ pub fn fields(section: Section) -> &'static [Field] {
                     ("off", "Off"),
                 ],
             ),
-            Input("web_search_region", "Region", Text("For example, us-en")),
+            Input("web_search_region", "Region", Text("For example, us-en, de-de or wt-wt")),
         ],
         Remote => &[
-            Input("id", "Connection ID", Required("Unique ID for model names")),
-            Input("label", "Name", Required("Server name")),
+            Input("id", "Connection ID", Text("Auto from label or URL")),
+            Input("label", "Label", Text("Defaults to the ID")),
             Input("base_url", "Server URL", Required("https://example.com/v1")),
             Input("api_key", "API key", Password),
             Flag("llama_cpp_compatible", "Supports llama.cpp endpoints"),
@@ -328,8 +328,10 @@ pub fn fields(section: Section) -> &'static [Field] {
 /// under an input without changing the persisted host schema.
 pub fn help(key: &str) -> Option<&'static str> {
     match key {
+        "target" => Some("Hardware target used when loading local models on this host."),
         "gpu_layers" => Some("Number of model layers offloaded to the GPU. Use −1 for automatic selection."),
         "context_size" => Some("Maximum prompt context in tokens. Larger contexts need more memory."),
+        "batch_size" => Some("Prompt tokens processed per batch before decoding."),
         "temperature" => Some("Sampling randomness from 0 (deterministic) to 2 (creative)."),
         "top_p" => Some("Nucleus sampling cutoff from 0 to 1."),
         "threads" => Some("CPU worker threads. Blank uses the host default."),
@@ -349,6 +351,90 @@ pub fn help(key: &str) -> Option<&'static str> {
         "action_settle_delay_ms" => Some("Milliseconds to wait after each computer action (0–10000)."),
         "max_screenshots_kept" => Some("Recent screenshots retained in the computer-use context (1–20)."),
         "generation_timeout_secs" => Some("Image and video generation timeout in seconds. 0 selects an automatic timeout."),
+        "kv_cache_type_k" => Some("Quantization for the key cache. Lower precision saves memory."),
+        "kv_cache_type_v" => Some("Quantization for the value cache. Lower precision saves memory."),
+        "enable_reasoning" => Some("Allow thinking-capable models to use their reasoning mode."),
+        "drop_reasoning_between_turns" => Some("Omit previous reasoning from later model context to save tokens."),
+        "jit_loading" => Some("Load a model on demand when a request arrives instead of requiring a manual load."),
+        "generation_memory_policy" => Some("How chat and media models share memory while generating."),
+        "reload_llm_after_generation" => Some("Reload an evicted chat model after media generation finishes."),
+        "show_generated_images_to_model" => Some("Send generated images back to a vision-capable chat model for feedback."),
+        "show_generated_video_to_model" => Some("Sample generated video frames and send them back to the chat model. Uses more context."),
+        "default_chat_model" => Some("Model used for new chats, agents and background work unless overridden."),
+        "default_runtime_id" => Some("Default agent runtime. Powerful mode can run commands and change files."),
+        "voice_enabled" => Some("Enable realtime voice mode and voice model recommendations."),
+        "default_voice_model" => Some("Voice model used when no model is selected in the Voice workspace."),
+        "default_voice_persona" => Some("Persona prompt for realtime voice sessions. Blank uses the default."),
+        "whisper_model" => Some("Default whisper.cpp model for dictation and WAV transcription."),
+        "streaming_asr_model" => Some("Fallback streaming ASR model when whisper.cpp is unavailable."),
+        "default_image_gen_model" => Some("Model used for image generation unless selected in Generate."),
+        "default_video_gen_model" => Some("Model used for video generation unless selected in Generate."),
+        "web_search_provider" => Some("DuckDuckGo needs no key but may rate-limit. Brave requires an API key."),
+        "brave_api_key" => Some("Brave Search API key from api-dashboard.search.brave.com. Leave blank to keep the saved key."),
+        "web_safesearch" => Some("Filter level applied to web search results."),
+        "web_search_region" => Some("Search locale such as us-en, de-de or wt-wt for worldwide."),
+        "id" => Some("Unique lowercase identifier used in model IDs. Letters, digits, - and _ only."),
+        "label" => Some("Friendly name shown in lists. Defaults to the connection ID."),
+        "base_url" => Some("OpenAI-compatible base URL, for example http://127.0.0.1:8080/v1. HTTPS is recommended; plain HTTP sends credentials unencrypted."),
+        "api_key" => Some("Optional bearer token. Leave blank when editing to keep the saved key."),
+        "llama_cpp_compatible" => Some("Send llama.cpp KV cache slot hints (cache_prompt and id_slot) with requests."),
+        "enabled" => Some("Include this server’s models or tools in chat."),
+        "name" => Some("Display name for this integration."),
+        "command" => Some("Executable to launch on the selected host."),
+        "args" => Some("Shell-quoted arguments passed to the command, for example -y \"path with spaces\"."),
+        "client_name" => Some("Name for the new inference API key, 1 to 80 characters. Shown once when created."),
+        "notify_webhook_url" => Some("Optional HTTP(S) webhook for unattended background updates."),
         _ => None,
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{Kind, fields, help};
+    use crate::settings::Section::{Remote, Server};
+
+    #[test]
+    fn help_metadata_covers_primary_settings_fields() {
+        for key in [
+            "server_port",
+            "client_name",
+            "gpu_layers",
+            "context_size",
+            "temperature",
+            "web_search_provider",
+            "brave_api_key",
+            "web_search_region",
+            "id",
+            "base_url",
+            "api_key",
+            "llama_cpp_compatible",
+            "command",
+            "args",
+            "timezone",
+        ] {
+            assert!(help(key).is_some(), "missing help for {key}");
+        }
+    }
+
+    #[test]
+    fn remote_and_server_schema_require_only_the_expected_fields() {
+        let remote = fields(Remote);
+        let label = remote
+            .iter()
+            .find(|field| matches!(field, super::Field::Input("label", ..)))
+            .expect("label field");
+        assert!(matches!(
+            label,
+            super::Field::Input(_, _, Kind::Text(_))
+        ));
+        let server = fields(Server);
+        assert!(matches!(
+            server[0],
+            super::Field::Input("server_port", _, Kind::Integer(1, 65535))
+        ));
+        assert!(Kind::Integer(1, 65535).parse("Port", "0").is_err());
+        assert!(Kind::Integer(1, 65535).parse("Port", "65536").is_err());
+        assert!(Kind::Integer(1, 65535).parse("Port", "7614").is_ok());
     }
 }

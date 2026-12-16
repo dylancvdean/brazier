@@ -2016,16 +2016,148 @@ impl Desktop {
                 ))
                 .child(choices),
         );
-        let mut installed = section_card(cx).child(heading("Offline sources")).child(
-            control(
-                "import-knowledge-dir",
-                "Import local document folder…",
-                false,
+        let mut installed = section_card(cx)
+            .child(heading("Offline sources"))
+            .child(caption(
+                "Make a folder or file of HTML, Markdown or text files on this host searchable. Nothing is uploaded.",
                 cx,
-            )
-            .disabled(self.busy)
-            .on_click(cx.listener(|v, _, _, cx| v.import_knowledge_folder(cx))),
-        );
+            ))
+            .child(
+                control(
+                    "import-knowledge-dir",
+                    if self.manage.knowledge_import_open {
+                        "Close Import Form"
+                    } else {
+                        "Import local document folder…"
+                    },
+                    self.manage.knowledge_import_open,
+                    cx,
+                )
+                .disabled(self.busy)
+                .on_click(cx.listener(|v, _, w, cx| {
+                    if v.manage.knowledge_import_open {
+                        v.close_knowledge_import(w, cx);
+                    } else {
+                        v.open_knowledge_import(cx);
+                    }
+                })),
+            );
+        if self.manage.knowledge_import_open {
+            let name = self.manage.knowledge_name.read(cx).value().trim().to_owned();
+            let path = self.manage.knowledge_path.read(cx).value().trim().to_owned();
+            let license = self.manage.knowledge_license.read(cx).value().trim().to_owned();
+            let ready = !name.is_empty() && !path.is_empty();
+            let name_state = self.manage.knowledge_name.clone();
+            installed = installed.child(
+                card(cx, radius::CARD)
+                    .p(px(space::MD))
+                    .gap_2()
+                    .flex()
+                    .flex_col()
+                    .child(heading("Review local document import"))
+                    .child(caption(
+                        "Confirm the collection name, folder path and licence terms before importing. The host reads files from the chosen path; content is not uploaded.",
+                        cx,
+                    ))
+                    .child(caption("Collection name", cx))
+                    .child(
+                        div()
+                            .capture_key_down(cx.listener(move |v, event: &KeyDownEvent, w, cx| {
+                                let key = &event.keystroke;
+                                if key.key == "enter"
+                                    && !key.modifiers.shift
+                                    && !key.modifiers.alt
+                                    && !name_state.read(cx).is_composing()
+                                    && !v.manage.knowledge_importing
+                                {
+                                    v.submit_knowledge_import(w, cx);
+                                }
+                            }))
+                            .child(
+                                crate::ember::field(&self.manage.knowledge_name, cx)
+                                    .aria_label("Collection name"),
+                            ),
+                    )
+                    .child(caption("Folder or file path on this host", cx))
+                    .child(
+                        row()
+                            .gap(px(space::SM))
+                            .flex_wrap()
+                            .child(
+                                div().flex_1().min_w(px(200.)).child(
+                                    crate::ember::field(&self.manage.knowledge_path, cx)
+                                        .aria_label("Folder or file path"),
+                                ),
+                            )
+                            .child(
+                                control("choose-knowledge-dir", "Choose…", false, cx)
+                                    .disabled(self.busy || self.manage.knowledge_importing)
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.choose_knowledge_folder(w, cx);
+                                    })),
+                            ),
+                    )
+                    .when(!path.is_empty(), |d| {
+                        d.child(
+                            crate::ember::middle_ellipsis(
+                                "knowledge-import-path",
+                                path.clone(),
+                                cx,
+                            )
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground),
+                        )
+                    })
+                    .child(caption("Licence or terms (optional)", cx))
+                    .child(
+                        crate::ember::field(&self.manage.knowledge_license, cx)
+                            .aria_label("Licence or terms"),
+                    )
+                    .when_some(self.manage.error.as_ref(), |d, error| {
+                        d.child(notice(error, cx))
+                    })
+                    .child(caption(
+                        if license.is_empty() {
+                            "No licence or terms will be recorded for this collection."
+                        } else {
+                            "The licence or terms you enter will be shown with search results."
+                        },
+                        cx,
+                    ))
+                    .child(
+                        row()
+                            .gap(px(space::SM))
+                            .flex_wrap()
+                            .child(
+                                control(
+                                    "submit-knowledge-import",
+                                    if self.manage.knowledge_importing {
+                                        "Importing…"
+                                    } else {
+                                        "Import"
+                                    },
+                                    true,
+                                    cx,
+                                )
+                                .disabled(
+                                    self.busy
+                                        || self.manage.knowledge_importing
+                                        || !ready,
+                                )
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    v.submit_knowledge_import(w, cx);
+                                })),
+                            )
+                            .child(
+                                control("cancel-knowledge-import", "Cancel", false, cx)
+                                    .disabled(self.manage.knowledge_importing)
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.close_knowledge_import(w, cx);
+                                    })),
+                            ),
+                    ),
+            );
+        }
         if entries(&data["sources"]).is_empty() {
             installed = installed.child(crate::ember::empty_state(
                 Glyph::Library,
@@ -2089,30 +2221,18 @@ impl Desktop {
                             )),
                     )
                     .child(
-                        control(("rm-know", i), "Remove", false, cx)
+                        control(("rm-know", i), "Remove…", false, cx)
                             .danger()
                             .disabled(self.busy)
-                            .on_click(cx.listener(move |_v, _, window, cx| {
+                            .on_click(cx.listener(move |v, _, window, cx| {
                                 let kind = skind.clone();
                                 let id = sid.clone();
-                                let answer = window.prompt(
-                                    PromptLevel::Warning,
-                                    "Remove source?",
-                                    Some("Remove this offline knowledge source? Its indexed data will be removed from the host."),
-                                    &[
-                                        PromptButton::Cancel("Cancel".into()),
-                                        PromptButton::Other("Remove source".into()),
-                                    ],
-                                    cx,
-                                );
-                                cx.spawn_in(window, async move |this, cx| {
-                                    if answer.await == Ok(1) {
-                                        let _ = this.update_in(cx, |v, _, cx| {
-                                            v.remove_knowledge_source(kind.clone(), id.clone(), cx);
-                                        });
-                                    }
-                                })
-                                .detach();
+                                v.pending_confirm = Some(crate::ConfirmAction::RemoveKnowledge {
+                                    kind,
+                                    id,
+                                });
+                                v.confirm_focus.open(true, window, cx);
+                                cx.notify();
                             })),
                     ),
             );

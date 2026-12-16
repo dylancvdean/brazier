@@ -65,6 +65,11 @@ pub fn humanize_timestamp(raw: &str) -> String {
     if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
         return format_local_datetime(dt.with_timezone(&Local));
     }
+    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S%.f"))
+    {
+        return format_local_datetime(naive.and_utc().with_timezone(&Local));
+    }
     if let Ok(seconds) = raw.parse::<i64>() {
         let millis = if raw.len() >= 13 { seconds } else { seconds * 1000 };
         return format_datetime_millis(millis);
@@ -826,6 +831,7 @@ mod tests {
     fn formats_dates_and_elapsed_durations() {
         assert!(format_datetime_secs(0).contains("19"));
         assert_eq!(humanize_timestamp("not a date"), "not a date");
+        assert!(humanize_timestamp("2026-12-15 15:42:00").contains("Dec 15, 2026"));
         let parsed = chrono::DateTime::parse_from_rfc3339("2026-12-15T15:42:00Z").unwrap();
         let rendered = humanize_timestamp("2026-12-15T15:42:00Z");
         assert!(rendered.contains("Dec 15, 2026"));

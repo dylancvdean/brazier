@@ -44,7 +44,7 @@ macro_rules! register_domains {
 register_domains! {
     chat => {
         pages: [Page::Chat, Page::Tools, Page::Memories, Page::Settings],
-        actions: [Action::FindMemory(_), Action::EditMemory(..), Action::DeleteMemory(_),
+        actions: [Action::FindMemory(_), Action::MemoryQuery(_), Action::EditMemory(..), Action::DeleteMemory(_),
             Action::MemoryPreference(_), Action::Memory(_), Action::Pin(..), Action::Rename(..),
             Action::Remove(_), Action::Export(_), Action::Import(_)]
     },
@@ -63,7 +63,8 @@ register_domains! {
         actions: [Action::Configure(_), Action::CheckInvite(_), Action::Claim(..),
             Action::Reconnect(_), Action::Forget(_), Action::SetModes(_), Action::SupportBundle(_),
             Action::Access(_), Action::RepairDevices, Action::Invite(_), Action::Revoke(..), Action::EditUser(..),
-            Action::IssueKey(_), Action::AddUser(_), Action::RenameHost(_)]
+            Action::IssueKey(_), Action::AddUser(_), Action::RenameHost(_), Action::RenameUser(..),
+            Action::RevokeUserDevices(_), Action::ResetHostName]
     },
     agents => {
         pages: [Page::Agents, Page::Agent(_), Page::Zots],

@@ -32,6 +32,9 @@ pub struct Profile {
     pub allow_private_http: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     credential_id: Option<String>,
+    /// Whether a credential is stored in the OS store. Derived for metadata responses.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_api_key: bool,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -371,6 +374,7 @@ fn execute(
         .into_iter()
         .filter(|p| filter.as_ref().is_none_or(|id| &p.id == id))
         .map(|mut profile| {
+            profile.has_api_key = profile.credential_id.is_some();
             profile.api_key = if include_keys {
                 profile
                     .credential_id
@@ -579,6 +583,7 @@ mod tests {
                 .iter()
                 .all(|p| p.api_key.is_none() && p.credential_id.is_none())
         );
+        assert!(stored.iter().all(|p| p.has_api_key));
         let selected = execute(
             dir.path(),
             Request::Get {

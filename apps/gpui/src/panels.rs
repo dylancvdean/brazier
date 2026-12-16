@@ -48,6 +48,8 @@ pub struct Fields {
     pub(crate) agent_rename: Entity<InputState>,
     pub(super) generate: Entity<TextareaState>,
     pub(crate) memory_search: Entity<InputState>,
+    pub(crate) memory_kind: Entity<InputState>,
+    pub(crate) memory_source: Entity<InputState>,
     pub(crate) search: Entity<InputState>,
     pub memory: Entity<InputState>,
     pub(crate) title: Entity<InputState>,
@@ -59,6 +61,14 @@ pub(crate) fn agent_note_slot(approval_id: &str) -> usize {
         hash = hash.wrapping_mul(16777619);
     }
     (hash as usize) % 8
+}
+
+fn input_field(
+    window: &mut Window,
+    cx: &mut Context<Desktop>,
+    label: &'static str,
+) -> Entity<InputState> {
+    cx.new(|cx| InputState::new(window, cx).placeholder(label))
 }
 
 impl Fields {
@@ -126,8 +136,18 @@ impl Fields {
         });
         cx.subscribe(&computer_search, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
-        let mut field =
-            |label: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(label));
+        let memory_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search memories"));
+        let memory_kind = cx.new(|cx| InputState::new(window, cx).placeholder("Kind (optional)"));
+        let memory_source = cx.new(|cx| InputState::new(window, cx).placeholder("Source (optional)"));
+        for input in [&memory_search, &memory_kind, &memory_source] {
+            cx.subscribe(input, |view, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    view.schedule_memory_search(cx);
+                }
+                cx.notify();
+            })
+            .detach();
+        }
         Self {
             agent_settings: Default::default(),
             editing_memory: None,
@@ -135,20 +155,22 @@ impl Fields {
             persona,
             folder,
             zot,
-            desktop: field("Task for this computer"),
-            browser: field("What should the browser do?"),
+            desktop: input_field(window, cx, "Task for this computer"),
+            browser: input_field(window, cx, "What should the browser do?"),
             computer_search,
             agent,
-            agent_note: field("Optional note for the agent (shown when you deny)…"),
+            agent_note: input_field(window, cx, "Optional note for the agent (shown when you deny)…"),
             agent_notes,
             agent_search,
             agent_rename,
-            memory_search: field("Search memories"),
+            memory_search,
+            memory_kind,
+            memory_source,
             generate,
-            search: field("Search Hugging Face for GGUF models"),
-            memory: field("A fact to remember"),
-            title: field("Conversation title"),
-            knowledge: field("Search installed sources"),
+            search: input_field(window, cx, "Search Hugging Face for GGUF models"),
+            memory: input_field(window, cx, "A fact to remember"),
+            title: input_field(window, cx, "Conversation title"),
+            knowledge: input_field(window, cx, "Search installed sources"),
         }
     }
 }

@@ -1,5 +1,10 @@
 use super::*;
 
+fn valid_key_name(name: &str) -> bool {
+    let len = name.trim().chars().count();
+    (1..=80).contains(&len)
+}
+
 const NO_KEY_WARNING: &str = "Anyone who can reach this server can call Brazier, including agent and management APIs. Keep this off only on an isolated, trusted network.";
 
 fn curl_snippet(port: u16, model: &str, key_required: bool) -> String {
@@ -61,6 +66,40 @@ fn copy(
 }
 
 impl Form {
+    pub(super) fn server_payload(&self, cx: &App) -> Result<Value> {
+        let port = self
+            .inputs
+            .get("server_port")
+            .map(|input| input.read(cx).value().trim().to_owned())
+            .unwrap_or_default();
+        let port = match Kind::Integer(1, 65535).parse("Port", &port)? {
+            Value::Number(number) => number.as_u64().unwrap_or(0) as u16,
+            _ => 0,
+        };
+        let draft = &self.draft;
+        let enabled = draft["enabled"] == true;
+        let localhost = draft["localhost_only"] != false;
+        let require_key = !localhost || draft["require_api_key"] != false;
+        let mut payload = json!({
+            "enabled": enabled,
+            "localhost_only": localhost,
+            "require_api_key": require_key,
+            "port": port,
+            "allow_insecure_remote": enabled && !localhost && draft["allow_insecure_remote"] == true
+        });
+        if self.original["jit_loading"].is_boolean() {
+            payload["jit_loading"] = json!(draft["jit_loading"] == true);
+        }
+        Ok(payload)
+    }
+
+    pub(super) fn server_change(&self, cx: &App) -> Result<Option<Change>> {
+        if self.original["remote"] == true || !self.server_dirty(cx) {
+            return Ok(None);
+        }
+        Ok(Some(Change::OpenAiServer(self.server_payload(cx)?)))
+    }
+
     pub(super) fn server_dirty(&self, cx: &App) -> bool {
         [
             "enabled",
@@ -278,20 +317,52 @@ impl Desktop {
                         ))),
                 );
         } else if enabled && require_key {
-            auth = auth.child(self.settings_fields(&fields[1..], cx)).child(
-                control("new-key", "Generate key", true, cx)
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        let name = v
-                            .settings
-                            .inputs
-                            .get("client_name")
-                            .map(|input| input.read(cx).value().trim().to_owned())
-                            .unwrap_or_default();
-                        v.start(Job::Work(Command::IssueKey(name)));
-                        cx.notify();
-                    })),
-            );
+            let name_state = self.settings.inputs["client_name"].clone();
+            auth = auth
+                .child(
+                    div()
+                        .capture_key_down(cx.listener(move |v, event: &KeyDownEvent, w, cx| {
+                            let key = &event.keystroke;
+                            if key.key == "enter"
+                                && !key.modifiers.shift
+                                && !key.modifiers.alt
+                                && !name_state.read(cx).is_composing()
+                            {
+                                let name = v
+                                    .settings
+                                    .inputs
+                                    .get("client_name")
+                                    .map(|input| input.read(cx).value().trim().to_owned())
+                                    .unwrap_or_default();
+                                let len = name.chars().count();
+                                if (1..=80).contains(&len) && !v.busy {
+                                    w.prevent_default();
+                                    cx.stop_propagation();
+                                    v.start(Job::Work(Command::IssueKey(name)));
+                                    cx.notify();
+                                }
+                            }
+                        }))
+                        .child(self.settings_fields(&fields[1..], cx)),
+                )
+                .child(caption("Key name · 1–80 characters. Press Return to generate.", cx))
+                .child(
+                    control("new-key", "Generate key", true, cx)
+                        .disabled(self.busy || !valid_key_name(self.settings.inputs["client_name"].read(cx).value().as_ref()))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            let name = v
+                                .settings
+                                .inputs
+                                .get("client_name")
+                                .map(|input| input.read(cx).value().trim().to_owned())
+                                .unwrap_or_default();
+                            if !valid_key_name(&name) {
+                                return;
+                            }
+                            v.start(Job::Work(Command::IssueKey(name)));
+                            cx.notify();
+                        })),
+                );
         }
         let jit_loading = draft["jit_loading"] == true;
         let loading = section_card(cx)
@@ -318,24 +389,27 @@ impl Desktop {
                 Command::Visit(Page::Preferences(Engine)),
                 cx,
             ));
-        let mut payload = json!({"enabled":enabled,"localhost_only":localhost,
-            "require_api_key":require_key,"port":port,
-            "allow_insecure_remote":enabled && !localhost && draft["allow_insecure_remote"] == true});
-        if self.settings.original["jit_loading"].is_boolean() {
-            payload["jit_loading"] = json!(jit_loading);
+        let payload = self.settings.server_payload(cx);
+        let mut save = control("save-server", "Save server settings", true, cx).disabled(
+            self.busy
+                || !editable
+                || port.is_none()
+                || keys_missing
+                || payload.is_err(),
+        );
+        if let Ok(payload) = payload {
+            save = save.on_click(cx.listener(move |v, _, w, cx| {
+                v.pending_confirm = Some(crate::ConfirmAction::ServerSave {
+                    payload: payload.clone(),
+                });
+                v.confirm_focus.open(true, w, cx);
+                cx.notify();
+            }));
         }
         body.child(network)
             .child(auth)
             .child(loading)
-            .child(
-                action(
-                    "save-server",
-                    "Save server settings",
-                    Change::OpenAiServer(payload),
-                    cx,
-                )
-                .disabled(self.busy || !editable || port.is_none() || keys_missing),
-            )
+            .child(save)
             .when(require_key, |body| body.child(self.server_keys_list(cx)))
     }
     fn server_keys_list(&self, cx: &Context<Self>) -> Div {
@@ -447,6 +521,15 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::server_url;
+
+    #[test]
+    fn key_names_must_be_one_to_eighty_characters() {
+        assert!(!super::valid_key_name(""));
+        assert!(!super::valid_key_name("   "));
+        assert!(super::valid_key_name("a"));
+        assert!(super::valid_key_name(&"x".repeat(80)));
+        assert!(!super::valid_key_name(&"x".repeat(81)));
+    }
 
     #[test]
     fn curl_snippet_uses_the_port_model_and_optional_key() {

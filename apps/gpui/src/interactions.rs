@@ -32,6 +32,9 @@ pub(crate) async fn in_workspace(
                         name: "Lab".into(),
                         pin: String::new(),
                         origin: "https://lab.example".into(),
+                        daemon_instance_id: None,
+                        has_key: true,
+                        follows_host_name: false,
                     });
                     view
                 })
@@ -778,10 +781,13 @@ async fn integration_recipes_are_editable_and_removal_is_confirmed(cx: &mut Test
         assert!(matches!(requests.try_recv(),Ok(Job::Work(Command::Configure(Change::Integration(Section::Mcp,None,body)))) if body["command"]=="blender-mcp-server" && body["enabled"]==false));
         open_settings(view,Section::Remote,json!({"data":[{"id":"lab","label":"Lab","enabled":true}]}),w,cx);
         w.click(("remove-server",0usize),cx);
-        w.click(("cancel-remove",0usize),cx);
+        w.render_frame(cx);
+        assert!(w.try_find("settings-confirm-cancel").is_some());
+        w.click("settings-confirm-cancel",cx);
         assert!(requests.try_recv().is_err());
         w.click(("remove-server",0usize),cx);
-        w.click(("confirm-remove",0usize),cx);
+        w.render_frame(cx);
+        w.click("settings-confirm-confirm",cx);
         assert!(matches!(requests.try_recv(),Ok(Job::Work(Command::Configure(Change::Remove(Section::Remote,id)))) if id=="lab"));
     }).await;
 }
@@ -816,6 +822,9 @@ async fn openai_server_requires_keys_when_listening_on_the_network(cx: &mut Test
         w.click("enabled", cx);
         w.click("require_api_key", cx);
         w.click("save-server", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("settings-confirm-confirm").is_some());
+        w.click("settings-confirm-confirm", cx);
         assert!(matches!(
             requests.try_recv(),
             Ok(Job::Work(Command::Configure(Change::OpenAiServer(settings))))
@@ -824,6 +833,8 @@ async fn openai_server_requires_keys_when_listening_on_the_network(cx: &mut Test
         w.click("localhost_only", cx);
         w.click("require_api_key", cx);
         w.click("save-server", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("settings-confirm-confirm").is_none());
         assert!(requests.try_recv().is_err());
     })
     .await;
@@ -2707,6 +2718,434 @@ async fn agent_run_coordination_tracks_task_and_approval_alongside_chat(cx: &mut
                 Some(chat_turn.to_string())
             );
         });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn settings_dirty_draft_survives_host_refresh_with_conflict_banner(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        open_settings(
+            view,
+            Section::Web,
+            json!({"web_search_provider":"duckduckgo","web_safesearch":"off","key_saved":false}),
+            w,
+            cx,
+        );
+        w.click(("web_safesearch", 0usize), cx);
+        open_settings(
+            view,
+            Section::Web,
+            json!({"web_search_provider":"brave","web_safesearch":"moderate","key_saved":true}),
+            w,
+            cx,
+        );
+        let v = view.read(cx);
+        assert_eq!(v.settings.draft["web_safesearch"], "strict");
+        assert!(v.settings.conflict.is_some());
+        w.click("save-settings", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Configure(Change::Settings(Section::Web, _, patch))))
+                if patch == json!({"web_safesearch":"strict"})
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn settings_pending_guard_offers_save_before_leaving(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        open_settings(view, Section::Web, json!({"web_safesearch":"off"}), w, cx);
+        w.click(("web_safesearch", 1usize), cx);
+        view.update(cx, |v, cx| {
+            v.execute(&Entry::Visit(Page::Chat), w, cx);
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("keep-settings").is_some());
+        assert!(w.try_find("save-leave-settings").is_some());
+        assert!(w.try_find("discard-settings").is_some());
+        w.click("save-leave-settings", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Configure(Change::Settings(Section::Web, _, patch))))
+                if patch == json!({"web_safesearch":"moderate"})
+        ));
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::Panel(
+                    Page::Preferences(Section::Web),
+                    json!({"web_safesearch":"moderate"}),
+                    "Saved".into(),
+                ),
+                w,
+                cx,
+            );
+            v.receive(Event::Finished(Ok(())), w, cx);
+        });
+        assert!(view.read(cx).page == Page::Chat);
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn openai_server_inline_port_and_key_name_validation(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        open_settings(
+            view,
+            Section::Server,
+            json!({"server_port":7614,"enabled":true,"localhost_only":true,"require_api_key":true,
+                "access":{"openai_server":{}},"clients":[{"id":"k","name":"Key","scopes":["inference"],"revoked_at":null}]}),
+            w,
+            cx,
+        );
+        view.update(cx, |v, cx| {
+            v.settings.inputs["server_port"]
+                .update(cx, |state, cx| state.set_value("70000", w, cx));
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("settings-error-server_port").is_some());
+        w.click("save-server", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("settings-confirm-confirm").is_none());
+
+        let long_name = "k".repeat(81);
+        view.update(cx, |v, cx| {
+            v.settings.inputs["server_port"]
+                .update(cx, |state, cx| state.set_value("7614", w, cx));
+            v.settings.inputs["client_name"]
+                .update(cx, |state, cx| state.set_value(long_name, w, cx));
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("settings-error-client_name").is_some());
+        w.click("new-key", cx);
+        assert!(requests.try_recv().is_err());
+
+        view.update(cx, |v, cx| {
+            v.settings.inputs["client_name"]
+                .update(cx, |state, cx| state.set_value("Laptop", w, cx));
+            let handle = v.settings.inputs["client_name"].read(cx).focus_handle(cx);
+            handle.focus(w, cx);
+        });
+        w.render_frame(cx);
+        w.press("enter", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::IssueKey(name))) if name == "Laptop"
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn integrations_remote_defaults_and_mcp_collapse_and_modal(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        open_settings(view, Section::Remote, json!({"data":[]}), w, cx);
+        w.click("new-server", cx);
+        view.update(cx, |v, cx| {
+            v.settings.inputs["label"]
+                .update(cx, |state, cx| state.set_value("Workstation (vLLM)", w, cx));
+            v.settings.inputs["base_url"]
+                .update(cx, |state, cx| state.set_value("http://127.0.0.1:8080/v1", w, cx));
+        });
+        w.render_frame(cx);
+        w.click("save-settings", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Configure(Change::Integration(Section::Remote, None, body))))
+                if body["id"] == "workstation-vllm"
+                    && body["label"] == "Workstation (vLLM)"
+                    && body["base_url"] == "http://127.0.0.1:8080/v1"
+        ));
+
+        let mcp = json!({"data":[{
+            "id":"files","name":"Files","command":"npx","args":["-y","@scope/server"],
+            "enabled":true,"tools":[{"name":"read","title":"Read file","description":"Read a file"}]
+        }]});
+        open_settings(view, Section::Mcp, mcp, w, cx);
+        w.render_frame(cx);
+        assert!(w.try_find(("mcp-tools-toggle", 0usize)).is_some());
+        w.click(("mcp-tools-toggle", 0usize), cx);
+        assert_eq!(
+            view.read(cx).settings.server_tools_open.as_deref(),
+            Some("files")
+        );
+        w.click(("remove-server", 0usize), cx);
+        w.render_frame(cx);
+        assert!(w.try_find("settings-confirm-cancel").is_some());
+        w.click("settings-confirm-cancel", cx);
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn restricted_access_hides_pairing_and_user_administration(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let session = json!({
+            "access": {
+                "can_manage": false,
+                "can_administer_users": false,
+                "role": "member",
+                "allowed_scopes": ["inference"],
+                "membership": {
+                    "user_name": "Taylor",
+                    "role": "member",
+                    "is_member": true
+                },
+                "device": {"name": "Laptop", "kind": "device"},
+                "principal": {"kind": "device", "name": "Laptop"},
+                "data_scope": {"description": "Data shown belongs to Taylor."},
+                "warnings": [{"code":"management_restricted","message":"This device cannot manage host settings."}]
+            }
+        });
+        let data = json!({
+            "access": {"listening":false},
+            "session": session,
+            "invites": [], "clients": [],
+            "users": [{"id":"u1","name":"Taylor","role":"member","agent_allowed":false,"device_count":1}]
+        });
+        view.update(cx, |v, cx| {
+            v.receive(Event::Panel(Page::Devices, data.clone(), String::new()), w, cx);
+            v.receive(Event::Finished(Ok(())), w, cx);
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("create-invite").is_none());
+        assert!(view.read(cx).access_json()["can_manage"] == false);
+
+        view.update(cx, |v, cx| {
+            v.execute(&Entry::Visit(Page::Users), w, cx);
+        });
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Visit(Page::Users)))
+        ));
+        let users = json!({
+            "daemon": {"display_name":"Studio","computer_name":"studio.local"},
+            "session": session,
+            "clients": [{"id":"c1","name":"Tablet","scopes":["inference"]}],
+            "users": [{"id":"u1","name":"Taylor","role":"member","agent_allowed":false,"device_count":1}]
+        });
+        view.update(cx, |v, cx| {
+            v.receive(Event::Panel(Page::Users, users, String::new()), w, cx);
+            v.receive(Event::Finished(Ok(())), w, cx);
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("rename-host").is_none());
+        assert!(w.try_find(("rename-user", 0usize)).is_none());
+        assert!(!view.read(cx).can_administer_users());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn memory_metadata_filters_disable_recall_and_paginate(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let preferences = json!({"enabled":true,"recall_chars":2000,"recall_count":3,"dreaming":"ask"});
+        let rows = json!([
+            {"id":"m1","text":"Likes coffee","kind":"preference","source":"conversation",
+             "tags":["drinks"],"pinned":true,"created_at":1700000000,"updated_at":1700000100},
+            {"id":"m2","text":"Runs on Tuesdays","kind":"fact","source":"user",
+             "tags":["fitness"],"pinned":false,"created_at":1700000200,"updated_at":1700000300}
+        ]);
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::Panel(
+                    Page::Memories,
+                    json!({"preferences":preferences,"data":rows,"total":3,"has_more":true}),
+                    String::new(),
+                ),
+                w,
+                cx,
+            );
+            v.receive(Event::Finished(Ok(())), w, cx);
+        });
+        w.render_frame(cx);
+        assert!(view.read(cx).memory_has_more);
+        assert_eq!(view.read(cx).memory_total, Some(3));
+        assert!(w.try_find("memory-load-more").is_some());
+        w.scroll(
+            "memory-load-more",
+            gpui::ScrollDelta::Lines(gpui::point(0., -400.)),
+            cx,
+        );
+        w.click("memory-load-more", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::MemoryQuery(params))) if params["offset"] == 2
+        ));
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::MemoryMatches(json!({
+                    "data":[{"id":"m3","text":"Third memory","kind":"fact","source":"agent"}],
+                    "append":true,"has_more":false,"total":3
+                })),
+                w,
+                cx,
+            );
+        });
+        assert_eq!(view.read(cx).panel["data"].as_array().unwrap().len(), 3);
+        assert!(!view.read(cx).memory_has_more);
+
+        // Turning memory off removes recall/dreaming controls but keeps the link to Automations.
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::Panel(
+                    Page::Memories,
+                    json!({"preferences":{"enabled":false,"recall_count":3},"data":[]}),
+                    String::new(),
+                ),
+                w,
+                cx,
+            );
+            v.receive(Event::Finished(Ok(())), w, cx);
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("recall-count", 3usize)).is_none());
+        assert!(w.try_find("memory-dreaming").is_some());
+        assert!(!view.read(cx).options.memory);
+
+        let params = view.update(cx, |v, cx| {
+            v.fields
+                .memory_search
+                .update(cx, |s, cx| s.set_value("coffee", w, cx));
+            v.fields
+                .memory_kind
+                .update(cx, |s, cx| s.set_value("preference", w, cx));
+            v.memory_pinned_only = true;
+            v.memory_query_params(50, cx)
+        });
+        assert_eq!(params["q"], "coffee");
+        assert_eq!(params["kind"], "preference");
+        assert_eq!(params["pinned"], true);
+        assert_eq!(params["offset"], 50);
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn knowledge_local_import_uses_review_form(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::Panel(Page::Knowledge, json!({"sources":[]}), String::new()),
+                w,
+                cx,
+            );
+            v.receive(Event::Finished(Ok(())), w, cx);
+        });
+        w.render_frame(cx);
+        w.click("import-knowledge-dir", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).manage.knowledge_import_open);
+        assert!(w.try_find("submit-knowledge-import").is_some());
+        view.update(cx, |v, cx| {
+            v.manage
+                .knowledge_name
+                .update(cx, |s, cx| s.set_value("Manual", w, cx));
+            v.manage
+                .knowledge_path
+                .update(cx, |s, cx| s.set_value("/tmp/manual", w, cx));
+            v.manage
+                .knowledge_license
+                .update(cx, |s, cx| s.set_value("CC BY 4.0", w, cx));
+        });
+        w.render_frame(cx);
+        assert_eq!(
+            view.read(cx)
+                .manage
+                .knowledge_license
+                .read(cx)
+                .value()
+                .as_ref(),
+            "CC BY 4.0"
+        );
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn pairing_review_shows_member_scope_and_reachability(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| v.execute(&Entry::Connections, w, cx));
+        w.click("Pair", cx);
+        w.input("example-invitation", cx);
+        w.click("review-invite", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::CheckInvite(_)))
+        ));
+        let data = json!({
+            "origin":"https://lab.example",
+            "invite":{"certificateSha256":"aa"},
+            "preview":{
+                "daemon":{"display_name":"Lab"},
+                "user":{"name":"Taylor","role":"member"},
+                "pairing":{"scopes":["inference"],"expires_at":4102444800u64},
+                "data_scope":{
+                    "summary":"This device belongs to Taylor and sees only Taylor’s data.",
+                    "scopes":[{"scope":"inference","summary":"Chat and memories for this user."}],
+                    "can_read_other_users_data":false
+                },
+                "preview_reachability":{
+                    "listener_available":true,"listening":true,"has_lan_address":true,
+                    "addresses":[{"address":"100.64.0.2","scope":"tailscale","url":"https://100.64.0.2:7614"}],
+                    "advice":"Use an advertised HTTPS address."
+                },
+                "warnings":[{"code":"note","message":"Member data stays private."}]
+            }
+        });
+        view.update(cx, |v, cx| {
+            v.receive(Event::Panel(Page::Host, data, String::new()), w, cx);
+            v.receive(Event::Finished(Ok(())), w, cx);
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("claim").is_some());
+        assert!(w.try_find("back-invite").is_some());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn welcome_background_step_has_independent_consent_toggles(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| v.execute(&Entry::Welcome, w, cx));
+        w.render_frame(cx);
+        w.click("welcome-next-token", cx);
+        w.click("welcome-next-check", cx);
+        w.click("welcome-next-models", cx);
+        w.click("welcome-next-background", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("welcome-persistent-agent").is_some());
+        assert!(w.try_find("welcome-dreaming").is_some());
+        assert!(w.try_find("welcome-background-not-now").is_some());
+        view.update(cx, |v, cx| {
+            v.welcome.dreaming = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("welcome-dreaming-ask").is_some());
+        assert!(w.try_find("welcome-dreaming-auto").is_some());
+        assert!(!view.read(cx).welcome.persistent_agent);
+        w.click("welcome-background-not-now", cx);
+        assert!(view.read(cx).picker.is_none());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn support_bundle_reveal_and_redaction_details_render(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        let path = std::path::PathBuf::from("/tmp/brazier-support.zip");
+        view.update(cx, |v, cx| {
+            v.receive(Event::Panel(Page::Support, json!({"version":"0.5"}), String::new()), w, cx);
+            v.receive(Event::SupportBundleSaved(path), w, cx);
+            v.receive(Event::Finished(Ok(())), w, cx);
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("reveal-bundle").is_some());
+        assert!(w.try_find("support-bundle-path").is_some());
     })
     .await;
 }

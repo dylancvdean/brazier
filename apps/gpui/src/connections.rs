@@ -24,6 +24,7 @@ pub struct Connections {
     pin: Entity<InputState>,
     key: Entity<InputState>,
     editing: Option<String>,
+    editing_profile: Option<Profile>,
     allow_private_http: bool,
     code: Entity<InputState>,
     pub review: Value,
@@ -36,7 +37,9 @@ pub struct Connections {
     user: Option<String>,
     host_name: Entity<InputState>,
     new_user: Entity<InputState>,
-    devices: Value,
+    rename_user: Option<String>,
+    rename_user_name: Entity<InputState>,
+    pub devices: Value,
     pub invite: Option<(Value, Arc<Image>)>,
     pub confirm: Option<String>,
     confirm_repair: bool,
@@ -82,6 +85,7 @@ impl Connections {
             key: field("API key (optional when authentication is disabled)", true),
             pin: field("Optional for a self-signed certificate", false),
             editing: None,
+            editing_profile: None,
             allow_private_http: false,
             code: field("Paste a one-time pairing invitation", true),
             review: Value::Null,
@@ -93,6 +97,8 @@ impl Connections {
             scopes: [true, false, false],
             user: None,
             new_user: field("New user’s name", false),
+            rename_user_name: field("User’s name", false),
+            rename_user: None,
             host_name: field("Host’s name", false),
             devices: Value::Null,
             invite: None,
@@ -126,6 +132,7 @@ impl Connections {
 
     pub fn update_users(&mut self, data: &Value, w: &mut Window, cx: &mut Context<Desktop>) {
         self.confirm = None;
+        self.rename_user = None;
         self.new_user.update(cx, |s, cx| s.set_value("", w, cx));
         self.host_name.update(cx, |s, cx| {
             s.set_value(text(&data["daemon"]["display_name"]), w, cx)
@@ -141,6 +148,7 @@ impl Connections {
     fn edit(&mut self, profile: Option<&Profile>, w: &mut Window, cx: &mut Context<Desktop>) {
         self.tab = Tab::Add;
         self.editing = profile.map(|p| p.id.clone());
+        self.editing_profile = profile.cloned();
         self.allow_private_http = profile.is_some_and(|p| p.origin.starts_with("http://"));
         for (field, content) in [
             (&self.name, profile.map(|p| &p.name)),
@@ -155,13 +163,28 @@ impl Connections {
         self.name.read(cx).focus_handle(cx).focus(w, cx);
     }
 
+    fn device_allowed_scopes(&self) -> Option<Vec<&'static str>> {
+        let scopes = self.devices["session"]["access"]["allowed_scopes"].as_array()?;
+        Some(
+            scopes
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(|scope| SCOPES.iter().find(|(key, _)| *key == scope).map(|(key, _)| *key))
+                .collect(),
+        )
+    }
+
     fn invitation(&self, cx: &App) -> Invitation {
+        let allowed = self.device_allowed_scopes();
         Invitation {
             name: value(&self.device, cx),
             scopes: SCOPES
                 .into_iter()
                 .zip(self.scopes)
-                .filter_map(|((key, _), on)| on.then_some(key))
+                .filter_map(|((key, _), on)| {
+                    (on && allowed.as_ref().is_none_or(|allowed| allowed.contains(&key)))
+                        .then_some(key)
+                })
                 .collect(),
             user: self.user.clone(),
             route: self.route,
@@ -240,7 +263,9 @@ impl Desktop {
             ("Pair", Tab::Pair),
             ("Invite Devices", Tab::Invite),
         ] {
-            if tab == Tab::Invite && self.picker != Some(Picker::Connections) {
+            if tab == Tab::Invite
+                && (self.picker != Some(Picker::Connections) || !self.can_manage())
+            {
                 continue;
             }
             tabs = tabs.child(
@@ -316,12 +341,30 @@ impl Desktop {
                     .disabled(self.busy || value(&c.origin, cx).is_empty())
                     .on_click(cx.listener(move |v, _, w, cx| {
                         let c = &v.connections;
+                        let address = value(&c.origin, cx);
+                        let pin = value(&c.pin, cx);
+                        let key_value = value(&c.key, cx);
+                        let name = value(&c.name, cx);
+                        if save
+                            && key_value.is_empty()
+                            && let Some(profile) = c.editing_profile.clone()
+                            && address == profile.origin
+                            && pin == profile.pin
+                            && profile.origin.starts_with("http://") == c.allow_private_http
+                            && name != profile.name
+                        {
+                            // A rename is local metadata only: keep the stored credential and
+                            // never require the host to be reachable.
+                            v.connections.edit(None, w, cx);
+                            v.rename_saved_host(profile.id, name, cx);
+                            return;
+                        }
                         let form = Connection {
                             id: c.editing.clone(),
-                            name: value(&c.name, cx),
-                            address: value(&c.origin, cx),
-                            pin: value(&c.pin, cx),
-                            key: value(&c.key, cx),
+                            name,
+                            address,
+                            pin,
+                            key: key_value,
                             save,
                             allow_private_http: c.allow_private_http,
                         };
@@ -368,7 +411,7 @@ impl Desktop {
             })
             .when(editing, |d| {
                 d.child(caption(
-                    "Leave the key blank to keep it for this address and certificate.",
+                    "Leave the key blank to keep it for this address and certificate. Changing only the name saves locally without reconnecting.",
                     cx,
                 ))
             })
@@ -401,7 +444,7 @@ impl Desktop {
                                 let Some(path) = picker.await??.and_then(|paths| paths.into_iter().next()) else {
                                     return Ok::<_, anyhow::Error>(None);
                                 };
-                                Ok(Some(runtime.spawn_blocking(move || crate::scanner::import(&path)).await??))
+                                Ok(Some(runtime.spawn_blocking(move || crate::pairing::import_qr(&path)).await??))
                             }.await;
                             let _ = view.update_in(cx, |v, w, cx| {
                                 if v.connections.code != field || v.connections.tab != Tab::Pair || v.busy {
@@ -420,25 +463,6 @@ impl Desktop {
                                 cx.notify();
                             });
                         }).detach();
-                    })),
-            );
-            #[cfg(mac_bundle)]
-            let actions = actions.child(
-                control("scan-invite", "Scan QR Code", false, cx)
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|_, _, w, cx| {
-                        cx.spawn_in(w, async move |view, cx| {
-                            let Some(code) = crate::scanner::scan().await else {
-                                return;
-                            };
-                            let _ = view.update_in(cx, |v, w, cx| {
-                                v.connections
-                                    .code
-                                    .update(cx, |s, cx| s.set_value(code, w, cx));
-                                cx.notify();
-                            });
-                        })
-                        .detach();
                     })),
             );
             let paste = control("paste-invite", "Paste", false, cx)
@@ -527,10 +551,17 @@ impl Desktop {
                 ));
             if let Some(at) = expires_at.filter(|_| !expired) {
                 let seconds = at.saturating_sub(now_epoch());
-                body = body.child(caption(
-                    format!("Invitation expires in {}m {}s", seconds / 60, seconds % 60),
-                    cx,
-                ));
+                body = body.child(
+                    caption(
+                        format!("Invitation expires in {}m {}s", seconds / 60, seconds % 60),
+                        cx,
+                    )
+                    .text_color(if seconds <= 60 {
+                        cx.theme().danger
+                    } else {
+                        cx.theme().secondary_foreground
+                    }),
+                );
             }
             if expired {
                 body = body.child(crate::ember::notice_kind(
@@ -539,16 +570,96 @@ impl Desktop {
                     cx,
                 ));
             }
+            let data_scope = &review["data_scope"];
+            if data_scope.is_object() {
+                let summary = text(&data_scope["summary"]);
+                let scope_lines = items(&data_scope["scopes"])
+                    .filter_map(|scope| {
+                        Some(format!(
+                            "{} · {}",
+                            scope["scope"].as_str()?,
+                            scope["summary"].as_str()?
+                        ))
+                    })
+                    .collect::<Vec<_>>();
+                let mut card = column()
+                    .gap_1()
+                    .p_2()
+                    .rounded(px(7.))
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(caption("What this device can see", cx))
+                    .when(!summary.is_empty(), |d| d.child(summary))
+                    .when(!scope_lines.is_empty(), |d| d.child(caption(scope_lines.join("\n"), cx)));
+                if data_scope["can_read_other_users_data"] == false {
+                    card = card.child(caption(
+                        "Private data stays with its owner. Other members cannot see each other's conversations, memories or files.",
+                        cx,
+                    ));
+                }
+                if data_scope["host_computer_access"] == true {
+                    card = card.child(
+                        caption(
+                            "Agent access lets this device edit files and run commands on this host's computer.",
+                            cx,
+                        )
+                        .text_color(cx.theme().warning),
+                    );
+                }
+                body = body.child(card);
+            }
             body = body.child(caption(
                 if review["user"]["role"] == "admin" {
                     "Joining as the host owner gives this device full access to the host and its users."
                 } else {
-                    "The host admin can see this device and revoke it at any time."
+                    "This is a member device for this user. The host admin can see and revoke it at any time; it does not gain access to other users' data."
                 },
                 cx,
             ));
-            for warning in items(&review["warnings"]).filter_map(|v| v["message"].as_str()) {
+            for warning in items(&review["warnings"]).filter_map(|v| {
+                v["message"].as_str().or_else(|| v.as_str())
+            }) {
                 body = body.child(notice(warning, cx));
+            }
+            let reachability = if review["preview_reachability"].is_object() {
+                &review["preview_reachability"]
+            } else {
+                &review["previewReachability"]
+            };
+            if reachability.is_object() {
+                let mut reach = caption("Reachability", cx);
+                if let Some(advice) = reachability["advice"].as_str().filter(|a| !a.is_empty()) {
+                    let warning = reachability["listening"] == false
+                        || reachability["has_lan_address"] == false
+                        || reachability["listener_available"] == false;
+                    reach = reach.child(caption(
+                        advice.to_owned(),
+                        cx,
+                    ).when(warning, |d| d.text_color(cx.theme().warning)));
+                }
+                let addresses: Vec<&Value> = items(&reachability["addresses"]).collect();
+                if !addresses.is_empty() {
+                    let lines = addresses
+                        .iter()
+                        .filter_map(|entry| {
+                            let address = entry["address"].as_str()?;
+                            let scope = match entry["scope"].as_str() {
+                                Some("tailscale") => "Tailscale",
+                                Some("lan") => "Local network",
+                                _ => "Network",
+                            };
+                            Some(match entry["url"].as_str() {
+                                Some(url) if !url.is_empty() => format!("{scope} · {address} · {url}"),
+                                _ => format!("{scope} · {address}"),
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    if !lines.is_empty() {
+                        reach = reach.child(caption(lines.join("\n"), cx));
+                    }
+                }
+                body = body.child(reach);
             }
             body.child(actions)
         }
@@ -559,7 +670,23 @@ impl Desktop {
         let data = &c.devices;
         let local = self.host == "This computer";
         let listening = data["access"]["listening"] == true;
+        let access = self.access_json();
+        let can_manage = access["can_manage"].as_bool().unwrap_or(true);
         let mut body = section_card(cx);
+        if access.is_object() {
+            body = body.child(access_summary(&access, cx));
+        }
+        if !can_manage {
+            return body
+                .child(notice(
+                    "Creating invitations and managing paired devices requires the management scope. This device can still chat and use the data allowed to its signed-in user.",
+                    cx,
+                ))
+                .when(
+                    !text(&access["data_scope"]["description"]).is_empty(),
+                    |d| d.child(caption(text(&access["data_scope"]["description"]), cx)),
+                );
+        }
         if local && data["access"]["identity_damaged"] == true {
             body = body.child(notice(
                 "The pairing certificate is damaged. HTTPS is off. Use Re-pair to replace it.",
@@ -588,6 +715,30 @@ impl Desktop {
                             )
                             .child("Open Connections → Pair on the other device. Keep this invitation private.")));
             }
+            if let Some(reach) = invite.get("previewReachability").filter(|r| r.is_object()) {
+                if let Some(advice) = reach["advice"].as_str().filter(|a| !a.is_empty()) {
+                    body = body.child(notice(advice, cx));
+                }
+                for address in items(&reach["addresses"]) {
+                    let scope = match address["scope"].as_str() {
+                        Some("tailscale") => "Tailscale",
+                        Some("lan") => "Local network",
+                        _ => "Network",
+                    };
+                    let detail = address["url"].as_str().unwrap_or_else(|| address["address"].as_str().unwrap_or(""));
+                    if !detail.is_empty() {
+                        body = body.child(caption(format!("Suggested · {scope} · {detail}"), cx));
+                    }
+                }
+            }
+            for warning in invite
+                .get("warnings")
+                .into_iter()
+                .flat_map(items)
+                .filter_map(|w| w["message"].as_str().or_else(|| w.as_str()))
+            {
+                body = body.child(notice(warning, cx));
+            }
         }
         body = body
             .child(panel_title(
@@ -596,7 +747,16 @@ impl Desktop {
                 cx,
             ))
             .child(crate::ember::field(&c.device, cx));
+        let allowed_scopes: Option<Vec<&str>> = access["allowed_scopes"]
+            .as_array()
+            .map(|scopes| scopes.iter().filter_map(Value::as_str).collect());
         for (i, (key, label)) in SCOPES.into_iter().enumerate() {
+            let allowed = allowed_scopes
+                .as_ref()
+                .is_none_or(|scopes| scopes.contains(&key));
+            if !allowed {
+                continue;
+            }
             body = body.child(
                 crate::ember::toggle(key)
                     .label(label)
@@ -607,6 +767,15 @@ impl Desktop {
                         cx.notify()
                     })),
             );
+        }
+        if let Some(scopes) = allowed_scopes.as_ref().filter(|scopes| scopes.len() < SCOPES.len()) {
+            body = body.child(caption(
+                format!(
+                    "This device may only grant the scopes allowed to it: {}.",
+                    scopes.join(", ")
+                ),
+                cx,
+            ));
         }
         if c.scopes[1] || c.scopes[2] {
             body = body.child(notice(
@@ -656,6 +825,10 @@ impl Desktop {
                 ))
             });
         }
+        body = body.child(caption(
+            "Members only see their own conversations, memories, generations, files and agent sessions on this host. Inviting a member device does not expose another user's private data.",
+            cx,
+        ));
         if local {
             let mut routes = group(cx);
             for (label, route) in [
@@ -714,11 +887,20 @@ impl Desktop {
                 cx,
             ));
         }
+        let any_scope = SCOPES
+            .into_iter()
+            .enumerate()
+            .any(|(i, (key, _))| {
+                c.scopes[i]
+                    && allowed_scopes
+                        .as_ref()
+                        .is_none_or(|scopes| scopes.contains(&key))
+            });
         body = body
             .child(
                 control("create-invite", "Create Invitation", true, cx)
                     .disabled(
-                        self.busy || !valid_user || !c.scopes.contains(&true) || data.is_null(),
+                        self.busy || !valid_user || !any_scope || data.is_null(),
                     )
                     .on_click(cx.listener(|v, _, _, cx| {
                         let mut form = v.connections.invitation(cx);
@@ -855,7 +1037,7 @@ impl Desktop {
             }
             for (field, label) in [("created_at", "created"), ("last_used_at", "last used")] {
                 if let Some(value) = d[field].as_str().filter(|v| !v.is_empty()) {
-                    detail.push(format!("{label} {value}"));
+                    detail.push(format!("{label} {}", crate::ember::humanize_timestamp(value)));
                 }
             }
             let mut line = row().gap_2().child(
@@ -907,13 +1089,32 @@ impl Desktop {
 
     pub fn users_panel(&self, cx: &Context<Self>) -> Div {
         let c = &self.connections;
+        let access = self.access_json();
+        let can_administer = self.can_administer_users();
+        let mut body = section_card(cx);
+        if access.is_object() {
+            body = body.child(access_summary(&access, cx));
+        }
+        if !can_administer {
+            return body
+                .child(notice(
+                    "Users and device administration requires the host owner or an administrator grant. This device can still use the features allowed to its signed-in user.",
+                    cx,
+                ))
+                .when(
+                    access["admin_scope_missing"].as_bool() == Some(true),
+                    |d| d.child(caption("This user owns the host, but this device was not granted the management scope.", cx)),
+                );
+        }
         let host = value(&c.host_name, cx);
         let user = value(&c.new_user, cx);
-        let mut body = section_card(cx)
+        let computer_name = text(&self.panel["daemon"]["computer_name"]);
+        body = body
             .child(heading("Host Identity"))
             .child(
                 row()
                     .gap_2()
+                    .flex_wrap()
                     .child(div().flex_1().child(input("Host name", &c.host_name, cx)))
                     .child(
                         task(
@@ -927,8 +1128,29 @@ impl Desktop {
                                 || host.is_empty()
                                 || self.panel["daemon"]["display_name"] == host,
                         ),
+                    )
+                    .child(
+                        task(
+                            "reset-host-name",
+                            "Reset to Computer Name",
+                            Command::ResetHostName,
+                            cx,
+                        )
+                        .disabled(
+                            self.busy
+                                || computer_name.is_empty()
+                                || self.panel["daemon"]["custom_name"].is_null()
+                                    && self.panel["daemon"]["display_name"] == computer_name,
+                        )
+                        .tooltip(match computer_name.as_str() {
+                            "" => "This host did not report a computer name".to_owned(),
+                            name => format!("Use {name} for this host"),
+                        }),
                     ),
             )
+            .when(!computer_name.is_empty(), |d| {
+                d.child(caption(format!("Computer name · {computer_name}"), cx))
+            })
             .child(heading("Users"));
         if items(&self.panel["users"]).any(|u| u["role"] == "member") {
             body = body.child(notice(&text(&self.panel["warning"]), cx));
@@ -941,6 +1163,10 @@ impl Desktop {
                 warning
             }
         };
+        body = body.child(caption(
+            "Remote computer and agent access: paired devices for a member can only reach this host's files, commands and desktop when you explicitly allow Agent access or Computer use. Removing a user deletes all of their data on this host.",
+            cx,
+        ));
         for (i, u) in items(&self.panel["users"]).enumerate() {
             let id = text(&u["id"]);
             let member = u["role"] == "member";
@@ -983,6 +1209,93 @@ impl Desktop {
                         cx,
                     )),
             );
+            if c.rename_user.as_deref() == Some(id.as_str()) {
+                let name_value = c.rename_user_name.read(cx).value().trim().to_owned();
+                body = body.child(
+                    row()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(crate::ember::field(&c.rename_user_name, cx)),
+                        )
+                        .child(
+                            task(
+                                ("save-user-name", i),
+                                "Save Name",
+                                Command::RenameUser(id.clone(), name_value.clone()),
+                                cx,
+                            )
+                            .disabled(self.busy || name_value.is_empty()),
+                        )
+                        .child(
+                            control(("cancel-user-name", i), "Cancel", false, cx).on_click(
+                                cx.listener(|v, _, _, cx| {
+                                    v.connections.rename_user = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                );
+            } else {
+                let current_name = text(&u["name"]);
+                body = body.child(
+                    row().child(
+                        control(("rename-user", i), "Rename…", false, cx)
+                            .disabled(self.busy)
+                            .on_click(cx.listener({
+                                let id = id.clone();
+                                let current_name = current_name.clone();
+                                move |v, _, w, cx| {
+                                    v.connections.rename_user = Some(id.clone());
+                                    v.connections.rename_user_name.update(cx, |s, cx| {
+                                        s.set_value(current_name.clone(), w, cx)
+                                    });
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+                );
+            }
+            if devices > 0 {
+                let revoke_key = format!("revoke-devices-{id}");
+                if c.confirm.as_ref() == Some(&revoke_key) {
+                    body = body.child(
+                        row()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(caption(
+                                format!("Revoke all {devices} device(s) for {}?", text(&u["name"])),
+                                cx,
+                            ))
+                            .child(control(("cancel-revoke-devices", i), "Cancel", false, cx).on_click(
+                                cx.listener(|v, _, _, cx| {
+                                    v.connections.confirm = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                task(
+                                    ("confirm-revoke-devices", i),
+                                    "Revoke All Devices",
+                                    Command::RevokeUserDevices(id.clone()),
+                                    cx,
+                                )
+                                .danger()
+                                .disabled(self.busy),
+                            ),
+                    );
+                } else {
+                    body = body.child(row().child(
+                        control(("revoke-user-devices", i), "Revoke All Devices…", false, cx)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.connections.confirm = Some(revoke_key.clone());
+                                cx.notify();
+                            })),
+                    ));
+                }
+            }
             for (key, label) in [
                 ("agent_allowed", "Agent access"),
                 ("remote_computer_use", "Computer use from paired devices"),
@@ -1108,4 +1421,71 @@ fn seconds_left(expiry: &Value) -> u64 {
             .unwrap_or_default()
             .as_secs(),
     )
+}
+
+
+fn access_summary(access: &Value, cx: &App) -> Div {
+    let user = &access["membership"];
+    let device = &access["device"];
+    let principal = &access["principal"];
+    let mut card = section_card(cx).child(heading("This device on this host"));
+    let name = text(&access["membership"]["user_name"]);
+    let role = text(&access["role"]);
+    if name.is_empty() && role.is_empty() {
+        card = card.child(caption(
+            "Host identity and access details are unavailable until the host responds.",
+            cx,
+        ));
+    } else {
+        card = card.child(format!(
+            "{} · {} · {}",
+            if name.is_empty() { "Unknown user".to_owned() } else { name },
+            if role.is_empty() { "unknown role".to_owned() } else { role },
+            if access["can_manage"] == true {
+                "can manage this host"
+            } else {
+                "cannot manage this host"
+            }
+        ));
+        let membership = if user["is_member"] == true { "Member" } else { "Host owner" };
+        card = card.child(caption(
+            format!(
+                "Membership · {membership} · Device · {} ({})",
+                text(&device["name"]),
+                text(&device["kind"])
+            ),
+            cx,
+        ));
+        if let Some(kind) = principal["kind"].as_str().filter(|k| !k.is_empty()) {
+            card = card.child(caption(
+                format!("Signed in as {} ({})", text(&principal["name"]), kind),
+                cx,
+            ));
+        }
+    }
+    let scopes = items(&access["allowed_scopes"])
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    if !scopes.is_empty() {
+        card = card.child(caption(
+            format!("Granted scopes · {}", scopes.join(", ")),
+            cx,
+        ));
+    }
+    if let Some(description) = access["data_scope"]["description"]
+        .as_str()
+        .filter(|d| !d.is_empty())
+    {
+        card = card.child(caption(format!("Data scope · {description}"), cx));
+        card = card.child(caption(
+            "Each member sees only their own conversations, memories, files and agent sessions on this host. Managing users or devices does not expose their private data.",
+            cx,
+        ));
+    }
+    for warning in items(&access["warnings"])
+        .filter_map(|w| w["message"].as_str().or_else(|| w.as_str()))
+    {
+        card = card.child(caption(warning.to_owned(), cx).text_color(cx.theme().warning));
+    }
+    card
 }

@@ -317,6 +317,76 @@ impl Desktop {
         self.hosts.health.get(&self.active_health_key())
     }
 
+    pub fn rename_saved_host(&mut self, id: String, name: String, cx: &mut Context<Self>) {
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            self.connections.error = Some("Enter a host name.".into());
+            cx.notify();
+            return;
+        }
+        let work_id = id.clone();
+        let work = self.runtime.spawn(async move {
+            let profile = pairing::rename_profile(&work_id, &name).await?;
+            anyhow::Ok(profile)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |v, cx| match result {
+                Ok(profile) => {
+                    if let Some(saved) = v.hosts.saved.iter_mut().find(|p| p.id == id) {
+                        *saved = profile.clone();
+                    }
+                    if v.hosts.current.as_ref().is_some_and(|p| p.id == id) {
+                        v.hosts.current = Some(profile.clone());
+                    }
+                    if v.host == profile.origin {
+                        v.host = profile.origin.clone();
+                    }
+                    v.notice = format!("Renamed host to {}.", profile.name);
+                    v.connections.error = None;
+                    cx.notify();
+                }
+                Err(error) => {
+                    v.connections.error = Some(format!("{error:#}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn clear_saved_key(&mut self, id: String, cx: &mut Context<Self>) {
+        let work_id = id.clone();
+        let work = self.runtime.spawn(async move {
+            let profile = pairing::clear_api_key(&work_id).await?;
+            anyhow::Ok(profile)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |v, cx| match result {
+                Ok(profile) => {
+                    if let Some(saved) = v.hosts.saved.iter_mut().find(|p| p.id == id) {
+                        *saved = profile.clone();
+                    }
+                    if v.hosts.current.as_ref().is_some_and(|p| p.id == id) {
+                        v.hosts.current = Some(profile);
+                    }
+                    v.connections.confirm = None;
+                    v.connections.error = None;
+                    v.notice = "Cleared the saved API key for this host. The host profile was kept.".into();
+                    cx.notify();
+                }
+                Err(error) => {
+                    v.connections.error = Some(format!("Could not clear the saved key · {error:#}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub fn open_connections(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.picker = Some(Picker::Connections);
         self.underlying_connections = Some(std::mem::replace(

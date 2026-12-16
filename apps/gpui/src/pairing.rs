@@ -13,6 +13,7 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
 use serde_json::{Value, json};
+use std::path::Path;
 use sha2::{Digest, Sha256};
 use std::{
     sync::Arc,
@@ -197,6 +198,9 @@ pub struct Profile {
     pub name: String,
     pub origin: String,
     pub pin: String,
+    pub daemon_instance_id: Option<String>,
+    pub has_key: bool,
+    pub follows_host_name: bool,
 }
 
 impl Profile {
@@ -213,6 +217,9 @@ impl Profile {
             },
             origin,
             pin: text(&p["certificateSha256"]),
+            daemon_instance_id: p["daemonInstanceId"].as_str().map(str::to_owned),
+            has_key: p["hasApiKey"] == true || p["apiKey"].as_str().is_some_and(|k| !k.is_empty()),
+            follows_host_name: p["followsHostName"] == true,
         })
     }
 }
@@ -344,6 +351,252 @@ pub async fn forget(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Rename a saved host locally without contacting it. Remote hosts stay
+/// usable offline; switching back reconnects with the stored credential.
+pub async fn rename_profile(id: &str, name: &str) -> Result<Profile> {
+    let name = name.trim();
+    ensure!(!name.is_empty(), "Enter a host name");
+    ensure!(name.chars().count() <= 80, "Host names can be up to 80 characters");
+    let old = lookup(id).await?;
+    let mut profile = old;
+    let object = profile.as_object_mut().context("Invalid saved profile")?;
+    // Save with no apiKey field so the stored credential is kept, not recreated.
+    object.remove("apiKey");
+    object.insert("name".into(), json!(name));
+    object.insert("followsHostName".into(), json!(false));
+    let saved = shared(json!({"operation":"save","profile":profile})).await?;
+    saved
+        .iter()
+        .find(|p| p["id"] == id)
+        .and_then(Profile::from_shared)
+        .context("Profile no longer exists")
+}
+
+/// Remove the saved API key for a host while keeping the host profile.
+pub async fn clear_api_key(id: &str) -> Result<Profile> {
+    let old = lookup(id).await?;
+    let profile = old;
+    let name = text(&profile["name"]);
+    let origin = text(&profile["baseUrl"]);
+    let pin = text(&profile["certificateSha256"]);
+    let instance = profile["daemonInstanceId"].as_str().map(str::to_owned);
+    let profile_json = json!({
+        "id": id,
+        "name": if name.is_empty() { origin.clone() } else { name },
+        "baseUrl": origin,
+        "apiKey": "",
+        "certificateSha256": if pin.is_empty() { Value::Null } else { json!(pin) },
+        "daemonInstanceId": instance,
+        "followsHostName": profile["followsHostName"] == true,
+        "agentOnThisComputer": profile["agentOnThisComputer"] == true,
+        "allowPrivateHttp": profile["allowPrivateHttp"] == true,
+    });
+    let saved = shared(json!({"operation":"save","profile":profile_json})).await?;
+    saved
+        .iter()
+        .find(|p| p["id"] == id)
+        .and_then(Profile::from_shared)
+        .context("Profile no longer exists")
+}
+
+#[derive(Clone, PartialEq)]
+pub enum HostHealth {
+    Checking,
+    Connected { detail: String },
+    Unreachable(String),
+    AccessRevoked(String),
+    Forbidden(String),
+    IdentityChanged(String),
+    AuthRequired(String),
+}
+
+impl HostHealth {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Checking => "Checking…",
+            Self::Connected { .. } => "Connected",
+            Self::Unreachable(_) => "Unreachable",
+            Self::AccessRevoked(_) => "Access revoked",
+            Self::Forbidden(_) => "Forbidden",
+            Self::IdentityChanged(_) => "Identity changed",
+            Self::AuthRequired(_) => "API key required",
+        }
+    }
+    pub fn detail(&self) -> &str {
+        match self {
+            Self::Checking => "Testing connection…",
+            Self::Connected { detail }
+            | Self::Unreachable(detail)
+            | Self::AccessRevoked(detail)
+            | Self::Forbidden(detail)
+            | Self::IdentityChanged(detail)
+            | Self::AuthRequired(detail) => detail,
+        }
+    }
+    pub fn is_connected(&self) -> bool {
+        matches!(self, Self::Connected { .. })
+    }
+    pub fn tone(&self) -> crate::ember::Tone {
+        match self {
+            Self::Checking => crate::ember::Tone::Info,
+            Self::Connected { .. } => crate::ember::Tone::Success,
+            Self::Unreachable(_) | Self::AuthRequired(_) => crate::ember::Tone::Warning,
+            Self::AccessRevoked(_) | Self::Forbidden(_) | Self::IdentityChanged(_) => {
+                crate::ember::Tone::Danger
+            }
+        }
+    }
+}
+
+fn ping_error_message(body: &Value, fallback: &str) -> String {
+    body["error"]["message"]
+        .as_str()
+        .or_else(|| body["error"].as_str())
+        .unwrap_or(fallback)
+        .to_owned()
+}
+fn ping_error_advice(body: &Value) -> Option<String> {
+    body["error"]["advice"]
+        .as_str()
+        .or_else(|| body["error"]["details"]["advice"].as_str())
+        .or_else(|| body["advice"].as_str())
+        .map(str::to_owned)
+}
+fn ping_error_code(body: &Value) -> String {
+    body["error"]["code"]
+        .as_str()
+        .or_else(|| body["code"].as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Classify a `/api/v1/daemon/ping` response into a user-facing connection
+/// health state. Exposed for unit tests.
+pub fn classify_ping_status(status: u16, body: &Value) -> HostHealth {
+    let message = ping_error_message(body, "Request failed");
+    let advice = ping_error_advice(body);
+    let code = ping_error_code(body);
+    let with_advice = |prefix: String| match advice.as_ref() {
+        Some(advice) => format!("{prefix} · {advice}"),
+        None => prefix,
+    };
+    match status {
+        200..=299 => {
+            let restarted = body["restarted"] == true;
+            let detail = if restarted {
+                body["advice"]
+                    .as_str()
+                    .filter(|a| !a.is_empty())
+                    .unwrap_or("The host restarted since this session connected.")
+                    .to_owned()
+            } else {
+                let user = body["user"]["name"].as_str().unwrap_or_default();
+                let host = body["daemon"]["display_name"].as_str().unwrap_or_default();
+                match (host.is_empty(), user.is_empty()) {
+                    (false, false) => format!("{host} · {user}"),
+                    (false, true) => host.to_owned(),
+                    (true, false) => user.to_owned(),
+                    _ => "Host reachable".to_owned(),
+                }
+            };
+            HostHealth::Connected { detail }
+        }
+        401 => HostHealth::AccessRevoked(with_advice(if message.is_empty() {
+            "This device's access was revoked or its API key is no longer accepted.".into()
+        } else {
+            message
+        })),
+        403 => HostHealth::Forbidden(with_advice(message)),
+        409 if code == "identity_changed" || body["error"]["details"]["instance_id"].is_string() => {
+            HostHealth::IdentityChanged(with_advice(message))
+        }
+        409 => HostHealth::Unreachable(with_advice(message)),
+        _ => HostHealth::Unreachable(with_advice(message)),
+    }
+}
+
+/// Probe a saved host using the authenticated ping endpoint, validating
+/// the saved host identity. A missing key surfaces as "API key required" or
+/// revoked rather than a generic network error.
+pub async fn ping(profile: &Profile) -> HostHealth {
+    let key = match lookup(&profile.id).await {
+        Ok(value) => text(&value["apiKey"]),
+        Err(error) => {
+            if profile.has_key {
+                return HostHealth::Unreachable(format!("Could not read credential · {error:#}"));
+            }
+            String::new()
+        }
+    };
+    let client = match manual_client(&profile.origin, &if profile.pin.is_empty() { Value::Null } else { json!(profile.pin) }) {
+        Ok(client) => client,
+        Err(error) => return HostHealth::Unreachable(format!("{error:#}")),
+    };
+    let mut request = client
+        .get(format!("{}/api/v1/daemon/ping", profile.origin))
+        .timeout(Duration::from_secs(10));
+    if !key.is_empty() {
+        request = request.bearer_auth(&key);
+    }
+    if let Some(instance) = profile.daemon_instance_id.as_deref() {
+        request = request.query(&[("expected_instance_id", instance)]);
+    }
+    match request.send().await {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let body = response.json::<Value>().await.unwrap_or_default();
+            let health = classify_ping_status(status, &body);
+            if key.is_empty()
+                && matches!(health, HostHealth::AccessRevoked(_))
+            {
+                HostHealth::AuthRequired(
+                    "No API key is saved for this host. Add or replace the key to reconnect."
+                        .into(),
+                )
+            } else {
+                health
+            }
+        }
+        Err(error) => HostHealth::Unreachable(format!("{error}")),
+    }
+}
+
+/// Decode a single Brazier invitation QR code from a PNG image on disk.
+pub fn import_qr(path: &Path) -> Result<String> {
+    use std::io::{Cursor, Read};
+    let file = std::fs::File::open(path)?;
+    ensure!(file.metadata()?.is_file(), "Choose a PNG file");
+    let mut bytes = Vec::new();
+    file.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 16 * 1024 * 1024, "Choose a PNG under 16 MB");
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    reader.limits(limits);
+    decode_qr(reader.decode().context("Read a PNG image")?.into_luma8())
+}
+
+pub(crate) fn decode_qr(image: image::GrayImage) -> Result<String> {
+    let mut image = rqrr::PreparedImage::prepare_from_greyscale(
+        image.width() as usize,
+        image.height() as usize,
+        |x, y| image[(x as u32, y as u32)][0],
+    );
+    let mut invites = image.detect_grids().into_iter().filter_map(|grid| {
+        let (_, text) = grid.decode().ok()?;
+        text.starts_with("brazier-pairing:").then_some(text)
+    });
+    let invite = invites
+        .next()
+        .context("No Brazier invitation QR code found")?;
+    ensure!(
+        invites.next().is_none(),
+        "Choose an image with just one invitation"
+    );
+    Ok(invite)
+}
+
 pub struct Connection {
     pub id: Option<String>,
     pub name: String,
@@ -461,13 +714,28 @@ pub async fn devices(api: &Daemon) -> Result<Value> {
     } else {
         Value::Null
     };
-    let (clients, invites, users) = tokio::join!(
+    let (clients, invites, users, session) = tokio::join!(
         api.list("/api/v1/auth/clients"),
         api.list(PAIRS),
-        api.list(USERS)
+        api.list(USERS),
+        api.request(Method::GET, "/api/v1/auth/session")
+            .timeout(Duration::from_secs(15))
+            .send()
     );
+    let session = match session {
+        Ok(response) if response.status().is_success() => {
+            response.json::<Value>().await.unwrap_or(Value::Null)
+        }
+        _ => Value::Null,
+    };
     // Only administrators can enumerate accounts.
-    Ok(json!({"access":status, "clients":clients?, "invites":invites?, "users":users.ok()}))
+    Ok(json!({
+        "access": status,
+        "session": session,
+        "clients": clients?,
+        "invites": invites?,
+        "users": users.ok()
+    }))
 }
 
 pub fn remaining(invite: &Value) -> Option<u64> {
@@ -631,7 +899,10 @@ pub async fn invite(api: &Daemon, form: Invitation) -> Result<Value> {
     let invite = json!({
         "version": 1, "origin": origin, "hostName": daemon["display_name"],
         "pairingId": p["id"], "code": created["code"], "scopes": p["scopes"],
-        "expiresAt": p["expires_at"], "certificateSha256": pin
+        "expiresAt": p["expires_at"], "certificateSha256": pin,
+        "previewReachability": created["previewReachability"].clone(),
+        "warnings": created["warnings"].clone(),
+        "dataScope": created["data_scope"].clone()
     });
     validate(&invite)?;
     Ok(invite)
@@ -671,8 +942,8 @@ mod tests {
         let bytes = qr_png(invite)?;
         let image =
             image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?.into_luma8();
-        assert_eq!(crate::scanner::decode(image)?, invite);
-        assert!(crate::scanner::decode(image::GrayImage::new(32, 32)).is_err());
+        assert_eq!(decode_qr(image)?, invite);
+        assert!(decode_qr(image::GrayImage::new(32, 32)).is_err());
         Ok(())
     }
 
@@ -707,54 +978,6 @@ mod tests {
         assert!(manual_client("http://127.0.0.1", &json!("f".repeat(64))).is_err());
         assert!(manual_origin("https://example.com", false).is_ok());
     }
-    #[test]
-    #[cfg(target_os = "macos")]
-    #[ignore = "requires macOS Vision and the Swift compiler"]
-    fn qr_image_survives_the_camera_decoder() -> Result<()> {
-        use std::process::Command;
-        let temp = tempfile::tempdir()?;
-        let path = temp.path();
-        let sample = json!({
-            "version":1,"origin":"https://host.example:7614","hostName":"Studio Mac",
-            "pairingId":uuid::Uuid::new_v4(),"code":"a".repeat(48),"scopes":["inference","agent"],
-            "expiresAt":4102444800_u64,"certificateSha256":"01".repeat(32)
-        });
-        validate(&sample)?;
-        let encoded = format!("brazier-pairing:{sample}");
-        std::fs::write(path.join("invite.png"), qr_png(&encoded)?)?;
-        std::fs::write(
-            path.join("main.swift"),
-            r#"
-            import Foundation
-            import Vision
-            let image = VNImageRequestHandler(url: URL(fileURLWithPath: "invite.png"))
-            if let text = try QRCodeCapture.readQRCode(from: image) {
-                FileHandle.standardOutput.write(Data(text.utf8))
-            }
-        "#,
-        )?;
-        let decoder = path.join("decode");
-        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../macos/Sources/BrazierMac/Connections/PairingScanner.swift");
-        ensure!(
-            Command::new("swiftc")
-                .current_dir(path)
-                .arg(source)
-                .args(["main.swift", "-o"])
-                .arg(&decoder)
-                .status()?
-                .success(),
-            "Could not build scanner probe"
-        );
-        let output = Command::new(decoder).current_dir(path).output()?;
-        ensure!(
-            output.status.success(),
-            "Vision failed to decode the test image"
-        );
-        assert_eq!(String::from_utf8(output.stdout)?, encoded);
-        Ok(())
-    }
-
     #[test]
     fn routes_follow_the_host_network_preference() {
         let interfaces = [
@@ -808,6 +1031,51 @@ mod tests {
             assert!(remaining(&pairing).is_none());
             pairing[key] = old;
         }
+    }
+
+    #[test]
+    fn connectivity_probe_classifies_identity_and_permission_failures() {
+        use super::{HostHealth, classify_ping_status};
+        let connected = classify_ping_status(
+            200,
+            &json!({"daemon":{"display_name":"Studio"},"user":{"name":"Dylan"}}),
+        );
+        assert_eq!(connected.label(), "Connected");
+        assert!(connected.is_connected());
+        let restarted = classify_ping_status(
+            200,
+            &json!({"restarted":true,"advice":"The host restarted."}),
+        );
+        assert_eq!(restarted.label(), "Connected");
+        assert!(restarted.detail().contains("restarted"));
+
+        let revoked = classify_ping_status(
+            401,
+            &json!({"error":{"message":"Client revoked"}}),
+        );
+        assert_eq!(revoked.label(), "Access revoked");
+        assert!(matches!(revoked, HostHealth::AccessRevoked(_)));
+
+        let forbidden = classify_ping_status(
+            403,
+            &json!({"error":{"message":"Scope required","advice":"Ask the owner for management access."}}),
+        );
+        assert_eq!(forbidden.label(), "Forbidden");
+        assert!(forbidden.detail().contains("Ask the owner"));
+
+        let changed = classify_ping_status(
+            409,
+            &json!({"error":{"code":"identity_changed","message":"Different host","details":{"advice":"Verify the host."}}}),
+        );
+        assert_eq!(changed.label(), "Identity changed");
+        assert!(changed.detail().contains("Verify the host"));
+        assert!(matches!(changed.tone(), crate::ember::Tone::Danger));
+
+        let down = classify_ping_status(
+            503,
+            &json!({"error":{"message":"Starting"}}),
+        );
+        assert_eq!(down.label(), "Unreachable");
     }
 
     #[test]

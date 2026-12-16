@@ -23,6 +23,65 @@ async fn probe(api: &Daemon, mcp: bool, id: &str) -> Result<Value> {
     }
 }
 
+pub(crate) fn slug_id(input: &str) -> String {
+    let input = input.trim();
+    let source = if input.starts_with("http://") || input.starts_with("https://") {
+        reqwest::Url::parse(input)
+            .ok()
+            .and_then(|url| {
+                let host = url.host_str()?.trim_matches(['[', ']']).to_owned();
+                Some(match url.port() {
+                    Some(port) => format!("{host}-{port}"),
+                    None => host,
+                })
+            })
+            .unwrap_or_else(|| input.to_owned())
+    } else {
+        input.to_owned()
+    };
+    let mut slug = String::new();
+    for ch in source.to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.trim_matches('-').chars().take(64).collect()
+}
+
+pub(crate) fn auto_slug_remote(view: &mut Desktop, w: &mut Window, cx: &mut Context<Desktop>) {
+    let id_now = view
+        .settings
+        .inputs
+        .get("id")
+        .map(|input| input.read(cx).value().trim().to_owned())
+        .unwrap_or_default();
+    if !(id_now.is_empty() || view.settings.auto_id.as_deref() == Some(id_now.as_str())) {
+        return;
+    }
+    let label = view
+        .settings
+        .inputs
+        .get("label")
+        .map(|input| input.read(cx).value().trim().to_owned())
+        .unwrap_or_default();
+    let base = view
+        .settings
+        .inputs
+        .get("base_url")
+        .map(|input| input.read(cx).value().trim().to_owned())
+        .unwrap_or_default();
+    let source = if label.is_empty() { base } else { label };
+    let slug = slug_id(&source);
+    if !slug.is_empty() && slug != id_now {
+        view.settings.auto_id = Some(slug.clone());
+        if let Some(input) = view.settings.inputs.get("id").cloned() {
+            input.update(cx, |state, cx| state.set_value(slug, w, cx));
+        }
+    }
+}
+
 fn status_text(mcp: bool, result: Option<&Value>) -> String {
     match result {
         None if mcp => "Tool list not checked this session".into(),
@@ -53,7 +112,21 @@ pub(super) fn integration(
         .unwrap()
         .extend(patch.as_object().unwrap().clone());
     if section == Remote {
-        draft["id"] = json!(text(&draft["id"]).to_ascii_lowercase());
+        let mut id = text(&draft["id"]).trim().to_ascii_lowercase();
+        if id.is_empty() {
+            let label = text(&draft["label"]);
+            let source = if label.trim().is_empty() {
+                text(&draft["base_url"])
+            } else {
+                label
+            };
+            id = slug_id(&source);
+        }
+        ensure!(!id.is_empty(), "Enter a connection ID or server URL.");
+        draft["id"] = json!(id);
+        if text(&draft["label"]).trim().is_empty() {
+            draft["label"] = draft["id"].clone();
+        }
         if existing.is_object() && existing["base_url"] != draft["base_url"] {
             ensure!(
                 !existing["certificate_sha256"].is_string(),
@@ -138,6 +211,60 @@ impl Desktop {
         cx.notify();
     }
 
+    fn test_integration_draft(&mut self, section: Section, existing: Value, cx: &mut Context<Self>) {
+        let Some(host) = self.queue_client.as_ref().map(|q| q.api()) else {
+            return;
+        };
+        let patch = match self.settings.patch(schema::fields(section), cx) {
+            Ok(patch) => patch,
+            Err(error) => {
+                self.settings.draft_test = Some(json!({"error": error.to_string()}));
+                cx.notify();
+                return;
+            }
+        };
+        let body = match integration(section, &existing, self.settings.original.clone(), patch) {
+            Ok(Some(Change::Integration(_, _, body))) => body,
+            Ok(_) => {
+                self.settings.draft_test = Some(json!({"error": "Complete the required fields before testing."}));
+                cx.notify();
+                return;
+            }
+            Err(error) => {
+                self.settings.draft_test = Some(json!({"error": error.to_string()}));
+                cx.notify();
+                return;
+            }
+        };
+        let key = (self.preference_scope.clone(), false, "__draft".to_owned());
+        self.manage.integration_status.insert(key.clone(), (Value::Null, Value::Null));
+        self.settings.draft_test = Some(Value::Null);
+        let work = self.runtime.spawn(async move {
+            let response = checked(
+                host.request(Method::POST, "/api/v1/remote/connections/test")
+                    .json(&body),
+            )
+            .await?;
+            anyhow::Ok(response.json::<Value>().await?)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+                .unwrap_or_else(|error| json!({"error": error.to_string()}));
+            let _ = this.update(cx, |v, cx| {
+                v.manage.integration_status.remove(&key);
+                if v.page == Page::Preferences(Remote) {
+                    v.settings.draft_test = Some(result);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn edit_integration(
         &self,
         id: impl Into<ElementId>,
@@ -176,22 +303,103 @@ impl Desktop {
         let mcp = section == Mcp;
         if let Some(existing) = &self.settings.editing {
             let fields = schema::fields(section);
-            return body.child(
-                section_card(cx)
-                    .child(heading(if existing.is_null() {
-                        "Add server"
-                    } else {
-                        "Edit server"
-                    }))
-                    .child(self.settings_fields(fields, cx)),
-            );
+            let creating = existing.is_null();
+            let mut card = section_card(cx)
+                .child(heading(if creating {
+                    if mcp { "Add MCP server" } else { "Add remote server" }
+                } else {
+                    if mcp { "Edit MCP server" } else { "Edit remote server" }
+                }))
+                .child(self.settings_fields(fields, cx));
+            if !mcp {
+                let base_url = self
+                    .settings
+                    .inputs
+                    .get("base_url")
+                    .map(|input| input.read(cx).value().trim().to_owned())
+                    .unwrap_or_default();
+                let api_key_typed = self
+                    .settings
+                    .inputs
+                    .get("api_key")
+                    .map(|input| !input.read(cx).value().trim().is_empty())
+                    .unwrap_or(false)
+                    || self.settings.clear_key;
+                if base_url.starts_with("http://") {
+                    card = card.child(
+                        caption(
+                            if api_key_typed {
+                                "Plain HTTP warning: your API key and conversation are sent unencrypted. Use HTTPS or a trusted private network only."
+                            } else {
+                                "Plain HTTP warning: requests and any saved API key are sent unencrypted. Use only a trusted private network."
+                            },
+                            cx,
+                        )
+                        .text_color(cx.theme().danger),
+                    );
+                }
+                if creating {
+                    card = card.child(caption(
+                        "Start Strata with a model loaded, then use its server address, or enter another OpenAI-compatible endpoint.",
+                        cx,
+                    ));
+                }
+            }
+            if mcp {
+                card = card.child(caption(
+                    "Arguments are shell-quoted, for example: -y \"folder with spaces\" --flag. Commands run on the selected host.",
+                    cx,
+                ));
+            }
+            if !mcp {
+                let existing = existing.clone();
+                let test_label = if self.settings.draft_test.is_some() {
+                    "Testing draft…"
+                } else {
+                    "Test Draft"
+                };
+                let status = match &self.settings.draft_test {
+                    Some(Value::Null) => "Checking draft connection…".to_owned(),
+                    Some(value) => status_text(false, Some(value)),
+                    None => "Draft test checks the URL and key without saving.".to_owned(),
+                };
+                card = card.child(
+                    row()
+                        .gap(px(space::SM))
+                        .flex_wrap()
+                        .items_center()
+                        .child(
+                            control("test-draft", test_label, false, cx)
+                                .disabled(self.busy || self.settings.draft_test.as_ref().is_some_and(Value::is_null))
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.test_integration_draft(Remote, existing.clone(), cx);
+                                })),
+                        )
+                        .when(creating, |r| {
+                            r.child(control("strata-defaults", "Use Strata defaults", false, cx)
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    let mut set = |key: &str, value: &str, cx: &mut Context<Desktop>| {
+                                        if let Some(input) = v.settings.inputs.get(key).cloned() {
+                                            input.update(cx, |state, cx| state.set_value(value, w, cx));
+                                        }
+                                    };
+                                    set("id", "strata", cx);
+                                    set("label", "Strata", cx);
+                                    set("base_url", "http://127.0.0.1:8080/v1", cx);
+                                    cx.notify();
+                                })))
+                        }),
+                )
+                .child(caption(status, cx));
+            }
+            return body.child(card);
         }
         let actions = row()
             .gap(px(space::SM))
             .flex_wrap()
             .child(self.edit_integration(
                 "new-server",
-                "Add Server…",
+                "Add Server",
                 section,
                 Value::Null,
                 if mcp {
@@ -243,6 +451,10 @@ impl Desktop {
             let toggle = integration(section, server, server.clone(), json!({"enabled":!enabled}))
                 .ok()
                 .flatten();
+            let base_url = text(&server["base_url"]);
+            let plain_http = !mcp && base_url.starts_with("http://");
+            let tools = entries(&server["tools"]);
+            let tools_open = self.settings.server_tools_open.as_deref() == Some(id.as_str());
             let mut card = section_card(cx)
                 .child(heading(format!(
                     "{name} · {}",
@@ -250,30 +462,71 @@ impl Desktop {
                 )))
                 .child(caption(
                     if mcp {
+                        let args = entries(&server["args"])
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let command = if args.is_empty() {
+                            text(&server["command"])
+                        } else {
+                            format!("{} {}", text(&server["command"]), args)
+                        };
                         format!(
-                            "{} · {} cached tools",
-                            text(&server["command"]),
-                            entries(&server["tools"]).len()
+                            "{command} · {} cached {}",
+                            tools.len(),
+                            if tools.len() == 1 { "tool" } else { "tools" }
                         )
                     } else {
                         format!(
-                            "{} · {}",
-                            text(&server["base_url"]),
+                            "{} · {}", base_url,
                             if server["has_api_key"] == true {
-                                "Key saved"
+                                "API key saved"
                             } else {
-                                "No key"
+                                "No API key"
                             }
                         )
                     },
                     cx,
                 ))
                 .child(caption(status_text(mcp, probe_result), cx));
-            for tool in entries(&server["tools"]) {
+            if plain_http {
+                card = card.child(
+                    caption(
+                        "Plain HTTP — credentials and conversations are unencrypted on this connection.",
+                        cx,
+                    )
+                    .text_color(cx.theme().danger),
+                );
+            }
+            if !mcp && server["llama_cpp_compatible"] == true {
                 card = card.child(caption(
-                    format!("{} · {}", text(&tool["title"]), text(&tool["description"])),
+                    "llama.cpp KV hints enabled · sends cache_prompt and id_slot for slot reuse.",
                     cx,
                 ));
+            }
+            if mcp && !tools.is_empty() {
+                let id_key = id.clone();
+                card = card.child(
+                    control(("mcp-tools-toggle", i), format!("{} cached tools", tools.len()), tools_open, cx)
+                        .icon(if tools_open { Glyph::ChevronDown } else { Glyph::ChevronRight })
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.settings.server_tools_open = if v.settings.server_tools_open.as_deref() == Some(id_key.as_str()) {
+                                None
+                            } else {
+                                Some(id_key.clone())
+                            };
+                            cx.notify();
+                        })),
+                );
+                if tools_open {
+                    for tool in tools {
+                        card = card.child(caption(
+                            format!("{} · {}", text(&tool["title"]), text(&tool["description"])),
+                            cx,
+                        ));
+                    }
+                }
             }
             if !mcp
                 && let Some(result) = probe_result
@@ -283,72 +536,61 @@ impl Desktop {
                     card = card.child(caption(text(model), cx));
                 }
             }
-            let buttons = if self.settings.confirm.as_ref() == Some(&id) {
-                row()
-                    .gap_2()
-                    .child(format!("Remove {name}?"))
-                    .child(control(("cancel-remove", i), "Cancel", false, cx).on_click(
-                        cx.listener(|v, _, _, cx| {
-                            v.settings.confirm = None;
-                            cx.notify()
-                        }),
-                    ))
-                    .child(
-                        action(
-                            ("confirm-remove", i),
-                            "Remove",
-                            Change::Remove(section, id),
-                            cx,
-                        )
-                        .disabled(self.busy),
-                    )
-            } else {
-                row()
-                    .gap_2()
-                    .child(self.edit_integration(
-                        ("edit-server", i),
-                        "Edit…",
-                        section,
-                        server.clone(),
-                        server.clone(),
+            let buttons = row()
+                .gap_2()
+                .flex_wrap()
+                .child(self.edit_integration(
+                    ("edit-server", i),
+                    "Edit…",
+                    section,
+                    server.clone(),
+                    server.clone(),
+                    cx,
+                ))
+                .child(
+                    control(
+                        ("probe-server", i),
+                        if mcp {
+                            "Refresh Tools"
+                        } else {
+                            "Test Connection"
+                        },
+                        false,
                         cx,
-                    ))
-                    .child(
-                        control(
-                            ("probe-server", i),
-                            if mcp {
-                                "Refresh Tools"
-                            } else {
-                                "Test Connection"
-                            },
-                            false,
+                    )
+                    .disabled(self.busy || probe_running || (mcp && !enabled))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.probe_integration(mcp, probe_server.clone(), cx)
+                    })),
+                )
+                .when_some(toggle, |line, change| {
+                    line.child(
+                        action(
+                            ("toggle-server", i),
+                            if enabled { "Disable" } else { "Enable" },
+                            change,
                             cx,
                         )
-                        .disabled(self.busy || probe_running || (mcp && !enabled))
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.probe_integration(mcp, probe_server.clone(), cx)
+                        .disabled(self.busy || probe_running),
+                    )
+                })
+                .child(
+                    control(("remove-server", i), "Remove…", false, cx)
+                        .disabled(self.busy)
+                        .on_click(cx.listener({
+                            let id = id.clone();
+                            let name = name.clone();
+                            move |v, _, w, cx| {
+                                v.pending_confirm = Some(crate::ConfirmAction::RemoveIntegration {
+                                    section,
+                                    id: id.clone(),
+                                    name: name.clone(),
+                                });
+                                v.confirm_focus.open(true, w, cx);
+                                cx.notify();
+                            }
                         })),
-                    )
-                    .when_some(toggle, |line, change| {
-                        line.child(
-                            action(
-                                ("toggle-server", i),
-                                if enabled { "Disable" } else { "Enable" },
-                                change,
-                                cx,
-                            )
-                            .disabled(self.busy || probe_running),
-                        )
-                    })
-                    .child(
-                        control(("remove-server", i), "Remove…", false, cx)
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.settings.confirm = Some(id.clone());
-                                cx.notify()
-                            })),
-                    )
-            };
+                );
             body = body.child(card.child(buttons.flex_wrap()));
         }
         if mcp {
@@ -385,7 +627,9 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::{Change, Kind, Remote, display, integration, json, status_text};
+    use super::{
+        Change, Kind, Remote, display, integration, json, slug_id, status_text,
+    };
 
     #[test]
     fn connection_status_reports_empty_model_lists_and_per_server_failures() {
@@ -418,6 +662,35 @@ mod tests {
         };
         assert_eq!(body["api_key"], "");
     }
+    #[test]
+    fn remote_ids_slug_from_url_or_name_and_labels_default_to_ids() {
+        assert_eq!(slug_id("Workstation (vLLM)"), "workstation-vllm");
+        assert_eq!(slug_id("http://127.0.0.1:8080/v1"), "127-0-0-1-8080");
+        assert_eq!(slug_id("https://lab.example:8443/v1"), "lab-example-8443");
+        let Some(Change::Integration(_, _, body)) = integration(
+            Remote,
+            &serde_json::Value::Null,
+            json!({"enabled":true,"llama_cpp_compatible":false}),
+            json!({"base_url":"http://127.0.0.1:8080/v1"}),
+        )
+        .unwrap() else {
+            panic!("expected integration change");
+        };
+        assert_eq!(body["id"], "127-0-0-1-8080");
+        assert_eq!(body["label"], "127-0-0-1-8080");
+        let Some(Change::Integration(_, _, body)) = integration(
+            Remote,
+            &serde_json::Value::Null,
+            json!({"enabled":true,"llama_cpp_compatible":false}),
+            json!({"id":"","label":"Lab GPU","base_url":"http://127.0.0.1:8080/v1"}),
+        )
+        .unwrap() else {
+            panic!("expected integration change");
+        };
+        assert_eq!(body["id"], "lab-gpu");
+        assert_eq!(body["label"], "Lab GPU");
+    }
+
     #[test]
     fn mcp_arguments_round_trip() {
         let args = json!(["a b", "--test", "one'two", ""]);
