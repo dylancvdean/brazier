@@ -1,8 +1,9 @@
 use crate::*;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::{
-    MarkdownNode, MarkdownParseContext, MarkdownPlugin, TextView, markdown_ast::Node,
+    MarkdownNode, MarkdownParseContext, MarkdownPlugin, TextView, TextViewStyle, markdown_ast::Node,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ratex_layout::{LayoutOptions, layout, to_display_list, validate_layout};
 use ratex_parser::{ParseNode, parser::parse};
 use ratex_render::{RenderOptions, render_to_png};
@@ -10,11 +11,23 @@ use ratex_types::{color::Color, math_style::MathStyle};
 use std::sync::{Arc, Mutex};
 
 pub(crate) fn markdown(id: impl Into<ElementId>, body: &str) -> TextView {
+    markdown_view(id, body, None)
+}
+
+pub(crate) fn markdown_limited(id: impl Into<ElementId>, body: &str, lines: usize) -> TextView {
+    markdown_view(id, body, Some(lines.max(1)))
+}
+
+fn markdown_view(id: impl Into<ElementId>, body: &str, max_lines: Option<usize>) -> TextView {
     let id: ElementId = id.into();
     let id_key = id.to_string();
     let body_key = body.to_owned();
-    TextView::markdown(id, body.to_owned())
+    let mut table = StyleRefinement::default();
+    table.overflow.x = Some(Overflow::Scroll);
+    let style = TextViewStyle::default().table(table);
+    let mut view = TextView::markdown(id, body.to_owned())
         .selectable(true)
+        .style(style)
         .text_size(px(14.))
         .line_height(relative(1.6))
         .image_source(|_| ImageSource::Custom(std::sync::Arc::new(|_, _| None)))
@@ -76,6 +89,184 @@ pub(crate) fn markdown(id: impl Into<ElementId>, body: &str) -> TextView {
         })
         .plugin(Formula(false))
         .plugin(Formula(true))
+        .plugin(SafeImages);
+    if let Some(lines) = max_lines {
+        view = view.max_lines(lines);
+    }
+    view
+}
+
+#[derive(Clone)]
+struct MarkdownImage {
+    url: String,
+    alt: String,
+}
+
+struct SafeImages;
+
+impl MarkdownPlugin for SafeImages {
+    fn name(&self) -> &str {
+        "safe-markdown-image"
+    }
+
+    fn parse(&self, node: &Node, _cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
+        let Node::Image(raw) = node else {
+            return None;
+        };
+        let alt = raw.alt.clone();
+        let label = if alt.trim().is_empty() {
+            "Image".to_owned()
+        } else {
+            format!("Image: {alt}")
+        };
+        Some(
+            MarkdownNode::new(
+                "safe-markdown-image",
+                MarkdownImage {
+                    url: raw.url.clone(),
+                    alt: alt.clone(),
+                },
+            )
+            .text(label.clone())
+            .markdown(format!("![{alt}]({})", raw.url))
+            .accessibility_label(label),
+        )
+    }
+
+    fn render(&self, node: &MarkdownNode, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Some(image) = node.data::<MarkdownImage>() else {
+            return div().child(node.as_text().to_owned()).into_any_element();
+        };
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            image.url.hash(&mut hasher);
+            image.alt.hash(&mut hasher);
+            hasher.finish()
+        };
+        let control = window.use_keyed_state(
+            format!("safe-image-{key}"),
+            cx,
+            |_, cx| SafeImageControl::new(key, image.url.clone(), image.alt.clone(), cx),
+        );
+        control.into_any_element()
+    }
+}
+
+struct SafeImageControl {
+    key: u64,
+    url: String,
+    alt: String,
+    loaded: bool,
+}
+
+impl SafeImageControl {
+    fn new(key: u64, url: String, alt: String, cx: &mut Context<Self>) -> Self {
+        let _ = cx;
+        Self {
+            key,
+            url,
+            alt,
+            loaded: false,
+        }
+    }
+}
+
+fn decode_data_image(url: &str) -> Option<Arc<Image>> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, encoded) = rest.split_once(',')?;
+    let mime = meta.strip_suffix(";base64")?;
+    let format = match mime {
+        "image/png" => ImageFormat::Png,
+        "image/jpeg" => ImageFormat::Jpeg,
+        "image/webp" => ImageFormat::Webp,
+        "image/gif" => ImageFormat::Gif,
+        _ => return None,
+    };
+    if encoded.len() > session::MAX_ATTACHMENT_BYTES.div_ceil(3) * 4 {
+        return None;
+    }
+    let bytes = STANDARD.decode(encoded).ok()?;
+    (bytes.len() <= session::MAX_ATTACHMENT_BYTES)
+        .then(|| Arc::new(Image::from_bytes(format, bytes)))
+}
+
+fn remote_host(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    Some(
+        parsed
+            .host_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| "remote host".into()),
+    )
+}
+
+impl Render for SafeImageControl {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = format!("safe-image-{}", self.key);
+        if let Some(image) = decode_data_image(&self.url) {
+            return div()
+                .id(id)
+                .child(
+                    img(image)
+                        .max_w_full()
+                        .max_h(px(ember::space::LG * 14.))
+                        .rounded(px(ember::radius::GROUP))
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element();
+        }
+        if let Some(host) = remote_host(&self.url) {
+            if self.loaded {
+                return div()
+                    .id(id)
+                    .child(
+                        img(self.url.clone())
+                            .max_w_full()
+                            .max_h(px(ember::space::LG * 14.))
+                            .rounded(px(ember::radius::GROUP))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .into_any_element();
+            }
+            let alt = self.alt.trim();
+            let label = if alt.is_empty() {
+                format!("Load image from {host}")
+            } else {
+                format!("Load image: {alt}")
+            };
+            return column()
+                .id(id)
+                .gap(px(ember::space::XS))
+                .child(
+                    crate::ember::button(format!("load-image-{}", self.key))
+                        .secondary()
+                        .accessibility_label(label.clone())
+                        .tooltip(format!("Remote image: {}", self.url))
+                        .child(Icon::new(Glyph::Image).small())
+                        .child(label)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.loaded = true;
+                            cx.notify();
+                        })),
+                )
+                .child(caption(
+                    format!("Remote image from {host} · not loaded until you click."),
+                    cx,
+                ))
+                .into_any_element();
+        }
+        div()
+            .id(id)
+            .child(caption(
+                "Image blocked until its source is loaded explicitly.",
+                cx,
+            ))
+            .into_any_element()
+    }
 }
 
 struct Formula(bool);

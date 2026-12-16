@@ -710,13 +710,14 @@ impl Tone {
             "active" | "enabled" | "ok" | "success" | "completed" | "ready" | "connected" => {
                 Self::Success
             }
-            "paused" | "needs_input" | "warning" | "waiting" | "pending" | "starting" => {
+            "paused" | "needs_input" | "warning" | "waiting" | "starting" => {
                 Self::Warning
             }
             "stopped" | "failed" | "error" | "cancelled" | "canceled" | "offline" | "denied" => {
                 Self::Danger
             }
-            "running" | "in_progress" | "loading" | "checking" => Self::Info,
+            "running" | "in_progress" | "loading" | "checking" | "queued" | "pending"
+            | "sending" => Self::Info,
             _ => Self::Neutral,
         }
     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::panels::entries;
 use gpui_kit::base::{HandleEdge, resize_handle};
 use gpui_kit::component::FocusTrapElement;
 use gpui_kit::component::TitleBar;
@@ -345,6 +346,65 @@ fn menu_definitions(modes: &Value) -> Vec<Menu> {
 }
 
 /// Refresh the platform menu bar after workspace modes change.
+fn highlighted_snippet(
+    cx: &App,
+    id: impl Into<ElementId>,
+    snippet: String,
+    query: &str,
+) -> Stateful<Div> {
+    let query_lower = query.trim().to_lowercase();
+    let lower = snippet.to_lowercase();
+    let mut line = div()
+        .id(id)
+        .flex()
+        .flex_wrap()
+        .line_clamp(2)
+        .min_w_0()
+        .text_size(px(11.))
+        .line_height(relative(1.35));
+    let tip = snippet.clone();
+    if query_lower.is_empty() || lower.len() != snippet.len() {
+        line = line.child(
+            div()
+                .text_color(cx.theme().muted_foreground)
+                .child(snippet),
+        );
+    } else {
+        let mut cursor = 0usize;
+        while let Some(found) = lower[cursor..].find(&query_lower) {
+            let start = cursor + found;
+            let end = start + query_lower.len();
+            if start > cursor {
+                line = line.child(
+                    div()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(snippet[cursor..start].to_owned()),
+                );
+            }
+            line = line.child(
+                div()
+                    .text_color(cx.theme().primary)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(snippet[start..end].to_owned()),
+            );
+            cursor = end;
+            if end >= snippet.len() {
+                break;
+            }
+        }
+        if cursor < snippet.len() {
+            line = line.child(
+                div()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(snippet[cursor..].to_owned()),
+            );
+        }
+    }
+    line.tooltip(move |window, cx| {
+        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+    })
+}
+
 pub fn refresh_menus(modes: &Value, cx: &mut App) {
     let menus = menu_definitions(modes);
     #[cfg(target_os = "macos")]
@@ -412,6 +472,129 @@ pub enum Picker {
     Inference,
     Tools,
     Welcome,
+}
+
+fn picker_model_size(model: &Value) -> Option<u64> {
+    let base = model["size_bytes"]
+        .as_u64()
+        .or_else(|| model["bytes"].as_u64())
+        .unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    let projectors: u64 = entries(&model["projectors"])
+        .iter()
+        .filter_map(|projector| {
+            let key = projector["filename"]
+                .as_str()
+                .or_else(|| projector["name"].as_str())
+                .or_else(|| projector["path"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            if key.is_empty() || !seen.insert(key) {
+                return None;
+            }
+            projector["size_bytes"]
+                .as_u64()
+                .or_else(|| projector["bytes"].as_u64())
+        })
+        .sum();
+    let total = base.saturating_add(projectors);
+    (total > 0).then_some(total)
+}
+
+fn picker_model_size_label(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.1} GB", bytes as f64 / 1_000_000_000.)
+    } else if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.)
+    } else if bytes >= 1_000 {
+        format!("{:.1} KB", bytes as f64 / 1_000.)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn picker_model_fit(
+    model: &Value,
+    size: Option<u64>,
+    hardware: &Value,
+) -> Option<(String, crate::ember::Tone)> {
+    if let Some(label) = model["fit_label"]
+        .as_str()
+        .or_else(|| model["fit"].as_str())
+        .filter(|label| !label.is_empty())
+    {
+        let lower = label.to_lowercase();
+        let tone = if lower.contains("too large") || lower.contains("none") {
+            crate::ember::Tone::Danger
+        } else if lower.contains("offload") || lower.contains("tight") || lower.contains("cpu") {
+            crate::ember::Tone::Warning
+        } else {
+            crate::ember::Tone::Success
+        };
+        return Some((label.to_owned(), tone));
+    }
+    let size = size?;
+    if !hardware.is_object() {
+        return None;
+    }
+    let gpu = hardware["gpu_offload_memory_bytes"]
+        .as_u64()
+        .or_else(|| hardware["vram_bytes"].as_u64());
+    let system = hardware["memory_bytes"].as_u64();
+    if let Some(gpu) = gpu {
+        if (size as f64) <= (gpu as f64) * 0.7 {
+            return Some(("Fits GPU".into(), crate::ember::Tone::Success));
+        }
+        return if system.is_some_and(|system| (size as f64) <= (system as f64) * 0.6) {
+            Some(("Fits with offload".into(), crate::ember::Tone::Warning))
+        } else {
+            Some(("Too large".into(), crate::ember::Tone::Danger))
+        };
+    }
+    let unified = hardware["os"].as_str() == Some("macos")
+        || hardware["amd_apu"] == true
+        || hardware["intel_igpu"] == true
+        || hardware["gpu"].is_null();
+    if !unified {
+        return None;
+    }
+    match system {
+        Some(system) if (size as f64) <= (system as f64) * 0.6 => {
+            Some(("Fits in RAM".into(), crate::ember::Tone::Success))
+        }
+        Some(_) => Some(("Too large".into(), crate::ember::Tone::Danger)),
+        None => None,
+    }
+}
+
+fn picker_model_capabilities(model: &Value) -> Vec<(Glyph, &'static str)> {
+    let caps = &model["capabilities"];
+    let accepts = |kind: &str| {
+        caps["input_modalities"]
+            .as_array()
+            .is_some_and(|modalities| modalities.iter().any(|value| value == kind))
+    };
+    let mut icons = Vec::new();
+    if accepts("image") || caps["vision"] == true {
+        icons.push((Glyph::Image, "Vision"));
+    }
+    if caps["tools"] == true {
+        icons.push((Glyph::Wrench, "Tools"));
+    }
+    if caps["reasoning"] == true
+        || caps["reasoning_modes"]
+            .as_array()
+            .is_some_and(|modes| !modes.is_empty())
+    {
+        icons.push((Glyph::Brain, "Reasoning"));
+    }
+    if accepts("audio") || !caps["audio_input"].is_null() {
+        icons.push((Glyph::Mic, "Audio"));
+    }
+    if caps["computer_use"] == true {
+        icons.push((Glyph::Monitor, "Computer use"));
+    }
+    icons
 }
 
 fn model_detail(model: &Value) -> String {
@@ -633,13 +816,48 @@ impl Desktop {
             return;
         }
         self.delete_confirm.disarm();
-        if self.options.private {
+        if self.options.private && self.incognito_has_content(cx) {
             self.after_discard = Some(AfterDiscard::New(private));
         } else {
             self.reset_chat(private, window, cx);
             self.draft.read(cx).focus_handle(cx).focus(window, cx);
         }
         cx.notify();
+    }
+
+    fn start_inline_rename(
+        &mut self,
+        id: String,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.delete_confirm.disarm();
+        self.rename_chat_id = Some(id);
+        self.rename_chat.update(cx, |input, cx| {
+            input.set_value(title, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn commit_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.rename_chat_id.take() else {
+            return;
+        };
+        let title = self.rename_chat.read(cx).value().trim().to_owned();
+        if !title.is_empty() {
+            self.start(Job::Work(Command::Rename(id, title)));
+        }
+        self.draft.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn cancel_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rename_chat_id.take().is_some() {
+            self.draft.read(cx).focus_handle(cx).focus(window, cx);
+            cx.notify();
+        }
     }
 
     pub fn show_picker(&mut self, picker: Picker, window: &mut Window, cx: &mut Context<Self>) {
@@ -651,7 +869,7 @@ impl Desktop {
         }
         self.delete_confirm.disarm();
         self.picker = Some(picker);
-        if picker == Picker::Models && self.page == Page::Chat && !self.options.private {
+        if picker == Picker::Models && self.page == Page::Chat {
             self.refresh_model_picker_profiles(cx);
         }
         self.filter.update(cx, |s, cx| {
@@ -672,6 +890,9 @@ impl Desktop {
     }
 
     pub fn dismiss_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker == Some(Picker::Settings) && self.chat_settings.saving {
+            return;
+        }
         if self.picker == Some(Picker::Inference) {
             if self.inference.as_ref().is_some_and(|state| state.saving) {
                 return;
@@ -967,6 +1188,27 @@ impl Desktop {
             cx.notify();
             return;
         }
+        if self.picker.is_none() && self.rename_chat_id.is_some() {
+            if key.key == "escape" {
+                self.cancel_inline_rename(window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+            if key.key == "enter" && !key.modifiers.shift && !key.modifiers.alt {
+                self.commit_inline_rename(window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if key.key == "escape" && self.confirm_delete {
+            self.confirm_delete = false;
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if !cfg!(target_os = "macos")
             && key.key == "q"
             && key.modifiers.control
@@ -1254,13 +1496,13 @@ impl Desktop {
                                     .on_click(cx.listener(|v, _, w, cx| v.dismiss_picker(w, cx))),
                             ),
                     )
-                    .child(
+                    .child(crate::observed(
                         column()
                             .id("panel-scroll")
                             .min_h_0()
                             .overflow_y_scroll()
                             .child(contents),
-                    )
+                    ))
                     .when(picker == Picker::Inference, |popup| {
                         popup.child(
                             row()
@@ -1282,14 +1524,52 @@ impl Desktop {
             .overflow_y_scroll()
             .gap(px(3.));
         if entries.is_empty() {
-            list = list.child(caption(
-                if models {
-                    "No matching models"
+            let filter_text = self.filter.read(cx).value().trim().to_owned();
+            if models && filter_text.is_empty() && self.picker_models().is_empty() {
+                if self.busy
+                    || self.loading_page.is_some()
+                    || (!self.models_loaded && self.status == "Loading…")
+                {
+                    list = list.child(
+                        row()
+                            .gap_2()
+                            .p_2()
+                            .child(crate::ember::spinner(cx))
+                            .child(caption("Loading models…", cx)),
+                    );
                 } else {
-                    "No matches"
-                },
-                cx,
-            ));
+                    list = list.child(
+                        column()
+                            .gap_1()
+                            .p_2()
+                            .child(caption("No models installed", cx))
+                            .child(caption(
+                                "Download a model or connect to a host with models already installed.",
+                                cx,
+                            )),
+                    );
+                }
+            } else {
+                list = list.child(
+                    column()
+                        .gap_1()
+                        .p_2()
+                        .child(caption(
+                            if models {
+                                "No matching models"
+                            } else {
+                                "No matches"
+                            },
+                            cx,
+                        ))
+                        .when(!filter_text.is_empty(), |d| {
+                            d.child(caption(
+                                format!("Nothing matches \"{filter_text}\"."),
+                                cx,
+                            ))
+                        }),
+                );
+            }
         }
         for (i, (label, detail, entry)) in entries.into_iter().enumerate() {
             let highlighted = i
@@ -1305,38 +1585,153 @@ impl Desktop {
                     } else {
                         &self.model
                     };
+                let model = self
+                    .picker_models()
+                    .into_iter()
+                    .find(|model| model["id"] == id.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| json!({"id": id}));
+                let loaded_id = text(&self.residency["model_id"]);
+                let loaded = models && !loaded_id.is_empty() && loaded_id == *id;
+                let preparing = matches!(
+                    &self.model_operation,
+                    Some(Command::Load(loading)) if loading == id
+                );
+                let size = picker_model_size(&model);
+                let hardware = if self.hardware.is_object() {
+                    &self.hardware
+                } else {
+                    &self.panel["hardware"]
+                };
+                let fit = picker_model_fit(&model, size, hardware);
+                let dot_color: Hsla = if loaded {
+                    match self.residency["placement"].as_str().unwrap_or_default() {
+                        "gpu" => rgb(0x4ade80).into(),
+                        "cpu_offload" => rgb(0xf59e0b).into(),
+                        "ssd_streaming" => rgb(0xef4444).into(),
+                        _ => cx.theme().success,
+                    }
+                } else {
+                    cx.theme().muted_foreground
+                };
+                let caps = picker_model_capabilities(&model);
+                let full_tip = format!("{}\n{}", model_name(id), id);
                 crate::ember::button(("entry", i))
                     .ghost()
-                    .h(px(52.))
+                    .h(px(56.))
                     .cursor_pointer()
                     .w_full()
                     .min_w_0()
-                    .accessibility_label(label.clone())
+                    .accessibility_label(full_tip.clone())
                     .toggled(selected)
                     .when(selected, |b| b.bg(cx.theme().accent))
                     .when(highlighted, |b| b.border_1().border_color(cx.theme().ring))
-                    .child(Icon::new(Glyph::Box).small().text_color(cx.theme().primary))
+                    .when(preparing, |b| b.child(crate::ember::spinner(cx)))
+                    .when(!preparing, |b| {
+                        let dot_tip = if loaded {
+                            match self.residency["placement"].as_str().unwrap_or_default() {
+                                "gpu" => "Loaded on GPU".to_owned(),
+                                "cpu_offload" => "Loaded with CPU offload".to_owned(),
+                                "ssd_streaming" => "Streaming from SSD".to_owned(),
+                                _ => "Loaded".to_owned(),
+                            }
+                        } else {
+                            "Not loaded".to_owned()
+                        };
+                        b.child(
+                            div()
+                                .id(("model-residency-dot", i))
+                                .size(px(7.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(dot_color)
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(dot_tip.clone())
+                                        .build(window, cx)
+                                }),
+                        )
+                        .child(
+                            Icon::new(if selected {
+                                Glyph::CircleCheck
+                            } else {
+                                Glyph::Box
+                            })
+                            .small()
+                            .text_color(cx.theme().primary),
+                        )
+                    })
                     .child(
                         column()
                             .flex_1()
                             .min_w_0()
-                            .gap_1()
+                            .gap(px(2.))
                             .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(model_name(id)),
+                                row()
+                                    .gap(px(4.))
+                                    .min_w_0()
+                                    .child(
+                                        crate::ember::ellipsis(
+                                            ("model-picker-name", i),
+                                            model_name(id),
+                                            cx,
+                                        )
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                                    .when(loaded, |r| {
+                                        r.child(crate::ember::badge(
+                                            "Loaded",
+                                            crate::ember::Tone::Success,
+                                            cx,
+                                        ))
+                                    })
+                                    .when_some(size, |r, bytes| {
+                                        r.child(crate::ember::badge(
+                                            picker_model_size_label(bytes),
+                                            crate::ember::Tone::Neutral,
+                                            cx,
+                                        ))
+                                    })
+                                    .when_some(fit.clone(), |r, (fit_label, tone)| {
+                                        r.child(crate::ember::badge(fit_label, tone, cx))
+                                    }),
                             )
                             .child(
                                 div()
                                     .truncate()
                                     .text_size(px(11.))
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(detail),
+                                    .child(detail.clone()),
                             ),
                     )
-                    .when(selected, |b| {
+                    .when(!caps.is_empty(), |b| {
+                        b.child(
+                            row().gap_1().children(caps.into_iter().enumerate().map(
+                                |(cap_index, (glyph, tip))| {
+                                    crate::observed(
+                                        div()
+                                            .id(("picker-capability", i * 10 + cap_index))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                Icon::new(glyph)
+                                                    .with_size(px(13.))
+                                                    .text_color(cx.theme().muted_foreground),
+                                            )
+                                            .tooltip(move |window, cx| {
+                                                gpui_kit::component::tooltip::Tooltip::new(tip)
+                                                    .build(window, cx)
+                                            }),
+                                    )
+                                },
+                            )),
+                        )
+                    })
+                    .when(preparing, |b| {
+                        b.child(caption("Preparing…", cx))
+                    })
+                    .when(selected && !preparing, |b| {
                         b.child(
                             Icon::new(Glyph::Check)
                                 .small()
@@ -1352,10 +1747,16 @@ impl Desktop {
                 None
             };
             let settings_model = match &entry {
-                Entry::Model(id) if models && self.page == Page::Chat && !self.options.private => {
-                    Some(id.clone())
-                }
+                Entry::Model(id) if models && self.page == Page::Chat => Some(id.clone()),
                 _ => None,
+            };
+            let picker_row_id = match &entry {
+                Entry::Model(id) if models && self.page == Page::Chat => Some(id.clone()),
+                _ => None,
+            };
+            let row_tooltip = match &entry {
+                Entry::Model(id) if models => format!("{}\n{}", model_name(id), id),
+                _ => label.clone(),
             };
             list = list.child(
                 row()
@@ -1369,7 +1770,7 @@ impl Desktop {
                     .child(
                         div().flex_1().min_w_0().child(
                             button
-                                .tooltip(label)
+                                .tooltip(row_tooltip)
                                 .on_click(cx.listener(move |v, _, w, cx| v.execute(&entry, w, cx))),
                         ),
                     )
@@ -1397,6 +1798,46 @@ impl Desktop {
                                     v.open_model_inference(id.clone(), true, w, cx);
                                 })),
                         )
+                    })
+                    .when_some(picker_row_id, |row, id| {
+                        let loaded_id = text(&self.residency["model_id"]);
+                        let loaded = !loaded_id.is_empty() && loaded_id == id;
+                        let preparing = matches!(
+                            &self.model_operation,
+                            Some(Command::Load(loading)) if *loading == id
+                        );
+                        let busy = self.busy || self.model_operation.is_some();
+                        if preparing {
+                            row.child(caption("Loading…", cx).px(px(space::XS)))
+                        } else if loaded {
+                            let unload_id = id.clone();
+                            row.child(
+                                control(("picker-unload", i), "Unload", false, cx)
+                                    .ghost()
+                                    .disabled(busy)
+                                    .tooltip(format!("Unload {}", model_name(&unload_id)))
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        if !v.busy && v.model_operation.is_none() {
+                                            v.start(Job::Work(Command::Unload));
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        } else {
+                            let load_id = id.clone();
+                            row.child(
+                                control(("picker-load", i), "Load", false, cx)
+                                    .ghost()
+                                    .disabled(busy)
+                                    .tooltip(format!("Load {}", model_name(&load_id)))
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        if !v.busy && v.model_operation.is_none() {
+                                            v.start(Job::Work(Command::Load(load_id.clone())));
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        }
                     }),
             );
         }
@@ -1692,8 +2133,66 @@ impl Desktop {
         }
     }
 
+    fn export_chat(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.options.private {
+            self.status = "Export is unavailable for incognito chats.".into();
+        } else {
+            self.start(Job::Work(Command::Export(id)));
+        }
+        cx.notify();
+    }
+
     fn history(&self, cx: &Context<Self>) -> Div {
-        let query = self.search.read(cx).value().to_lowercase();
+        let raw_query = self.search.read(cx).value().trim().to_owned();
+        let query = raw_query.to_lowercase();
+        let content_results = self
+            .matches
+            .as_ref()
+            .filter(|(q, _)| !query.is_empty() && *q == query);
+        let searching = !query.is_empty()
+            && (self.searching || content_results.is_none());
+        let mut entries: Vec<(Value, Option<String>)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for chat in &self.chats {
+            if !chat["agent_session_id"].is_null() {
+                continue;
+            }
+            let title = text(&chat["title"]).to_lowercase();
+            if query.is_empty() || title.contains(&query) {
+                let id = text(&chat["id"]);
+                seen.insert(id.clone());
+                let snippet = content_results.and_then(|(_, rows)| {
+                    rows.iter()
+                        .find(|row| text(&row["id"]) == id)
+                        .and_then(|row| {
+                            row["matches"].as_array().and_then(|matches| {
+                                matches
+                                    .iter()
+                                    .find_map(|hit| hit["snippet"].as_str().map(str::to_owned))
+                            })
+                        })
+                });
+                entries.push((chat.clone(), snippet));
+            }
+        }
+        if let Some((_, rows)) = content_results {
+            for row in rows {
+                if !row["agent_session_id"].is_null() && row["agent_session_id"].is_string() {
+                    continue;
+                }
+                let id = text(&row["id"]);
+                if seen.contains(&id) {
+                    continue;
+                }
+                let snippet = row["matches"].as_array().and_then(|matches| {
+                    matches
+                        .iter()
+                        .find_map(|hit| hit["snippet"].as_str().map(str::to_owned))
+                });
+                seen.insert(id);
+                entries.push((row.clone(), snippet));
+            }
+        }
         let mut list = column()
             .id("history")
             .flex_1()
@@ -1701,100 +2200,185 @@ impl Desktop {
             .px(px(6.))
             .overflow_y_scroll()
             .gap(px(2.));
-        let results = self
-            .matches
-            .as_ref()
-            .filter(|(q, _)| q.to_lowercase() == query && !q.is_empty());
         let mut empty = true;
-        for (i, c) in results
-            .map(|(_, rows)| rows)
-            .unwrap_or(&self.chats)
-            .iter()
-            .enumerate()
-        {
-            let title = text(&c["title"]);
-            if !c["agent_session_id"].is_null()
-                || (results.is_none() && !title.to_lowercase().contains(&query))
-            {
-                continue;
-            }
+        for (i, (chat, snippet)) in entries.iter().enumerate() {
             empty = false;
-            let id = text(&c["id"]);
+            let title = text(&chat["title"]);
+            let display_title = if title.trim().is_empty() {
+                "New conversation".into()
+            } else {
+                title.replace(['\n', '\r'], " ")
+            };
+            let id = text(&chat["id"]);
             let active = self.page == Page::Chat && self.chat == id;
+            let renaming = self.rename_chat_id.as_deref() == Some(id.as_str());
             let open_id = id.clone();
             let export_id = id.clone();
             let del_id = id.clone();
-            let row_item = row()
+            let rename_id = id.clone();
+            let rename_title = title.clone();
+            let rename_title_click = rename_title.clone();
+            let rename_title_action = rename_title.clone();
+            let title_block: AnyElement = if renaming {
+                row()
+                    .id(("chat-rename", i))
+                    .gap_1()
+                    .capture_key_down(cx.listener(|v, event: &KeyDownEvent, window, cx| {
+                        let key = &event.keystroke;
+                        if key.key == "enter" && !event.is_held && !key.modifiers.shift && !key.modifiers.alt {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            v.commit_inline_rename(window, cx);
+                        } else if key.key == "escape" {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            v.cancel_inline_rename(window, cx);
+                        }
+                    }))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            crate::ember::field(&self.rename_chat, cx)
+                                .small()
+                                .aria_label("Conversation title"),
+                        ),
+                    )
+                    .child(
+                        icon_button(("chat-rename-save", i), Glyph::Check, "Save name")
+                            .ghost()
+                            .size(px(ember::size::ICON_TARGET))
+                            .on_click(cx.listener(|v, _, window, cx| {
+                                v.commit_inline_rename(window, cx);
+                            })),
+                    )
+                    .child(
+                        icon_button(("chat-rename-cancel", i), Glyph::X, "Cancel rename")
+                            .ghost()
+                            .size(px(ember::size::ICON_TARGET))
+                            .on_click(cx.listener(|v, _, window, cx| {
+                                v.cancel_inline_rename(window, cx);
+                            })),
+                    )
+                    .into_any_element()
+            } else {
+                list_button(("chat", i), display_title.clone(), active, cx)
+                    .tooltip(display_title.clone())
+                    .on_click(cx.listener(move |v, event: &ClickEvent, window, cx| {
+                        if event.click_count() == 2 {
+                            v.start_inline_rename(
+                                open_id.clone(),
+                                rename_title_click.clone(),
+                                window,
+                                cx,
+                            );
+                        } else {
+                            v.delete_confirm.disarm();
+                            v.rename_chat_id = None;
+                            v.start(Job::Open(open_id.clone()));
+                            cx.notify()
+                        }
+                    }))
+                    .into_any_element()
+            };
+            let mut row_item = row()
                 .id(("chat-history-row", i))
+                .group(format!("chat-history-hover-{i}"))
                 .w_full()
                 .min_w_0()
                 .gap(px(2.))
-                .child(
-                    div().flex_1().min_w_0().child(
-                        list_button(("chat", i), title.replace(['\n', '\r'], " "), active, cx)
-                            .tooltip(title)
+                .rounded(px(radius::CONTROL))
+                .when(active, |r| r.bg(cx.theme().accent.opacity(0.55)))
+                .child(div().flex_1().min_w_0().child(title_block));
+            if let Some(snippet) = snippet {
+                row_item = row_item.child(
+                    div()
+                        .ml(px(10.))
+                        .mr(px(6.))
+                        .pb(px(3.))
+                        .child(crate::observed(highlighted_snippet(cx, ("chat-snippet", i), snippet.clone(), &raw_query))),
+                );
+            }
+            let armed = self.delete_confirm.is_armed_for(&id);
+            if armed && !self.busy {
+                row_item = row_item
+                    .child(
+                        control(("chat-del-confirm", i), "Delete?", true, cx)
+                            .track_focus(&self.delete_confirm_focus)
                             .on_click(cx.listener(move |v, _, _, cx| {
-                                v.delete_confirm.disarm();
-                                v.start(Job::Open(open_id.clone()));
-                                cx.notify()
+                                if v.delete_confirm.take(&del_id) {
+                                    v.start(Job::Work(Command::Remove(del_id.clone())));
+                                }
+                                cx.notify();
                             })),
-                    ),
+                    )
+                    .child(
+                        control(("chat-del-cancel", i), "Cancel", false, cx).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.delete_confirm.disarm();
+                                cx.notify();
+                            }),
+                        ),
+                    );
+            } else if !self.busy && !renaming {
+                let actions = row().gap_0().child(
+                    icon_button(("chat-rename", i), Glyph::Pencil, "Rename chat")
+                        .ghost()
+                        .size(px(ember::size::ICON_TARGET))
+                        .text_color(cx.theme().muted_foreground)
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            v.start_inline_rename(
+                                rename_id.clone(),
+                                rename_title_action.clone(),
+                                window,
+                                cx,
+                            );
+                        })),
                 )
-                .when(active && !self.busy, |r| {
-                    if self.delete_confirm.is_armed_for(&id) {
-                        r.child(
-                            control(("chat-del-confirm", i), "Delete?", true, cx)
-                                .track_focus(&self.delete_confirm_focus)
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    if v.delete_confirm.take(&del_id) {
-                                        v.start(Job::Work(Command::Remove(del_id.clone())));
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            control(("chat-del-cancel", i), "Cancel", false, cx).on_click(
-                                cx.listener(|v, _, _, cx| {
-                                    v.delete_confirm.disarm();
-                                    cx.notify();
-                                }),
-                            ),
-                        )
-                    } else {
-                        r.child(
-                            icon_button(("chat-export", i), Glyph::Download, "Export chat JSON")
-                                .ghost()
-                                .size(px(ember::size::ICON_TARGET))
-                                .text_color(cx.theme().muted_foreground)
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.delete_confirm.disarm();
-                                    v.start(Job::Work(Command::Export(export_id.clone())));
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            icon_button(("chat-del", i), Glyph::Trash, "Delete chat")
-                                .ghost()
-                                .size(px(ember::size::ICON_TARGET))
-                                .text_color(cx.theme().muted_foreground)
-                                .on_click(cx.listener(move |v, _, window, cx| {
-                                    v.arm_delete_confirm(del_id.clone(), window, cx);
-                                })),
-                        )
-                    }
-                });
+                .child(
+                    icon_button(("chat-export", i), Glyph::Download, "Export chat JSON")
+                        .ghost()
+                        .size(px(ember::size::ICON_TARGET))
+                        .text_color(cx.theme().muted_foreground)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.delete_confirm.disarm();
+                            v.export_chat(export_id.clone(), cx);
+                        })),
+                )
+                .child(
+                    icon_button(("chat-del", i), Glyph::Trash, "Delete chat")
+                        .ghost()
+                        .size(px(ember::size::ICON_TARGET))
+                        .text_color(cx.theme().muted_foreground)
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            v.arm_delete_confirm(del_id.clone(), window, cx);
+                        })),
+                );
+                row_item = row_item.child(
+                    div()
+                        .opacity(0.0)
+                        .group_hover(format!("chat-history-hover-{i}"), |style| {
+                            style.opacity(1.)
+                        })
+                        .child(actions),
+                );
+            }
             let menu_open = id.clone();
             let menu_export = id.clone();
             let menu_delete = id.clone();
+            let menu_rename = id.clone();
+            let menu_title = title.clone();
             let weak = cx.weak_entity();
             let weak_export = weak.clone();
             let weak_delete = weak.clone();
+            let weak_rename = weak.clone();
             let row_item = row_item.context_menu(move |menu, _, _| {
                 let open = menu_open.clone();
                 let export = menu_export.clone();
                 let delete = menu_delete.clone();
+                let rename = menu_rename.clone();
+                let rename_title = menu_title.clone();
                 let weak_export = weak_export.clone();
                 let weak_delete = weak_delete.clone();
+                let weak_rename = weak_rename.clone();
                 menu.item(PopupMenuItem::new("Open chat").on_click({
                     let weak = weak.clone();
                     move |_, _, cx| {
@@ -1806,12 +2390,18 @@ impl Desktop {
                         });
                     }
                 }))
+                .item(PopupMenuItem::new("Rename chat").on_click(move |_, window, cx| {
+                    let rename = rename.clone();
+                    let rename_title = rename_title.clone();
+                    let _ = weak_rename.update(cx, |v, cx| {
+                        v.start_inline_rename(rename.clone(), rename_title.clone(), window, cx);
+                    });
+                }))
                 .item(PopupMenuItem::new("Export chat JSON").on_click(move |_, _, cx| {
                     let export = export.clone();
                     let _ = weak_export.update(cx, |v, cx| {
                         v.delete_confirm.disarm();
-                        v.start(Job::Work(Command::Export(export.clone())));
-                        cx.notify();
+                        v.export_chat(export.clone(), cx);
                     });
                 }))
                 .separator()
@@ -1828,20 +2418,43 @@ impl Desktop {
             });
             list = list.child(row_item);
         }
-        if empty {
-            list = list.child(
-                div()
+        if searching {
+            list = list.child(crate::observed(
+                row()
+                    .id("history-searching")
+                    .gap_2()
                     .px(px(10.))
-                    .text_size(px(12.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(if query.is_empty() {
-                        "No saved chats yet"
-                    } else {
-                        "No matches"
-                    }),
-            );
+                    .py(px(6.))
+                    .child(crate::ember::spinner(cx))
+                    .child(caption("Searching…", cx)),
+            ));
         }
-        column()
+        if empty && !searching {
+            list = list.child(crate::observed(
+                column()
+                    .id("history-empty")
+                    .px(px(10.))
+                    .py(px(12.))
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if query.is_empty() {
+                                "No saved chats yet"
+                            } else {
+                                "No matches"
+                            }),
+                    )
+                    .when(!query.is_empty(), |d| {
+                        d.child(caption(
+                            format!("No conversations match \"{raw_query}\". Search checks titles and message text."),
+                            cx,
+                        ))
+                    }),
+            ));
+        }
+        let mut container = column()
             .flex_1()
             .min_h_0()
             .child(
@@ -1856,6 +2469,7 @@ impl Desktop {
                             .rounded(px(radius::CONTROL))
                             .border_color(cx.theme().border)
                             .accessibility_label("New chat")
+                            .tooltip("New chat")
                             .child(
                                 Icon::new(Glyph::Plus)
                                     .with_size(px(14.))
@@ -1874,6 +2488,7 @@ impl Desktop {
                     .child(
                         crate::ember::field(&self.search, cx)
                             .small()
+                            .aria_label("Search conversations")
                             .text_size(px(type_scale::LABEL))
                             .min_h(px(27.))
                             .prefix(
@@ -1893,13 +2508,176 @@ impl Desktop {
                     .child(
                         icon_button("history-import", Glyph::Upload, "Import Chat")
                             .ghost()
+                            .tooltip("Import chat JSON")
                             .size(px(ember::size::ICON_TARGET))
                             .text_color(cx.theme().muted_foreground)
                             .disabled(self.busy || self.options.private)
                             .on_click(cx.listener(|v, _, _, cx| v.pick_file(true, cx))),
                     ),
             )
-            .child(list)
+            .child(list);
+        if !self.chat.is_empty() && !self.options.private {
+            let history = &self.run_history;
+            let count = history.runs.len();
+            let toggle_label = if count > 0 {
+                format!("Run history · {count}")
+            } else {
+                "Run history".to_owned()
+            };
+            let mut panel = column()
+                .mx(px(8.))
+                .mb(px(8.))
+                .rounded(px(radius::GROUP))
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().group_box)
+                .child(crate::observed(
+                    row()
+                        .id("run-history-toggle")
+                        .role(Role::Button)
+                        .aria_label(toggle_label.clone())
+                        .cursor_pointer()
+                        .px(px(space::SM))
+                        .py(px(6.))
+                        .gap_2()
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.run_history.open = !v.run_history.open;
+                            if v.run_history.open
+                                && v.run_history.runs.is_empty()
+                                && !v.run_history.loading
+                            {
+                                v.refresh_run_history(cx);
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(if history.open {
+                                Glyph::ChevronDown
+                            } else {
+                                Glyph::ChevronRight
+                            })
+                            .small()
+                            .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .child(toggle_label),
+                        )
+                        .when(history.loading, |r| r.child(crate::ember::spinner(cx))),
+                ));
+            if history.open {
+                if let Some(error) = &history.error {
+                    panel = panel.child(
+                        column()
+                            .px(px(space::SM))
+                            .pb(px(space::SM))
+                            .gap_1()
+                            .child(caption(error.clone(), cx).text_color(cx.theme().danger))
+                            .child(
+                                control("run-history-retry", "Retry", false, cx).on_click(
+                                    cx.listener(|v, _, _, cx| v.refresh_run_history(cx)),
+                                ),
+                            ),
+                    );
+                } else if history.loading && history.runs.is_empty() {
+                    panel = panel.child(
+                        row()
+                            .px(px(space::SM))
+                            .pb(px(space::SM))
+                            .gap_2()
+                            .child(crate::ember::spinner(cx))
+                            .child(caption("Loading run history…", cx)),
+                    );
+                } else if history.runs.is_empty() {
+                    panel = panel.child(
+                        div()
+                            .px(px(space::SM))
+                            .pb(px(space::SM))
+                            .child(caption("No recorded runs for this conversation.", cx)),
+                    );
+                } else {
+                    for (i, run) in history.runs.iter().rev().take(12).enumerate() {
+                        let model = text(&run["model"]);
+                        let created = crate::ember::humanize_timestamp(&text(&run["created_at"]));
+                        let error = run["error"].as_str().unwrap_or_default().to_owned();
+                        let response = run["response_text"].as_str().unwrap_or_default().to_owned();
+                        let status = if !error.is_empty() {
+                            "Failed"
+                        } else {
+                            "Completed"
+                        };
+                        panel = panel.child(crate::observed(
+                            column()
+                                .id(("run-history-row", i))
+                                .px(px(space::SM))
+                                .py(px(6.))
+                                .gap(px(2.))
+                                .border_t_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    row()
+                                        .gap_2()
+                                        .child(
+                                            crate::ember::ellipsis(
+                                                ("run-history-model", i),
+                                                if model.is_empty() {
+                                                    "Run".to_owned()
+                                                } else {
+                                                    model_name(&model)
+                                                },
+                                                cx,
+                                            )
+                                            .flex_1()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM),
+                                        )
+                                        .child(crate::ember::badge(
+                                            status,
+                                            if error.is_empty() {
+                                                crate::ember::Tone::Neutral
+                                            } else {
+                                                crate::ember::Tone::Danger
+                                            },
+                                            cx,
+                                        )),
+                                )
+                                .when(!created.is_empty(), |d| {
+                                    d.child(caption(created, cx))
+                                })
+                                .when(!error.is_empty(), |d| {
+                                    d.child(
+                                        crate::ember::clamped_text(
+                                            ("run-history-error", i),
+                                            error,
+                                            2,
+                                            cx,
+                                        )
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().danger),
+                                    )
+                                })
+                                .when(!response.is_empty(), |d| {
+                                    d.child(crate::observed(
+                                        crate::ember::clamped_text(
+                                            ("run-history-response", i),
+                                            response,
+                                            2,
+                                            cx,
+                                        )
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().secondary_foreground),
+                                    ))
+                                }),
+                        ));
+                    }
+                }
+            }
+            container = container.child(panel);
+        }
+        container
     }
 
     fn management(&self, cx: &Context<Self>) -> Stateful<Div> {

@@ -61,6 +61,36 @@ struct EditSnapshot {
     restored: Vec<Value>,
 }
 
+#[derive(Clone, Default)]
+struct DraftSnapshot {
+    text: String,
+    files: Vec<std::path::PathBuf>,
+    clipboard_images: Vec<std::sync::Arc<gpui_kit::Image>>,
+    restored: Vec<Value>,
+}
+
+impl DraftSnapshot {
+    fn is_empty(&self) -> bool {
+        self.text.trim().is_empty()
+            && self.files.is_empty()
+            && self.clipboard_images.is_empty()
+            && self.restored.is_empty()
+    }
+}
+
+#[derive(Clone)]
+struct PendingSend {
+    chat: String,
+    prompt: String,
+    draft: DraftSnapshot,
+    optimistic_id: String,
+}
+
+#[derive(Clone)]
+struct FailedSend {
+    pending: PendingSend,
+}
+
 #[derive(Clone)]
 enum ChatJobPayload {
     Send {
@@ -116,6 +146,12 @@ impl ChatJobPayload {
             },
         }
     }
+}
+
+enum LiveSegment {
+    Text(String),
+    Reasoning(String),
+    Tool(usize),
 }
 
 struct PendingChatJob {
@@ -237,6 +273,7 @@ struct Desktop {
     paused_queues: std::collections::HashSet<String>,
     reasoning: String,
     chat_tools: Vec<chat_extras::ToolTrace>,
+    live_segments: Vec<LiveSegment>,
     stats: String,
     chat: String,
     model: String,
@@ -272,6 +309,26 @@ struct Desktop {
     chat_computer_active: bool,
     confirm_delete: bool,
     options: session::Options,
+    drafts: std::collections::HashMap<String, DraftSnapshot>,
+    attachment_error: Option<String>,
+    pending_send: Option<PendingSend>,
+    failed_send: Option<FailedSend>,
+    send_error: Option<String>,
+    follow_stream: bool,
+    slash_index: usize,
+    slash_dismissed: bool,
+    chat_settings: inference::ChatSettingsState,
+    model_error: Option<String>,
+    models_loaded: bool,
+    hardware: Value,
+    run_history: chat_extras::RunHistory,
+    rename_chat: Entity<InputState>,
+    rename_chat_id: Option<String>,
+    searching: bool,
+    search_request: u64,
+    last_search_query: String,
+    draft_nonempty: bool,
+    slash_draft: String,
     decision: Option<tokio::sync::oneshot::Sender<bool>>,
     voice_live: bool,
     muted: bool,
@@ -581,6 +638,7 @@ impl Desktop {
             self.reply.clear();
             self.reasoning.clear();
             self.chat_tools.clear();
+            self.live_segments.clear();
             self.status = "Sending…".into();
         } else {
             self.turn_coordinator_key = None;
@@ -719,10 +777,13 @@ impl Desktop {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search conversations"));
         cx.subscribe(&search, |v, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
-                let q = input.read(cx).value().to_string();
+                let q = input.read(cx).value().trim().to_owned();
+                v.search_request = v.search_request.wrapping_add(1);
                 if q.is_empty() {
                     v.matches = None;
-                } else {
+                    v.searching = false;
+                } else if !v.busy {
+                    v.searching = true;
                     v.start(Job::Search(q));
                 }
             }
@@ -743,8 +804,14 @@ impl Desktop {
                 .submit_on_enter(true)
                 .placeholder("Message Brazier…")
         });
-        cx.subscribe(&draft, |_, _, _: &InputEvent, cx| cx.notify())
-            .detach();
+        cx.subscribe(&draft, |v, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                v.slash_index = 0;
+                v.slash_dismissed = false;
+            }
+            cx.notify()
+        })
+        .detach();
         draft.read(cx).focus_handle(cx).focus(window, cx);
         let window_id = window.window_handle().window_id();
         let view = cx.weak_entity();
@@ -946,6 +1013,7 @@ impl Desktop {
             paused_queues: Default::default(),
             reasoning: String::new(),
             chat_tools: Vec::new(),
+            live_segments: Vec::new(),
             stats: String::new(),
             chat: String::new(),
             model: String::new(),
@@ -967,6 +1035,26 @@ impl Desktop {
                 memory: true,
                 ..Default::default()
             },
+            drafts: Default::default(),
+            attachment_error: None,
+            pending_send: None,
+            failed_send: None,
+            send_error: None,
+            follow_stream: false,
+            slash_index: 0,
+            slash_dismissed: false,
+            chat_settings: Default::default(),
+            model_error: None,
+            models_loaded: false,
+            hardware: Value::Null,
+            run_history: Default::default(),
+            rename_chat: cx.new(|cx| InputState::new(window, cx).placeholder("Conversation title")),
+            rename_chat_id: None,
+            searching: false,
+            search_request: 0,
+            last_search_query: String::new(),
+            draft_nonempty: false,
+            slash_draft: String::new(),
             decision: None,
             voice_live: false,
             muted: false,
@@ -1235,6 +1323,43 @@ impl Desktop {
         brazier_protocol::desktop::default_data_dir()
             .join(format!("gpui-{}.json", self.preference_scope))
     }
+    fn schedule_search(&mut self, query: String, cx: &mut Context<Self>) {
+        self.search_request = self.search_request.wrapping_add(1);
+        let request = self.search_request;
+        let q = query.trim().to_owned();
+        if q.is_empty() {
+            self.matches = None;
+            self.searching = false;
+            return;
+        }
+        self.searching = true;
+        let search = self.search.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(220))
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if v.search_request != request {
+                    return;
+                }
+                let current = search.read(cx).value().trim().to_owned();
+                if current != q || current.is_empty() {
+                    v.searching = false;
+                    cx.notify();
+                    return;
+                }
+                if v.busy {
+                    v.searching = false;
+                    cx.notify();
+                    return;
+                }
+                v.start(Job::Search(current));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn remember(&mut self) {
         if self.preference_scope.is_empty() || self.options.private {
             return;
@@ -1251,11 +1376,6 @@ impl Desktop {
                     "tools": self.options.tools,
                     "computer_model": self.computer.model,
                     "memory": self.options.memory,
-                    "reasoning": self.options.reasoning,
-                    "temperature": self.options.temperature,
-                    "top_p": self.options.top_p,
-                    "tokens": self.options.tokens,
-                    "context_length": self.options.context_length,
                     "voice": self.voice_config.to_preferences()
                 }),
             )?;
@@ -1266,7 +1386,94 @@ impl Desktop {
             self.status = format!("Could not save preferences · {e}");
         }
     }
+    fn draft_key(&self) -> String {
+        if self.options.private {
+            "__private__".into()
+        } else if self.chat.is_empty() {
+            "__new__".into()
+        } else {
+            self.chat.clone()
+        }
+    }
+
+    fn current_draft_snapshot(&self, cx: &App) -> DraftSnapshot {
+        DraftSnapshot {
+            text: self.draft.read(cx).value().to_string(),
+            files: self.options.files.clone(),
+            clipboard_images: self.options.clipboard_images.clone(),
+            restored: self.options.restored.clone(),
+        }
+    }
+
+    fn store_current_draft(&mut self, cx: &App) {
+        if self.busy || self.streaming {
+            return;
+        }
+        let key = self.draft_key();
+        let snapshot = self.current_draft_snapshot(cx);
+        if snapshot.is_empty() {
+            self.drafts.remove(&key);
+        } else {
+            self.drafts.insert(key, snapshot);
+        }
+    }
+
+    fn restore_current_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.draft_key();
+        let Some(snapshot) = self.drafts.remove(&key) else {
+            return;
+        };
+        self.draft_nonempty = !snapshot.text.trim().is_empty();
+        self.draft
+            .update(cx, |state, cx| state.set_value(snapshot.text, window, cx));
+        self.options.files = snapshot.files;
+        self.options.clipboard_images = snapshot.clipboard_images;
+        self.options.restored = snapshot.restored;
+    }
+
+    pub(crate) fn incognito_has_content(&self, cx: &App) -> bool {
+        !self.messages.is_empty()
+            || !self.reply.is_empty()
+            || !self
+                .draft
+                .read(cx)
+                .value()
+                .trim()
+                .is_empty()
+            || self.options.has_attachments()
+    }
+
+    fn incognito_has_content_basic(&self) -> bool {
+        !self.messages.is_empty()
+            || !self.reply.is_empty()
+            || self.draft_nonempty
+            || self.options.has_attachments()
+    }
+
+    fn chat_title(&self, id: &str) -> String {
+        self.chats
+            .iter()
+            .find(|chat| chat["id"] == id)
+            .map(|chat| {
+                let title = text(&chat["title"]);
+                if title.trim().is_empty() {
+                    "New conversation".into()
+                } else {
+                    title
+                }
+            })
+            .unwrap_or_else(|| "New conversation".into())
+    }
+
     fn reset_chat(&mut self, private: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.store_current_draft(cx);
+        self.attachment_error = None;
+        self.send_error = None;
+        self.failed_send = None;
+        self.pending_send = None;
+        self.follow_stream = false;
+        self.slash_index = 0;
+        self.slash_dismissed = false;
         if private {
             if let Some(mut coordinator) = self.coordinators.remove("private") {
                 let effects = coordinator.drain_effects();
@@ -1297,8 +1504,10 @@ impl Desktop {
         self.edit_parent = None;
         self.edit_snapshot = None;
         self.delete_confirm.disarm();
+        self.confirm_delete = false;
         self.reasoning.clear();
         self.chat_tools.clear();
+        self.live_segments.clear();
         self.chat_computer_proposal = None;
         self.stats.clear();
         self.watching = false;
@@ -1314,7 +1523,10 @@ impl Desktop {
             s.set_value("", window, cx);
             s.set_placeholder("Message Brazier…", window, cx)
         });
+        self.draft_nonempty = false;
         self.fields.clear_title(window, cx);
+        self.rename_chat_id = None;
+        self.run_history = Default::default();
         self.page = Page::Chat;
     }
     pub(crate) fn abort_agent_stream(&mut self) {
@@ -1686,6 +1898,7 @@ impl Desktop {
             self.stats.clear();
             self.reasoning.clear();
             self.chat_tools.clear();
+            self.live_segments.clear();
             self.chat_computer_proposal = None;
             self.reply.clear();
             self.status = "Sending…".into();
@@ -1721,7 +1934,9 @@ impl Desktop {
         if sheet && switching && self.options.private {
             self.restore_connections();
         }
-        if !sheet || (switching && self.options.private) {
+        let keep_chat_settings_picker = self.picker == Some(Picker::Settings)
+            && matches!(job, Job::Work(Command::Configure(_)));
+        if (!sheet || (switching && self.options.private)) && !keep_chat_settings_picker {
             self.picker = None;
         }
         if (!sheet || switching)
@@ -1733,10 +1948,15 @@ impl Desktop {
                     | Job::Refresh
                     | Job::Work(Command::Load(_))
                     | Job::Work(Command::Dictate(_))
+                    | Job::Work(Command::Visit(Page::Tools))
+                    | Job::Work(Command::Configure(_))
             )
         {
-            self.after_discard = Some(AfterDiscard::Start(Box::new(job)));
-            return;
+            if self.incognito_has_content_basic() {
+                self.after_discard = Some(AfterDiscard::Start(Box::new(job)));
+                return;
+            }
+            self.after_discard = None;
         }
         if matches!(
             job,
@@ -1875,6 +2095,7 @@ impl Desktop {
         let sent = self.jobs.send(job).is_ok();
         if sent && model_operation.is_some() {
             self.model_operation = model_operation;
+            self.model_error = None;
             self.residency_request = self.residency_request.wrapping_add(1);
         }
         if exclusive {
@@ -2012,6 +2233,16 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         use session::JobKind;
+        let finished_error = result.as_ref().err().map(|error| format!("{error:#}"));
+        if kind == JobKind::Exclusive
+            && self.chat_settings.saving
+            && let Some(error) = finished_error.clone()
+        {
+            self.chat_settings.saving = false;
+            self.chat_settings.pending_patch = None;
+            self.chat_settings.feedback = None;
+            self.chat_settings.error = Some(error);
+        }
         if matches!(
             kind,
             JobKind::Voice
@@ -2072,14 +2303,22 @@ impl Desktop {
             JobKind::Dictate => self.dictating = false,
             JobKind::Generate | JobKind::Media => self.media_cancel = None,
             JobKind::Model => {
-                if let Some(Command::Load(id)) = self.model_operation.take()
-                    && result.is_ok()
-                {
-                    self.model = id;
-                    self.model_is_explicit = true;
-                    self.remember();
-                } else if result.is_err() {
-                    self.refresh_residency(cx);
+                if let Some(Command::Load(id)) = self.model_operation.take() {
+                    if result.is_ok() {
+                        self.model = id;
+                        self.model_is_explicit = true;
+                        self.model_error = None;
+                        self.remember();
+                    } else {
+                        self.model_error = Some(
+                            finished_error
+                                .clone()
+                                .unwrap_or_else(|| "The model could not be loaded.".into()),
+                        );
+                        self.refresh_residency(cx);
+                    }
+                } else if result.is_ok() {
+                    self.model_error = None;
                 }
             }
             JobKind::Desktop => {
@@ -2372,6 +2611,7 @@ impl Desktop {
                     .retain(|_, pending| pending.payload.chat() != id);
                 if self.chat == id {
                     self.reset_chat(false, window, cx);
+                    self.drafts.remove(&id);
                     self.notice = "This conversation was deleted on the host.".into()
                 }
             }
@@ -2545,7 +2785,7 @@ impl Desktop {
             Event::Snapshot(id, messages, active) => {
                 if id == self.chat && !self.options.private {
                     if self.messages != messages {
-                        let follow = self.is_near_bottom();
+                        let follow = self.follow_stream || self.is_near_bottom();
                         self.messages = messages;
                         self.load_chat_images(cx);
                         if self.leaf.as_ref().is_some_and(|id| {
@@ -2571,20 +2811,34 @@ impl Desktop {
                     self.send_interrupted_draft(window, cx);
                 }
             }
-            Event::Matches(q, items) => self.matches = Some((q, items)),
+            Event::Matches(q, items) => {
+                let current = self.search.read(cx).value().trim().to_lowercase();
+                if current == q.trim().to_lowercase() {
+                    self.searching = false;
+                }
+                self.matches = Some((q.to_lowercase(), items));
+            }
             Event::Reasoning(t) => {
                 if self.streaming_revision == self.chat_revision {
-                    let follow = self.is_near_bottom();
+                    let follow = self.follow_stream || self.is_near_bottom();
                     self.reasoning.push_str(&t);
+                    if let Some(LiveSegment::Reasoning(text)) = self.live_segments.last_mut() {
+                        text.push_str(&t);
+                    } else {
+                        self.live_segments.push(LiveSegment::Reasoning(t));
+                    }
                     if follow {
                         self.scroll.scroll_to_bottom();
                     }
                 }
             }
-            Event::ChatTool(tool) => {
+            Event::ChatTool(mut tool) => {
                 if self.streaming_here() && !self.options.private {
-                    let follow = self.is_near_bottom();
+                    let follow = self.follow_stream || self.is_near_bottom();
+                    tool.is_error |= chat_extras::looks_like_error(&tool.result);
+                    let index = self.chat_tools.len();
                     self.chat_tools.push(tool);
+                    self.live_segments.push(LiveSegment::Tool(index));
                     if follow {
                         self.scroll.scroll_to_bottom();
                     }
@@ -2783,6 +3037,21 @@ impl Desktop {
                     .update(cx, |input, cx| input.set_value("", window, cx));
                 self.manage.discover_source = manage_extras::DiscoverSource::HuggingFace;
                 self.manage.discover_engine = "llama.cpp";
+                self.drafts.clear();
+                self.attachment_error = None;
+                self.pending_send = None;
+                self.failed_send = None;
+                self.send_error = None;
+                self.follow_stream = false;
+                self.slash_index = 0;
+                self.slash_dismissed = false;
+                self.chat_settings = Default::default();
+                self.model_error = None;
+                self.models_loaded = false;
+                self.hardware = Value::Null;
+                self.run_history = Default::default();
+                self.rename_chat_id = None;
+                self.searching = false;
                 self.computer.reset_permissions();
                 self.chat_computer_proposal = None;
                 self.chat_computer_grants = Default::default();
@@ -2812,6 +3081,8 @@ impl Desktop {
                 self.download_in_flight = 0;
                 self.download_action = false;
                 self.reset_chat(false, window, cx);
+                self.drafts.clear();
+                self.draft_nonempty = false;
                 self.host = host;
                 self.hosts.current = profile;
                 self.underlying_connections = None;
@@ -2885,6 +3156,32 @@ impl Desktop {
                 }
                 if self.download_action && page == Page::Downloads {
                     return;
+                }
+                if data.get("hardware").is_some_and(Value::is_object) {
+                    self.hardware = data["hardware"].clone();
+                }
+                if page == Page::Preferences(settings::Section::Engine) {
+                    if self.picker == Some(Picker::Settings)
+                        && (self.chat_settings.saving
+                            || self.chat_settings.pending_patch.is_some())
+                    {
+                        let saved = self.chat_settings.pending_patch.take();
+                        if let (Some(form), Some(Value::Object(saved))) =
+                            (self.chat_settings.form.as_mut(), saved)
+                        {
+                            form.acknowledge(&saved);
+                        }
+                        self.chat_settings.source = inference::inference_source(&data);
+                        self.chat_settings.saving = false;
+                        self.chat_settings.error = None;
+                        self.chat_settings.feedback = Some(if notice.is_empty() {
+                            "Host defaults saved".into()
+                        } else {
+                            notice
+                        });
+                        cx.notify();
+                        return;
+                    }
                 }
                 if page == Page::Modes {
                     self.set_modes(data.clone(), cx);
@@ -3238,6 +3535,7 @@ impl Desktop {
                 self.queue_client = Some(client);
                 if self.preference_scope != scope {
                     self.preference_scope = scope;
+                    self.drafts.clear();
                     let prefs: Value = std::fs::File::open(self.preferences())
                         .ok()
                         .and_then(|f| serde_json::from_reader(f).ok())
@@ -3248,26 +3546,6 @@ impl Desktop {
                     self.options.tools =
                         serde_json::from_value(prefs["tools"].clone()).unwrap_or_default();
                     self.options.memory = prefs["memory"].as_bool().unwrap_or(true);
-                    if prefs.get("reasoning").is_some() {
-                        self.options.reasoning =
-                            serde_json::from_value(prefs["reasoning"].clone()).unwrap_or(None);
-                    }
-                    if prefs.get("temperature").is_some() {
-                        self.options.temperature =
-                            serde_json::from_value(prefs["temperature"].clone()).unwrap_or(None);
-                    }
-                    if prefs.get("top_p").is_some() {
-                        self.options.top_p =
-                            serde_json::from_value(prefs["top_p"].clone()).unwrap_or(None);
-                    }
-                    if prefs.get("tokens").is_some() {
-                        self.options.tokens =
-                            serde_json::from_value(prefs["tokens"].clone()).unwrap_or(None);
-                    }
-                    if prefs.get("context_length").is_some() {
-                        self.options.context_length =
-                            serde_json::from_value(prefs["context_length"].clone()).unwrap_or(None);
-                    }
                     self.voice_config =
                         domains::voice::config::VoiceConfig::from_preferences(&prefs);
                 }
@@ -3309,6 +3587,8 @@ impl Desktop {
                         let _ = self.jobs.send(Job::Open(id));
                     }
                 }
+                self.models_loaded = true;
+                self.searching = false;
                 self.load_library_extras(cx);
                 if !self
                     .models
@@ -3335,13 +3615,18 @@ impl Desktop {
                     return;
                 }
                 let changed = self.chat != id;
-                let follow = changed || self.is_near_bottom();
+                let follow = changed || self.follow_stream || self.is_near_bottom();
                 if changed {
                     self.search.update(cx, |s, cx| s.set_value("", window, cx));
                     self.matches = None;
                     self.reset_chat(false, window, cx);
                 }
                 if self.options.private {
+                    if let Some(pending) = &self.pending_send {
+                        self.messages.retain(|message| {
+                            message["id"] != pending.optimistic_id.as_str()
+                        });
+                    }
                     for msg in messages {
                         if !self.messages.iter().any(|m| m["id"] == msg["id"]) {
                             self.messages.push(msg);
@@ -3353,7 +3638,14 @@ impl Desktop {
                 self.load_chat_images(cx);
                 self.reasoning.clear();
                 self.chat_tools.clear();
-                self.chat = id;
+                self.chat = id.clone();
+                self.restore_current_draft(window, cx);
+                if !id.is_empty() {
+                    let title = self.chat_title(&id);
+                    self.fields.title.update(cx, |s, cx| {
+                        s.set_value(title, window, cx);
+                    });
+                }
                 self.draft.update(cx, |s, cx| {
                     s.set_placeholder(
                         if self.messages.is_empty() {
@@ -3368,6 +3660,9 @@ impl Desktop {
                 self.reply.clear();
                 self.leaf = None;
                 self.page = Page::Chat;
+                self.send_error = None;
+                self.failed_send = None;
+                self.refresh_run_history(cx);
                 if follow {
                     self.scroll.scroll_to_bottom();
                 }
@@ -3401,8 +3696,13 @@ impl Desktop {
                 if self.streaming_revision != self.chat_revision {
                     return;
                 }
-                let stick = self.is_near_bottom();
+                let stick = self.follow_stream || self.is_near_bottom();
                 self.reply.push_str(&delta);
+                if let Some(LiveSegment::Text(existing)) = self.live_segments.last_mut() {
+                    existing.push_str(&delta);
+                } else {
+                    self.live_segments.push(LiveSegment::Text(delta));
+                }
                 if !self.stopping {
                     self.status.clear();
                 }
@@ -3420,10 +3720,74 @@ impl Desktop {
                 self.refresh_residency(cx);
                 let finished_correlation = self.turn_id.map(|id| id.to_string());
                 let was_stopping = self.stopping;
+                let error_text = result.as_ref().err().map(|error| format!("{error:#}"));
                 if result.is_err() {
                     self.chat_computer_proposal = None;
                     self.interrupt_draft = None;
                 }
+                if let Some(error) = error_text.as_ref() {
+                    self.status = format!("Chat stream failed: {error}");
+                    if let Some(pending) = self.pending_send.take() {
+                        let matches_chat = pending.chat == chat_id
+                            || pending.chat.is_empty()
+                            || chat_id.is_empty()
+                            || self.chat == chat_id;
+                        if matches_chat {
+                            if let Some(message) = self
+                                .messages
+                                .iter_mut()
+                                .find(|message| message["id"] == pending.optimistic_id.as_str())
+                            {
+                                message["status"] = json!("failed");
+                            }
+                            let same_view = self.streaming_revision == self.chat_revision
+                                && (self.chat == chat_id || chat_id.is_empty());
+                            if same_view && !was_stopping {
+                                let composer_empty = self.draft.read(cx).value().trim().is_empty()
+                                    && !self.options.has_attachments();
+                                if composer_empty {
+                                    self.draft_nonempty =
+                                        !pending.draft.text.trim().is_empty();
+                                    self.draft.update(cx, |state, cx| {
+                                        state.set_value(pending.draft.text.clone(), window, cx)
+                                    });
+                                    self.options.files = pending.draft.files.clone();
+                                    self.options.clipboard_images =
+                                        pending.draft.clipboard_images.clone();
+                                    self.options.restored = pending.draft.restored.clone();
+                                }
+                                self.send_error =
+                                    Some(format!("Could not send message · {error}"));
+                                self.failed_send = Some(FailedSend {
+                                    pending: pending.clone(),
+                                });
+                            } else {
+                                let key = if pending.chat.is_empty() {
+                                    "__new__".to_owned()
+                                } else {
+                                    pending.chat.clone()
+                                };
+                                if !pending.draft.is_empty() {
+                                    self.drafts.insert(key, pending.draft.clone());
+                                }
+                            }
+                        }
+                    } else if self.streaming_revision == self.chat_revision && !was_stopping {
+                        self.send_error = Some(format!("Chat stream failed · {error}"));
+                    }
+                } else if self.pending_send.as_ref().is_some_and(|pending| {
+                    pending.chat == chat_id
+                        || pending.chat.is_empty()
+                        || chat_id.is_empty()
+                        || self.chat == chat_id
+                }) {
+                    self.pending_send = None;
+                }
+                if result.is_ok() {
+                    self.failed_send = None;
+                    self.send_error = None;
+                }
+                self.follow_stream = false;
                 if let Some(expected) = self.new_title.take()
                     && result.is_ok()
                     && self.streaming
@@ -3462,12 +3826,14 @@ impl Desktop {
                 self.reply.clear();
                 self.reasoning.clear();
                 self.chat_tools.clear();
+                self.live_segments.clear();
                 if self.streaming_revision == self.chat_revision {
-                    self.status = result
-                        .as_ref()
-                        .err()
-                        .map(|e| format!("Chat stream failed: {e:#}"))
+                    self.status = error_text
+                        .map(|error| format!("Chat stream failed: {error}"))
                         .unwrap_or_default();
+                }
+                if result.is_ok() && chat_id == self.chat && !self.options.private {
+                    self.refresh_run_history(cx);
                 }
                 if chat_id != self.chat {
                     self.resume_chat_computer();
@@ -3519,6 +3885,18 @@ impl Desktop {
                 self.dictating = false;
                 self.media_cancel = None;
                 self.status = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
+                if self.chat_settings.saving {
+                    self.chat_settings.saving = false;
+                    if self.status.is_empty() {
+                        self.chat_settings.pending_patch = None;
+                        self.chat_settings.feedback = Some("Host defaults saved".into());
+                        self.chat_settings.error = None;
+                    } else {
+                        self.chat_settings.pending_patch = None;
+                        self.chat_settings.feedback = None;
+                        self.chat_settings.error = Some(self.status.clone());
+                    }
+                }
                 let switching = std::mem::take(&mut self.hosts.switching);
                 if self.picker == Some(Picker::Connections) && !self.status.is_empty() {
                     self.connections.error = Some(std::mem::take(&mut self.status));
@@ -3666,11 +4044,36 @@ impl Desktop {
         }
     }
 
+    fn retry_failed_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(failed) = self.failed_send.take() else {
+            return;
+        };
+        self.messages.retain(|message| message["id"] != failed.pending.optimistic_id.as_str());
+        if self.draft.read(cx).value().trim().is_empty() && !self.options.has_attachments() {
+            self.draft.update(cx, |state, cx| {
+                state.set_value(failed.pending.draft.text.clone(), window, cx)
+            });
+            self.options.files = failed.pending.draft.files.clone();
+            self.options.clipboard_images = failed.pending.draft.clipboard_images.clone();
+            self.options.restored = failed.pending.draft.restored.clone();
+        }
+        let current_empty = self.draft.read(cx).value().trim().is_empty()
+            && !self.options.has_attachments();
+        if current_empty && !failed.pending.prompt.is_empty() {
+            self.draft.update(cx, |state, cx| {
+                state.set_value(failed.pending.prompt.clone(), window, cx)
+            });
+        }
+        self.send_error = None;
+        self.send(window, cx);
+    }
+
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.watching || self.page != Page::Chat || self.after_discard.is_some() {
             return;
         }
-        let prompt = self.draft.read(cx).value().trim().to_owned();
+        let draft_text = self.draft.read(cx).value().to_string();
+        let prompt = draft_text.trim().to_owned();
         if self.try_run_slash_command(&prompt, window, cx) {
             return;
         }
@@ -3686,13 +4089,63 @@ impl Desktop {
         }
         let target = self.edit_parent.clone().or_else(|| self.leaf.clone());
         self.edit_parent = None;
+        let history = branch(&self.messages, target.as_deref());
+        let draft = DraftSnapshot {
+            text: draft_text,
+            files: self.options.files.clone(),
+            clipboard_images: self.options.clipboard_images.clone(),
+            restored: self.options.restored.clone(),
+        };
+        let options = self.chat_turn_options();
+        let optimistic_id = format!("pending-{}", uuid::Uuid::new_v4());
+        let visible = if prompt.is_empty() {
+            let names: Vec<String> = draft
+                .files
+                .iter()
+                .filter_map(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+                .collect();
+            if names.is_empty() {
+                "[Attachment]".to_owned()
+            } else {
+                names.join(", ")
+            }
+        } else {
+            prompt.clone()
+        };
+        let optimistic = json!({
+            "id": optimistic_id,
+            "role": "user",
+            "content": visible,
+            "parent_id": target,
+            "status": "queued"
+        });
+        self.messages.push(optimistic);
+        self.leaf = None;
+        if !self.streaming {
+            self.pending_send = Some(PendingSend {
+                chat: self.chat.clone(),
+                prompt: prompt.clone(),
+                draft,
+                optimistic_id,
+            });
+        }
+        self.draft
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.draft_nonempty = false;
+        self.drafts.remove(&self.draft_key());
+        self.options.clear_attachments();
+        self.attachment_error = None;
+        self.send_error = None;
+        self.failed_send = None;
+        self.follow_stream = true;
+        self.scroll.scroll_to_bottom();
         self.start(Job::Send {
             chat: self.chat.clone(),
             model: self.model.clone(),
             prompt,
-            options: self.chat_turn_options(),
+            options,
             branching: target.is_some(),
-            history: branch(&self.messages, target.as_deref()),
+            history,
         });
         cx.notify();
     }
@@ -3724,6 +4177,18 @@ fn heading(label: impl Into<SharedString>) -> Div {
 }
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let draft_value = self.draft.read(cx).value().to_string();
+        self.draft_nonempty = !draft_value.trim().is_empty();
+        if self.slash_draft != draft_value {
+            self.slash_draft = draft_value;
+            self.slash_dismissed = false;
+            self.slash_index = 0;
+        }
+        let search_value = self.search.read(cx).value().to_string();
+        if self.last_search_query != search_value {
+            self.last_search_query = search_value.clone();
+            self.schedule_search(search_value, cx);
+        }
         self.delete_confirm.expire(std::time::Instant::now());
         self.schedule_notice_auto_dismiss(cx);
         if let Some((id, _)) = &self.computer.fullscreen
@@ -4097,4 +4562,14 @@ fn main() {
     });
     #[cfg(target_os = "linux")]
     updates::restart_after_shutdown();
+}
+
+#[cfg(test)]
+pub(crate) fn observed<E: gpui_kit::TestSupportExt + IntoElement>(element: E) -> impl IntoElement {
+    element.test_support()
+}
+
+#[cfg(not(test))]
+pub(crate) fn observed<E: IntoElement>(element: E) -> impl IntoElement {
+    element
 }

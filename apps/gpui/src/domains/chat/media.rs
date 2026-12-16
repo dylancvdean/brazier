@@ -18,6 +18,7 @@ pub(crate) struct ChatMedia {
     saving: HashSet<String>,
     fullscreen: Option<(String, Arc<Image>, FocusHandle)>,
     player: Option<(String, ChatPlayback)>,
+    remote_images: HashSet<String>,
 }
 
 enum ChatPlayback {
@@ -41,6 +42,14 @@ fn image_format(mime: &str) -> Option<ImageFormat> {
         "image/gif" => ImageFormat::Gif,
         _ => return None,
     })
+}
+
+fn media_id(name: &'static str, slot: usize, string_scope: &Option<(String, usize)>) -> ElementId {
+    if let Some((scope, index)) = string_scope {
+        format!("{name}-{scope}-{index}").into()
+    } else {
+        ElementId::named_usize(name, slot)
+    }
 }
 
 fn private_image(part: &Value) -> Option<Arc<Image>> {
@@ -344,143 +353,367 @@ impl Desktop {
         }
     }
 
-    pub(super) fn chat_attachments(&self, message: &Value, cx: &Context<Self>) -> impl IntoElement {
+    #[allow(dead_code)]
+    pub(super) fn chat_attachments(
+        &self,
+        message: &Value,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        self.chat_attachments_at(message, 0, cx)
+    }
+
+    pub(crate) fn chat_attachments_at(
+        &self,
+        message: &Value,
+        base: usize,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        self.render_message_attachments(message, base, None, cx)
+    }
+
+    pub(crate) fn chat_media_part(
+        &self,
+        part: &Value,
+        scope: &str,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let synthetic = json!({
+            "id": scope,
+            "role": "assistant",
+            "content": [part],
+        });
+        let rendered = self.render_message_attachments(
+            &synthetic,
+            0,
+            Some((scope.to_owned(), index)),
+            cx,
+        );
+        // A single part always yields exactly one child when supported; wrap the
+        // container only when the part is understood.
+        let supported = part["brazier_blob"].is_object()
+            || matches!(part["type"].as_str(), Some("image_url" | "private_attachment"));
+        supported.then(|| rendered)
+    }
+
+    fn render_message_attachments(
+        &self,
+        message: &Value,
+        base: usize,
+        string_scope: Option<(String, usize)>,
+        cx: &Context<Self>,
+    ) -> Div {
         let mut cards = column().gap(px(space::SM));
-        if self.options.private {
-            let id = message["id"].as_str().unwrap_or_default();
-            for (index, part) in message["content"].as_array().into_iter().flatten().enumerate() {
-                let label = match part["type"].as_str() {
-                    Some("image_url") => "Private image",
-                    Some("private_attachment") => part["name"].as_str().unwrap_or("Private attachment"),
-                    _ => continue,
-                };
-                cards = cards.child(
-                    column().id(("private-attachment", index)).gap(px(space::SM))
-                        .child(row().gap(px(space::SM))
-                            .child(Icon::new(Glyph::Paperclip).small())
-                            .child(caption(label.to_owned(), cx)))
-                        .when_some(self.chat_media.private_images.get(&(id.to_owned(), index)).and_then(Option::as_ref),
-                            |card, image| card.child(Self::chat_image_preview(("expand-image", index), label.to_owned(), image.clone(), cx))),
-                );
-            }
-            return cards;
-        }
-        for (index, part) in message["content"]
+        let id_suffix = string_scope
+            .as_ref()
+            .map(|(scope, index)| format!("{scope}-{index}"))
+            .unwrap_or_default();
+        let mut add_index = 0usize;
+        let message_id = message["id"].as_str().unwrap_or_default().to_owned();
+        for (part_index, part) in message["content"]
             .as_array()
             .into_iter()
             .flatten()
             .enumerate()
         {
-            let blob = &part["brazier_blob"];
-            let Some(hash) = blob["sha256"].as_str() else {
-                continue;
+            let slot = string_scope
+                .as_ref()
+                .map(|(_, index)| *index)
+                .unwrap_or(base + part_index);
+            let _scope_key = if string_scope.is_some() {
+                id_suffix.clone()
+            } else {
+                slot.to_string()
             };
-            let name = filename(blob);
-            let mime = blob["mime_type"].as_str().unwrap_or_default();
-            let save_hash = hash.to_owned();
-            let save_name = name.clone();
-            let saving = self.chat_media.saving.contains(hash);
-            let saved = self.chat_media.saves.get(hash);
-            let mut attachment = card(cx, radius::GROUP)
-                .id(("chat-attachment", index))
-                .p(px(space::SM))
-                .flex()
-                .flex_col()
-                .gap(px(space::SM))
-                .child(
-                    row()
-                        .gap(px(space::SM))
-                        .child(Icon::new(Glyph::Paperclip).small())
-                        .child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                        .when_some(playback_format(mime), |header, (format, audio)| {
-                            let playing = self
-                                .chat_media
-                                .player
-                                .as_ref()
-                                .is_some_and(|(current, _)| current == hash);
-                            let hash = hash.to_owned();
-                            header.child(
-                                control(("play", index), if playing { "Stop" } else { "Play" }, false, cx)
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.toggle_chat_playback(
-                                            hash.clone(),
-                                            format,
-                                            audio,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                        })
-                        .child(
-                            control(
-                                ("save", index),
-                                match (saving, saved) {
-                                    (true, _) => "Saving…",
-                                    (_, Some(Ok(()))) => "Saved to Downloads",
-                                    (_, Some(Err(_))) => "Retry save",
-                                    _ => "Save",
-                                },
-                                false,
-                                cx,
-                            )
-                            .disabled(saving)
-                            .on_click(cx.listener(
-                                move |view, _, _, cx| {
-                                    view.save_chat_blob(save_hash.clone(), save_name.clone(), cx);
-                                },
-                            )),
-                        ),
-                )
-                .when_some(self.chat_media.player.as_ref(), |card, (current, playback)| {
-                    if current != hash {
-                        return card;
-                    }
-                    match playback {
-                        ChatPlayback::Loading(_) => card.child(caption("Downloading media…", cx)),
-                        ChatPlayback::Ready(player) => card.child(player.clone()),
-                    }
-                });
-            if let Some(Err(error)) = saved {
-                attachment = attachment.child(caption(error.clone(), cx));
-            }
-            if let Some(format) = image_format(mime) {
-                let loading = self.chat_media.loading.contains(hash);
-                match self.chat_media.images.get(hash) {
-                    Some(Ok(image)) => {
-                        attachment = attachment.child(Self::chat_image_preview(("expand-image", index), name.clone(), image.clone(), cx));
-                    }
-                    result => {
-                        let hash = hash.to_owned();
-                        let error = result.and_then(|value| value.as_ref().err());
-                        attachment = attachment
-                            .when_some(error, |card, error| card.child(caption(error.clone(), cx)))
-                            .child(
-                                control(
-                                    ("preview", index),
-                                    if loading {
-                                        "Loading preview…"
-                                    } else if error.is_some() {
-                                        "Retry preview"
-                                    } else {
-                                        "Preview"
-                                    },
-                                    false,
-                                    cx,
-                                )
-                                .disabled(loading)
-                                .on_click(cx.listener(
-                                    move |view, _, _, cx| {
-                                        view.load_chat_image(hash.clone(), format, cx)
-                                    },
-                                )),
+            let eid = |name: &'static str| media_id(name, slot, &string_scope);
+            let kind = part["type"].as_str().unwrap_or_default();
+            if self.options.private {
+                match kind {
+                    "image_url" => {
+                        let url = part["image_url"]["url"].as_str().unwrap_or_default();
+                        if let Some(image) = private_image(part) {
+                            cards = cards.child(
+                                column()
+                                    .id(eid("private-attachment"))
+                                    .gap(px(space::SM))
+                                    .child(
+                                        row()
+                                            .gap(px(space::SM))
+                                            .child(Icon::new(Glyph::Image).small())
+                                            .child(caption("Private image", cx)),
+                                    )
+                                    .child(Self::chat_image_preview(
+                                        eid("expand-image"),
+                                        "Private image".into(),
+                                        image,
+                                        cx,
+                                    )),
                             );
+                        } else if url.starts_with("http://") || url.starts_with("https://") {
+                            cards = cards.child(self.remote_image_placeholder(
+                                url,
+                                "Private remote image",
+                                eid("remote-image"),
+                                eid("load-remote-image"),
+                                cx,
+                            ));
+                        } else if !url.is_empty() && !url.starts_with("data:") {
+                            cards = cards.child(
+                                column().id(eid("private-attachment"))
+                                    .child(caption("Private image not loaded from a local or unknown source.", cx)),
+                            );
+                        }
+                    }
+                    "private_attachment" => {
+                        let label = part["name"].as_str().unwrap_or("Private attachment");
+                        let mut card = column()
+                            .id(eid("private-attachment"))
+                            .gap(px(space::SM))
+                            .child(
+                                row()
+                                    .gap(px(space::SM))
+                                    .child(Icon::new(Glyph::Paperclip).small())
+                                    .child(caption(label.to_owned(), cx)),
+                            );
+                        if let Some(image) = part["parts"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .find_map(|inline| private_image(inline))
+                        {
+                            card = card.child(Self::chat_image_preview(
+                                eid("expand-image"),
+                                label.to_owned(),
+                                image,
+                                cx,
+                            ));
+                        }
+                        cards = cards.child(card);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            match kind {
+                "image_url" => {
+                    let url = part["image_url"]["url"].as_str().unwrap_or_default();
+                    if let Some(image) = private_image(part) {
+                        cards = cards.child(
+                            column()
+                                .id(eid("data-image"))
+                                .gap(px(space::SM))
+                                .child(Self::chat_image_preview(
+                                    eid("expand-image"),
+                                    "Image".into(),
+                                    image,
+                                    cx,
+                                )),
+                        );
+                    } else if url.starts_with("http://") || url.starts_with("https://") {
+                        cards = cards.child(self.remote_image_placeholder(
+                            url,
+                            "Remote image",
+                            eid("remote-image"),
+                            eid("load-remote-image"),
+                            cx,
+                        ));
                     }
                 }
+                "private_attachment" => {
+                    let label = part["name"].as_str().unwrap_or("Attachment");
+                    cards = cards.child(
+                        column()
+                            .id(eid("private-attachment"))
+                            .child(caption(label.to_owned(), cx)),
+                    );
+                }
+                _ => {
+                    let blob = &part["brazier_blob"];
+                    let Some(hash) = blob["sha256"].as_str() else {
+                        continue;
+                    };
+                    let name = filename(blob);
+                    let mime = blob["mime_type"].as_str().unwrap_or_default();
+                    let save_hash = hash.to_owned();
+                    let save_name = name.clone();
+                    let saving = self.chat_media.saving.contains(hash);
+                    let saved = self.chat_media.saves.get(hash);
+                    let mut attachment = card(cx, radius::GROUP)
+                        .id(eid("chat-attachment"))
+                        .p(px(space::SM))
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::SM))
+                        .child(
+                            row()
+                                .gap(px(space::SM))
+                                .child(Icon::new(Glyph::Paperclip).small())
+                                .child(
+                                    crate::ember::ellipsis(
+                                        eid("attachment-name"),
+                                        name.clone(),
+                                        cx,
+                                    )
+                                    .flex_1()
+                                    .text_size(px(12.5)),
+                                )
+                                .when_some(playback_format(mime), |header, (format, audio)| {
+                                    let playing = self
+                                        .chat_media
+                                        .player
+                                        .as_ref()
+                                        .is_some_and(|(current, _)| current == hash);
+                                    let hash = hash.to_owned();
+                                    header.child(
+                                        control(
+                                            eid("play"),
+                                            if playing { "Stop" } else { "Play" },
+                                            false,
+                                            cx,
+                                        )
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.toggle_chat_playback(
+                                                hash.clone(),
+                                                format,
+                                                audio,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                    )
+                                })
+                                .child(
+                                    control(
+                                        eid("save"),
+                                        match (saving, saved) {
+                                            (true, _) => "Saving…",
+                                            (_, Some(Ok(()))) => "Saved to Downloads",
+                                            (_, Some(Err(_))) => "Retry save",
+                                            _ => "Save",
+                                        },
+                                        false,
+                                        cx,
+                                    )
+                                    .disabled(saving)
+                                    .on_click(cx.listener(
+                                        move |view, _, _, cx| {
+                                            view.save_chat_blob(
+                                                save_hash.clone(),
+                                                save_name.clone(),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                ),
+                        )
+                        .when_some(self.chat_media.player.as_ref(), |card, (current, playback)| {
+                            if current != hash {
+                                return card;
+                            }
+                            match playback {
+                                ChatPlayback::Loading(_) => {
+                                    card.child(caption("Downloading media…", cx))
+                                }
+                                ChatPlayback::Ready(player) => card.child(player.clone()),
+                            }
+                        });
+                    if let Some(Err(error)) = saved {
+                        attachment = attachment.child(caption(error.clone(), cx));
+                    }
+                    if let Some(format) = image_format(mime) {
+                        let loading = self.chat_media.loading.contains(hash);
+                        match self.chat_media.images.get(hash) {
+                            Some(Ok(image)) => {
+                                attachment = attachment.child(Self::chat_image_preview(
+                                    eid("expand-image"),
+                                    name.clone(),
+                                    image.clone(),
+                                    cx,
+                                ));
+                            }
+                            result => {
+                                let hash = hash.to_owned();
+                                let error = result.and_then(|value| value.as_ref().err());
+                                attachment = attachment
+                                    .when_some(error, |card, error| {
+                                        card.child(caption(error.clone(), cx))
+                                    })
+                                    .child(
+                                        control(
+                                            eid("preview"),
+                                            if loading {
+                                                "Loading preview…"
+                                            } else if error.is_some() {
+                                                "Retry preview"
+                                            } else {
+                                                "Preview"
+                                            },
+                                            false,
+                                            cx,
+                                        )
+                                        .disabled(loading)
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.load_chat_image(hash.clone(), format, cx)
+                                        })),
+                                    );
+                            }
+                        }
+                    }
+                    cards = cards.child(attachment);
+                }
             }
-            cards = cards.child(attachment);
+            add_index += 1;
         }
+        let _ = add_index;
+        let _ = message_id;
         cards
+    }
+
+    fn remote_image_placeholder(
+        &self,
+        url: &str,
+        label: &str,
+        id: ElementId,
+        load_id: ElementId,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let loaded = self.chat_media.remote_images.contains(url);
+        if loaded {
+            return div()
+                .id(id)
+                .child(
+                    img(url.to_owned())
+                        .max_w_full()
+                        .max_h(px(space::LG * 14.))
+                        .rounded(px(radius::GROUP))
+                        .object_fit(ObjectFit::Contain),
+                );
+        }
+        let host = reqwest::Url::parse(url)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(str::to_owned))
+            .unwrap_or_else(|| "remote host".into());
+        let url = url.to_owned();
+        column()
+            .id(id)
+            .gap(px(space::XS))
+            .child(
+                control(
+                    load_id,
+                    format!("Load {label}"),
+                    false,
+                    cx,
+                )
+                .tooltip(format!("Loads this image from {host}: {url}"))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.chat_media.remote_images.insert(url.clone());
+                    cx.notify();
+                })),
+            )
+            .child(caption(
+                format!("{label} from {host} · not loaded until you click."),
+                cx,
+            ))
     }
 
     fn chat_image_preview(

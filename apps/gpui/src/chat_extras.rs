@@ -14,11 +14,145 @@ pub struct ToolTrace {
     pub args: String,
     pub result: String,
     pub is_error: bool,
+    pub media: Vec<Value>,
+}
+
+#[derive(Clone)]
+#[allow(dead_code)]
+pub enum TurnSegment {
+    Text {
+        message_id: String,
+        text: String,
+    },
+    Reasoning {
+        message_id: String,
+    },
+    Tool {
+        index: usize,
+    },
+    Media {
+        message_id: String,
+        part: Value,
+    },
 }
 
 pub struct TurnTrace {
     pub reasoning: String,
     pub tools: Vec<ToolTrace>,
+}
+
+#[derive(Default)]
+pub struct RunHistory {
+    pub chat: String,
+    pub runs: Vec<Value>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub open: bool,
+    pub request: u64,
+}
+
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let kb = bytes as f64 / 1024.;
+    if kb < 1024. {
+        return format!("{kb:.1} KB");
+    }
+    let mb = kb / 1024.;
+    if mb < 1024. {
+        return format!("{mb:.1} MB");
+    }
+    format!("{:.1} GB", mb / 1024.)
+}
+
+pub(crate) fn looks_like_error(result: &str) -> bool {
+    let lower = result.trim_start().to_ascii_lowercase();
+    [
+        "error:",
+        "error ",
+        "error\n",
+        "failed:",
+        "failed ",
+        "failed\n",
+        "failure:",
+        "exception:",
+        "tool error",
+        "cancelled:",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+pub(crate) fn merge_reasoning(existing: &mut String, incoming: &str) {
+    let incoming = incoming.trim();
+    if incoming.is_empty() {
+        return;
+    }
+    let current = existing.trim();
+    if current.is_empty() {
+        *existing = incoming.to_owned();
+        return;
+    }
+    if current == incoming {
+        return;
+    }
+    if let Some(rest) = incoming.strip_prefix(current) {
+        if !rest.trim().is_empty() {
+            existing.push_str(rest);
+        }
+        return;
+    }
+    if existing.starts_with(incoming) || existing.contains(incoming) {
+        return;
+    }
+    existing.push('\n');
+    existing.push_str(incoming);
+}
+
+fn media_part(part: &Value) -> bool {
+    part["brazier_blob"].is_object()
+        || part["type"] == "image_url"
+        || part["type"] == "private_attachment"
+}
+
+fn media_call_id(part: &Value) -> Option<&str> {
+    part["brazier_blob"]["call_id"]
+        .as_str()
+        .or_else(|| part["call_id"].as_str())
+        .filter(|id| !id.is_empty())
+}
+
+fn push_text_segment(row: &mut DisplayRow, message_id: &str, content: &str) {
+    let content = content.trim();
+    if content.is_empty() {
+        return;
+    }
+    if !row.answer.is_empty() {
+        row.answer.push_str("\n\n");
+    }
+    row.answer.push_str(content);
+    row.segments.push(TurnSegment::Text {
+        message_id: message_id.to_owned(),
+        text: content.to_owned(),
+    });
+}
+
+fn attach_media_part(row: &mut DisplayRow, message_id: &str, part: &Value, call_id: Option<&str>) {
+    if let Some(call_id) = call_id
+        && let Some(index) = row
+            .trace
+            .tools
+            .iter()
+            .rposition(|tool| !tool.call_id.is_empty() && tool.call_id == call_id)
+    {
+        row.trace.tools[index].media.push(part.clone());
+        return;
+    }
+    row.segments.push(TurnSegment::Media {
+        message_id: message_id.to_owned(),
+        part: part.clone(),
+    });
 }
 
 fn residency_detail(residency: &Value, loaded: bool) -> String {
@@ -74,9 +208,14 @@ pub fn structured_display(path: Vec<Value>) -> Vec<(Value, TurnTrace)> {
             && let Some(tool) = trace.tools.get_mut(pos)
         {
             tool.result = text(&message["content"]);
+            tool.is_error |= message["is_error"] == true || looks_like_error(&tool.result);
             continue;
         }
-        let reasoning = text(&message["metadata"]["reasoning_content"]);
+        let reasoning = message["metadata"]["reasoning_content"]
+            .as_str()
+            .or_else(|| message["reasoning"].as_str())
+            .unwrap_or_default()
+            .to_owned();
         let mut tools = Vec::new();
         if let Some(calls) = message["tool_calls"].as_array() {
             for call in calls {
@@ -86,6 +225,7 @@ pub fn structured_display(path: Vec<Value>) -> Vec<(Value, TurnTrace)> {
                     args: text(&call["function"]["arguments"]),
                     result: String::new(),
                     is_error: call["function"]["is_error"] == true || call["is_error"] == true,
+                    media: Vec::new(),
                 });
             }
         }
@@ -100,11 +240,13 @@ pub struct DisplayRow {
     pub answer: String,
     pub branch_id: String,
     pub has_array_content: bool,
+    pub segments: Vec<TurnSegment>,
+    pub status: Option<String>,
+    pub model: String,
 }
 
-/// Group a branch into display turns: each user row stays on its own, while a
-/// multi-step assistant reply (assistant tool call -> tool result -> final
-/// assistant answer) collapses into one assistant row with a combined trace.
+/// Group a branch into display turns while preserving the arrival order of
+/// prose, reasoning, tool calls and media inside each assistant turn.
 pub fn display_rows(path: Vec<Value>) -> Vec<DisplayRow> {
     use crate::session::{is_computer_screenshot, message_text};
 
@@ -112,10 +254,43 @@ pub fn display_rows(path: Vec<Value>) -> Vec<DisplayRow> {
     let mut assistant: Option<DisplayRow> = None;
 
     let flush = |assistant: &mut Option<DisplayRow>, rows: &mut Vec<DisplayRow>| {
-        if let Some(row) = assistant.take()
-            && (!row.answer.trim().is_empty() || !row.trace.is_empty() || row.has_array_content)
-        {
-            rows.push(row);
+        if let Some(mut row) = assistant.take() {
+            if let Some(status) = row.status.clone() {
+                row.message["status"] = Value::String(status);
+            }
+            if !row.model.is_empty() {
+                row.message["model"] = Value::String(row.model.clone());
+            }
+            if !row.answer.trim().is_empty()
+                || !row.trace.is_empty()
+                || row.has_array_content
+                || !row.segments.is_empty()
+            {
+                rows.push(row);
+            }
+        }
+    };
+
+    let new_assistant = |message: Value| -> DisplayRow {
+        let branch_id = text(&message["id"]);
+        let model = text(&message["model"]);
+        let status = message["status"]
+            .as_str()
+            .filter(|status| !status.is_empty())
+            .map(str::to_owned);
+        let has_array_content = message["content"].is_array();
+        DisplayRow {
+            message,
+            trace: TurnTrace {
+                reasoning: String::new(),
+                tools: Vec::new(),
+            },
+            answer: String::new(),
+            branch_id,
+            has_array_content,
+            segments: Vec::new(),
+            status,
+            model,
         }
     };
 
@@ -129,6 +304,11 @@ pub fn display_rows(path: Vec<Value>) -> Vec<DisplayRow> {
                 let answer = message_text(&message["content"]);
                 let branch_id = text(&message["id"]);
                 let has_array_content = message["content"].is_array();
+                let status = message["status"]
+                    .as_str()
+                    .filter(|status| !status.is_empty())
+                    .map(str::to_owned);
+                let model = text(&message["model"]);
                 rows.push(DisplayRow {
                     message,
                     trace: TurnTrace {
@@ -138,60 +318,89 @@ pub fn display_rows(path: Vec<Value>) -> Vec<DisplayRow> {
                     answer,
                     branch_id,
                     has_array_content,
+                    segments: Vec::new(),
+                    status,
+                    model,
                 });
             }
             "assistant" => {
-                let content = message_text(&message["content"]);
-                let reasoning = text(&message["metadata"]["reasoning_content"]);
-                let calls = message["tool_calls"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-                let tools = calls
-                    .iter()
-                    .map(|call| ToolTrace {
-                        call_id: text(&call["id"]),
-                        name: text(&call["function"]["name"]),
-                        args: text(&call["function"]["arguments"]),
-                        result: String::new(),
-                        is_error: call["function"]["is_error"] == true || call["is_error"] == true,
-                    })
-                    .collect::<Vec<_>>();
-                if let Some(row) = assistant.as_mut() {
-                    if !reasoning.is_empty() {
-                        if !row.trace.reasoning.is_empty() {
-                            row.trace.reasoning.push('\n');
+                let message_id = text(&message["id"]);
+                if assistant.is_none() {
+                    assistant = Some(new_assistant(message.clone()));
+                }
+                let row = assistant.as_mut().expect("assistant row");
+                row.has_array_content |= message["content"].is_array();
+                if row.model.is_empty() {
+                    let model = text(&message["model"]);
+                    if !model.is_empty() {
+                        row.model = model;
+                    }
+                }
+                if let Some(status) = message["status"]
+                    .as_str()
+                    .filter(|status| !status.is_empty())
+                {
+                    row.status = Some(status.to_owned());
+                }
+                let reasoning = message["metadata"]["reasoning_content"]
+                    .as_str()
+                    .or_else(|| message["reasoning"].as_str())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                if !reasoning.is_empty() {
+                    let before = row.trace.reasoning.len();
+                    merge_reasoning(&mut row.trace.reasoning, &reasoning);
+                    if row.trace.reasoning.len() > before {
+                        row.segments.push(TurnSegment::Reasoning {
+                            message_id: message_id.clone(),
+                        });
+                    }
+                }
+                let content = &message["content"];
+                if let Some(parts) = content.as_array() {
+                    for part in parts {
+                        if let Some(text_part) = part["text"].as_str() {
+                            push_text_segment(row, &message_id, text_part);
+                        } else if media_part(part) {
+                            let call_id = media_call_id(part);
+                            attach_media_part(row, &message_id, part, call_id);
                         }
-                        row.trace.reasoning.push_str(&reasoning);
                     }
-                    row.trace.tools.extend(tools);
-                    if !content.trim().is_empty() {
-                        if !row.answer.is_empty() {
-                            row.answer.push_str("\n\n");
+                } else if let Some(text_content) = content.as_str() {
+                    push_text_segment(row, &message_id, text_content);
+                }
+                if let Some(calls) = message["tool_calls"].as_array() {
+                    for call in calls {
+                        let mut media = Vec::new();
+                        if let Some(items) = call["media"].as_array() {
+                            media.extend(items.iter().cloned());
                         }
-                        row.answer.push_str(&content);
+                        if let Some(items) = call["function"]["media"].as_array() {
+                            media.extend(items.iter().cloned());
+                        }
+                        let index = row.trace.tools.len();
+                        row.trace.tools.push(ToolTrace {
+                            call_id: text(&call["id"]),
+                            name: text(&call["function"]["name"]),
+                            args: text(&call["function"]["arguments"]),
+                            result: String::new(),
+                            is_error: call["function"]["is_error"] == true
+                                || call["is_error"] == true,
+                            media,
+                        });
+                        row.segments.push(TurnSegment::Tool { index });
                     }
-                    row.has_array_content |= message["content"].is_array();
-                    if text(&row.message["model"]).is_empty() && !text(&message["model"]).is_empty()
-                    {
-                        row.message["model"] = message["model"].clone();
-                    }
-                } else {
-                    let branch_id = text(&message["id"]);
-                    let has_array_content = message["content"].is_array();
-                    assistant = Some(DisplayRow {
-                        message,
-                        trace: TurnTrace { reasoning, tools },
-                        answer: content,
-                        branch_id,
-                        has_array_content,
-                    });
                 }
             }
             "tool" => {
                 let call_id = message["tool_call_id"].as_str();
                 let result = message_text(&message["content"]);
-                let is_error = message["is_error"] == true || message["isError"] == true;
+                let is_error = message["is_error"] == true
+                    || message["isError"] == true
+                    || message["metadata"]["is_error"] == true
+                    || message["status"] == "failed"
+                    || looks_like_error(&result);
                 if let Some(row) = assistant.as_mut() {
                     let position = call_id
                         .and_then(|id| row.trace.tools.iter().rposition(|tool| tool.call_id == id))
@@ -202,6 +411,13 @@ pub fn display_rows(path: Vec<Value>) -> Vec<DisplayRow> {
                         let tool = &mut row.trace.tools[position];
                         tool.result = result;
                         tool.is_error |= is_error;
+                        if let Some(parts) = message["content"].as_array() {
+                            for part in parts {
+                                if media_part(part) {
+                                    tool.media.push(part.clone());
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -281,40 +497,148 @@ fn complete_slash_command(draft: &str, name: &str) -> Option<String> {
     Some(format!("{}{name} ", &draft[..index]))
 }
 
-pub fn render_trace(trace: &TurnTrace, cx: &App) -> Div {
-    let mut box_div = column().gap_2();
-    if !trace.reasoning.is_empty() {
-        box_div = box_div.child(
-            card(cx, 9.)
-                .p_3()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    row()
-                        .gap_2()
-                        .child(
-                            Icon::new(Glyph::Brain)
-                                .small()
-                                .text_color(cx.theme().primary),
-                        )
-                        .child(caption("Reasoning", cx)),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .line_height(relative(1.5))
-                        .text_color(cx.theme().secondary_foreground)
-                        .child(trace.reasoning.clone()),
-                ),
-        );
+fn residency_bars(residency: &Value, cx: &App) -> Option<Div> {
+    let gpu = residency["gpu_bytes"].as_u64().unwrap_or_default();
+    let cpu = residency["cpu_bytes"].as_u64().unwrap_or_default();
+    let ssd = residency["ssd_bytes"].as_u64().unwrap_or_default();
+    let gpu_kv = residency["gpu_kv_bytes"].as_u64().unwrap_or_default();
+    let cpu_kv = residency["cpu_kv_bytes"].as_u64().unwrap_or_default();
+    if gpu == 0 && cpu == 0 && ssd == 0 && gpu_kv == 0 && cpu_kv == 0 {
+        return None;
     }
-    for tool in &trace.tools {
+    let kv = gpu_kv.saturating_add(cpu_kv);
+    let weights = gpu
+        .saturating_sub(gpu_kv)
+        .saturating_add(cpu.saturating_sub(cpu_kv))
+        .saturating_add(ssd);
+    let total = weights.saturating_add(kv);
+    if total == 0 {
+        return None;
+    }
+    let weights_ratio = weights as f32 / total as f32;
+    let kv_ratio = kv as f32 / total as f32;
+    let mut bars = column().gap(px(4.)).child(
+        row()
+            .id("residency-bars")
+            .w_full()
+            .h(px(6.))
+            .rounded_full()
+            .overflow_hidden()
+            .bg(cx.theme().muted)
+            .when(weights > 0, |r| {
+                r.child(
+                    div()
+                        .h_full()
+                        .w(relative(weights_ratio.max(0.01)))
+                        .bg(if ssd > 0 {
+                            cx.theme().warning
+                        } else {
+                            cx.theme().primary
+                        }),
+                )
+            })
+            .when(kv > 0, |r| {
+                r.child(
+                    div()
+                        .h_full()
+                        .w(relative(kv_ratio.max(0.01)))
+                        .bg(cx.theme().info),
+                )
+            }),
+    );
+    let mut labels = Vec::new();
+    if weights > 0 {
+        labels.push(format!("Weights {}", format_bytes(weights)));
+    }
+    if kv > 0 {
+        labels.push(format!("KV cache {}", format_bytes(kv)));
+    }
+    if !labels.is_empty() {
+        bars = bars.child(caption(labels.join(" · "), cx));
+    }
+    Some(bars)
+}
+
+impl Desktop {
+    pub(crate) fn render_reasoning_card(
+        &self,
+        reasoning: &str,
+        scope: &str,
+        cx: &Context<Self>,
+    ) -> Div {
+        let open_key = format!("reasoning-open-{scope}");
+        let open = self.details.contains(&open_key);
+        let copy_key = format!("copy-reasoning-{scope}");
+        let preview_id = format!("reasoning-preview-{scope}");
+        let full_id = format!("reasoning-{scope}");
+        let mut reasoning_card = card(cx, 9.)
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Icon::new(Glyph::Brain)
+                            .small()
+                            .text_color(cx.theme().primary),
+                    )
+                    .child(div().flex_1().min_w_0().child(caption("Reasoning", cx)))
+                    .child(
+                        control(
+                            format!("reasoning-toggle-{scope}"),
+                            if open { "Hide reasoning" } else { "Show reasoning" },
+                            open,
+                            cx,
+                        )
+                        .on_click(cx.listener({
+                            let open_key = open_key.clone();
+                            move |view, _, _, cx| {
+                                if !view.details.remove(&open_key) {
+                                    view.details.insert(open_key.clone());
+                                }
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(crate::ember::copy_button(
+                        format!("copy-reasoning-button-{scope}"),
+                        copy_key.clone(),
+                        "Copy reasoning",
+                        reasoning.to_owned(),
+                        self.copy_feedback_is_copied(&copy_key),
+                        cx,
+                    )),
+            );
+        if open {
+            reasoning_card = reasoning_card
+                .child(crate::domains::chat::rich_text::markdown(full_id, reasoning));
+        } else {
+            reasoning_card = reasoning_card.child(
+                crate::domains::chat::rich_text::markdown_limited(preview_id, reasoning, 3),
+            );
+        }
+        reasoning_card
+    }
+
+    pub(crate) fn render_tool_card(
+        &self,
+        tool: &ToolTrace,
+        scope: &str,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> Div {
         let tint = if tool.is_error {
             cx.theme().danger
         } else {
             cx.theme().primary
         };
+        let collapsed_key = format!("tool-collapsed-{scope}-{index}");
+        let collapsed = self.details.contains(&collapsed_key);
+        let args_key = format!("copy-tool-args-{scope}-{index}");
+        let result_key = format!("copy-tool-result-{scope}-{index}");
         let mut tool_card = card(cx, 9.)
             .when(tool.is_error, |c| {
                 c.border_color(cx.theme().danger.opacity(0.4))
@@ -326,6 +650,7 @@ pub fn render_trace(trace: &TurnTrace, cx: &App) -> Div {
             .child(
                 row()
                     .gap_2()
+                    .flex_wrap()
                     .child(Icon::new(Glyph::Wrench).small().text_color(tint))
                     .child(
                         div()
@@ -335,45 +660,176 @@ pub fn render_trace(trace: &TurnTrace, cx: &App) -> Div {
                     )
                     .when(tool.is_error, |r| {
                         r.child(crate::ember::badge("Error", crate::ember::Tone::Danger, cx))
+                    })
+                    .child(
+                        control(
+                            format!("tool-toggle-{scope}-{index}"),
+                            if collapsed { "Show details" } else { "Hide details" },
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener({
+                            let collapsed_key = collapsed_key.clone();
+                            move |view, _, _, cx| {
+                                if !view.details.remove(&collapsed_key) {
+                                    view.details.insert(collapsed_key.clone());
+                                }
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .when(!tool.args.is_empty() && tool.args != "{}", |r| {
+                        r.child(crate::ember::copy_button(
+                            format!("copy-tool-args-button-{scope}-{index}"),
+                            args_key.clone(),
+                            "Copy arguments",
+                            tool.args.clone(),
+                            self.copy_feedback_is_copied(&args_key),
+                            cx,
+                        ))
+                    })
+                    .when(!tool.result.is_empty(), |r| {
+                        r.child(crate::ember::copy_button(
+                            format!("copy-tool-result-button-{scope}-{index}"),
+                            result_key.clone(),
+                            "Copy result",
+                            tool.result.clone(),
+                            self.copy_feedback_is_copied(&result_key),
+                            cx,
+                        ))
                     }),
             );
-        if !tool.args.is_empty() && tool.args != "{}" {
-            tool_card = tool_card.child(caption("Arguments", cx)).child(
-                div()
-                    .max_h(px(140.))
-                    .overflow_y_scrollbar()
-                    .rounded(px(6.))
-                    .bg(cx.theme().background.opacity(0.55))
-                    .p_2()
-                    .font_family("monospace")
-                    .text_size(px(11.))
-                    .text_color(cx.theme().secondary_foreground)
-                    .child(tool.args.clone()),
-            );
+        if !collapsed {
+            if !tool.args.is_empty() && tool.args != "{}" {
+                tool_card = tool_card.child(caption("Arguments", cx)).child(
+                    div()
+                        .id(format!("tool-args-{scope}-{index}"))
+                        .max_h(px(140.))
+                        .overflow_y_scrollbar()
+                        .rounded(px(6.))
+                        .bg(cx.theme().background.opacity(0.55))
+                        .p_2()
+                        .font_family("monospace")
+                        .text_size(px(11.))
+                        .text_color(cx.theme().secondary_foreground)
+                        .child(tool.args.clone()),
+                );
+            }
+            if !tool.result.is_empty() {
+                tool_card = tool_card.child(caption("Result", cx)).child(
+                    div()
+                        .id(format!("tool-result-{scope}-{index}"))
+                        .max_h(px(260.))
+                        .overflow_y_scrollbar()
+                        .rounded(px(6.))
+                        .bg(cx.theme().background.opacity(0.55))
+                        .p_2()
+                        .font_family("monospace")
+                        .text_size(px(11.))
+                        .when(tool.is_error, |d| d.text_color(cx.theme().danger))
+                        .when(!tool.is_error, |d| {
+                            d.text_color(cx.theme().secondary_foreground)
+                        })
+                        .child(tool.result.clone()),
+                );
+            }
+            for (media_index, part) in tool.media.iter().enumerate() {
+                if let Some(media) =
+                    self.chat_media_part(part, &format!("tool-{scope}-{index}"), media_index, cx)
+                {
+                    tool_card = tool_card.child(media);
+                }
+            }
         }
-        if !tool.result.is_empty() {
-            tool_card = tool_card.child(caption("Result", cx)).child(
-                div()
-                    .max_h(px(260.))
-                    .overflow_y_scrollbar()
-                    .rounded(px(6.))
-                    .bg(cx.theme().background.opacity(0.55))
-                    .p_2()
-                    .font_family("monospace")
-                    .text_size(px(11.))
-                    .when(tool.is_error, |d| d.text_color(cx.theme().danger))
-                    .when(!tool.is_error, |d| {
-                        d.text_color(cx.theme().secondary_foreground)
-                    })
-                    .child(tool.result.clone()),
-            );
-        }
-        box_div = box_div.child(tool_card);
+        tool_card
     }
-    box_div
+
+    pub(crate) fn render_turn_trace(
+        &self,
+        trace: &TurnTrace,
+        scope: &str,
+        cx: &Context<Self>,
+    ) -> Div {
+        let mut box_div = column().gap_2();
+        if !trace.reasoning.is_empty() {
+            box_div = box_div.child(self.render_reasoning_card(&trace.reasoning, scope, cx));
+        }
+        for (index, tool) in trace.tools.iter().enumerate() {
+            box_div = box_div.child(self.render_tool_card(tool, scope, index, cx));
+        }
+        box_div
+    }
+
+    pub(crate) fn refresh_run_history(&mut self, cx: &mut Context<Self>) {
+        if self.options.private || self.chat.is_empty() {
+            self.run_history = RunHistory::default();
+            return;
+        }
+        let chat = self.chat.clone();
+        let Some(api) = self.queue_client.as_ref().map(|client| client.api()) else {
+            self.run_history = RunHistory {
+                chat,
+                loading: false,
+                error: Some("Connect to a host to load run history.".into()),
+                ..Default::default()
+            };
+            return;
+        };
+        self.run_history.request = self.run_history.request.wrapping_add(1);
+        let request = self.run_history.request;
+        if self.run_history.chat != chat {
+            self.run_history = RunHistory {
+                chat: chat.clone(),
+                loading: true,
+                ..Default::default()
+            };
+        } else {
+            self.run_history.loading = true;
+            self.run_history.error = None;
+        }
+        let host = api.generation;
+        let task = self.runtime.spawn(async move {
+            let path = format!(
+                "/api/v1/conversations/{}/runs",
+                crate::workspace::segment(&chat)?
+            );
+            let result = checked(api.request(Method::GET, &path))
+                .await?
+                .json::<Value>()
+                .await?;
+            anyhow::Ok(result["data"].as_array().cloned().unwrap_or_default())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result);
+            let _ = this.update(cx, |view, cx| {
+                if view.connection_generation != host
+                    || view.run_history.request != request
+                    || view.chat.is_empty()
+                {
+                    return;
+                }
+                view.run_history.loading = false;
+                match result {
+                    Ok(runs) => {
+                        view.run_history.runs = runs;
+                        view.run_history.error = None;
+                    }
+                    Err(error) => {
+                        view.run_history.error = Some(format!("{error:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }
 
 impl Desktop {
+
     pub(crate) fn complete_chat_command(
         &mut self,
         key: &Keystroke,
@@ -383,8 +839,6 @@ impl Desktop {
         if self.page != Page::Chat
             || self.picker.is_some()
             || self.after_discard.is_some()
-            || !matches!(key.key.as_str(), "tab" | "enter")
-            || key.modifiers.modified()
         {
             return;
         }
@@ -392,19 +846,73 @@ impl Desktop {
         if draft.is_composing() || !draft.focus_handle(cx).is_focused(window) {
             return;
         }
-        let value = draft.value();
+        let value = draft.value().to_string();
         let matches = matching_slash_commands(&value);
-        let Some(command) = matches.first() else {
-            return;
-        };
-        if key.key == "enter" && value.trim().eq_ignore_ascii_case(command.name) {
+        if matches.is_empty() {
             return;
         }
-        let Some(completion) = complete_slash_command(&value, command.name) else {
+        match key.key.as_str() {
+            "escape" if !key.modifiers.modified() => {
+                self.slash_dismissed = true;
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            "up" | "down" if !key.modifiers.modified() => {
+                let len = matches.len();
+                if len > 1 {
+                    let last = len - 1;
+                    let current = self.slash_index.min(last);
+                    self.slash_index = if key.key == "up" {
+                        if current == 0 { last } else { current - 1 }
+                    } else if current == last {
+                        0
+                    } else {
+                        current + 1
+                    };
+                    // Keep slash_popup height stable by re-rendering the highlighted row.
+                    cx.notify();
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+            "tab" | "enter" if !key.modifiers.modified() => {}
+            _ => return,
+        }
+        if self.slash_dismissed {
+            return;
+        }
+        let selected = matches
+            .get(self.slash_index.min(matches.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(matches[0]);
+        let trimmed = value.trim();
+        if let Some(exact) = matches
+            .iter()
+            .find(|command| command.name.eq_ignore_ascii_case(trimmed))
+        {
+            if key.key == "enter" {
+                self.try_run_slash_command(exact.name, window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            // Tab on an exact match also executes, matching Enter.
+            self.try_run_slash_command(exact.name, window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        let Some(completion) = complete_slash_command(&value, selected.name) else {
             return;
         };
         self.draft
             .update(cx, |draft, cx| draft.set_value(completion, window, cx));
+        self.slash_index = 0;
         window.prevent_default();
         cx.stop_propagation();
         cx.notify();
@@ -429,58 +937,66 @@ impl Desktop {
         if !cmd.starts_with('/') {
             return false;
         }
-        let matched = match cmd.as_str() {
-            "/new" => {
-                self.new_chat(false, window, cx);
-                true
-            }
-            "/incognito" => {
-                self.new_chat(true, window, cx);
-                true
-            }
-            "/model" => {
-                self.show_picker(Picker::Models, window, cx);
-                true
-            }
-            "/settings" => {
-                self.picker = Some(Picker::Settings);
-                self.overlay_focus.focus(window, cx);
-                true
-            }
-            "/unload" => {
-                self.start(Job::Work(Command::Unload));
-                true
-            }
+        let recognized = matches!(
+            cmd.as_str(),
+            "/new"
+                | "/incognito"
+                | "/model"
+                | "/settings"
+                | "/unload"
+                | "/export"
+                | "/dream"
+                | "/welcome"
+        );
+        if !recognized {
+            return false;
+        }
+        // Clear the command before running it so discard checks and saved
+        // drafts never treat "/incognito" itself as unsent text.
+        self.draft.update(cx, |s, cx| s.set_value("", window, cx));
+        self.draft_nonempty = false;
+        self.slash_draft.clear();
+        self.slash_index = 0;
+        self.slash_dismissed = false;
+        match cmd.as_str() {
+            "/new" => self.new_chat(false, window, cx),
+            "/incognito" => self.new_chat(!self.options.private, window, cx),
+            "/model" => self.show_picker(Picker::Models, window, cx),
+            "/settings" => self.open_chat_settings(window, cx),
+            "/unload" => self.start(Job::Work(Command::Unload)),
             "/export" => {
-                if !self.chat.is_empty() {
+                if self.options.private {
+                    self.status = "Export is unavailable for incognito chats.".into();
+                } else if self.chat.is_empty() {
+                    self.status = "Open a saved conversation before exporting.".into();
+                } else {
                     self.start(Job::Work(Command::Export(self.chat.clone())));
                 }
-                true
             }
-            "/dream" => {
-                self.trigger_dream_now(cx);
-                true
-            }
-            "/welcome" => {
-                self.open_welcome(window, cx);
-                true
-            }
-            _ => false,
-        };
-        if matched {
-            self.draft.update(cx, |s, cx| s.set_value("", window, cx));
-            cx.notify();
+            "/dream" => self.trigger_dream_now(cx),
+            "/welcome" => self.open_welcome(window, cx),
+            _ => return false,
         }
-        matched
+        cx.notify();
+        true
     }
 
-    pub fn slash_popup(&self, cx: &Context<Self>) -> Option<Div> {
+    pub fn slash_popup(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        if self.slash_dismissed {
+            return None;
+        }
         let draft = self.draft.read(cx).value().to_string();
         let matches = matching_slash_commands(&draft);
         if matches.is_empty() {
             return None;
         }
+        let selected = self
+            .slash_index
+            .min(matches.len().saturating_sub(1));
         let mut list = card(cx, 10.)
+            .id("slash-popup")
+            .role(Role::ListBox)
+            .aria_label("Slash commands")
             .mx_5()
             .mb_2()
             .p_2()
@@ -492,13 +1008,23 @@ impl Desktop {
             .self_center();
         for (i, cmd) in matches.into_iter().enumerate() {
             let name = cmd.name;
+            let active = i == selected;
             list = list.child(
                 crate::ember::button(("slash", i))
                     .ghost()
                     .w_full()
-                    .h(px(28.))
+                    .h(px(30.))
                     .px_2()
+                    .rounded(px(radius::CONTROL))
                     .cursor_pointer()
+                    .toggled(active)
+                    .when(active, |b| {
+                        b.bg(cx.theme().accent)
+                            .text_color(cx.theme().primary)
+                            .border_1()
+                            .border_color(cx.theme().ring)
+                    })
+                    .accessibility_label(cmd.name)
                     .on_click(cx.listener(move |v, _, window, cx| {
                         let draft = v.draft.read(cx).value().to_string();
                         if let Some(completion) = complete_slash_command(&draft, name) {
@@ -506,6 +1032,7 @@ impl Desktop {
                                 state.set_value(completion, window, cx);
                                 state.focus_handle(cx).focus(window, cx);
                             });
+                            v.slash_index = 0;
                             cx.notify();
                         }
                     }))
@@ -878,7 +1405,11 @@ impl Desktop {
                         )
                     }),
             )
+            .when_some(residency_bars(residency, cx), |card, bars| card.child(bars))
             .child(caption(detail, cx))
+            .when_some(residency["description"].as_str(), |card, description| {
+                card.child(caption(description, cx))
+            })
             .when_some(residency["warning"].as_str(), |card, warning| {
                 card.child(caption(warning, cx))
             })
@@ -963,6 +1494,83 @@ mod tests {
         assert_eq!(rows[1].trace.tools.len(), 1);
         assert_eq!(rows[1].trace.tools[0].result, "found");
         assert_eq!(rows[1].message["parent_id"], "u");
+    }
+
+    #[::core::prelude::v1::test]
+    fn display_rows_preserve_ordered_segments_and_associate_tool_media() {
+        let blob = json!({
+            "type": "brazier_blob",
+            "brazier_blob": {
+                "sha256": "abc", "mime_type": "image/png",
+                "call_id": "c1", "name": "out.png"
+            }
+        });
+        let path = vec![
+            json!({"id":"u","role":"user","content":"make it"}),
+            json!({
+                "id":"a1","role":"assistant","parent_id":"u","model":"gguf:test.gguf",
+                "content":"Intro",
+                "metadata":{"reasoning_content":"I think"},
+                "tool_calls":[{"id":"c1","function":{"name":"generate_image","arguments":"{}"}}]
+            }),
+            json!({"id":"t1","role":"tool","tool_call_id":"c1","content":"Error: boom"}),
+            json!({"id":"a2","role":"assistant","parent_id":"t1","content":[{"type":"text","text":"After tool"}],"metadata":{"reasoning_content":"I think"}}),
+            json!({"id":"a3","role":"assistant","parent_id":"a2","content":[blob],"metadata":{"generated_media_display":true}}),
+            json!({"id":"a4","role":"assistant","parent_id":"a3","content":"Final","metadata":{"reasoning_content":"I think more"}}),
+        ];
+        let rows = super::display_rows(path);
+        assert_eq!(rows.len(), 2);
+        let row = &rows[1];
+        assert_eq!(row.branch_id, "a1");
+        assert_eq!(row.model, "gguf:test.gguf");
+        assert_eq!(row.trace.reasoning, "I think more");
+        assert_eq!(row.trace.tools.len(), 1);
+        assert_eq!(row.trace.tools[0].name, "generate_image");
+        assert_eq!(row.trace.tools[0].result, "Error: boom");
+        assert!(row.trace.tools[0].is_error);
+        assert_eq!(row.trace.tools[0].media.len(), 1);
+        assert_eq!(row.answer, "Intro\n\nAfter tool\n\nFinal");
+        let mut seen_tool = false;
+        let mut seen_after = false;
+        let mut seen_final = false;
+        for segment in &row.segments {
+            match segment {
+                super::TurnSegment::Text { text, .. } if text == "Intro" => {
+                    assert!(!seen_tool && !seen_after && !seen_final);
+                }
+                super::TurnSegment::Tool { index } => {
+                    assert_eq!(*index, 0);
+                    seen_tool = true;
+                }
+                super::TurnSegment::Text { text, .. } if text == "After tool" => {
+                    assert!(seen_tool);
+                    seen_after = true;
+                }
+                super::TurnSegment::Text { text, .. } if text == "Final" => {
+                    assert!(seen_after);
+                    seen_final = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(seen_tool && seen_after && seen_final);
+    }
+
+    #[::core::prelude::v1::test]
+    fn error_prefixes_and_repeated_reasoning_are_normalized() {
+        assert!(super::looks_like_error("Error: failed to fetch"));
+        assert!(super::looks_like_error("failed: timed out"));
+        assert!(!super::looks_like_error("found 3 results"));
+        let mut reasoning = String::new();
+        super::merge_reasoning(&mut reasoning, "First thought");
+        super::merge_reasoning(&mut reasoning, "First thought");
+        assert_eq!(reasoning, "First thought");
+        super::merge_reasoning(&mut reasoning, "First thought, continued");
+        assert_eq!(reasoning, "First thought, continued");
+        super::merge_reasoning(&mut reasoning, "First thought");
+        assert_eq!(reasoning, "First thought, continued");
+        super::merge_reasoning(&mut reasoning, "Second thought");
+        assert_eq!(reasoning, "First thought, continued\nSecond thought");
     }
 
     #[::core::prelude::v1::test]
