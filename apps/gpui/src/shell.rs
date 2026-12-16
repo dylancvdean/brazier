@@ -1351,6 +1351,8 @@ impl Desktop {
                     | Entry::About
                     | Entry::Quit
                     | Entry::Connections
+                    | Entry::Welcome
+                    | Entry::OpenInference
             )
             && !matches!(entry,Entry::Visit(page) if *page==self.page)
             && self.settings.dirty(section, cx)
