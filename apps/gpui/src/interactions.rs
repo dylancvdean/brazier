@@ -5207,7 +5207,7 @@ async fn downloads_show_setup_cancel_progress_clear_count_and_stale_badge(cx: &m
 
 #[gpui_kit::test]
 async fn build_page_requires_trust_for_a_fork_before_enabling_build(cx: &mut TestAppContext) {
-    in_workspace(cx, |view, _requests, w, cx| {
+    in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Build;
             v.panel = json!({});
@@ -5216,7 +5216,7 @@ async fn build_page_requires_trust_for_a_fork_before_enabling_build(cx: &mut Tes
                 "architecture": "aarch64",
                 "targets": [{"id":"cpu","name":"CPU","available":true,"detail":"Compatible fallback"}]
             });
-            v.build.prefill(
+            v.prefill_build(
                 "llama.cpp",
                 "https://github.com/someone/llama.cpp",
                 "main",
@@ -5227,6 +5227,10 @@ async fn build_page_requires_trust_for_a_fork_before_enabling_build(cx: &mut Tes
             v.manage.build_trusted = false;
             cx.notify();
         });
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Visit(Page::Build)))
+        ));
         w.render_frame(cx);
         assert!(w.try_find("build-trust").is_some());
         assert!(!view.read(cx).manage.build_trusted);

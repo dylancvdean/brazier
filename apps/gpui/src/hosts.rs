@@ -241,7 +241,10 @@ async fn probe_saved(
     ping(
         &connected.daemon,
         expected_boot_id,
-        connected.profile.daemon_instance_id.as_deref(),
+        connected
+            .profile
+            .as_ref()
+            .and_then(|profile| profile.daemon_instance_id.as_deref()),
     )
     .await
     .map_err(|error| format!("{error:#}"))

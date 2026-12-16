@@ -1,6 +1,5 @@
 use super::*;
 use crate::daemon::checked;
-use crate::workspace::preferences::Change;
 use brazier_protocol::automations::DEFAULT_ZOT_TOOLS;
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use reqwest::Method;

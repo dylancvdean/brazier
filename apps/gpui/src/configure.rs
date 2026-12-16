@@ -1227,7 +1227,7 @@ impl Build {
             jobs: input("Parallel jobs · automatic"),
             name: input("Optional build name"),
         };
-        build.choose(0, window, cx);
+        build.choose(0, &Value::Null, window, cx);
         for input in [&build.repo, &build.revision] {
             cx.subscribe(input, |v, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -1240,21 +1240,14 @@ impl Build {
         build
     }
 
-    pub(crate) fn prefill(
+    fn prefill(
         &mut self,
-        engine: &str,
         repository: &str,
         revision: &str,
         name: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Desktop>,
     ) {
-        if let Some(index) = ENGINES
-            .iter()
-            .position(|(candidate, ..)| *candidate == engine)
-        {
-            self.choose(index, window, cx);
-        }
         self.repo.update(cx, |state, cx| {
             state.set_value(repository.to_owned(), window, cx)
         });
@@ -2445,8 +2438,13 @@ impl Desktop {
         if self.busy {
             return;
         }
-        self.build
-            .prefill(engine, repository, revision, name, window, cx);
+        if let Some(index) = ENGINES
+            .iter()
+            .position(|(candidate, ..)| *candidate == engine)
+        {
+            self.build.choose(index, &self.manage.hardware, window, cx);
+        }
+        self.build.prefill(repository, revision, name, window, cx);
         self.manage.build_trusted = false;
         self.manage.build_error = None;
         self.manage.build_error_plan = None;
@@ -2732,7 +2730,7 @@ impl Desktop {
                             "{} · {} · {}",
                             current_engine,
                             self.build.target,
-                            host_platform()
+                            host_platform_for(&self.manage.hardware)
                         ),
                         cx,
                     )),
@@ -2941,6 +2939,25 @@ mod tests {
         profile_field_label, profile_group_id, profile_group_rank, profile_is_empty, schema,
         uses_integrated_gpu_vulkan_defaults,
     };
+
+    #[gpui_kit::test]
+    async fn build_prefill_selects_target_for_the_managed_host(cx: &mut gpui_kit::TestAppContext) {
+        crate::interactions::in_workspace(cx, |view, _, window, cx| {
+            view.update(cx, |view, cx| {
+                view.manage.hardware = json!({"os": "macos", "architecture": "aarch64"});
+                view.prefill_build(
+                    "vllm",
+                    "https://github.com/vllm-project/vllm-metal",
+                    "main",
+                    None,
+                    window,
+                    cx,
+                );
+                assert_eq!(view.build.target, "metal");
+            });
+        })
+        .await;
+    }
 
     #[test]
     fn build_preview_matches_only_the_current_source_and_target() {
