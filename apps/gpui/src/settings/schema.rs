@@ -166,8 +166,18 @@ pub fn fields(section: Section) -> &'static [Field] {
                 "Apply & Restart stops and restarts running llama.cpp, MLX or vLLM servers when launch settings change; sampling changes apply to the next message.",
             ),
         ],
-        Chat => &[Model("default_chat_model", "Default chat and agent model")],
+        Chat => &[
+            Model("default_chat_model", "Default chat and agent model"),
+            Multiline("default_chat_prompt", "Default system prompt"),
+            Hint(
+                "Leave blank for no added instructions. A model’s own system prompt takes precedence.",
+            ),
+        ],
         Agent => &[
+            Multiline("default_agent_prompt", "Default system prompt"),
+            Hint(
+                "Workspace prompts take precedence. Keep template placeholders to include runtime and tool instructions.",
+            ),
             Choice(
                 "default_runtime_id",
                 "New agent sessions",

@@ -467,7 +467,7 @@ async fn chat_settings_edit_host_defaults_instead_of_per_chat_overrides(cx: &mut
                 .read(cx)
                 .value()
                 .as_ref(),
-            "0.699999988079071"
+            "0.7"
         );
         view.update(cx, |v, cx| {
             v.chat_settings.form.as_ref().unwrap().inputs["temperature"]
@@ -1038,6 +1038,74 @@ async fn chat_markdown_remote_images_are_click_to_load(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+async fn workspace_refresh_shows_cached_data_and_clears_on_host_change(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        for page in [
+            Page::Generate,
+            Page::Voice,
+            Page::Preferences(Section::Voice),
+        ] {
+            view.update(cx, |v, cx| {
+                v.receive(
+                    Event::Panel(page.clone(), json!({"cached":true}), String::new()),
+                    w,
+                    cx,
+                );
+                v.page = Page::Chat;
+                v.panel = serde_json::Value::Null;
+                v.loading_page = Some(page.clone());
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(view.read(cx).page == page);
+            assert_eq!(view.read(cx).panel["cached"], true);
+        }
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::Host(1, "https://other.example".into(), None, None),
+                w,
+                cx,
+            );
+            assert!(v.page_cache.is_empty());
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn standalone_chat_defaults_and_thinking_controls(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.model = "test".into();
+            v.models = vec![json!({"id":"test","capabilities":{"reasoning":true}})];
+            v.receive(
+                Event::Panel(
+                    Page::Settings,
+                    json!({"temperature":0.7,"top_p":0.95,"context_size":8192}),
+                    String::new(),
+                ),
+                w,
+                cx,
+            );
+            assert!(v.chat_settings.loaded);
+            assert!(v.chat_settings.form.is_some());
+            v.page = Page::Chat;
+            v.options.reasoning = Some(false);
+            assert_eq!(
+                v.chat_turn_options().body("test", &[], "", "")["enable_reasoning"],
+                false
+            );
+            v.residency = json!({"model_id":"test"});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("thinking").is_some());
+        assert!(w.try_find("eject-model").is_some());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn chat_settings_prefills_the_current_conversation_title(cx: &mut TestAppContext) {
     in_workspace(cx, |view, _, w, cx| {
         view.update(cx, |v, cx| {
@@ -1080,7 +1148,7 @@ async fn chat_drafts_clear_when_switching_hosts(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn chat_tools_panel_groups_and_disables_tools_but_not_recall_for_text_only_models(
+async fn chat_tools_panel_disables_memory_and_other_tools_for_text_only_models(
     cx: &mut TestAppContext,
 ) {
     in_workspace(cx, |view, requests, w, cx| {
@@ -1106,8 +1174,7 @@ async fn chat_tools_panel_groups_and_disables_tools_but_not_recall_for_text_only
         w.click(("tool", 1usize), cx);
         assert!(view.read(cx).options.tools.is_empty());
         w.click("recall", cx);
-        assert!(!view.read(cx).options.memory);
-        w.click("recall", cx);
+        assert!(!view.read(cx).chat_turn_options().memory);
         assert!(view.read(cx).options.memory);
         assert!(requests.try_recv().is_err());
     })
@@ -1424,6 +1491,33 @@ fn open_settings(
 }
 
 #[gpui_kit::test]
+async fn restoring_system_prompts_stages_only_the_prompt(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        for (section, key, default) in [
+            (Section::Chat, "default_chat_prompt", ""),
+            (Section::Agent, "default_agent_prompt", "{preamble}"),
+        ] {
+            open_settings(
+                view,
+                section,
+                json!({(key):"Custom", "factory_agent_prompt":"{preamble}"}),
+                w,
+                cx,
+            );
+            w.click("restore-system-prompt", cx);
+            assert!(requests.try_recv().is_err());
+            w.click("save-settings", cx);
+            assert!(
+                matches!(requests.try_recv(), Ok(Job::Work(Command::Configure(
+                Change::Settings(target, _, patch)
+            ))) if target == section && patch == json!({(key): default}))
+            );
+        }
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn settings_revert_and_save_only_edited_fields(cx: &mut TestAppContext) {
     in_workspace(cx,|view,requests,w,cx|{
         open_settings(view,Section::Web,json!({"web_search_provider":"duckduckgo","web_safesearch":"moderate","key_saved":true}),w,cx);
@@ -1434,6 +1528,26 @@ async fn settings_revert_and_save_only_edited_fields(cx: &mut TestAppContext) {
         w.click(("web_safesearch",0usize),cx);
         w.click("save-settings",cx);
         assert!(matches!(requests.try_recv(),Ok(Job::Work(Command::Configure(Change::Settings(Section::Web,_,patch)))) if patch==json!({"web_safesearch":"strict"})));
+    }).await;
+}
+
+#[gpui_kit::test]
+async fn library_runtime_picker_leaves_room_for_model_names(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Models;
+            v.models = vec![json!({"id":"org/Example-32B-Q4_K_M.gguf","engine":"llama.cpp"})];
+            v.panel = json!({"runtimes":[
+                {"engine":"llama.cpp","id":"metal","label":"llama.cpp · Metal","active":true},
+                {"engine":"llama.cpp","id":"fork","label":"llama.cpp · Source · 2026-12-04 02:37","repository":"some/fork"}
+            ]});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let name = w.find(("model-name", 0usize)).bounds();
+        let runtime = w.find(("library-runtime", 0usize)).bounds();
+        assert!(name.size.width > gpui_kit::px(180.));
+        assert!(name.bottom() <= runtime.top());
     }).await;
 }
 
@@ -2054,7 +2168,10 @@ async fn agent_settings_and_followups_do_not_dispatch_over_each_other(cx: &mut T
             cx.notify();
         });
         w.render_frame(cx);
-        w.click(("agent-session-permission", 1usize), cx);
+        assert!(w.try_find("permission-selector").is_some());
+        view.update(cx, |v, cx| {
+            v.change_agent_permission("approve-for-me", w, cx)
+        });
         view.update(cx, |v, cx| {
             assert!(v.agent_options_pending());
             v.advance_queues();
@@ -2085,8 +2202,6 @@ async fn memory_search_replaces_results_without_replacing_settings(cx: &mut Test
                 w,
                 cx,
             );
-            v.recall_chars
-                .update(cx, |input, cx| input.set_value("2048", w, cx));
             v.receive(
                 Event::MemoryMatches(json!({"data":[{"id":"match"}]})),
                 w,
@@ -2094,7 +2209,6 @@ async fn memory_search_replaces_results_without_replacing_settings(cx: &mut Test
             );
             assert_eq!(v.panel["data"][0]["id"], "match");
             assert_eq!(v.panel["preferences"], preferences);
-            assert_eq!(v.recall_chars.read(cx).value().as_ref(), "2048");
         });
     })
     .await;

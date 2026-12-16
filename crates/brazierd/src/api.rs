@@ -4008,10 +4008,7 @@ async fn search_hugging_face(
         .into_iter()
         .map(|model| {
             let mut value = serde_json::to_value(&model).unwrap_or_else(|_| json!({}));
-            let required = model
-                .estimated_memory_bytes
-                .or(model.size_bytes)
-                .or_else(|| model.parameter_count.and_then(|count| count.checked_mul(2)));
+            let required = model.estimated_memory_bytes;
             value["estimated_memory_bytes"] = json!(required);
             value["fit"] = fit_json(memory_bytes, required);
             let access = if model.gated {
@@ -4520,6 +4517,7 @@ struct UpdateAgentPreference {
     default_runtime_id: String,
     #[serde(default)]
     power_tools: Vec<String>,
+    default_agent_prompt: Option<String>,
 }
 
 async fn load_default_agent_runtime_id(state: &AppState) -> ApiResult<String> {
@@ -4556,6 +4554,25 @@ async fn load_enabled_power_tools(state: &AppState) -> ApiResult<Vec<String>> {
     Ok(names)
 }
 
+fn agent_prompt_default(stored: Option<&Value>) -> &str {
+    stored
+        .and_then(|prefs| prefs["default_agent_prompt"].as_str())
+        .filter(|prompt| !prompt.trim().is_empty())
+        .unwrap_or(crate::agent_tools::DEFAULT_SYSTEM_PROMPT_TEMPLATE)
+}
+
+async fn agent_prompt_template(state: &AppState, custom: Option<String>) -> ApiResult<String> {
+    if let Some(custom) = custom {
+        return Ok(custom);
+    }
+    let stored = state
+        .db
+        .application_preference(AGENT_PREFERENCE_KEY)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(agent_prompt_default(stored.as_ref()).to_owned())
+}
+
 async fn agent_preference(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let stored = state
         .db
@@ -4570,6 +4587,8 @@ async fn agent_preference(State(state): State<AppState>) -> ApiResult<Json<Value
     let power_tools = load_enabled_power_tools(&state).await?;
     Ok(Json(json!({
         "default_runtime_id": default_runtime_id,
+        "default_agent_prompt": agent_prompt_default(stored.as_ref()),
+        "factory_agent_prompt": crate::agent_tools::DEFAULT_SYSTEM_PROMPT_TEMPLATE,
         "power_tools": power_tools,
     })))
 }
@@ -4615,6 +4634,15 @@ async fn update_agent_preference(
         .collect();
     power_tools.sort();
     power_tools.dedup();
+    let prompt = agent_prompt_template(&state, preference.default_agent_prompt).await?;
+    if prompt.len() > MAX_AGENT_SYSTEM_PROMPT_BYTES {
+        return Err(ApiError::bad_request(
+            "agent system prompt cannot exceed 64 KiB",
+        ));
+    }
+    let custom = (!prompt.trim().is_empty()
+        && prompt != crate::agent_tools::DEFAULT_SYSTEM_PROMPT_TEMPLATE)
+        .then_some(prompt);
     state
         .db
         .set_application_preference(
@@ -4622,6 +4650,7 @@ async fn update_agent_preference(
             &json!({
                 "default_runtime_id": runtime_id,
                 "power_tools": power_tools,
+                "default_agent_prompt": custom,
             }),
         )
         .await
@@ -7991,8 +8020,6 @@ async fn managed_llama_status(
     State(state): State<AppState>,
     Query(query): Query<ManagedStatusQuery>,
 ) -> ApiResult<Json<Value>> {
-    use crate::runtime_settings::RuntimeTarget;
-
     // Local install state answers immediately; the upstream tag is filled in
     // from cache, with `latest_pending` telling the UI a check is still running.
     let cached = llama::cached_release_tag(
@@ -8002,16 +8029,10 @@ async fn managed_llama_status(
     );
     let (latest_tag, latest_pending, pointer_unresolved) = managed_release_status(cached);
 
-    let target_specs = [
-        ("cpu", RuntimeTarget::Cpu),
-        ("cuda", RuntimeTarget::Cuda),
-        ("rocm", RuntimeTarget::Rocm),
-        ("vulkan", RuntimeTarget::Vulkan),
-        ("sycl", RuntimeTarget::Sycl),
-    ];
-    let targets: Vec<Value> = target_specs
+    let targets: Vec<Value> = llama::managed_targets_for_platform()
         .iter()
-        .map(|(id, target)| {
+        .map(|target| {
+            let id = target.as_str();
             let installed = llama::managed_is_installed(&state.data_dir, *target);
             let installed_version = llama::managed_installed_version(&state.data_dir, *target);
             let update_available = llama::managed_update_available(
@@ -13397,15 +13418,13 @@ async fn agent_system_prompt(
         None => None,
     };
     let customized = custom.is_some();
-    let template = custom
-        .as_deref()
-        .unwrap_or(crate::agent_tools::DEFAULT_SYSTEM_PROMPT_TEMPLATE);
+    let template = agent_prompt_template(&state, custom).await?;
     let components = crate::agent_tools::system_prompt_components(
         &session,
         &state.agent_broker.capabilities(),
         &names,
     );
-    let prompt = crate::agent_tools::render_system_prompt(template, &components);
+    let prompt = crate::agent_tools::render_system_prompt(&template, &components);
     Ok(Json(json!({
         "system_prompt": prompt,
         "tools": names,
@@ -13543,8 +13562,7 @@ async fn get_agent_workspace_prompt(
         .await
         .map_err(ApiError::internal)?;
     let customized = custom.is_some();
-    let template =
-        custom.unwrap_or_else(|| crate::agent_tools::DEFAULT_SYSTEM_PROMPT_TEMPLATE.to_owned());
+    let template = agent_prompt_template(&state, custom).await?;
     let session =
         session.unwrap_or_else(|| workspace_prompt_preview_session(workspace_path.clone()));
     let names = session
@@ -13596,9 +13614,7 @@ async fn put_agent_workspace_prompt(
         .await
         .map_err(ApiError::internal)?;
     let customized = request.system_prompt.is_some();
-    let system_prompt = request
-        .system_prompt
-        .unwrap_or_else(|| crate::agent_tools::DEFAULT_SYSTEM_PROMPT_TEMPLATE.to_owned());
+    let system_prompt = agent_prompt_template(&state, request.system_prompt).await?;
     let session = workspace_prompt_preview_session(workspace_path.clone());
     let names = agent_tool_names(&state.data_dir);
     let components = crate::agent_tools::system_prompt_components(
@@ -19773,13 +19789,19 @@ mod tests {
             &app,
             "PUT",
             "/api/v1/preferences/agent",
-            json!({ "default_runtime_id": "powerful", "power_tools": ["web_search", "nope"] }),
+            json!({ "default_runtime_id": "powerful", "power_tools": ["web_search", "nope"], "default_agent_prompt": "Custom {preamble}" }),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["default_runtime_id"], "powerful");
         // Unknown power tools are dropped, known ones survive.
         assert_eq!(body["power_tools"], json!(["web_search"]));
+        let (_, saved) = get_request(&app, "/api/v1/preferences/agent").await;
+        assert_eq!(saved["default_agent_prompt"], "Custom {preamble}");
+        assert_eq!(
+            saved["factory_agent_prompt"],
+            initial["default_agent_prompt"]
+        );
 
         let (status, rejected) = json_request(
             &app,

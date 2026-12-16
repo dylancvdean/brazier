@@ -175,6 +175,8 @@ pub struct RuntimeSettings {
     /// on install from the welcome recommendations.
     #[serde(default)]
     pub default_chat_model: Option<String>,
+    #[serde(default)]
+    pub default_chat_prompt: String,
     /// Parallel compile jobs for source builds (`cmake --build … --parallel`).
     #[serde(default = "default_build_jobs")]
     pub build_jobs: u16,
@@ -310,6 +312,7 @@ impl Default for RuntimeSettings {
             default_voice_model: None,
             default_voice_persona: None,
             default_chat_model: None,
+            default_chat_prompt: String::new(),
             build_jobs: default_build_jobs(),
             extra_model_library_paths: Vec::new(),
             generation_memory_policy: GenerationMemoryPolicy::Auto,

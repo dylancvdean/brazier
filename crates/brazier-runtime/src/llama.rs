@@ -506,6 +506,7 @@ pub fn managed_targets_for_platform() -> &'static [RuntimeTarget] {
             RuntimeTarget::Cpu,
         ],
         ("linux", "aarch64") => &[RuntimeTarget::Vulkan, RuntimeTarget::Cpu],
+        ("macos", "aarch64") => &[RuntimeTarget::Metal],
         ("macos", _) => &[RuntimeTarget::Cpu],
         ("windows", "x86_64") => &[
             RuntimeTarget::Cuda,
@@ -661,6 +662,8 @@ pub fn translate_chat_request(
     if !request.skip_profile_system_prompt
         && let Some(prompt) = profile
             .and_then(|profile| profile.system_prompt.as_deref())
+            .filter(|prompt| !prompt.trim().is_empty())
+            .or(Some(settings.default_chat_prompt.as_str()))
             .map(str::trim)
             .filter(|prompt| !prompt.is_empty())
     {
@@ -3131,6 +3134,10 @@ mod tests {
         // that holds on every Linux host: accelerated x86_64 set, and on ARM64
         // no CUDA/ROCm prebuilt exists upstream.
         let list = managed_targets_for_platform();
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert_eq!(list, &[RuntimeTarget::Metal]);
+            return;
+        }
         assert!(list.contains(&RuntimeTarget::Cpu));
         if std::env::consts::ARCH == "x86_64" && std::env::consts::OS == "linux" {
             assert!(list.contains(&RuntimeTarget::Cuda));
@@ -3291,7 +3298,10 @@ mod tests {
 
     #[test]
     fn skip_profile_system_prompt_omits_profile_prompt() {
-        let settings = RuntimeSettings::default();
+        let settings = RuntimeSettings {
+            default_chat_prompt: "Host default".into(),
+            ..RuntimeSettings::default()
+        };
         let profile = TextProfile {
             system_prompt: Some("Always talk like a pirate.".to_owned()),
             ..TextProfile::default()
@@ -3319,6 +3329,20 @@ mod tests {
         let normal = translate_chat_request(&request, ctx);
         let normal_system = normal["messages"][0]["content"].as_str().unwrap();
         assert!(normal_system.contains("Always talk like a pirate."));
+        assert!(!normal_system.contains("Host default"));
+        let fallback = translate_chat_request(
+            &request,
+            ChatContext {
+                profile: None,
+                ..ctx
+            },
+        );
+        assert!(
+            fallback["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Host default")
+        );
         assert!(normal_system.contains("Return ONLY valid JSON."));
 
         request.skip_profile_system_prompt = true;

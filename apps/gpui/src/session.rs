@@ -963,85 +963,6 @@ fn round_frame(
     Ok(false)
 }
 
-fn recall_context(memories: &[Value], count: usize, budget: usize) -> Option<String> {
-    let mut used = 0;
-    let mut lines = Vec::new();
-    for memory in memories.iter().take(count) {
-        let Some(text) = memory["text"].as_str() else {
-            continue;
-        };
-        let updated = memory["updated_at"]
-            .as_str()
-            .and_then(|date| date.get(..10))
-            .unwrap_or("unknown");
-        let line = format!("- {text} (updated {updated})");
-        used += line.encode_utf16().count() + 1;
-        if used > budget {
-            break;
-        }
-        lines.push(line);
-    }
-    let today = chrono::Local::now().date_naive().format("%Y-%m-%d");
-    (!lines.is_empty()).then(|| format!(
-        "The user has a long-term memory of saved facts from past conversations (today is {today}). Use them when they are relevant, and update them when the user corrects one.\n{}",
-        lines.join("\n")
-    ))
-}
-
-async fn recall(api: &Daemon, options: &Options, prompt: &str) -> Result<Option<String>> {
-    if options.private || !options.memory || prompt.trim().is_empty() {
-        return Ok(None);
-    }
-    let preference: Value = match checked(
-        api.request(Method::GET, "/api/v1/memories/settings")
-            .timeout(std::time::Duration::from_secs(5)),
-    )
-    .await
-    {
-        Ok(response) => response.json().await?,
-        Err(_) => {
-            checked(
-                api.request(Method::GET, "/api/v1/preferences/memory")
-                    .timeout(std::time::Duration::from_secs(5)),
-            )
-            .await?
-            .json()
-            .await?
-        }
-    };
-    let count = preference["recall_count"].as_u64().unwrap_or(6).min(100) as usize;
-    let budget = preference["recall_chars"]
-        .as_u64()
-        .unwrap_or(2400)
-        .min(40_000) as usize;
-    if preference["enabled"] == false || count == 0 || budget == 0 {
-        return Ok(None);
-    }
-    let fetch = |query: Option<&str>| {
-        let mut request = api
-            .request(Method::GET, "/api/v1/memories")
-            .query(&[("limit", count)])
-            .timeout(std::time::Duration::from_secs(5));
-        if let Some(query) = query {
-            request = request.query(&[("q", query)]);
-        }
-        async move {
-            checked(request)
-                .await?
-                .json::<Value>()
-                .await
-                .context("Read memories")
-        }
-    };
-    let mut memories = fetch(Some(prompt)).await?;
-    if memories["data"].as_array().is_some_and(Vec::is_empty) {
-        memories = fetch(None).await?;
-    }
-    Ok(memories["data"]
-        .as_array()
-        .and_then(|items| recall_context(items, count, budget)))
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn stream_cancelable(
     api: &Daemon,
@@ -1140,19 +1061,7 @@ async fn stream_round(
     if options.chat_computer.is_some() && !options.private {
         request = request.header("x-brazier-persist-client-tool-calls", "1");
     }
-    let prompt = history
-        .iter()
-        .rev()
-        .find(|m| m["role"] == "user" && m["source"] != "tool")
-        .map(|m| message_text(&m["content"]))
-        .unwrap_or_default();
-    let mut body = options.body(model, history, id, parent);
-    let recalled = recall(api, options, &prompt).await.ok().flatten();
-    if let Some(content) = recalled
-        && let Some(messages) = body["messages"].as_array_mut()
-    {
-        messages.insert(0, json!({"role":"system","content":content}));
-    }
+    let body = options.body(model, history, id, parent);
     let mut response = checked(request.json(&body)).await?;
     let mut answer = String::new();
     events.unbounded_send(Event::Ready)?;
@@ -3033,18 +2942,15 @@ mod tests {
         assert!(frame(br#"data: {"error":{"message":"failed"}}"#, &tx, &mut answer).is_err());
     }
     #[test]
-    fn recall_budget_counts_only_complete_memory_lines() {
-        let memory = json!({"text":"café 🧶","updated_at":"2026-12-13T10:00:00Z"});
-        let memories = [memory.clone(), memory];
-        let line = "- café 🧶 (updated 2026-12-13)";
-        let budget = line.encode_utf16().count() + 1;
-        assert_eq!(recall_context(&memories, 2, budget - 1), None);
-        assert!(
-            recall_context(&memories, 2, budget)
-                .unwrap()
-                .ends_with(line)
-        );
-        assert_eq!(recall_context(&memories, 0, budget), None);
+    fn memory_is_requested_as_tools_without_injecting_messages() {
+        let options = Options {
+            memory: true,
+            ..Default::default()
+        };
+        let body = options.body("model", &[], "chat", "parent");
+        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["messages"], json!([]));
+        assert_eq!(body["brazier_memory"]["source_conversation_id"], "chat");
     }
 
     #[test]
@@ -3499,7 +3405,7 @@ mod tests {
                 .unwrap()
                 .starts_with("data:image/png;base64,")
         );
-        assert!(recall(&api, &incognito, "private query").await?.is_none());
+
         assert!(api.list(CHATS).await?.is_empty());
         let hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(clipboard.bytes()));
         let route = format!("/api/v1/blobs/{hash}");

@@ -1578,6 +1578,12 @@ impl Desktop {
         matches!(&self.page, Page::Agent(id) if self.queued_in_flight.contains_key(id))
     }
 
+    fn agent_tools_button(&self, cx: &Context<Self>) -> Button {
+        icon_button("agent-session-tools", Glyph::Wrench, "Session tools")
+            .disabled(!self.can_change_agent_model())
+            .on_click(cx.listener(|v, _, window, cx| v.open_agent_tools(window, cx)))
+    }
+
     fn agent_model_settings(&self, cx: &Context<Self>) -> Div {
         self.composer_trigger(Picker::Inference,
             icon_button("agent-model-settings", Glyph::SlidersHorizontal, "Inference settings")
@@ -1823,9 +1829,9 @@ impl Desktop {
             && !self.agent_options_pending()
             && !self.agent_dispatching()
             && (!self.fields.agent.read(cx).value().trim().is_empty() || has_images);
-        let mut actions = row().w_full().gap(px(space::SM)).flex_wrap()
-            .child(self.composer_trigger(Picker::Models, self.model_button(cx)))
-            .child(self.agent_model_settings(cx))
+        let mut actions = row()
+            .w_full()
+            .gap_2()
             .child(
                 icon_button("attach-agent-images", Glyph::Paperclip, "Attach images or WAV")
                     .disabled(self.busy || active.is_some())
@@ -1836,6 +1842,9 @@ impl Desktop {
                     })
                     .on_click(cx.listener(|v, _, window, cx| v.pick_agent_files(window, cx))),
             )
+            .child(self.agent_tools_button(cx))
+            .child(self.agent_model_settings(cx))
+            .child(self.model_slot(cx))
             .child(
             icon_button("dictate-task", Glyph::Mic, "Dictate follow-up").on_click(cx.listener(
                 |v, _, _, cx| {
@@ -1843,7 +1852,7 @@ impl Desktop {
                     cx.notify()
                 },
             )),
-        ).child(div().flex_1());
+        );
         if active.is_some_and(session::interrupted_run) {
             actions = actions.child(caption("Resume or discard the interrupted run first.", cx));
         } else if active.is_some() {
@@ -1949,27 +1958,7 @@ impl Desktop {
             v.agent_editor = Editor::default();
             cx.notify()
         }));
-        let mut perm_row = row().gap_2().flex_wrap();
-        for (idx, (mode_id, label)) in editor::PERMISSIONS.into_iter().enumerate() {
-            perm_row = perm_row.child(
-                control(
-                    ("perm-mode", idx),
-                    label,
-                    settings.permission_mode == mode_id,
-                    cx,
-                )
-                .disabled(
-                    self.busy
-                        || (mode_id == "skip-permissions" && !self.can_skip_agent_permissions())
-                        || (mode_id == "sandbox-only"
-                            && self.panel["sandbox"]["sandboxed_execution"] != true),
-                )
-                .tooltip(editor::permission_help(mode_id))
-                .on_click(cx.listener(move |v, _, window, cx| {
-                    v.change_agent_permission(mode_id, window, cx);
-                })),
-            );
-        }
+        let perm_row = self.permission_selector(settings.permission_mode, cx);
         let tree = control("worktree", match settings.worktree {
             None => "Worktree · Auto",
             Some(true) => "Worktree · Isolated",
@@ -2057,9 +2046,6 @@ impl Desktop {
                     .child(control("new-agent-prompt", "System prompt", false, cx)
                         .disabled(self.busy || self.agent_options_pending())
                         .on_click(cx.listener(|v, _, window, cx| v.open_agent_prompt(window, cx))))
-                    .child(control("new-agent-tools", "Session tools", false, cx)
-                        .disabled(self.busy || self.agent_options_pending())
-                        .on_click(cx.listener(|v, _, window, cx| v.open_agent_tools(window, cx)))),
             )
             .child(perm_row)
             .child(caption(
@@ -2168,15 +2154,15 @@ impl Desktop {
                             row()
                                 .w_full()
                                 .gap_2()
-                                .flex_wrap()
-                                .child(div().flex_1().min_w_0().child(self.composer_trigger(Picker::Models, self.model_button(cx))))
-                                .child(self.agent_model_settings(cx))
                                 .child(
                                     icon_button("attach-agent-images", Glyph::Paperclip, "Attach images or WAV")
                                         .disabled(self.busy)
                                         .tooltip("Attach up to 8 images, or a WAV file to transcribe")
                                         .on_click(cx.listener(|v, _, window, cx| v.pick_agent_files(window, cx))),
                                 )
+                                .child(self.agent_tools_button(cx))
+                                .child(self.agent_model_settings(cx))
+                                .child(self.model_slot(cx))
                                 .child(
                                     icon_button("dictate-task", Glyph::Mic, "Dictate task")
                                         .on_click(cx.listener(|v, _, _, cx| {

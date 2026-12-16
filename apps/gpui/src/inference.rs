@@ -760,6 +760,32 @@ impl Desktop {
         .on_click(cx.listener(|v, _, w, cx| v.save_inference(w, cx)))
     }
 
+    pub(crate) fn load_conversation_settings(
+        &mut self,
+        data: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let capabilities = self
+            .models
+            .iter()
+            .find(|m| m["id"] == self.model)
+            .map(|m| &m["capabilities"])
+            .unwrap_or(&Value::Null);
+        self.chat_settings = ChatSettingsState {
+            context_presets: model_context_presets(&self.model, capabilities),
+            residency: self.residency.clone(),
+            ..Default::default()
+        };
+        if !self.chat.is_empty() {
+            let title = self.chat_title(&self.chat);
+            self.fields
+                .title
+                .update(cx, |input, cx| input.set_value(title, window, cx));
+        }
+        self.install_chat_settings_form(uuid::Uuid::new_v4(), inference_source(data), window, cx);
+    }
+
     pub(crate) fn open_chat_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -1303,7 +1329,7 @@ fn model_context_presets(model: &str, capabilities: &Value) -> Vec<u64> {
     context_presets(max)
 }
 
-fn reasoning_support(capabilities: &Value) -> (bool, bool) {
+pub(crate) fn reasoning_support(capabilities: &Value) -> (bool, bool) {
     let modes = capabilities["reasoning_modes"].as_array();
     (
         modes.map_or(capabilities["reasoning"] == true, |modes| !modes.is_empty()),

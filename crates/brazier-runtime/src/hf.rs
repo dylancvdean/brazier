@@ -302,6 +302,18 @@ fn compatible(tags: &[String], engine: &str) -> bool {
     }
 }
 
+// Hub search often omits weight metadata for GGUF repositories. Only use
+// standalone parameter labels, never the quantization or context length.
+fn parameter_label(id: &str) -> Option<u64> {
+    id.rsplit('/')
+        .next()?
+        .split(['-', '_', ' '])
+        .find_map(|part| {
+            let n = part.strip_suffix(['B', 'b'])?.parse::<f64>().ok()?;
+            (n > 0.0 && n < 100_000.0).then(|| (n * 1e9).round() as u64)
+        })
+}
+
 pub async fn search(
     client: &reqwest::Client,
     data_dir: &std::path::Path,
@@ -369,7 +381,10 @@ pub async fn search(
             let parameter_count = value
                 .pointer("/safetensors/total")
                 .and_then(Value::as_u64)
-                .or_else(|| value.get("totalParameters").and_then(Value::as_u64));
+                .or_else(|| value.pointer("/gguf/total").and_then(Value::as_u64))
+                .or_else(|| value.get("totalParameters").and_then(Value::as_u64))
+                .filter(|count| *count > 0)
+                .or_else(|| parameter_label(&id));
             let sibling_bytes: u64 = value
                 .get("siblings")
                 .and_then(Value::as_array)
@@ -380,11 +395,17 @@ pub async fn search(
             let size_bytes = value
                 .get("usedStorage")
                 .and_then(Value::as_u64)
+                .filter(|size| *size > 0)
                 .or_else(|| (sibling_bytes > 0).then_some(sibling_bytes));
-            // Prefer the repo's storage size; when only parameter count is
-            // available assume 16-bit weights as a rough planning estimate.
-            let estimated_memory_bytes =
-                size_bytes.or_else(|| parameter_count.and_then(|count| count.checked_mul(2)));
+            // A GGUF repo often contains many alternatives. Estimate one
+            // Q4 variant at ~0.625 bytes/parameter including block overhead.
+            let estimated_memory_bytes = if tags.iter().any(|tag| tag == "gguf") {
+                parameter_count
+                    .and_then(|count| count.checked_mul(5))
+                    .map(|n| n / 8)
+            } else {
+                size_bytes.or_else(|| parameter_count.and_then(|count| count.checked_mul(2)))
+            };
             let capabilities = infer_hub_capabilities(&tags);
             let preferred_quantizer = author.eq_ignore_ascii_case("unsloth")
                 || id.to_ascii_lowercase().contains("unsloth");
@@ -1050,6 +1071,13 @@ mod tests {
             lfs_sha256(&serde_json::json!({ "lfs": { "oid": "git-sha-is-not-enough" } })),
             None
         );
+    }
+
+    #[test]
+    fn estimates_only_standalone_parameter_labels() {
+        assert_eq!(parameter_label("org/Model-1.5B-GGUF"), Some(1_500_000_000));
+        assert_eq!(parameter_label("org/Model-32b-128K"), Some(32_000_000_000));
+        assert_eq!(parameter_label("org/Model-Q4_K_M-128K"), None);
     }
 
     #[test]

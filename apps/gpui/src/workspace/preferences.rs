@@ -40,7 +40,14 @@ pub(crate) async fn load(api: &Daemon, section: Section) -> Result<Value> {
             "jit_loading":runtime.map(|r| r["jit_loading"].clone()).unwrap_or(Value::Null)}),
         );
     }
-    let mut data = get(api, section.path()).await?;
+    let (settings, voice_features) = tokio::join!(get(api, section.path()), async {
+        if section == Voice {
+            get(api, "/api/v1/capabilities").await.ok()
+        } else {
+            None
+        }
+    });
+    let mut data = settings?;
     if section.path() == RUNTIME {
         data["key_saved"] = json!(data["brave_api_key"].is_string());
         data["brave_api_key"].take();
@@ -57,7 +64,7 @@ pub(crate) async fn load(api: &Daemon, section: Section) -> Result<Value> {
             }
         }
         Voice => {
-            if let Ok(caps) = get(api, "/api/v1/capabilities").await {
+            if let Some(caps) = voice_features {
                 data["features"] = caps["features"].clone();
             }
         }

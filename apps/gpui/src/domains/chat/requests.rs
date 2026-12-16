@@ -12,6 +12,7 @@ use serde_json::json;
 
 pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
     Ok(match page {
+        Page::Settings => get(api, crate::workspace::preferences::RUNTIME).await?,
         Page::Tools => get(api, "/api/v1/tools").await?,
         Page::Memories => {
             let mut data = get(api, "/api/v1/memories").await?;

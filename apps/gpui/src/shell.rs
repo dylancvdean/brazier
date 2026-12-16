@@ -59,7 +59,7 @@ pub(crate) const MANAGE: &[(&str, Glyph, Page)] = &[
         Page::Preferences(Section::Automations),
     ),
     (
-        "Conversation Options",
+        "Chat Defaults & History",
         Glyph::MessagesSquare,
         Page::Settings,
     ),
@@ -4186,6 +4186,9 @@ impl Desktop {
                     }
                 }),
             )
+            .when(self.loading_page.as_ref().is_some_and(instant_page), |d| {
+                d.child(crate::ember::loading("Refreshing…", cx))
+            })
             .child(content)
             .child(
                 div()

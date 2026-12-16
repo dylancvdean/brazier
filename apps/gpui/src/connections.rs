@@ -1130,7 +1130,7 @@ impl Desktop {
         let access = self.access_json();
         let can_administer = self.can_administer_users();
         let mut body = section_card(cx);
-        if access.is_object() {
+        if !can_administer && access.is_object() {
             body = body.child(access_summary(&access, cx));
         }
         if !can_administer {
@@ -1147,7 +1147,7 @@ impl Desktop {
         let host = value(&c.host_name, cx);
         let user = value(&c.new_user, cx);
         let computer_name = text(&self.panel["daemon"]["computer_name"]);
-        body = body
+        let identity = section_card(cx)
             .child(heading("Host Identity"))
             .child(
                 row()
@@ -1188,8 +1188,8 @@ impl Desktop {
             )
             .when(!computer_name.is_empty(), |d| {
                 d.child(caption(format!("Computer name · {computer_name}"), cx))
-            })
-            .child(heading("Users"));
+            });
+        body = body.child(heading("Users"));
         if items(&self.panel["users"]).any(|u| u["role"] == "member") {
             body = body.child(notice(&text(&self.panel["warning"]), cx));
         }
@@ -1445,6 +1445,8 @@ impl Desktop {
                 ),
         )
         .child(self.device_list(&self.panel, Page::Users, cx))
+        .child(identity)
+        .when(access.is_object(), |d| d.child(access_summary(&access, cx)))
     }
 }
 

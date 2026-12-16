@@ -1137,7 +1137,10 @@ impl Desktop {
                     self.staged_permission().is_none()
                         && !self.computer_model().is_empty()
                         && desktop_blocked,
-                    |d| d.child(self.desktop_permissions_card(permissions, A::Visit(Page::Computer), cx)),
+                    |d| d.child(row().gap_2().flex_wrap()
+                        .child(caption("Desktop permissions are missing.", cx))
+                        .child(task("open-computer-settings", "Computer Use settings",
+                            A::Visit(Page::Preferences(crate::settings::Section::Computer)), cx))),
                 )
                 .when(
                     self.staged_permission().is_none()

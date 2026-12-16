@@ -94,11 +94,16 @@ impl Desktop {
         let mut options = self.options.clone();
         // Sampling and limits come from host defaults and per-model overrides on
         // the daemon; never from per-chat overrides persisted on this computer.
-        options.reasoning = None;
+        if !self.supports_thinking() {
+            options.reasoning = None;
+        }
         options.temperature = None;
         options.top_p = None;
         options.tokens = None;
         options.context_length = None;
+        if !self.supports_chat_tools() {
+            options.memory = false;
+        }
         options.chat_computer = self.chat_computer_target();
         options.chat_computer_grants = self.chat_computer_grants.clone();
         options
@@ -1078,6 +1083,33 @@ impl Desktop {
             })
     }
 
+    fn supports_chat_tools(&self) -> bool {
+        self.models
+            .iter()
+            .find(|m| m["id"] == self.model)
+            .is_none_or(|model| model["capabilities"]["tools"] != false)
+    }
+
+    fn supports_thinking(&self) -> bool {
+        !self.options.private && self.models.iter().any(|m| m["id"] == self.model
+            && inference::reasoning_support(&m["capabilities"]).0)
+    }
+
+    pub(crate) fn model_slot(&self, cx: &Context<Self>) -> Div {
+        row().flex_1().min_w_0().gap_1()
+            .child(div().flex_1().min_w_0().overflow_hidden()
+                .child(self.composer_trigger(Picker::Models, self.model_button(cx).w_full())))
+            .when(self.residency["model_id"].as_str().is_some_and(|id| !id.is_empty()), |bar| bar.child(
+                icon_button("eject-model", Glyph::Square, format!("Unload {}", text(&self.residency["model_id"])))
+                    .disabled(self.busy || self.model_operation.is_some() || self.streaming
+                        || matches!(self.page, Page::Agent(_)) && !self.can_change_agent_model())
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.start(Job::Work(Command::Unload));
+                        cx.notify();
+                    }))
+            ))
+    }
+
     fn composer(&self, window: &Window, cx: &Context<Self>) -> Div {
         let private = self.options.private;
         let attached = self.options.has_attachments();
@@ -1090,9 +1122,13 @@ impl Desktop {
                 || self.model_operation.is_some()
                 || self.model.is_empty()
                 || (!attached && self.draft.read(cx).value().trim().is_empty()));
-        let tools = self.options.tools.len() + usize::from(self.chat_computer_target().is_some());
+        use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+        let weak = cx.weak_entity();
+        let tools = self.options.tools.len()
+            + usize::from(self.options.memory && !private && self.supports_chat_tools())
+            + usize::from(self.chat_computer_target().is_some());
         let bar = row()
-            .gap(px(12.))
+            .gap_2()
             .w_full()
             .child(
                 icon_button("file", Glyph::Paperclip, "Attach files")
@@ -1137,15 +1173,42 @@ impl Desktop {
                         })),
                 ),
             )
-            .child(
-                div()
-                    .w(relative(0.37))
-                    .min_w_0()
-                    .max_w(px(280.))
-                    .flex()
-                    .justify_center()
-                    .child(self.composer_trigger(Picker::Models, self.model_button(cx))),
-            )
+            .when(self.supports_thinking(), |bar| {
+                let current = self.options.reasoning;
+                bar.child(
+                    icon_button(
+                        "thinking",
+                        Glyph::Brain,
+                        match current {
+                            None => "Thinking · Model default",
+                            Some(true) => "Thinking on",
+                            Some(false) => "Thinking off",
+                        },
+                    )
+                    .toggled(current == Some(true))
+                    .disabled(self.busy)
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for (value, label) in [
+                            (None, "Model default"),
+                            (Some(true), "Thinking on"),
+                            (Some(false), "Thinking off"),
+                        ] {
+                            let weak = weak.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(label)
+                                    .checked(current == value)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = weak.update(cx, |v, cx| {
+                                            v.options.reasoning = value;
+                                            cx.notify();
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+                )
+            })
             .child(
                 self.composer_trigger(
                     Picker::Settings,
@@ -1156,7 +1219,7 @@ impl Desktop {
                         })),
                 ),
             )
-            .child(div().flex_grow(1.))
+            .child(self.model_slot(cx))
             .child(
                 icon_button("dictate", Glyph::Mic, "Dictate")
                     .disabled(self.busy)
@@ -1434,7 +1497,12 @@ impl Desktop {
             self.model_operation,
             Some(Command::Load(_))
         );
-        let model = self.picker_model();
+        let model = if self.page == Page::Chat && !loading && !self.model.is_empty() {
+            self.model.as_str()
+        } else {
+            self.picker_model()
+        };
+        let loaded = self.residency["model_id"] == model;
         let name = model_name(model);
         let empty = name.is_empty();
         let label = if loading {
@@ -1451,7 +1519,10 @@ impl Desktop {
         } else if loading {
             format!("Preparing {name}…\n{model}")
         } else {
-            format!("{name}\n{model}")
+            format!(
+                "{name}\n{model} · {}",
+                if loaded { "Loaded" } else { "Not loaded" }
+            )
         };
         let disabled = self.busy
             || self.page == Page::Chat && self.model_operation.is_some()
@@ -1459,10 +1530,10 @@ impl Desktop {
         let residency_dot = (!empty && !loading).then(|| {
             let placement = self.residency["placement"].as_str().unwrap_or_default();
             let color: Hsla = match placement {
-                "gpu" => rgb(0x4ade80).into(),
+                _ if !loaded => cx.theme().warning,
                 "cpu_offload" => rgb(0xf59e0b).into(),
                 "ssd_streaming" => rgb(0xef4444).into(),
-                _ => cx.theme().muted_foreground,
+                _ => rgb(0x4ade80).into(),
             };
             div().size(px(7.)).rounded_full().flex_shrink_0().bg(color)
         });
@@ -1927,11 +1998,7 @@ impl Desktop {
 
     pub(crate) fn tools_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let rows = entries(&self.panel["data"]);
-        let supports_tools = self
-            .models
-            .iter()
-            .find(|model| model["id"] == self.model.as_str())
-            .is_none_or(|model| model["capabilities"]["tools"] != false);
+        let supports_tools = self.supports_chat_tools();
         let unavailable_reason = if !supports_tools {
             Some("This model does not advertise tool support.")
         } else if self.busy {
@@ -1944,7 +2011,8 @@ impl Desktop {
             .iter()
             .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
             .collect();
-        let all_selected = !all_names.is_empty()
+        let none_selected = self.options.tools.is_empty() && !self.options.memory;
+        let all_selected = (self.options.memory || self.options.private)
             && all_names
                 .iter()
                 .all(|name| self.options.tools.contains(name));
@@ -1956,6 +2024,7 @@ impl Desktop {
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if !v.busy && supports_tools {
                             v.options.tools.extend(all_names.iter().cloned());
+                            v.options.memory = !v.options.private;
                             if !v.options.private {
                                 v.remember();
                             }
@@ -1964,12 +2033,13 @@ impl Desktop {
                     })),
             )
             .child(
-                control("tools-none", "None", self.options.tools.is_empty(), cx)
-                    .disabled(self.busy || !supports_tools || self.options.tools.is_empty())
+                control("tools-none", "None", none_selected, cx)
+                    .disabled(self.busy || !supports_tools || none_selected)
                     .when_some(unavailable_reason, |b, reason| b.tooltip(reason))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if !v.busy && supports_tools {
                             v.options.tools.clear();
+                            v.options.memory = false;
                             if !v.options.private {
                                 v.remember();
                             }
@@ -1978,40 +2048,14 @@ impl Desktop {
                     })),
             );
         body = body
-            .child(
-                control("recall", "Recall memory", self.options.memory, cx)
-                    .toggled(self.options.memory)
-                    .disabled(self.busy)
-                    .icon(if self.options.memory {
-                        Glyph::CircleCheck
-                    } else {
-                        Glyph::Circle
-                    })
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        if v.busy {
-                            return;
-                        }
-                        v.options.memory = !v.options.memory;
-                        if !v.options.private {
-                            v.remember();
-                        }
-                        cx.notify()
-                    })),
-            )
             .child(bulk)
-            .when(self.options.memory, |d| {
-                d.child(caption(
-                    "Relevant saved memories are added to each chat turn.",
-                    cx,
-                ))
-            })
             .when(!supports_tools, |d| {
                 d.child(caption(
                     "This model does not advertise tool support.",
                     cx,
                 ))
             })
-            .when(rows.is_empty(), |d| {
+            .when(rows.is_empty() && self.options.private, |d| {
                 d.child(caption(
                     "No tools available. Add MCP servers in Manage.",
                     cx,
@@ -2043,6 +2087,13 @@ impl Desktop {
             } else {
                 this_computer.push((i, tool));
             }
+        }
+        let memory = serde_json::json!({
+            "name": "memory", "title": "Search and save memory",
+            "description": "Let the model search saved memories and save new ones when needed."
+        });
+        if !self.options.private {
+            bundled.push((rows.len(), &memory));
         }
         let render_group = |mut body: Stateful<Div>,
                                 title: String,
@@ -2076,7 +2127,12 @@ impl Desktop {
                     .filter(|title| !title.is_empty())
                     .unwrap_or(&name)
                     .to_owned();
-                let enabled = self.options.tools.contains(&name);
+                let is_memory = i == rows.len();
+                let enabled = if is_memory {
+                    self.options.memory
+                } else {
+                    self.options.tools.contains(&name)
+                };
                 let network = tool["network"] == true;
                 let description = text(&tool["description"]);
                 let disabled = self.busy || !supports_tools;
@@ -2098,7 +2154,7 @@ impl Desktop {
                                 .gap_2()
                                 .flex_wrap()
                                 .child(
-                                    control(("tool", i), title, enabled, cx)
+                                    control(if is_memory { ElementId::from("recall") } else { ("tool", i).into() }, title, enabled, cx)
                                         .toggled(enabled)
                                         .disabled(disabled)
                                         .tooltip(tooltip)
@@ -2111,7 +2167,9 @@ impl Desktop {
                                             if v.busy || !supports_tools {
                                                 return;
                                             }
-                                            if !v.options.tools.remove(&name) {
+                                            if is_memory {
+                                                v.options.memory = !v.options.memory;
+                                            } else if !v.options.tools.remove(&name) {
                                                 v.options.tools.insert(name.clone());
                                             }
                                             if !v.options.private {
@@ -2235,18 +2293,6 @@ impl Desktop {
         }
         if pref.is_object() {
             if enabled {
-                let mut recall = row()
-                    .gap_1()
-                    .flex_wrap()
-                    .child(format!("Recall · {} memories", pref["recall_count"]));
-                for count in [0usize, 3, 6, 12] {
-                    recall = recall.child(task(
-                        ("recall-count", count),
-                        count.to_string(),
-                        A::MemoryPreference(serde_json::json!({"recall_count":count})),
-                        cx,
-                    ));
-                }
                 let mut dreaming = row()
                     .gap_1()
                     .flex_wrap()
@@ -2260,60 +2306,6 @@ impl Desktop {
                     ));
                 }
                 body = body
-                    .child(recall)
-                    .child(
-                        row()
-                            .gap(px(space::SM))
-                            .flex_wrap()
-                            .child(caption("Memories recalled per turn", cx))
-                            .child(
-                                div()
-                                    .max_w(px(space::LG * 4.))
-                                    .child(crate::ember::field(&self.recall_count, cx)),
-                            )
-                            .child(caption("Recalled characters per turn", cx))
-                            .child(
-                                div()
-                                    .max_w(px(space::LG * 4.))
-                                    .child(crate::ember::field(&self.recall_chars, cx)),
-                            )
-                            .child(
-                                control("save-recall-budget", "Save", false, cx)
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        let count = view
-                                            .recall_count
-                                            .read(cx)
-                                            .value()
-                                            .trim()
-                                            .parse::<u32>();
-                                        let chars = view
-                                            .recall_chars
-                                            .read(cx)
-                                            .value()
-                                            .trim()
-                                            .parse::<u32>();
-                                        match (count, chars) {
-                                            (Ok(count), Ok(chars))
-                                                if count <= 100 && chars <= 40_000 =>
-                                            {
-                                                view.start(Job::Work(A::MemoryPreference(
-                                                    serde_json::json!({
-                                                        "recall_count": count,
-                                                        "recall_chars": chars
-                                                    }),
-                                                )))
-                                            }
-                                            _ => {
-                                                view.status =
-                                                    "Enter 0–100 memories and 0–40,000 characters."
-                                                        .into()
-                                            }
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
                     .child(dreaming)
                     .child(
                         row()
@@ -2666,6 +2658,9 @@ impl Desktop {
         mut body: Stateful<Div>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        if self.page == Page::Settings {
+            body = body.child(caption("Sampling and context defaults apply across this host. Model overrides take precedence. History actions affect the current conversation.", cx));
+        }
         body = self.chat_settings_panel(body, cx);
         let label_for = |name: &'static str| {
             div()

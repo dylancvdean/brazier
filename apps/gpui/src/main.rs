@@ -344,6 +344,7 @@ struct Desktop {
     host: String,
     page: Page,
     loading_page: Option<Page>,
+    page_cache: Vec<(Page, Value)>,
     panel: Value,
     notice: String,
     appearance: Value,
@@ -417,8 +418,6 @@ struct Desktop {
     image_cache: std::collections::HashMap<String, std::sync::Arc<Image>>,
     image_loading: std::collections::HashSet<String>,
     chat_media: domains::chat::media::ChatMedia,
-    recall_chars: Entity<InputState>,
-    recall_count: Entity<InputState>,
     residency: Value,
     model_operation: Option<Command>,
     model_picker_profiles: Value,
@@ -1297,6 +1296,7 @@ impl Desktop {
             host: "This computer".into(),
             page: Page::Chat,
             loading_page: None,
+            page_cache: Vec::new(),
             panel: Value::Null,
             notice: String::new(),
             confirm_delete: false,
@@ -1348,9 +1348,6 @@ impl Desktop {
             chat_media: Default::default(),
             image_cache: Default::default(),
             image_loading: Default::default(),
-            recall_chars: cx
-                .new(|cx| InputState::new(window, cx).placeholder("Recall character budget")),
-            recall_count: cx.new(|cx| InputState::new(window, cx).placeholder("Memories per turn")),
             residency: Value::Null,
             model_operation: None,
             model_picker_profiles: Value::Null,
@@ -2027,6 +2024,7 @@ impl Desktop {
         self.after_discard = None;
         self.sync_error = None;
         self.options.private = private;
+        self.options.reasoning = None;
         self.options.clear_attachments();
         self.draft.update(cx, |s, cx| {
             s.set_value("", window, cx);
@@ -4693,6 +4691,7 @@ impl Desktop {
                 }
             }
             Event::Host(generation, host, profile, warning) => {
+                self.page_cache.clear();
                 self.connection_generation = generation;
                 self.queue_client = None;
                 self.hosts.health.clear();
@@ -4951,7 +4950,7 @@ impl Desktop {
                     self.hardware = data["hardware"].clone();
                 }
                 if page == Page::Preferences(settings::Section::Engine)
-                    && self.picker == Some(Picker::Settings)
+                    && (self.picker == Some(Picker::Settings) || self.page == Page::Settings)
                     && (self.chat_settings.saving || self.chat_settings.pending_patch.is_some())
                 {
                     let saved = self.chat_settings.pending_patch.take();
@@ -4970,6 +4969,20 @@ impl Desktop {
                     });
                     cx.notify();
                     return;
+                }
+                if page == Page::Settings {
+                    self.load_conversation_settings(&data, window, cx);
+                    data = Value::Null;
+                }
+                if instant_page(&page) {
+                    self.page_cache.retain(|(cached, _)| cached != &page);
+                    let mut snapshot = data.clone();
+                    for key in ["runtime", "_voice_settings"] {
+                        if let Some(settings) = snapshot[key].as_object_mut() {
+                            settings.remove("brave_api_key");
+                        }
+                    }
+                    self.page_cache.push((page.clone(), snapshot));
                 }
                 if page == Page::Modes {
                     self.set_modes(data.clone(), cx);
@@ -5032,16 +5045,6 @@ impl Desktop {
                     self.memory_loading = false;
                     self.memory_has_more = data["has_more"] == true;
                     self.memory_total = data["total"].as_u64();
-                    if let Some(chars) = data["preferences"]["recall_chars"].as_u64() {
-                        self.recall_chars.update(cx, |input, cx| {
-                            input.set_value(chars.to_string(), window, cx);
-                        });
-                    }
-                    if let Some(count) = data["preferences"]["recall_count"].as_u64() {
-                        self.recall_count.update(cx, |input, cx| {
-                            input.set_value(count.to_string(), window, cx);
-                        });
-                    }
                     self.fields.deleting_memory = None;
                     if self.fields.editing_memory.take().is_some() {
                         self.fields
@@ -5165,18 +5168,6 @@ impl Desktop {
                         let tab = if same_page { self.settings.tab } else { 0 };
                         self.settings = settings::Form::open(section, &data, window, cx);
                         self.settings.tab = tab;
-                    }
-                    if section == settings::Section::Chat {
-                        if let Some(chars) = data["memory_preferences"]["recall_chars"].as_u64() {
-                            self.recall_chars.update(cx, |input, cx| {
-                                input.set_value(chars.to_string(), window, cx);
-                            });
-                        }
-                        if let Some(count) = data["memory_preferences"]["recall_count"].as_u64() {
-                            self.recall_count.update(cx, |input, cx| {
-                                input.set_value(count.to_string(), window, cx);
-                            });
-                        }
                     }
                     if section == settings::Section::Chat && !notice.is_empty() {
                         self.model = text(&data["default_chat_model"]);
@@ -6189,8 +6180,31 @@ fn heading(label: impl Into<SharedString>) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .child(label.into())
 }
+fn instant_page(page: &Page) -> bool {
+    matches!(
+        page,
+        Page::Generate | Page::Voice | Page::Preferences(settings::Section::Voice)
+    )
+}
+
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(page) = self
+            .loading_page
+            .as_ref()
+            .filter(|p| instant_page(p) && **p != self.page)
+        {
+            self.panel = self
+                .page_cache
+                .iter()
+                .find(|(key, _)| key == page)
+                .map(|(_, data)| data.clone())
+                .unwrap_or_else(|| serde_json::json!({}));
+            if let Page::Preferences(section) = page {
+                self.settings = settings::Form::open(*section, &self.panel, window, cx);
+            }
+            self.page = page.clone();
+        }
         let draft_value = self.draft.read(cx).value().to_string();
         self.draft_nonempty = !draft_value.trim().is_empty();
         if self.slash_draft != draft_value {
@@ -6535,7 +6549,11 @@ impl Render for Desktop {
         }
         pane = if let Some(error) = self.fatal.clone() {
             pane.child(self.fatal_panel(&error, cx))
-        } else if let Some(page) = &self.loading_page {
+        } else if let Some(page) = self
+            .loading_page
+            .as_ref()
+            .filter(|page| !instant_page(page))
+        {
             pane.child(
                 column()
                     .p_6()

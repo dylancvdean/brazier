@@ -83,6 +83,7 @@ fn display(value: &Value) -> String {
         }
         Value::String(s) => s.clone(),
         Value::Null => String::new(),
+        Value::Number(n) if n.is_f64() => crate::foundation::format_decimal(n.as_f64().unwrap()),
         v => v.to_string(),
     }
 }
@@ -141,10 +142,7 @@ impl Form {
                 };
                 let input = cx.new(|cx| InputState::new(w, cx).masked(secret).placeholder(hint));
                 if !secret && !source[key].is_null() {
-                    let value = match kind {
-                        Kind::Decimal(..) => source[key].to_string(),
-                        _ => display(&source[key]),
-                    };
+                    let value = display(&source[key]);
                     input.update(cx, |state, cx| state.set_value(value, w, cx));
                 }
                 cx.subscribe(&input, |_, _, _: &InputEvent, cx| cx.notify())
@@ -603,7 +601,26 @@ impl Desktop {
                 Field::Multiline(key, label) => column()
                     .gap(px(space::SM))
                     .child(setting_label(label, schema::help(key), cx))
-                    .child(crate::ember::text_area(&form.areas[key], cx).disabled(self.busy)),
+                    .child(crate::ember::text_area(&form.areas[key], cx).disabled(self.busy))
+                    .when(
+                        matches!(key, "default_chat_prompt" | "default_agent_prompt"),
+                        |d| {
+                            d.child(
+                                control("restore-system-prompt", "Restore default", false, cx)
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        let default = if key == "default_agent_prompt" {
+                                            text(&v.settings.original["factory_agent_prompt"])
+                                        } else {
+                                            String::new()
+                                        };
+                                        v.settings.areas[key]
+                                            .update(cx, |area, cx| area.set_value(default, w, cx));
+                                        cx.notify();
+                                    })),
+                            )
+                        },
+                    ),
                 Field::RunAs => {
                     let mut choices = crate::ember::group(cx)
                         .flex_wrap()
@@ -740,18 +757,54 @@ impl Desktop {
                             || form.original["has_api_key"] == true)
                     {
                         item = item.child(
-                            crate::ember::toggle("clear-key")
-                                .checked(form.clear_key)
-                                .disabled(self.busy)
-                                .label(if key == "notify_webhook_url" {
+                            control(
+                                "clear-key",
+                                if form.clear_key {
+                                    "Undo removal"
+                                } else if key == "notify_webhook_url" {
                                     "Remove saved webhook"
                                 } else {
                                     "Remove saved API key"
-                                })
-                                .on_change(cx.listener(|v, on, _, cx| {
-                                    v.settings.clear_key = *on;
-                                    cx.notify()
-                                })),
+                                },
+                                false,
+                                cx,
+                            )
+                            .disabled(self.busy)
+                            .on_click(cx.listener(
+                                move |v, _, window, cx| {
+                                    if v.settings.clear_key {
+                                        v.settings.clear_key = false;
+                                        cx.notify();
+                                        return;
+                                    }
+                                    let input = v.settings.inputs[key].clone();
+                                    let answer = window.prompt(
+                                        PromptLevel::Warning,
+                                        if key == "notify_webhook_url" {
+                                            "Remove saved webhook?"
+                                        } else {
+                                            "Remove saved API key?"
+                                        },
+                                        Some("Removal takes effect when you save these settings."),
+                                        &[
+                                            PromptButton::Cancel("Cancel".into()),
+                                            PromptButton::Other("Remove".into()),
+                                        ],
+                                        cx,
+                                    );
+                                    cx.spawn_in(window, async move |this, cx| {
+                                        if answer.await == Ok(1) {
+                                            let _ = this.update(cx, |v, cx| {
+                                                if v.settings.inputs.get(key) == Some(&input) {
+                                                    v.settings.clear_key = true;
+                                                    cx.notify();
+                                                }
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                },
+                            )),
                         );
                     }
                     item
@@ -1244,7 +1297,7 @@ impl Desktop {
                 let card = settings_card(cx)
                     .child(card_heading("Chat memory"))
                     .child(caption(
-                        "Relevant memories are added to each chat turn, and the model can save and recall them. Incognito conversations never read or write memories.",
+                        "The model can search and save memories when the memory tool is enabled. Incognito conversations never read or write memories.",
                         cx,
                     ))
                     .child(
@@ -1261,70 +1314,13 @@ impl Desktop {
                                 cx.notify();
                             })),
                     );
-                let card = card.when(enabled, |card| {
-                    card.child(
-                        row()
-                            .gap(px(space::SM))
-                            .flex_wrap()
-                            .child(caption("Memories recalled per turn", cx))
-                            .child(
-                                div()
-                                    .max_w(px(space::LG * 4.))
-                                    .child(crate::ember::field(&self.recall_count, cx)),
-                            )
-                            .child(caption("Recalled characters per turn", cx))
-                            .child(
-                                div()
-                                    .max_w(px(space::LG * 4.))
-                                    .child(crate::ember::field(&self.recall_chars, cx)),
-                            )
-                            .child(
-                                control("chat-memory-save", "Save", false, cx).on_click(
-                                    cx.listener(|v, _, _, cx| {
-                                        let count = v
-                                            .recall_count
-                                            .read(cx)
-                                            .value()
-                                            .trim()
-                                            .parse::<u32>();
-                                        let chars = v
-                                            .recall_chars
-                                            .read(cx)
-                                            .value()
-                                            .trim()
-                                            .parse::<u32>();
-                                        match (count, chars) {
-                                            (Ok(count), Ok(chars))
-                                                if count <= 100 && chars <= 40_000 =>
-                                            {
-                                                v.start(Job::Work(Command::Configure(
-                                                    workspace::preferences::Change::MemoryPreference(
-                                                        json!({
-                                                            "recall_count": count,
-                                                            "recall_chars": chars
-                                                        }),
-                                                    ),
-                                                )));
-                                            }
-                                            _ => {
-                                                v.status =
-                                                    "Enter 0–100 memories and 0–40,000 characters."
-                                                        .into()
-                                            }
-                                        }
-                                        cx.notify();
-                                    }),
-                                ),
-                            ),
-                    )
-                });
                 body.child(card).child(
                     row()
                         .flex_wrap()
                         .gap_2()
                         .child(task(
                             "chat-options",
-                            "Conversation options",
+                            "Chat defaults and history",
                             Command::Visit(Page::Settings),
                             cx,
                         ))

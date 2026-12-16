@@ -105,7 +105,12 @@ impl Desktop {
         self.queue_client.as_ref().is_some_and(|client| client.local_control)
     }
 
-    pub(super) fn change_agent_permission(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn change_agent_permission(
+        &mut self,
+        mode: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.can_change_agent_model() {
             return;
         }
@@ -327,6 +332,34 @@ impl Desktop {
         );
     }
 
+    pub(super) fn permission_selector(&self, mode: &str, cx: &Context<Self>) -> Div {
+        use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+        let weak = cx.weak_entity();
+        let current = PERMISSIONS
+            .iter()
+            .find(|p| p.0 == mode)
+            .copied()
+            .unwrap_or(("", "Permissions"));
+        let skip = self.can_skip_agent_permissions();
+        let sandbox = self.panel["sandbox"]["sandboxed_execution"] == true;
+        row().child(control("permission-selector", current.1, false, cx)
+            .icon(Glyph::ChevronDown)
+            .tooltip(permission_help(current.0))
+            .disabled(!self.can_change_agent_model())
+            .dropdown_menu(move |mut menu, _, _| {
+                for (value, label) in PERMISSIONS {
+                    let weak = weak.clone();
+                    menu = menu.item(PopupMenuItem::new(label)
+                        .checked(value == current.0)
+                        .disabled((value == "skip-permissions" && !skip) || (value == "sandbox-only" && !sandbox))
+                        .on_click(move |_, window, cx| {
+                            let _ = weak.update(cx, |v, cx| v.change_agent_permission(value, window, cx));
+                        }));
+                }
+                menu
+            }))
+    }
+
     pub(super) fn agent_session_options(&self, id: &str, cx: &Context<Self>) -> Div {
         let session = &self.panel["session"];
         if session.is_null() {
@@ -338,26 +371,14 @@ impl Desktop {
         let mut permissions = row().gap(px(space::XS)).flex_wrap();
         if let Some(mode) = session["permission_mode"].as_str() {
             permissions = permissions.child(caption("Session permissions", cx));
-            for (i, (value, label)) in PERMISSIONS.into_iter().enumerate() {
-                permissions = permissions.child(
-                    segment(("agent-session-permission", i), label, mode == value, cx)
-                        .disabled(busy || (value == "skip-permissions" && !self.can_skip_agent_permissions())
-                            || (value == "sandbox-only" && self.panel["sandbox"]["sandboxed_execution"] != true))
-                        .tooltip(permission_help(value))
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.change_agent_permission(value, window, cx)
-                        })),
-                );
-            }
+            permissions = permissions.child(self.permission_selector(mode, cx));
         }
         let key = id.to_owned();
         let mut workspace_controls = row().gap(px(space::SM)).flex_wrap()
             .child(control("agent-session-prompt", "System prompt", false, cx)
                 .disabled(busy || source.is_none())
-                .on_click(cx.listener(|view, _, window, cx| view.open_agent_prompt(window, cx))))
-            .child(control("agent-session-tools", "Session tools", false, cx)
-                .disabled(busy)
-                .on_click(cx.listener(|view, _, window, cx| view.open_agent_tools(window, cx))));
+                .on_click(cx.listener(|view, _, window, cx| view.open_agent_prompt(window, cx))),
+        );
         if let Some(source) = source {
             workspace_controls = workspace_controls.child(
                 control("agent-session-worktree", if worktree.is_object() { "Worktree details" } else { "Isolate in a worktree" }, false, cx)

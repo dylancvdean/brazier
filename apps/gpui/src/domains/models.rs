@@ -38,6 +38,129 @@ impl Desktop {
         requests::refresh_model_files(&self.page, page, &self.panel)
     }
 
+    fn library_runtime(
+        &self,
+        id: &str,
+        engine: &str,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+        let runtimes: Vec<_> = entries(&self.panel["runtimes"])
+            .iter()
+            .filter(|runtime| !engine.is_empty() && runtime["engine"] == engine)
+            .collect();
+        let first = *runtimes.first()?;
+        let bound = self.panel["bindings"][id].as_str().unwrap_or_default();
+        let name = |runtime: &Value| {
+            runtime["label"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| runtime["id"].as_str().unwrap_or_default())
+                .to_owned()
+        };
+        if runtimes.len() == 1 && bound.is_empty() {
+            let status = if first["active"] == true {
+                ""
+            } else {
+                " · inactive"
+            };
+            return Some(
+                div().max_w_full().min_w_0().child(
+                    crate::ember::ellipsis(
+                        ("model-runtime-summary", index),
+                        format!("{}{status}", name(first)),
+                        cx,
+                    )
+                    .text_size(px(12.))
+                    .text_color(cx.theme().muted_foreground),
+                ),
+            );
+        }
+
+        let active = runtimes.iter().find(|r| r["active"] == true);
+        let default = active
+            .map(|r| format!("Default · {}", name(r)))
+            .unwrap_or_else(|| "Default".to_owned());
+        let mut choices = vec![(None, default.clone())];
+        let mut title = if bound.is_empty() {
+            default
+        } else {
+            bound.to_owned()
+        };
+        let mut inactive = !bound.is_empty();
+        for runtime in runtimes {
+            let key = text(&runtime["id"]);
+            let label = name(runtime);
+            if key == bound {
+                title = label.clone();
+                inactive = runtime["active"] != true;
+            }
+            let status = if runtime["active"] == true {
+                "active"
+            } else {
+                "inactive"
+            };
+            let fork = runtime["repository"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|repo| format!(" · {repo}"))
+                .unwrap_or_default();
+            choices.push((Some(key), format!("{label} · {status}{fork}")));
+        }
+
+        let weak = cx.weak_entity();
+        let model = id.to_owned();
+        let current = bound.to_owned();
+        let trigger = crate::ember::button(("library-runtime", index))
+            .secondary()
+            .small()
+            .disabled(self.busy)
+            .tooltip(format!("Choose runtime · {title}"))
+            .child(
+                crate::ember::middle_ellipsis(("runtime-label", index), title, cx).max_w(px(196.)),
+            )
+            .child(Icon::new(Glyph::ChevronDown).small())
+            .dropdown_menu(move |mut menu, _, _| {
+                for (binding, label) in &choices {
+                    let weak = weak.clone();
+                    let model = model.clone();
+                    let binding = binding.clone();
+                    let selected = binding.as_deref().unwrap_or_default() == current;
+                    menu = menu.item(
+                        PopupMenuItem::new(label.clone())
+                            .checked(selected)
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |view, cx| {
+                                    if !view.busy && !selected && view.page == Page::Models {
+                                        view.start(Job::Work(Command::ModelManage(
+                                            requests::Edit::SetBinding(
+                                                model.clone(),
+                                                binding.clone(),
+                                            ),
+                                        )));
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
+        Some(
+            row()
+                .gap_1()
+                .flex_wrap()
+                .child(trigger)
+                .when(inactive, |r| {
+                    r.child(
+                        caption("Inactive · activate in Runtimes or choose Default", cx)
+                            .text_color(cx.theme().warning),
+                    )
+                }),
+        )
+    }
+
     fn models(&self, cx: &Context<Self>) -> impl IntoElement {
         let downloads = self.page == Page::Downloads;
         let mut panel = column()
@@ -124,10 +247,12 @@ impl Desktop {
             let mut library = section_card(cx)
                 .child(
                     row()
+                        .w_full()
+                        .flex_wrap()
                         .gap_2()
                         .child(
                             column()
-                                .flex_1()
+                                .flex_1().min_w(px(140.))
                                 .child(
                                     div()
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -146,10 +271,13 @@ impl Desktop {
                 )
                 .child(
                     row()
+                        .w_full()
+                        .flex_wrap()
                         .gap_2()
                         .child(
                             div()
                                 .flex_1()
+                                .min_w(px(140.))
                                 .child(crate::ember::field(&self.manage.model_filter, cx).small()),
                         )
                         .child(
@@ -265,7 +393,7 @@ impl Desktop {
                             .gap_2()
                             .min_w_0()
                             .child(
-                                crate::ember::ellipsis(("model-name", i), name.clone(), cx)
+                                crate::observed(crate::ember::middle_ellipsis(("model-name", i), name, cx)
                                     .flex_1()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::MEDIUM)
@@ -273,8 +401,13 @@ impl Desktop {
                                         cx.theme().primary
                                     } else {
                                         cx.theme().foreground
-                                    }),
+                                    })),
                             )
+                    )
+                    .child(
+                        row()
+                            .gap_1()
+                            .flex_wrap()
                             .when(loading_this, |r| {
                                 r.child(crate::ember::badge(
                                     "Loading…",
@@ -316,18 +449,7 @@ impl Desktop {
                                     crate::ember::Tone::Accent,
                                     cx,
                                 ))
-                            }),
-                    )
-                    .child(
-                        row()
-                            .gap_2()
-                            .min_w_0()
-                            .child(
-                                crate::ember::middle_ellipsis(("model-id", i), id.clone(), cx)
-                                    .flex_1()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .text_size(px(11.)),
-                            )
+                            })
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -338,12 +460,7 @@ impl Desktop {
                                     })
                                     .text_size(px(11.))
                                     .child(size_label),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .gap_1()
-                            .flex_wrap()
+                            )
                             .when(external, |r| {
                                 r.child(crate::ember::badge(
                                     "External folder",
@@ -356,6 +473,8 @@ impl Desktop {
                             })),
                     );
                 let mut line = row()
+                    .w_full()
+                    .min_w_0()
                     .gap_2()
                     .pt_2()
                     .border_t_1()
@@ -380,7 +499,8 @@ impl Desktop {
                             .ghost()
                             .cursor_pointer()
                             .px_1()
-                            .h(px(42.))
+                            .h_auto()
+                            .py_1()
                             .flex_1()
                             .min_w_0()
                             .accessibility_label(id.clone())
@@ -414,6 +534,8 @@ impl Desktop {
                     }
                     content
                 };
+                let identity = line;
+                let mut line = row().w_full().min_w_0().gap_1().flex_wrap();
                 let deleting = self.manage.deleting_model.as_deref() == Some(id.as_str());
                 let del_id = id.clone();
                 let copy_id = id.clone();
@@ -472,171 +594,13 @@ impl Desktop {
                             })),
                     )
                 };
-                let compatible: Vec<(usize, &Value)> = entries(&self.panel["runtimes"])
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, runtime)| runtime["engine"] == engine)
-                    .collect();
-                if !compatible.is_empty() && !engine.is_empty() {
-                    let bound = self.panel["bindings"][id.as_str()]
-                        .as_str()
-                        .unwrap_or_default();
-                    let runtime_name = |runtime: &Value| {
-                        let runtime_id = text(&runtime["id"]);
-                        runtime["label"]
-                            .as_str()
-                            .filter(|label| !label.is_empty())
-                            .map(str::to_owned)
-                            .unwrap_or(runtime_id)
-                    };
-                    let runtime_tooltip = |runtime: &Value| {
-                        let mut parts = vec![text(&runtime["id"])];
-                        if runtime["active"] == true {
-                            parts.push("Active runtime".into());
-                        } else {
-                            parts.push("Not active".into());
-                        }
-                        if let Some(repository) = runtime["repository"]
-                            .as_str()
-                            .filter(|repo| !repo.is_empty())
-                        {
-                            parts.push(format!("Fork: {repository}"));
-                        }
-                        if let Some(target) = runtime["target"].as_str().filter(|t| !t.is_empty()) {
-                            parts.push(format!("Target: {target}"));
-                        }
-                        parts.join(" · ")
-                    };
-                    let active_runtime = compatible
-                        .iter()
-                        .find(|(_, runtime)| runtime["active"] == true)
-                        .map(|(_, runtime)| runtime_name(runtime));
-                    if compatible.len() == 1 {
-                        let (_, runtime) = compatible[0];
-                        let label = runtime_name(runtime);
-                        let mut summary = if runtime["active"] == true {
-                            format!("Runtime · {label} · active")
-                        } else {
-                            format!("Runtime · {label} · inactive")
-                        };
-                        if runtime["repository"].as_str().is_some_and(|repo| !repo.is_empty()) {
-                            summary.push_str(" · fork");
-                        }
-                        let mut runtime_row = row()
-                            .gap_1()
-                            .items_center()
-                            .flex_wrap()
-                            .child(
-                                crate::ember::ellipsis(
-                                    ("model-runtime-summary", i),
-                                    summary,
-                                    cx,
-                                )
-                            );
-                        if (bound.is_empty() || bound == text(&runtime["id"]))
-                            && runtime["active"] != true
-                            && let Some(active) = active_runtime.clone()
-                        {
-                            runtime_row = runtime_row.child(caption(
-                                format!("Model uses Default, which resolves to the active runtime ({active})."),
-                                cx,
-                            ));
-                        }
-                        line = line.child(runtime_row);
-                    } else {
-                        let mut runtime_row = row().gap_1().flex_wrap().items_center();
-                        runtime_row = runtime_row.child(
-                            control(
-                                ("model-binding-default", i),
-                                active_runtime
-                                    .as_ref()
-                                    .map(|active| format!("Default · {active}"))
-                                    .unwrap_or_else(|| "Default".to_owned()),
-                                bound.is_empty(),
-                                cx,
-                            )
-                            .tooltip("Use the active runtime for this engine")
-                            .disabled(self.busy)
-                            .on_click(cx.listener({
-                                let id = id.clone();
-                                move |v, _, _, cx| {
-                                    v.start(Job::Work(Command::ModelManage(
-                                        requests::Edit::SetBinding(id.clone(), None),
-                                    )));
-                                    cx.notify();
-                                }
-                            })),
-                        );
-                        for (j, (_, runtime)) in compatible.iter().enumerate() {
-                            let runtime_id = text(&runtime["id"]);
-                            let mut label = runtime_name(runtime);
-                            if runtime["active"] == true {
-                                label.push_str(" · active");
-                            } else {
-                                label.push_str(" · inactive");
-                            }
-                            if runtime["repository"]
-                                .as_str()
-                                .is_some_and(|repo| !repo.is_empty())
-                            {
-                                label.push_str(" · fork");
-                            }
-                            let tooltip = runtime_tooltip(runtime);
-                            runtime_row = runtime_row.child(
-                                control(
-                                    ("model-binding", i * 64 + j),
-                                    label,
-                                    bound == runtime_id.as_str(),
-                                    cx,
-                                )
-                                    .tooltip(tooltip.clone())
-                                    .accessibility_label(tooltip)
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener({
-                                        let id = id.clone();
-                                        let runtime_id = runtime_id.clone();
-                                        move |v, _, _, cx| {
-                                            v.start(Job::Work(Command::ModelManage(
-                                                requests::Edit::SetBinding(
-                                                    id.clone(),
-                                                    Some(runtime_id.clone()),
-                                                ),
-                                            )));
-                                            cx.notify();
-                                        }
-                                    })),
-                            );
-                        }
-                        let bound_runtime = compatible
-                            .iter()
-                            .find(|(_, runtime)| text(&runtime["id"]) == bound);
-                        let bound_inactive = bound_runtime
-                            .is_some_and(|(_, runtime)| runtime["active"] != true);
-                        if bound_inactive {
-                            let label = bound_runtime.map(|(_, r)| runtime_name(r)).unwrap_or_default();
-                            runtime_row = runtime_row.child(crate::ember::notice_kind(
-                                format!(
-                                    "Bound to {label}, which is not the active runtime. Activate it in Runtimes or choose Default."
-                                ),
-                                crate::ember::NoticeKind::Warning,
-                                cx,
-                            ));
-                        } else if let Some(active) = active_runtime.as_deref()
-                            && bound.is_empty()
-                        {
-                            runtime_row = row()
-                                .gap_1()
-                                .flex_wrap()
-                                .child(runtime_row)
-                                .child(caption(format!("Uses active runtime · {active}"), cx));
-                        }
-                        line = line.child(runtime_row);
-                    }
+                if let Some(runtime) = self.library_runtime(&id, engine, i, cx) {
+                    line = line.child(runtime);
                 }
                 let copy_key = format!("copy-model-{i}");
                 let copied = self.copy_feedback_is_copied(&copy_key);
-                library = library.child(
-                    line.child(crate::ember::copy_button(
+                let actions = line
+                    .child(crate::ember::copy_button(
                         ("copy-model", i),
                         copy_key,
                         "Copy ID",
@@ -651,7 +615,14 @@ impl Desktop {
                         cx,
                     ))
                     .when_some(reveal, |line, button| line.child(button))
-                    .when(m["read_only"] != true, |line| line.child(del_btn)),
+                    .when(m["read_only"] != true, |line| line.child(del_btn));
+                library = library.child(
+                    column()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1()
+                        .child(identity)
+                        .child(actions),
                 );
             }
             panel = panel
@@ -3325,7 +3296,19 @@ impl Desktop {
                             v.toggle_hub_description(desc_repo.clone(), cx);
                         })),
                 )
-                .child(hub_fit_badge(fit, cx))
+                .when(fit != HubFit::Unknown, |r| r.child(hub_fit_badge(fit, cx)))
+                .when_some(model["estimated_memory_bytes"].as_u64(), |r, bytes| {
+                    let basis = if entries(&model["tags"]).iter().any(|tag| tag == "gguf") {
+                        "Q4 weights"
+                    } else {
+                        "weights"
+                    };
+                    r.child(caption(
+                        format!("~{} {basis}", downloads::format_bytes(bytes)),
+                        cx,
+                    ))
+                })
+                .when(fit == HubFit::Unknown && file_engine, |r| r.child(caption("Choose a file to check fit", cx)))
                 .when(!text(&model["author"]).is_empty(), |r| {
                     r.child(caption(format!("by {}", text(&model["author"])), cx))
                 })
