@@ -2552,6 +2552,8 @@ impl Database {
                 before_text: None,
                 after_text: Some(trimmed.to_owned()),
                 tags: tags.clone(),
+                before_kind: None,
+                before_source: None,
             });
         }
 
@@ -2588,18 +2590,20 @@ impl Database {
                 before_text: Some(before),
                 after_text: Some(trimmed.to_owned()),
                 tags: vec![],
+                before_kind: None,
+                before_source: None,
             });
         }
 
         for id in &proposal.deletes {
-            let existing: Option<(String, i64, String)> = sqlx::query_as(
-                "SELECT text, pinned, tags_json FROM memories WHERE id = ? AND user_id = ?",
+            let existing: Option<(String, i64, String, String, String)> = sqlx::query_as(
+                "SELECT text, pinned, tags_json, kind, source FROM memories WHERE id = ? AND user_id = ?",
             )
             .bind(id)
             .bind(user_id)
             .fetch_optional(&mut *tx)
             .await?;
-            let Some((before, pinned, tags_json)) = existing else {
+            let Some((before, pinned, tags_json, kind, source)) = existing else {
                 continue;
             };
             if pinned != 0 {
@@ -2620,6 +2624,8 @@ impl Database {
                     before_text: Some(before),
                     after_text: None,
                     tags,
+                    before_kind: Some(kind),
+                    before_source: Some(source),
                 });
             }
         }
@@ -2770,13 +2776,17 @@ impl Database {
                 "deleted" => {
                     if let Some(ref before) = change.before_text {
                         let tags_json = serde_json::to_string(&change.tags)?;
+                        let kind = change.before_kind.as_deref().unwrap_or("fact");
+                        let source = change.before_source.as_deref().unwrap_or("manual");
                         sqlx::query(
                             "INSERT OR IGNORE INTO memories(id, text, kind, pinned, tags_json, source, user_id)
-                             VALUES (?, ?, 'fact', 0, ?, 'dreaming', ?)",
+                             VALUES (?, ?, ?, 0, ?, ?, ?)",
                         )
                         .bind(&change.memory_id)
                         .bind(before)
+                        .bind(kind)
                         .bind(tags_json)
+                        .bind(source)
                         .bind(user_id)
                         .execute(&mut *tx)
                         .await?;

@@ -325,7 +325,7 @@ impl RunSummary {
                 || (call_id.is_none()
                     && tool.is_some()
                     && entry["tool"] == tool.unwrap_or_default()
-                    && entry["status"] == "running")
+                    && matches!(entry["status"].as_str(), Some("running" | "proposed")))
         })
     }
 
@@ -675,5 +675,23 @@ mod tests {
         assert_eq!(fields["approvals_auto_approved"], 1);
         assert_eq!(fields["approvals"][1]["auto_approved"], true);
         assert_eq!(fields["approvals"][1]["reason"], "safe");
+    }
+
+    #[test]
+    fn summary_merges_proposed_and_started_tool_calls_without_call_id() {
+        let mut summary = RunSummary::default();
+        summary.observe(
+            "tool-call-proposed",
+            &json!({"tool":"bash","args":{"command":"pwd"}}),
+        );
+        summary.observe(
+            "tool-started",
+            &json!({"tool":"bash","args":{"command":"pwd"}}),
+        );
+        summary.observe("tool-completed", &json!({"tool":"bash"}));
+        let fields = summary.finish().event_fields();
+        assert_eq!(fields["tool_call_count"], 1);
+        assert_eq!(fields["tool_calls"].as_array().unwrap().len(), 1);
+        assert_eq!(fields["tool_calls"][0]["status"], "completed");
     }
 }

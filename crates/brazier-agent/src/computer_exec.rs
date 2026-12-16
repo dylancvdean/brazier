@@ -491,6 +491,10 @@ impl ComputerBroker {
             .iter()
             .any(|existing| existing == fact)
         {
+            anyhow::ensure!(
+                session.record.memories.len() < 200,
+                "session memory limit reached (200 entries)"
+            );
             session.record.memories.push(fact.to_owned());
         }
         session.record.updated_at = now_stamp();

@@ -95,14 +95,14 @@ pub(crate) async fn disconnect_revoked_clients(
     if ids.is_empty() {
         return;
     }
-    for id in ids {
-        requests.cancel(id);
-    }
     let voice = runtime.voice_state().await;
     if let Some(session) = voice.sessions.active_session().await
         && ids.iter().any(|id| id == session.owner_client_id())
         && let Err(error) = voice.sessions.end_session(&session.id).await
     {
         tracing::warn!(%error, "could not stop revoked client's voice session");
+    }
+    for id in ids {
+        requests.cancel(id);
     }
 }

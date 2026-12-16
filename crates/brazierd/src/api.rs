@@ -1235,8 +1235,17 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
         return StatusCode::NOT_FOUND.into_response();
     }
     let permit = context.client_id.as_deref().and_then(|id| {
-        let is_self_revocation = request.method() == axum::http::Method::DELETE
-            && request.uri().path().strip_prefix("/api/v1/auth/clients/") == Some(id);
+        let is_self_revocation = (request.method() == axum::http::Method::DELETE
+            && request.uri().path().strip_prefix("/api/v1/auth/clients/") == Some(id))
+            || (matches!(
+                *request.method(),
+                axum::http::Method::DELETE | axum::http::Method::POST
+            ) && request
+                .uri()
+                .path()
+                .strip_prefix("/api/v1/auth/users/")
+                .and_then(|rest| rest.strip_suffix("/devices"))
+                == Some(context.user_id.as_str()));
         (!is_self_revocation).then(|| state.client_requests.register(id))
     });
     if let Some(id) = context.client_id.as_deref()
@@ -1527,21 +1536,26 @@ async fn host_access_json(
 }
 
 fn host_computer_name() -> String {
-    let from_command = std::process::Command::new("hostname")
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .filter(|name| !name.is_empty());
-    from_command
-        .or_else(|| {
-            std::env::var("COMPUTERNAME")
+    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let from_command = std::process::Command::new("hostname")
+                .output()
                 .ok()
-                .or_else(|| std::env::var("HOSTNAME").ok())
-                .map(|name| name.trim().to_owned())
-                .filter(|name| !name.is_empty())
+                .filter(|output| output.status.success())
+                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+                .filter(|name| !name.is_empty());
+            from_command
+                .or_else(|| {
+                    std::env::var("COMPUTERNAME")
+                        .ok()
+                        .or_else(|| std::env::var("HOSTNAME").ok())
+                        .map(|name| name.trim().to_owned())
+                        .filter(|name| !name.is_empty())
+                })
+                .unwrap_or_else(|| "Brazier daemon".to_owned())
         })
-        .unwrap_or_else(|| "Brazier daemon".to_owned())
+        .clone()
 }
 
 fn require_admin(auth: &AuthContext) -> ApiResult<()> {
@@ -3607,20 +3621,27 @@ async fn clear_huggingface_token(State(state): State<AppState>) -> ApiResult<Jso
 /// being open; each repository is checked at most once per interval and no more
 /// than [`crate::hf_access::MAX_CHECKS`] times in total.
 pub async fn check_hf_access(state: &AppState) {
-    let mut requests = crate::hf_access::load(&state.data_dir);
+    let snapshot = crate::hf_access::load(&state.data_dir);
     let now = crate::hf_access::now_seconds();
-    let mut changed = false;
-    for request in &mut requests {
-        if crate::hf_access::expired(request) || !crate::hf_access::due(request, now) {
-            continue;
-        }
-        request.granted =
-            crate::hf_access::access_granted(&state.http, &state.data_dir, &request.repo_id).await;
-        request.checks += 1;
-        request.last_checked_at = now;
-        changed = true;
+    let targets: Vec<String> = snapshot
+        .into_iter()
+        .filter(|request| {
+            !request.granted
+                && !crate::hf_access::expired(request)
+                && crate::hf_access::due(request, now)
+        })
+        .map(|request| request.repo_id)
+        .collect();
+    if targets.is_empty() {
+        return;
     }
-    if changed && let Err(error) = crate::hf_access::save(&state.data_dir, &requests).await {
+    let mut updates = Vec::with_capacity(targets.len());
+    for repo_id in targets {
+        let granted =
+            crate::hf_access::access_granted(&state.http, &state.data_dir, &repo_id).await;
+        updates.push((repo_id, granted, now));
+    }
+    if let Err(error) = crate::hf_access::apply_check_results(&state.data_dir, &updates).await {
         tracing::warn!(%error, "failed to persist HF access checks");
     }
 }
@@ -3713,36 +3734,40 @@ async fn check_hf_access_request(
     if let Some(repo_id) = body.repo_id.as_deref() {
         crate::models_store::validate_repo_id(repo_id).map_err(ApiError::bad_request)?;
     }
-    let mut requests = crate::hf_access::load(&state.data_dir);
+    let snapshot = crate::hf_access::load(&state.data_dir);
     if let Some(repo_id) = body.repo_id.as_deref()
-        && requests.iter().all(|item| item.repo_id != repo_id)
+        && snapshot.iter().all(|item| item.repo_id != repo_id)
     {
         return Err(ApiError::not_found(format!(
             "no access request recorded for `{repo_id}`"
         )));
     }
     let now = crate::hf_access::now_seconds();
-    let mut checked = 0usize;
-    for request in &mut requests {
-        if let Some(repo_id) = body.repo_id.as_deref()
-            && request.repo_id != repo_id
-        {
-            continue;
-        }
-        if crate::hf_access::expired(request) {
-            continue;
-        }
-        request.granted =
-            crate::hf_access::access_granted(&state.http, &state.data_dir, &request.repo_id).await;
-        request.checks = request.checks.saturating_add(1);
-        request.last_checked_at = now;
-        checked += 1;
+    let targets: Vec<String> = snapshot
+        .iter()
+        .filter(|request| {
+            if let Some(repo_id) = body.repo_id.as_deref() {
+                request.repo_id == repo_id && !crate::hf_access::expired(request)
+            } else {
+                !request.granted && !crate::hf_access::expired(request)
+            }
+        })
+        .map(|request| request.repo_id.clone())
+        .collect();
+    let mut updates = Vec::with_capacity(targets.len());
+    for repo_id in targets {
+        let granted =
+            crate::hf_access::access_granted(&state.http, &state.data_dir, &repo_id).await;
+        updates.push((repo_id, granted, now));
     }
-    if checked > 0 {
-        crate::hf_access::save(&state.data_dir, &requests)
+    let checked = updates.len();
+    let requests = if updates.is_empty() {
+        crate::hf_access::load(&state.data_dir)
+    } else {
+        crate::hf_access::apply_check_results(&state.data_dir, &updates)
             .await
-            .map_err(ApiError::internal)?;
-    }
+            .map_err(ApiError::internal)?
+    };
     let data: Vec<Value> = match body.repo_id.as_deref() {
         Some(repo_id) => requests
             .iter()
@@ -3865,8 +3890,10 @@ async fn test_remote_connection(
 }
 
 /// Test an unsaved remote connection draft without storing it. If the draft
-/// names an existing connection and omits the API key, reuse the stored key so
-/// editing a label or URL can still be tested.
+/// names an existing connection on the same origin and omits the API key, reuse
+/// the stored key so editing a label or path can still be tested. Explicit
+/// empty strings clear the secret, and stored keys are never sent to a
+/// different origin.
 async fn test_remote_connection_draft(
     State(state): State<AppState>,
     Json(request): Json<RemoteConnectionRequest>,
@@ -3879,11 +3906,41 @@ async fn test_remote_connection_draft(
         remote::normalize_id(&request.id)
             .map_err(|error| ApiError::bad_request(format!("{error:#}")))?
     };
-    let existing = remote::find(&state.data_dir, &id);
-    let api_key = request
-        .api_key
-        .filter(|key| !key.is_empty())
-        .or_else(|| existing.as_ref().and_then(|entry| entry.api_key.clone()));
+    let existing = if request.id.trim().is_empty() {
+        None
+    } else {
+        remote::find(&state.data_dir, &id)
+    };
+    let same_origin = existing.as_ref().is_some_and(|entry| {
+        let draft_origin = reqwest::Url::parse(&base_url).ok().map(|u| u.origin());
+        let saved_origin = reqwest::Url::parse(&entry.base_url)
+            .ok()
+            .map(|u| u.origin());
+        draft_origin.is_some() && draft_origin == saved_origin
+    });
+    let api_key = match request.api_key {
+        Some(key) => {
+            let trimmed = key.trim().to_owned();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        None if same_origin => existing.as_ref().and_then(|entry| entry.api_key.clone()),
+        None => None,
+    };
+    let certificate_sha256 = match request.certificate_sha256 {
+        Some(pin) => {
+            let normalized = pin.trim().to_ascii_lowercase();
+            (!normalized.is_empty()).then_some(normalized)
+        }
+        None => {
+            let saved_pin = existing.and_then(|entry| entry.certificate_sha256);
+            if saved_pin.is_some() && !same_origin {
+                return Err(ApiError::bad_request(
+                    "changing the origin of a pinned connection requires an explicit certificate pin",
+                ));
+            }
+            saved_pin
+        }
+    };
     let connection = remote::StoredConnection {
         id,
         label: request.label,
@@ -3891,10 +3948,10 @@ async fn test_remote_connection_draft(
         api_key,
         enabled: true,
         llama_cpp_compatible: request.llama_cpp_compatible,
-        certificate_sha256: request
-            .certificate_sha256
-            .or_else(|| existing.and_then(|entry| entry.certificate_sha256)),
+        certificate_sha256,
     };
+    remote::validate_connection_transport(&connection)
+        .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
     match remote::fetch_model_names(&state.http, &connection).await {
         Ok(models) => Ok(Json(json!({ "reachable": true, "models": models }))),
         Err(error) => Ok(Json(json!({
@@ -4755,6 +4812,8 @@ const COMPUTER_USE_RECIPES_JSON: &str = include_str!("../../../model-recipes/com
 async fn computer_setup(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    client: ClientAddr,
+    headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     let recipes: Value =
         serde_json::from_str(COMPUTER_USE_RECIPES_JSON).map_err(ApiError::internal)?;
@@ -4796,7 +4855,13 @@ async fn computer_setup(
             "requirement": "Computer Use drives an isolated Chromium-family browser (Chromium or Google Chrome). Install Chromium or Google Chrome, or set BRAZIER_CHROMIUM_PATH to a working executable.",
             "env": "BRAZIER_CHROMIUM_PATH",
         },
-        "local_control": auth.owner,
+        "local_control": require_local_control(
+            &state,
+            &auth,
+            &headers,
+            client_is_loopback(&client),
+        )
+        .is_ok(),
         "preferences": {
             "action_settle_delay_ms": computer_settle_delay(stored_preference.as_ref()),
             "max_screenshots_kept": computer_screenshots_kept(stored_preference.as_ref()),
@@ -6788,6 +6853,7 @@ struct SetupBundleInstall {
 struct StartRecommendationSetupRequest {
     recommendation_id: String,
     categories: Vec<String>,
+    #[serde(default)]
     works: Vec<crate::download_queue::QueuedWork>,
     #[serde(default)]
     bundles: Vec<SetupBundleInstall>,
@@ -7122,7 +7188,8 @@ fn installed_model_id_for_setup(setup: &recommendations::RecommendationSetup) ->
             crate::download_queue::QueuedWork::SdcppBundle(bundle) => {
                 return Some(bundle.model_id());
             }
-            crate::download_queue::QueuedWork::Mlx(snapshot) => {
+            crate::download_queue::QueuedWork::Mlx(snapshot)
+            | crate::download_queue::QueuedWork::Voice(snapshot) => {
                 return Some(format!("{}:{}", snapshot.engine, snapshot.repo_id));
             }
             _ => continue,
@@ -20469,6 +20536,217 @@ done
 
         let (_, body) = json_request(&app, "GET", "/api/v1/huggingface/access", json!({})).await;
         assert_eq!(body["data"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn draft_connection_test_never_leaks_stored_key_to_new_origin_or_when_cleared() {
+        use axum::routing::get as axum_get;
+        use std::sync::Mutex;
+
+        let captured = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let make_server = |captured: Arc<Mutex<Vec<Option<String>>>>| async move {
+            let app = Router::new().route(
+                "/v1/models",
+                axum_get({
+                    let captured = captured.clone();
+                    move |headers: HeaderMap| {
+                        let captured = captured.clone();
+                        async move {
+                            let auth = headers
+                                .get(axum::http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            captured.lock().unwrap().push(auth);
+                            Json(json!({ "data": [{ "id": "demo" }] }))
+                        }
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (format!("http://127.0.0.1:{}/v1", addr.port()), handle)
+        };
+
+        let (origin_a, _h_a) = make_server(captured.clone()).await;
+        let (origin_b, _h_b) = make_server(captured.clone()).await;
+
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        remote::upsert(
+            dir.path(),
+            remote::StoredConnection {
+                id: "prod".to_owned(),
+                label: "Prod".to_owned(),
+                base_url: origin_a.clone(),
+                api_key: Some("super-secret-key".to_owned()),
+                enabled: true,
+                llama_cpp_compatible: false,
+                certificate_sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        let app = router(state);
+
+        // Same origin + omitted key reuses stored secret.
+        let (status, body) = json_request(
+            &app,
+            "POST",
+            "/api/v1/remote/connections/test",
+            json!({ "id": "prod", "label": "Prod", "base_url": origin_a }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["reachable"], true);
+
+        // Same origin + explicit empty string clears secret (must not reuse).
+        let (status, body) = json_request(
+            &app,
+            "POST",
+            "/api/v1/remote/connections/test",
+            json!({ "id": "prod", "label": "Prod", "base_url": origin_a, "api_key": "" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["reachable"], true);
+
+        // Different origin + omitted key must NOT send stored secret.
+        let (status, body) = json_request(
+            &app,
+            "POST",
+            "/api/v1/remote/connections/test",
+            json!({ "id": "prod", "label": "Prod", "base_url": origin_b }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["reachable"], true);
+
+        let seen = captured.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![Some("Bearer super-secret-key".to_owned()), None, None,]
+        );
+    }
+
+    #[tokio::test]
+    async fn automation_settings_preserves_custom_timezone_on_window_update_and_clear() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state);
+
+        let (status, saved) = json_request(
+            &app,
+            "PUT",
+            "/api/v1/automations/settings",
+            json!({ "timezone": "Custom/Zone", "utc_offset_minutes": 90 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["timezone"], "Custom/Zone");
+        assert_eq!(saved["utc_offset_minutes"], 90);
+
+        let (status, updated) = json_request(
+            &app,
+            "PUT",
+            "/api/v1/automations/settings",
+            json!({ "window_start_hour": 22, "window_end_hour": 6 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["timezone"], "Custom/Zone");
+        assert_eq!(updated["utc_offset_minutes"], 90);
+
+        let (status, cleared) = json_request(
+            &app,
+            "PUT",
+            "/api/v1/automations/settings",
+            json!({ "window_start_hour": null, "window_end_hour": null }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{cleared}");
+        assert_eq!(cleared["timezone"], "Custom/Zone");
+        assert_eq!(cleared["utc_offset_minutes"], 90);
+    }
+
+    #[test]
+    fn installed_model_id_recognizes_voice_work_and_bundles_only_setup_request() {
+        let setup = recommendations::RecommendationSetup {
+            id: "s1".to_owned(),
+            recommendation_id: "voice:fish".to_owned(),
+            categories: vec!["voice".to_owned()],
+            status: "completed".to_owned(),
+            error: None,
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            updated_at: "2026-01-01T00:00:00Z".to_owned(),
+            steps: vec![recommendations::RecommendationSetupStep {
+                kind: "voice".to_owned(),
+                label: "Voice snapshot".to_owned(),
+                status: "completed".to_owned(),
+                job_id: None,
+                payload: serde_json::to_value(crate::download_queue::QueuedWork::Voice(
+                    brazier_runtime::download::MlxDownloadRequest {
+                        repo_id: "fishaudio/realtime1-mini-thinker".to_owned(),
+                        engine: "vllm-omni".to_owned(),
+                        revision: "main".to_owned(),
+                    },
+                ))
+                .unwrap(),
+            }],
+        };
+        assert_eq!(
+            installed_model_id_for_setup(&setup).as_deref(),
+            Some("vllm-omni:fishaudio/realtime1-mini-thinker")
+        );
+        let parsed: StartRecommendationSetupRequest = serde_json::from_value(json!({
+            "recommendation_id": "image:flux",
+            "categories": ["image"],
+            "bundles": [],
+            "required_bytes": 100
+        }))
+        .unwrap();
+        assert!(parsed.works.is_empty());
+    }
+
+    #[tokio::test]
+    async fn self_revocation_via_user_devices_endpoint_succeeds() {
+        let dir = tempdir().unwrap();
+        let mut state = test_state(dir.path()).await;
+        state.api_keys = vec!["owner-key".into()];
+        let user = state.db.create_user("Alice", false).await.unwrap();
+        let pairing = state
+            .db
+            .create_pairing_request_for(
+                &user.id,
+                "Alice Phone",
+                &[
+                    crate::client_auth::ClientScope::Inference,
+                    crate::client_auth::ClientScope::Management,
+                ],
+                600,
+            )
+            .await
+            .unwrap();
+        let issued = state
+            .db
+            .claim_pairing_request(&pairing.request.id, &pairing.code)
+            .await
+            .unwrap();
+        let app = router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/auth/users/{}/devices", user.id))
+                    .header("authorization", format!("Bearer {}", issued.api_key))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     mod user_isolation {

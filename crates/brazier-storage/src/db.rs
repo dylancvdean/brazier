@@ -31,13 +31,29 @@ fn snippet_around(text: &str, needle_lower: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let lower = trimmed.to_lowercase();
-    let byte_index = lower.find(needle_lower).unwrap_or(0);
-    // Convert the lowercase byte index back to a char boundary in the original.
-    let char_index = lower[..byte_index.min(lower.len())].chars().count();
     let chars: Vec<char> = trimmed.chars().collect();
-    let start = char_index.saturating_sub(48);
-    let end = (char_index + needle_lower.chars().count() + 96).min(chars.len());
+    // Map every byte offset of the lowercased string back to its original char
+    // index so expanding Unicode lowercases (e.g. 'İ' -> "i\u{0307}") stay in
+    // bounds and centered on the actual match.
+    let mut lower = String::with_capacity(trimmed.len());
+    let mut byte_to_char: Vec<usize> = Vec::with_capacity(trimmed.len() + 1);
+    for (idx, ch) in chars.iter().enumerate() {
+        for lc in ch.to_lowercase() {
+            lower.push(lc);
+            byte_to_char.resize(lower.len(), idx);
+        }
+    }
+    byte_to_char.push(chars.len());
+    let (match_start, match_end) = if let Some(byte_index) = lower.find(needle_lower) {
+        let start_char = byte_to_char[byte_index];
+        let end_byte = (byte_index + needle_lower.len()).min(lower.len());
+        let end_char = byte_to_char[end_byte].max(start_char);
+        (start_char, end_char)
+    } else {
+        (0, 0)
+    };
+    let start = match_start.saturating_sub(48).min(chars.len());
+    let end = match_end.saturating_add(96).min(chars.len()).max(start);
     let mut snippet: String = chars[start..end].iter().collect();
     snippet = snippet.replace(['\n', '\r', '\t'], " ");
     if start > 0 {
@@ -1410,6 +1426,8 @@ impl Database {
         }
         let quoted = serde_json::to_string(raw)?;
         let in_json = format!("%{}%", Self::escape_like(&quoted[1..quoted.len() - 1]));
+        let max_matches = limit.clamp(1, 200) as usize;
+        let candidate_limit = (max_matches.saturating_mul(4)).clamp(max_matches, 800) as i64;
         let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
             r#"SELECT m.conversation_id, m.id, m.role, m.content_json, m.created_at
                FROM messages m
@@ -1421,14 +1439,17 @@ impl Database {
         )
         .bind(user_id)
         .bind(&in_json)
-        .bind(limit.clamp(1, 200))
+        .bind(candidate_limit)
         .fetch_all(&self.pool)
         .await?;
         let needle = raw.to_lowercase();
-        let mut matches = Vec::with_capacity(rows.len());
+        let mut matches = Vec::with_capacity(rows.len().min(max_matches));
         for (conversation_id, message_id, role, content_json, created_at) in rows {
             let content: Value = serde_json::from_str(&content_json).unwrap_or(Value::Null);
             let text = brazier_protocol::types::text_from_content(&content);
+            if !text.to_lowercase().contains(&needle) {
+                continue;
+            }
             let snippet = snippet_around(&text, &needle);
             matches.push(ConversationSearchMatch {
                 conversation_id,
@@ -1437,6 +1458,9 @@ impl Database {
                 snippet,
                 created_at,
             });
+            if matches.len() >= max_matches {
+                break;
+            }
         }
         Ok(matches)
     }
@@ -3128,5 +3152,36 @@ mod tests {
         assert_eq!(export.blobs[0].original_name.as_deref(), Some("notes.txt"));
         let imported = db.import_conversation(dir.path(), export).await.unwrap();
         assert_eq!(db.list_messages(&imported.id).await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn snippet_around_handles_expanding_unicode_lowercase_without_panicking() {
+        let prefix: String = std::iter::repeat_n('İ', 60).collect();
+        let text = format!("{prefix}needle tail");
+        let snippet = snippet_around(&text, "needle");
+        assert!(snippet.contains("needle"), "got snippet: {snippet}");
+    }
+
+    #[tokio::test]
+    async fn search_conversation_matches_ignores_multimodal_json_keys() {
+        let (_dir, db) = open().await;
+        let conversation = db.create_conversation("Media chat").await.unwrap();
+        let content = json!([
+            { "type": "text", "text": "hello world" },
+            { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
+        ]);
+        db.create_message(&conversation.id, message(None, Role::User, content))
+            .await
+            .unwrap();
+        let false_hits = db
+            .search_conversation_matches_of(crate::users::ADMIN_USER_ID, "image_url", 20)
+            .await
+            .unwrap();
+        assert!(false_hits.is_empty(), "expected no match on JSON key");
+        let real_hits = db
+            .search_conversation_matches_of(crate::users::ADMIN_USER_ID, "hello", 20)
+            .await
+            .unwrap();
+        assert_eq!(real_hits.len(), 1);
     }
 }

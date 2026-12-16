@@ -164,7 +164,7 @@ pub(super) fn system_timezone_info() -> (String, i32) {
             .args([
                 "-NoProfile",
                 "-Command",
-                "[System.TimeZoneInfo]::Local.BaseUtcOffset.TotalMinutes",
+                "[int][System.TimeZoneInfo]::Local.GetUtcOffset([DateTime]::Now).TotalMinutes",
             ])
             .output()
         && output.status.success()
@@ -175,6 +175,12 @@ pub(super) fn system_timezone_info() -> (String, i32) {
         return (format_utc_offset(minutes), minutes);
     }
     ("UTC".to_owned(), 0)
+}
+
+async fn system_timezone_info_async() -> (String, i32) {
+    tokio::task::spawn_blocking(system_timezone_info)
+        .await
+        .unwrap_or_else(|_| ("UTC".to_owned(), 0))
 }
 
 pub(super) fn format_utc_offset(minutes: i32) -> String {
@@ -298,7 +304,7 @@ async fn overview(
         .await
         .map_err(ApiError::internal)?;
     let host_resources = worker::probe_host_resources(&state, &settings).await;
-    let (system_timezone, system_utc_offset_minutes) = system_timezone_info();
+    let (system_timezone, system_utc_offset_minutes) = system_timezone_info_async().await;
     let dream_last_success_ms = settings.dream_last_success_ms;
     let dream_last_attempt_ms = settings.dream_last_attempt_ms;
 
@@ -339,21 +345,29 @@ async fn update_settings(
     Extension(auth): Extension<AuthContext>,
     Json(mut patch): Json<UpdateAutomationSettings>,
 ) -> ApiResult<Json<AutomationSettings>> {
-    // Enabling a time window without naming a zone uses the host's local time.
-    // Explicit timezone/offset values sent by a client are preserved.
+    // Enabling a time window without naming a zone uses the host's local time,
+    // unless the user already configured a non-default timezone/offset.
+    // Clearing a window (`Some(None)`) or sending explicit values preserves
+    // the configured zone.
+    let setting_window_hour = matches!(patch.window_start_hour, Some(Some(_)))
+        || matches!(patch.window_end_hour, Some(Some(_)));
     let timezone_missing = patch
         .timezone
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .is_none();
-    if (patch.window_start_hour.is_some() || patch.window_end_hour.is_some())
-        && timezone_missing
-        && patch.utc_offset_minutes.is_none()
-    {
-        let (timezone, offset) = system_timezone_info();
-        patch.timezone = Some(timezone);
-        patch.utc_offset_minutes = Some(offset);
+    if setting_window_hour && timezone_missing && patch.utc_offset_minutes.is_none() {
+        let current = state
+            .db
+            .automation_settings(&auth.user_id)
+            .await
+            .map_err(ApiError::internal)?;
+        if current.timezone == "UTC" && current.utc_offset_minutes == 0 {
+            let (timezone, offset) = system_timezone_info_async().await;
+            patch.timezone = Some(timezone);
+            patch.utc_offset_minutes = Some(offset);
+        }
     }
     let saved = state
         .db

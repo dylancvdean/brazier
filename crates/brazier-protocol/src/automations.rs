@@ -491,6 +491,10 @@ pub struct DreamMemoryChange {
     pub after_text: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

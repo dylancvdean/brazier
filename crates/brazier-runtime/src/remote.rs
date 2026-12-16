@@ -200,7 +200,7 @@ pub fn normalize_base_url(url: &str) -> anyhow::Result<String> {
     Ok(url.trim_end_matches("/v1").trim_end_matches('/').to_owned())
 }
 
-fn validate_connection_transport(connection: &StoredConnection) -> anyhow::Result<()> {
+pub fn validate_connection_transport(connection: &StoredConnection) -> anyhow::Result<()> {
     let parsed = reqwest::Url::parse(&connection.base_url)?;
     if let Some(pin) = connection.certificate_sha256.as_deref() {
         anyhow::ensure!(

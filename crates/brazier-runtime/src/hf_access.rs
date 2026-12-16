@@ -65,9 +65,12 @@ pub fn now_seconds() -> u64 {
         .unwrap_or(0)
 }
 
+static ACCESS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Record a repository access request, re-arming its check window if it is
 /// already present (a fresh request deserves a fresh two hours).
 pub async fn add(data_dir: &Path, repo_id: &str) -> anyhow::Result<Vec<AccessRequest>> {
+    let _guard = ACCESS_LOCK.lock().await;
     let mut requests = load(data_dir);
     let now = now_seconds();
     match requests
@@ -94,6 +97,7 @@ pub async fn add(data_dir: &Path, repo_id: &str) -> anyhow::Result<Vec<AccessReq
 
 /// Forget a repository access request.
 pub async fn remove(data_dir: &Path, repo_id: &str) -> anyhow::Result<Vec<AccessRequest>> {
+    let _guard = ACCESS_LOCK.lock().await;
     let requests = load(data_dir);
     let kept: Vec<AccessRequest> = requests
         .into_iter()
@@ -101,6 +105,29 @@ pub async fn remove(data_dir: &Path, repo_id: &str) -> anyhow::Result<Vec<Access
         .collect();
     save(data_dir, &kept).await?;
     Ok(kept)
+}
+
+/// Merge fresh check results back into the current persisted request list
+/// without clobbering concurrent additions or removals.
+pub async fn apply_check_results(
+    data_dir: &Path,
+    updates: &[(String, bool, u64)],
+) -> anyhow::Result<Vec<AccessRequest>> {
+    let _guard = ACCESS_LOCK.lock().await;
+    let mut requests = load(data_dir);
+    let mut changed = false;
+    for (repo_id, granted, checked_at) in updates {
+        if let Some(request) = requests.iter_mut().find(|r| r.repo_id == *repo_id) {
+            request.granted = *granted;
+            request.checks = request.checks.saturating_add(1);
+            request.last_checked_at = *checked_at;
+            changed = true;
+        }
+    }
+    if changed {
+        save(data_dir, &requests).await?;
+    }
+    Ok(requests)
 }
 
 /// Whether a request has used up its check budget.

@@ -117,7 +117,6 @@ fn infer_hub_capabilities(tags: &[String]) -> HubCapabilities {
         "stable-diffusion.cpp",
         "whisper.cpp",
         "streaming-asr",
-        "personaplex",
         "vllm",
         "vllm-omni",
         "fish-mlx",
@@ -1066,9 +1065,11 @@ mod tests {
         assert!(caps.reasoning);
         assert!(caps.input_modalities.contains(&"image".to_owned()));
         assert!(caps.compatible_engines.contains(&"llama.cpp".to_owned()));
+        assert!(!caps.compatible_engines.contains(&"personaplex".to_owned()));
 
         let video = infer_hub_capabilities(&["diffusers".into(), "text-to-video".into()]);
         assert!(video.video_generation);
         assert!(video.output_modalities.contains(&"video".to_owned()));
+        assert!(!video.compatible_engines.contains(&"personaplex".to_owned()));
     }
 }
