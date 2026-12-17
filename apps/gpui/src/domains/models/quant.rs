@@ -139,6 +139,27 @@ pub(super) fn quant_group_name(group: &QuantGroup) -> &str {
     group.key.rsplit('/').next().unwrap_or(&group.key)
 }
 
+/// Keep the format/precision visible so variants remain distinguishable,
+/// without repeating filenames, extensions, shard numbers or directories.
+pub(super) fn variant_label(repo: &str, group: &QuantGroup) -> String {
+    let name = crate::ember::model_name(quant_group_name(group));
+    let name = name.trim_end_matches(".bin");
+    let base = crate::ember::model_name(repo);
+    let base = base
+        .strip_suffix("-GGUF")
+        .or_else(|| base.strip_suffix("-gguf"))
+        .unwrap_or(&base);
+    let tail = name
+        .get(..base.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(&base))
+        .map(|_| name[base.len()..].trim_start_matches(['-', '_', '.']))
+        .unwrap_or(name);
+    if tail.is_empty() {
+        return "Standard".into();
+    }
+    tail.replace('-', " ")
+}
+
 pub(super) fn sort_quant_groups(
     mut groups: Vec<QuantGroup>,
     hardware: &Value,
@@ -202,6 +223,7 @@ mod tests {
             .find(|group| group.key == "UD-Q4_K_M/Inkling-Small-UD-Q4_K_M.gguf")
             .unwrap();
         assert_eq!(quant_group_name(q4), "Inkling-Small-UD-Q4_K_M.gguf");
+        assert_eq!(variant_label("org/Inkling-Small-GGUF", q4), "UD Q4_K_M");
         assert_eq!(q4.size, Some(6000));
         assert_eq!(
             q4.files,

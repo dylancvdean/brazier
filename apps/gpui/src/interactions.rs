@@ -5067,6 +5067,65 @@ async fn configure_unsaved_changes_require_confirmation_before_leaving(cx: &mut 
 }
 
 #[gpui_kit::test]
+async fn download_models_expands_versions_and_queues_the_whole_selection(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let repo = "bartowski/Inkling-2-Mini-GGUF";
+        let parts = ["Inkling-2-Mini-Q4-00001-of-00002.gguf", "Inkling-2-Mini-Q4-00002-of-00002.gguf"];
+        view.update(cx, |v, cx| {
+            v.page = Page::Discover;
+            v.manage.discover_for_engine = "llama.cpp".into();
+            v.manage.discover_results = json!({"data":[{"id":repo}]});
+            v.manage.hub_files.insert(repo.into(), json!({
+                "data":[{"path":parts[0]}, {"path":parts[1]}],
+                "projector_filename":"mmproj.gguf"
+            }));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find(("hub-toggle", 0usize)).label(), Some("Choose version"));
+        w.click(("hub-toggle", 0usize), cx);
+        assert!(w.try_find(("hub-quant", 1usize)).is_none());
+        w.click(("hub-quant", 0usize), cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::ModelManage(crate::domains::models::requests::Edit::HubDownload(
+                source, "llama.cpp", files
+            )))) if source == repo && files == [parts[0], parts[1], "mmproj.gguf"]
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn download_panel_pauses_a_model_and_its_projector_together(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.download_tracker.expanded = true;
+            v.downloads = ["model.gguf", "mmproj.gguf"]
+                .into_iter()
+                .map(|file| {
+                    json!({
+                        "id":file, "repo_id":"org/vision-GGUF", "filename":file, "kind":"gguf",
+                        "status":"downloading", "download_group":"batch"
+                    })
+                })
+                .collect();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("modal-dl", 16usize)).is_none());
+        w.click(("modal-dl", 0usize), cx);
+        for file in ["model.gguf", "mmproj.gguf"] {
+            assert!(
+                matches!(requests.try_recv(), Ok(Job::Work(Command::Transfer(id, op)))
+                if id == file && op == "pause")
+            );
+        }
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn downloads_show_setup_cancel_progress_clear_count_and_stale_badge(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {

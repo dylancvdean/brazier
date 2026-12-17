@@ -43,6 +43,9 @@ pub struct DownloadRequest {
     /// own directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beside_model_id: Option<String>,
+    /// Files selected together in one model download. Preserved across resumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_group: Option<uuid::Uuid>,
 }
 
 fn default_revision() -> String {
@@ -1866,6 +1869,7 @@ mod tests {
                 filename: "model.gguf".into(),
                 revision: "main".into(),
                 engine: "llama.cpp".into(),
+                download_group: None,
                 beside_model_id: None,
             },
         )
@@ -1893,6 +1897,7 @@ mod tests {
                 filename: "mmproj-f16.gguf".into(),
                 revision: "main".into(),
                 engine: "llama.cpp".into(),
+                download_group: None,
                 beside_model_id: Some("gguf:acme/vision/model-q4.gguf".into()),
             },
         )
@@ -1917,6 +1922,7 @@ mod tests {
                 filename: "model-q8.gguf".into(),
                 revision: "main".into(),
                 engine: "llama.cpp".into(),
+                download_group: None,
                 beside_model_id: Some("gguf:acme/vision/model-q4.gguf".into()),
             },
         )
@@ -1946,6 +1952,7 @@ mod tests {
                 filename: "model.gguf".into(),
                 revision: "main".into(),
                 engine: "llama.cpp".into(),
+                download_group: None,
                 beside_model_id: None,
             },
             noop_progress(),

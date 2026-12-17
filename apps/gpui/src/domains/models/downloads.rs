@@ -172,19 +172,187 @@ pub(crate) fn format_eta(seconds: f64) -> String {
     }
 }
 
+/// Prefer the same labels as Recommended, including when another publisher
+/// distributes the same model. Unknown repositories still get readable titles.
+pub(super) fn model_title(repo: &str) -> String {
+    fn base(repo: &str) -> String {
+        let mut name = crate::ember::model_name(repo);
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with("-gguf") || lower.ends_with("_gguf") {
+            name.truncate(name.len() - 5);
+        }
+        name
+    }
+    static NAMES: std::sync::LazyLock<HashMap<String, String>> = std::sync::LazyLock::new(|| {
+        let catalog: Value = serde_json::from_str(include_str!(
+            "../../../../../model-recipes/recommendations.json"
+        ))
+        .expect("invalid recommendation catalog");
+        let mut names = HashMap::new();
+        for tier in catalog["tiers"].as_array().unwrap() {
+            for model in [&tier["text"], &tier["agent"], &tier["computer_use"]]
+                .into_iter()
+                .chain(tier["agent_options"].as_array().into_iter().flatten())
+            {
+                let mut entry = model;
+                while let (Some(repo), Some(label)) =
+                    (entry["repo_id"].as_str(), entry["label"].as_str())
+                {
+                    names.insert(normalize_token(&base(repo)), label.to_owned());
+                    entry = &entry["fallback"];
+                }
+            }
+        }
+        names
+    });
+    let name = base(repo);
+    NAMES
+        .get(&normalize_token(&name))
+        .cloned()
+        .unwrap_or_else(|| name.replace(['-', '_'], " "))
+}
+
+pub(crate) struct DownloadGroup<'a> {
+    pub jobs: Vec<&'a Value>,
+    pub setup: Option<&'a Value>,
+}
+
+impl DownloadGroup<'_> {
+    pub fn status(&self) -> &str {
+        if self.jobs.len() == 1 {
+            return self.jobs[0]["status"].as_str().unwrap_or_default();
+        }
+        for status in [
+            "downloading",
+            "running",
+            "pending",
+            "queued",
+            "paused",
+            "failed",
+            "cancelled",
+            "canceled",
+        ] {
+            if self.jobs.iter().any(|job| job["status"] == status) {
+                return status;
+            }
+        }
+        "completed"
+    }
+
+    pub fn summary(&self) -> Value {
+        let mut result = self.jobs[0].clone();
+        if self.jobs.len() > 1 {
+            let total = self.jobs.iter().try_fold(0u64, |sum, job| {
+                let size = job["total_bytes"]
+                    .as_u64()
+                    .or_else(|| job["bytes_total"].as_u64())
+                    .filter(|size| *size > 0)?;
+                sum.checked_add(size)
+            });
+            let downloaded = self
+                .jobs
+                .iter()
+                .map(|job| {
+                    if job["status"] == "completed" {
+                        job["total_bytes"]
+                            .as_u64()
+                            .or_else(|| job["bytes_total"].as_u64())
+                    } else {
+                        None
+                    }
+                    .or_else(|| job["bytes_downloaded"].as_u64())
+                    .unwrap_or(0)
+                })
+                .fold(0u64, u64::saturating_add);
+            result["status"] = self.status().into();
+            result["bytes_downloaded"] = downloaded.into();
+            result["total_bytes"] = total.into();
+            result["bytes_total"] = Value::Null;
+            if self.status() == "failed" {
+                result["error"] = self
+                    .jobs
+                    .iter()
+                    .find(|job| job["status"] == "failed")
+                    .map(|job| job["error"].clone())
+                    .unwrap_or_default();
+            } else {
+                result["error"] = Value::Null;
+            }
+        }
+        result
+    }
+
+    pub fn targets(&self, op: &str) -> Vec<String> {
+        self.jobs
+            .iter()
+            .filter(|job| crate::panels::transfer_ops(job).contains(&op))
+            .filter_map(|job| job["id"].as_str().map(str::to_owned))
+            .collect()
+    }
+}
+
+/// Setup step IDs and explicit Hub batches are authoritative. For older jobs,
+/// only merge numbered shards of the same revision and quantization.
+pub(crate) fn groups<'a>(jobs: &'a [Value], setups: &'a [Value]) -> Vec<DownloadGroup<'a>> {
+    let mut by_job = HashMap::new();
+    for setup in setups {
+        for step in setup["steps"].as_array().into_iter().flatten() {
+            if let Some(id) = step["job_id"].as_str() {
+                by_job.insert(id, setup);
+            }
+        }
+    }
+    let mut groups: Vec<DownloadGroup> = Vec::new();
+    let mut indices: HashMap<_, usize> = HashMap::new();
+    for job in jobs {
+        let setup = job["id"]
+            .as_str()
+            .and_then(|id| by_job.get(id).copied())
+            .filter(|_| job["kind"] == "gguf");
+        let file = job["filename"].as_str().unwrap_or_default();
+        let key = if let Some(id) = setup.and_then(|s| s["id"].as_str()) {
+            Some(format!("setup:{id}"))
+        } else if let Some(id) = job["download_group"].as_str() {
+            Some(format!("batch:{id}"))
+        } else {
+            let base = strip_gguf_shard_suffix(file);
+            (file != base && file.to_ascii_lowercase().ends_with(".gguf"))
+                .then(|| format!("shards:{base}"))
+        };
+        if let Some(key) = key {
+            let key = (job["repo_id"].as_str(), job["revision"].as_str(), key);
+            let index = indices.entry(key).or_insert(groups.len());
+            if let Some(group) = groups.get_mut(*index) {
+                group.jobs.push(job);
+                continue;
+            }
+        }
+        groups.push(DownloadGroup {
+            jobs: vec![job],
+            setup,
+        });
+    }
+    groups
+}
+
+pub(super) fn is_draft_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    name.starts_with("mtp-") || name.contains("dspark") || name.contains("dflash") || name.contains("draft")
+}
+
 pub(crate) fn job_title(job: &Value) -> String {
+    let repo = job["repo_id"].as_str().unwrap_or_default();
+    let file = job["filename"].as_str().unwrap_or_default();
+    if file.to_ascii_lowercase().ends_with(".gguf") || file == "snapshot" {
+        return model_title(if repo.is_empty() { file } else { repo });
+    }
     if let Some(label) = job["label"].as_str().filter(|s| !s.trim().is_empty()) {
         return label.to_owned();
     }
-    let filename = job["filename"].as_str().unwrap_or_default();
-    let basename = filename.rsplit('/').next().unwrap_or(filename);
-    if basename.is_empty() || basename == "snapshot" {
-        let repo = job["repo_id"].as_str().unwrap_or_default();
-        if !repo.is_empty() {
-            return repo.to_owned();
-        }
+    if file.is_empty() {
+        return model_title(repo);
     }
-    basename.to_owned()
+    file.rsplit('/').next().unwrap_or(file).to_owned()
 }
 
 pub(crate) fn job_percent(job: &Value) -> Option<f32> {
@@ -390,6 +558,62 @@ pub(crate) fn resolve_completed_job_model(job: &Value, models: &[Value]) -> Opti
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn downloads_use_catalog_names_and_hide_storage_suffixes() {
+        assert_eq!(
+            model_title("bartowski/Inkling-2-Mini-GGUF"),
+            "Inkling 2 Mini"
+        );
+        assert_eq!(model_title("other/Qwen3.8-27B-GGUF"), "Qwen 3.8 27B");
+        assert_eq!(model_title("org/Test-Model-gguf"), "Test Model");
+        assert_eq!(
+            job_title(&json!({"label":"mmproj.gguf", "filename":"mmproj.gguf",
+            "repo_id":"bartowski/Inkling-2-Mini-GGUF"})),
+            "Inkling 2 Mini"
+        );
+    }
+
+    #[test]
+    fn legacy_shards_group_without_combining_different_quants() {
+        let jobs = vec![
+            json!({"filename":"a-Q4-00001-of-00002.gguf"}),
+            json!({"filename":"a-Q4-00002-of-00002.gguf"}),
+            json!({"filename":"a-Q8-00001-of-00002.gguf"}),
+        ];
+        let rows = groups(&jobs, &[]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].jobs.len(), 2);
+    }
+
+    #[test]
+    fn batches_combine_bytes_and_actions_without_merging_other_versions() {
+        let jobs = vec![
+            json!({"id":"p","repo_id":"org/m","download_group":"a","status":"completed","total_bytes":10}),
+            json!({"id":"m","repo_id":"org/m","download_group":"a","status":"downloading","bytes_downloaded":40,"total_bytes":90}),
+            json!({"id":"other","repo_id":"org/m","download_group":"b","status":"paused"}),
+        ];
+        let rows = groups(&jobs, &[]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].status(), "downloading");
+        assert_eq!(job_percent(&rows[0].summary()), Some(50.));
+        assert_eq!(rows[0].targets("pause"), ["m"]);
+        assert_eq!(rows[1].targets("resume"), ["other"]);
+    }
+
+    #[test]
+    fn recommendation_steps_group_by_job_id_and_retry_only_failed_files() {
+        let jobs = vec![
+            json!({"kind":"gguf","id":"1","status":"failed","error":"disk full"}),
+            json!({"kind":"gguf","id":"2","status":"completed"}),
+        ];
+        let setups = vec![json!({"id":"s","steps":[{"job_id":"1"},{"job_id":"2"}]})];
+        let rows = groups(&jobs, &setups);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].targets("resume"), ["1"]);
+        assert_eq!(rows[0].summary()["error"], "disk full");
+        assert_eq!(job_percent(&rows[0].summary()), None);
+    }
 
     #[test]
     fn strips_gguf_shard_suffix_with_or_without_extension() {

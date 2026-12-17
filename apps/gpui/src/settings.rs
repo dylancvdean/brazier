@@ -1726,7 +1726,21 @@ impl Desktop {
             let mut list = column()
                 .gap(px(space::SM))
                 .child(crate::ember::section_label("Setup progress", cx));
+            let groups = crate::domains::models::downloads::groups(
+                &self.downloads,
+                entries(&self.panel["setups"]),
+            );
             for (index, setup) in computer_setups.iter().enumerate() {
+                if let Some(group) = groups.iter().find(|group| group.setup == Some(*setup)) {
+                    list = list.child(self.download_job_row(
+                        "computer-download",
+                        index,
+                        group,
+                        true,
+                        cx,
+                    ));
+                    continue;
+                }
                 let id = text(&setup["id"]);
                 let title = text(&setup["title"]);
                 let status = text(&setup["status"]);
@@ -1737,6 +1751,11 @@ impl Desktop {
                 let completed = setup["progress"]["completed"].as_u64().unwrap_or(0);
                 let total = setup["progress"]["total"].as_u64().unwrap_or(0);
                 let current = text(&setup["progress"]["current_step"]);
+                let current = if current.to_ascii_lowercase().ends_with(".gguf") {
+                    String::new()
+                } else {
+                    current
+                };
                 let error = text(&setup["error"]);
                 let tone = if status == "completed" {
                     crate::ember::Tone::Success
@@ -1815,6 +1834,11 @@ impl Desktop {
                     let job_id = text(&step["job_id"]);
                     let status = text(&step["status"]);
                     let label = text(&step["label"]);
+                    let label = if label.to_ascii_lowercase().ends_with(".gguf") {
+                        "Model download".to_owned()
+                    } else {
+                        label
+                    };
                     let mut row = row()
                         .flex_wrap()
                         .gap(px(space::SM))

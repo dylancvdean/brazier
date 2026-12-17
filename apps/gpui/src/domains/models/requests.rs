@@ -208,12 +208,14 @@ async fn queue_hub(api: &Daemon, repo: String, engine: &str, files: Vec<String>)
         matches!(engine, "llama.cpp" | "whisper.cpp") && !files.is_empty(),
         "Select one or more compatible model files."
     );
+    let group = (files.len() > 1).then(uuid::Uuid::new_v4);
     for (queued, filename) in files.into_iter().enumerate() {
-        post(
-            api,
-            "/api/v1/models/download/queue",
-            json!({"repo_id":repo,"filename":filename,"revision":"main","engine":engine}),
-        )
+        let mut request =
+            json!({"repo_id":repo,"filename":filename,"revision":"main","engine":engine});
+        if let Some(group) = group {
+            request["download_group"] = json!(group);
+        }
+        post(api, "/api/v1/models/download/queue", request)
         .await
         .with_context(|| format!("Could not queue {filename} ({queued} files already queued)"))?;
     }

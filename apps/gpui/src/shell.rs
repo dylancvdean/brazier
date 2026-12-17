@@ -3231,11 +3231,11 @@ impl Desktop {
             .download_tracker
             .visible_tray_jobs(&self.downloads, std::time::Instant::now())
             .is_empty();
-        let open_downloads = self
-            .downloads
-            .iter()
-            .filter(|j| domains::models::downloads::is_open_job(j))
-            .count();
+        let open_downloads =
+            domains::models::downloads::groups(&self.downloads, &self.manage.setups)
+                .iter()
+                .filter(|group| domains::models::downloads::is_open_status(group.status()))
+                .count();
         let active_downloads = self
             .downloads
             .iter()

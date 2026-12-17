@@ -477,11 +477,13 @@ mod tests {
     /// survive the round trip is a job that can only be started from scratch.
     #[test]
     fn queued_work_survives_the_job_row_it_is_stored_on() {
+        let group = uuid::Uuid::new_v4();
         let work = QueuedWork::Gguf(DownloadRequest {
             repo_id: "acme/models".into(),
             filename: "nested/model-Q4_K_M.gguf".into(),
             revision: "main".into(),
             engine: "whisper.cpp".into(),
+            download_group: Some(group),
             beside_model_id: None,
         });
         let payload = serde_json::to_string(&work).expect("serialize");
@@ -490,7 +492,7 @@ mod tests {
         assert_eq!(restored.kind(), "gguf");
         assert_eq!(restored.repo_id(), "acme/models");
         assert_eq!(restored.filename(), "nested/model-Q4_K_M.gguf");
-        // The label is what the tray shows, so it stays the bare file name.
+        // Preserve the file label for clients that need the underlying filename.
         assert_eq!(restored.label(), "model-Q4_K_M.gguf");
         let QueuedWork::Gguf(request) = restored else {
             panic!("kind changed across the round trip");
@@ -498,6 +500,7 @@ mod tests {
         // The engine decides where the file lands; losing it would resume a
         // whisper model into the llama.cpp store.
         assert_eq!(request.engine, "whisper.cpp");
+        assert_eq!(request.download_group, Some(group));
     }
 
     /// A job paused while it waited in line and then resumed is queued twice.
@@ -526,6 +529,7 @@ mod tests {
                     filename: "model.gguf".into(),
                     revision: "main".into(),
                     engine: "llama.cpp".into(),
+                    download_group: None,
                     beside_model_id: None,
                 }),
             },
@@ -568,6 +572,7 @@ mod tests {
                     filename: "model.gguf".into(),
                     revision: "main".into(),
                     engine: "llama.cpp".into(),
+                    download_group: None,
                     beside_model_id: None,
                 }),
             },

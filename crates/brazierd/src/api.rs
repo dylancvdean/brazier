@@ -4195,7 +4195,18 @@ async fn list_download_jobs(State(state): State<AppState>) -> ApiResult<Json<Val
         .list_download_jobs(30)
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(json!({ "data": jobs })))
+    let mut data = json!(jobs);
+    for (job, row) in jobs.iter().zip(data.as_array_mut().unwrap()) {
+        // Only expose the grouping ID. The persisted request is private.
+        if job.kind == "gguf"
+            && let Some(payload) = &job.payload
+            && let Ok(request) = serde_json::from_str::<download::DownloadRequest>(payload)
+            && let Some(group) = request.download_group
+        {
+            row["download_group"] = json!(group);
+        }
+    }
+    Ok(Json(json!({ "data": data })))
 }
 
 async fn build_plan(Json(request): Json<BuildPlanRequest>) -> ApiResult<Json<Value>> {
@@ -7121,7 +7132,13 @@ async fn start_recommendation_setup(
         )
         .map_err(ApiError::bad_request)?;
     }
+    let setup_id = Uuid::new_v4();
     let mut setup_works = request.works.clone();
+    for work in &mut setup_works {
+        if let crate::download_queue::QueuedWork::Gguf(download) = work {
+            download.download_group = Some(setup_id);
+        }
+    }
     let mut setup_labels: Vec<Option<String>> = vec![None; setup_works.len()];
     for bundle_request in &request.bundles {
         let bundle = sdcpp_catalog::find(&state.data_dir, &bundle_request.bundle_id)
@@ -7202,7 +7219,7 @@ async fn start_recommendation_setup(
         });
     }
     let mut setup = recommendations::RecommendationSetup {
-        id: Uuid::new_v4().to_string(),
+        id: setup_id.to_string(),
         recommendation_id: request.recommendation_id,
         categories: request.categories,
         status: "running".to_owned(),
@@ -16518,6 +16535,34 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{imported}");
+    }
+
+    #[tokio::test]
+    async fn download_list_exposes_group_without_private_payload() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let group = Uuid::new_v4();
+        let payload = json!({"kind":"gguf", "repo_id":"org/model", "filename":"a.gguf",
+            "download_group":group, "beside_model_id":"private"})
+        .to_string();
+        state
+            .db
+            .create_queued_download_job(crate::db::QueuedDownloadJobInput {
+                repo_id: "org/model",
+                filename: "a.gguf",
+                revision: "main",
+                kind: "gguf",
+                label: None,
+                payload: Some(&payload),
+                status: "paused",
+            })
+            .await
+            .unwrap();
+        let Json(response) = list_download_jobs(State(state)).await.unwrap();
+        let row = &response["data"][0];
+        assert_eq!(row["download_group"], json!(group));
+        assert!(row.get("payload").is_none());
+        assert!(row.get("beside_model_id").is_none());
     }
 
     #[tokio::test]

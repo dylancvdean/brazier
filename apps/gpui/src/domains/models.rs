@@ -728,7 +728,7 @@ impl Desktop {
         let total = progress["total"].as_u64().unwrap_or_default();
         let current = progress["current_step"]
             .as_str()
-            .filter(|step| !step.is_empty())
+            .filter(|step| !step.is_empty() && !step.to_ascii_lowercase().ends_with(".gguf"))
             .map(str::to_owned);
         let can_cancel = setup["can_cancel"] == true;
         let status_label = match status {
@@ -740,7 +740,14 @@ impl Desktop {
             "cancelled" | "canceled" => "Cancelled".to_owned(),
             other => other.replace('_', " "),
         };
-        let mut detail_parts = vec![format!("{completed} of {total} steps")];
+        let mut detail_parts = if entries(&setup["steps"])
+            .iter()
+            .any(|step| step["kind"] == "gguf")
+        {
+            vec![format!("{percent:.0}%")]
+        } else {
+            vec![format!("{completed} of {total} steps")]
+        };
         if let Some(step) = &current {
             detail_parts.push(step.clone());
         }
@@ -824,6 +831,9 @@ impl Desktop {
                 for step in steps {
                     let step_status = step["status"].as_str().unwrap_or_default();
                     let label = text(&step["label"]);
+                    if step["kind"] == "gguf" || label.to_ascii_lowercase().ends_with(".gguf") {
+                        continue;
+                    }
                     let tone = ember::Tone::from_status(step_status);
                     step_list = step_list.child(
                         row()
@@ -874,14 +884,15 @@ impl Desktop {
         row_div
     }
 
-    fn download_job_row(
+    pub(crate) fn download_job_row(
         &self,
         id_prefix: &'static str,
         i: usize,
-        job: &Value,
+        group: &downloads::DownloadGroup<'_>,
         compact: bool,
         cx: &Context<Self>,
     ) -> Div {
+        let job = &group.summary();
         let status = job["status"].as_str().unwrap_or_default();
         let failed = status == "failed";
         let paused = status == "paused";
@@ -889,16 +900,34 @@ impl Desktop {
         let open = downloads::is_open_job(job);
         let active = downloads::is_active_job(job);
         let pct = downloads::job_percent(job);
-        let rate = job["id"]
-            .as_str()
-            .and_then(|id| self.download_tracker.rate(id));
+        let rate = group
+            .jobs
+            .iter()
+            .filter_map(|job| self.download_tracker.rate(job["id"].as_str()?))
+            .reduce(|a, b| a + b);
         let detail = if completed {
             String::new()
         } else {
             downloads::job_detail(job, rate)
         };
-        let title = downloads::job_title(job);
-        let resolved_model = downloads::resolve_completed_job_model(job, &self.models);
+        let title = group
+            .setup
+            .and_then(|s| s["title"].as_str())
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| downloads::job_title(job));
+        let resolved_model = if completed {
+            group
+                .jobs
+                .iter()
+                .filter(|job| {
+                    let name = job["filename"].as_str().unwrap_or_default();
+                    group.jobs.len() == 1 || !downloads::is_draft_file(name)
+                })
+                .find_map(|job| downloads::resolve_completed_job_model(job, &self.models))
+        } else {
+            None
+        };
         let show_bar = open && (pct.is_some() || active);
         let bar_frac = match pct {
             Some(p) => (p / 100.0).clamp(0.0, 1.0),
@@ -941,7 +970,7 @@ impl Desktop {
                 );
             }
         }
-        controls = controls.child(self.transfer_controls(id_prefix, i, job, cx));
+        controls = controls.child(self.transfer_controls(id_prefix, i, group, job, cx));
 
         column()
             .gap_1()
@@ -1020,28 +1049,21 @@ impl Desktop {
     }
 
     pub(crate) fn download_content(&self, cx: &Context<Self>) -> Div {
-        let running = self
-            .downloads
+        let groups = downloads::groups(&self.downloads, &self.manage.setups);
+        let running = groups
             .iter()
-            .filter(|j| downloads::is_active_job(j))
+            .filter(|group| matches!(group.status(), "running" | "downloading"))
             .count();
-        let queued = self
-            .downloads
+        let queued = groups
             .iter()
-            .filter(|j| {
-                matches!(
-                    j["status"].as_str(),
-                    Some("pending" | "queued" | "paused")
-                )
-            })
+            .filter(|group| matches!(group.status(), "pending" | "queued" | "paused"))
             .count();
-        let finished_count = self
-            .downloads
+        let finished_count = groups
             .iter()
-            .filter(|job| {
+            .filter(|group| {
                 matches!(
-                    job["status"].as_str(),
-                    Some("completed" | "cancelled" | "canceled" | "failed")
+                    group.status(),
+                    "completed" | "cancelled" | "canceled" | "failed"
                 )
             })
             .count();
@@ -1097,7 +1119,22 @@ impl Desktop {
                     )
                 }),
         );
-        if self.downloads.is_empty() && self.manage.setups.is_empty() {
+        let visible_setups: Vec<&Value> = self
+            .manage
+            .setups
+            .iter()
+            .filter(|setup| setup["status"] != "cancelled" && setup["status"] != "canceled")
+            .filter(|setup| {
+                let steps = entries(&setup["steps"]);
+                steps.is_empty()
+                    || steps.iter().any(|step| step["kind"] != "gguf")
+                    || (setup["can_cancel"] == true
+                        && !groups.iter().any(|group| group.setup == Some(*setup)))
+            })
+            .rev()
+            .take(8)
+            .collect();
+        if self.downloads.is_empty() && visible_setups.is_empty() {
             queue = queue.child(crate::ember::empty_state(
                 Glyph::Download,
                 "No downloads yet",
@@ -1105,19 +1142,11 @@ impl Desktop {
                 cx,
             ));
         }
-        let visible_setups: Vec<&Value> = self
-            .manage
-            .setups
-            .iter()
-            .filter(|setup| setup["status"] != "cancelled" && setup["status"] != "canceled")
-            .rev()
-            .take(8)
-            .collect();
         for setup in visible_setups {
             queue = queue.child(self.setup_row(setup, false, cx));
         }
-        for (i, job) in self.downloads.iter().enumerate() {
-            queue = queue.child(self.download_job_row("modal-dl", i, job, false, cx));
+        for (i, group) in groups.iter().enumerate() {
+            queue = queue.child(self.download_job_row("modal-dl", i, group, false, cx));
         }
         column()
             .w_full()
@@ -1182,6 +1211,7 @@ impl Desktop {
         &self,
         id_prefix: &'static str,
         i: usize,
+        group: &downloads::DownloadGroup<'_>,
         job: &Value,
         cx: &Context<Self>,
     ) -> Div {
@@ -1197,15 +1227,31 @@ impl Desktop {
         let ops = transfer_ops(job);
         let mut line = row().gap_1();
         for (j, op) in ops.iter().enumerate() {
+            let ids = group.targets(op);
+            let op = *op;
+            let cancel_setup = group
+                .setup
+                .filter(|s| s["can_cancel"] == true && op == "cancel")
+                .map(|s| text(&s["id"]));
             line = line.child(
-                task(
+                control(
                     (id_prefix, i * 16 + j),
                     downloads::action_label(op, status),
-                    A::Transfer(text(&job["id"]), (*op).to_owned()),
+                    false,
                     cx,
                 )
                 .ghost()
-                .disabled(self.busy),
+                .disabled(self.busy)
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    if let Some(id) = &cancel_setup {
+                        v.cancel_setup(id.clone(), cx);
+                    } else {
+                        for id in &ids {
+                            v.start(Job::Work(A::Transfer(id.clone(), op.to_owned())));
+                        }
+                    }
+                    cx.notify();
+                })),
             )
         }
         line
@@ -1415,8 +1461,11 @@ impl Desktop {
             if let Some(bytes) = entry["bytes"].as_u64().filter(|b| *b > 0) {
                 meta.push(downloads::format_bytes(bytes));
             }
-            if let Some(repo) = entry["repo_id"].as_str().filter(|r| !r.is_empty()) {
-                meta.push(repo.to_owned());
+            if let Some((publisher, _)) = entry["repo_id"]
+                .as_str()
+                .and_then(|repo| repo.split_once('/'))
+            {
+                meta.push(format!("by {publisher}"));
             }
             if !meta.is_empty() {
                 card_div = card_div.child(caption(meta.join(" · "), cx));
@@ -2926,7 +2975,7 @@ impl Desktop {
         }
         let is_sdcpp = engine == "stable-diffusion.cpp";
         let engine_help = match engine {
-            "llama.cpp" => "GGUF models for llama.cpp. Split files download together with the selected quant.",
+            "llama.cpp" => "Choose a model version that fits this host’s memory.",
             "whisper.cpp" => "Whisper GGML/GGUF speech recognition models for whisper.cpp.",
             "mlx-lm" => "MLX text models for Apple Silicon.",
             "mlx-vlm" => "MLX vision-language models for Apple Silicon.",
@@ -3145,16 +3194,19 @@ impl Desktop {
             let action_label = if loading_files {
                 "Loading…".to_owned()
             } else if expanded {
-                if file_engine { "Hide files" } else { "Hide details" }.to_owned()
+                if file_engine {
+                    "Hide versions"
+                } else {
+                    "Hide details"
+                }
+                .to_owned()
             } else if file_engine {
-                "Choose file".to_owned()
+                "Choose version".to_owned()
             } else {
                 "Download".to_owned()
             };
-            let short_name = repo
-                .split_once('/')
-                .map(|(_, name)| name.to_owned())
-                .unwrap_or_else(|| repo.clone());
+            let short_name = downloads::model_title(&repo);
+            let publisher = repo.split_once('/').map_or(repo.as_str(), |(owner, _)| owner);
             let description_open = self.manage.description_open.as_deref() == Some(repo.as_str());
             let desc_repo = repo.clone();
             let fit = hub_fit(model);
@@ -3196,9 +3248,8 @@ impl Desktop {
                         cx,
                     ))
                 })
-                .when(fit == HubFit::Unknown && file_engine, |r| r.child(caption("Choose a file to check fit", cx)))
-                .when(!text(&model["author"]).is_empty(), |r| {
-                    r.child(caption(format!("by {}", text(&model["author"])), cx))
+                .when(fit == HubFit::Unknown && file_engine, |r| {
+                    r.child(caption("Choose a version to check fit", cx))
                 })
                 .when(model["preferred_quantizer"] == true, |r| {
                     r.child(ember::badge(
@@ -3255,7 +3306,7 @@ impl Desktop {
                                         .child(
                                             crate::ember::ellipsis(
                                                 ("hub-repo", i),
-                                                repo.clone(),
+                                                format!("by {publisher}"),
                                                 cx,
                                             )
                                             .text_size(px(11.))
@@ -3370,11 +3421,8 @@ impl Desktop {
                     trust["gated"] == true && self.manage.hf_token_source == "none";
                 if projector.is_some() || draft.is_some() {
                     let mut capabilities = column().gap_1();
-                    if let Some(projector) = projector {
-                        let label = format!(
-                            "Image input · {}",
-                            projector.rsplit('/').next().unwrap_or(projector)
-                        );
+                    if projector.is_some() {
+                        let label = "Image input";
                         let repo_key = repo.to_owned();
                         capabilities = capabilities.child(
                             crate::ember::toggle(format!("hub-projector-{repo}"))
@@ -3391,11 +3439,8 @@ impl Desktop {
                                 })),
                         );
                     }
-                    if let Some(draft) = draft {
-                        let label = format!(
-                            "Faster decoding · {}",
-                            draft.rsplit('/').next().unwrap_or(draft)
-                        );
+                    if draft.is_some() {
+                        let label = "Faster decoding";
                         let repo_key = repo.to_owned();
                         capabilities = capabilities.child(
                             crate::ember::toggle(format!("hub-draft-{repo}"))
@@ -3418,33 +3463,28 @@ impl Desktop {
                     let name = quant::quant_group_name(&group);
                     let lower_name = name.to_lowercase();
                     let is_projector = lower_name.contains("mmproj");
-                    let is_draft = !is_projector
-                        && (lower_name.contains("dspark")
-                            || lower_name.contains("dflash")
-                            || lower_name.contains("draft"));
+                    let is_draft = !is_projector && downloads::is_draft_file(name);
                     let is_preferred = preferred.is_some_and(|preferred| {
                         group.files.iter().any(|file| {
                             file == preferred || file.ends_with(&format!("/{preferred}"))
                         })
                     });
-                    let title = format!(
-                        "{name}{}{}",
-                        if is_projector {
-                            " · multimodal projector"
-                        } else if is_draft {
-                            " · speculative draft"
+                    let title = if is_projector {
+                        "Image input".to_owned()
+                    } else if is_draft {
+                        "Faster decoding".to_owned()
+                    } else {
+                        let name = downloads::model_title(repo);
+                        if is_preferred {
+                            format!("{name} · preferred")
                         } else {
-                            ""
-                        },
-                        if is_preferred { " · preferred" } else { "" }
-                    );
+                            name
+                        }
+                    };
                     let fit = quant::generation_fit(group.size, &data["hardware"]);
-                    let mut details_line = vec![group.key.clone()];
+                    let mut details_line = vec![quant::variant_label(repo, &group)];
                     if let Some(size) = group.size {
                         details_line.push(downloads::format_bytes(size));
-                    }
-                    if group.files.len() > 1 {
-                        details_line.push(format!("{} parts", group.files.len()));
                     }
                     let mut download_files = group.files.clone();
                     if !is_projector && !is_draft {
@@ -3490,52 +3530,45 @@ impl Desktop {
                         title_row = title_row.child(ember::spinner(cx));
                     }
                     details = details.child(
-                        card(cx, 10.)
-                            .p_2()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                row()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        column()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap_1()
-                                            .child(title_row)
-                                            .child(caption(details_line.join(" · "), cx)),
-                                    )
-                                    .child(
-                                        control(("hub-quant", index), label, false, cx)
-                                            .tooltip(
-                                                "Downloads in the background; track it in the download tray",
-                                            )
-                                            .disabled(busy_this)
-                                            .on_click(cx.listener(move |v, _, _, cx| {
-                                                if v.busy {
-                                                    return;
-                                                }
-                                                v.start(Job::Work(A::ModelManage(
-                                                    requests::Edit::HubDownload(
-                                                        repo_owned.clone(),
-                                                        engine_owned,
-                                                        files_owned.clone(),
-                                                    ),
-                                                )));
-                                                if engine_owned == "llama.cpp" {
-                                                    v.install_runtime_target(
-                                                        "llama.cpp",
-                                                        None,
-                                                        false,
-                                                        cx,
-                                                    );
-                                                }
-                                                cx.notify();
-                                            })),
-                                    ),
-                            ),
+                        card(cx, 10.).p_2().flex().flex_col().gap_1().child(
+                            row()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    column()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(title_row)
+                                        .child(caption(details_line.join(" · "), cx)),
+                                )
+                                .child(
+                                    control(("hub-quant", index), label, false, cx)
+                                        .tooltip("Track progress in Downloads")
+                                        .disabled(busy_this)
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            if v.busy {
+                                                return;
+                                            }
+                                            v.start(Job::Work(A::ModelManage(
+                                                requests::Edit::HubDownload(
+                                                    repo_owned.clone(),
+                                                    engine_owned,
+                                                    files_owned.clone(),
+                                                ),
+                                            )));
+                                            if engine_owned == "llama.cpp" {
+                                                v.install_runtime_target(
+                                                    "llama.cpp",
+                                                    None,
+                                                    false,
+                                                    cx,
+                                                );
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
                     );
                 }
             }
@@ -3902,11 +3935,8 @@ impl Desktop {
             ))
             .child(
                 section_card(cx)
-                    .child(heading(repo.to_owned()))
-                    .child(caption(
-                        "Pick a quant. Split GGUFs download all of their parts. The projector and draft model below are added automatically when enabled.",
-                        cx,
-                    )),
+                    .child(heading(downloads::model_title(repo)))
+                    .child(caption("Choose a version by size and memory fit.", cx)),
             );
         if data["data"].is_array() {
             let files = entries(&data["data"])
@@ -3927,7 +3957,8 @@ impl Desktop {
                 content = content.child(caption("No compatible model files found.", cx));
             }
             for (index, group) in groups.into_iter().enumerate() {
-                let name = quant::quant_group_name(&group);
+                let name = downloads::model_title(repo);
+                let variant = quant::variant_label(repo, &group);
                 let fit = quant::generation_fit(group.size, &data["hardware"]);
                 let queued = group
                     .files
@@ -3954,10 +3985,10 @@ impl Desktop {
                                     match group.size {
                                         Some(size) => format!(
                                             "{} · {}",
-                                            group.key,
+                                            variant,
                                             downloads::format_bytes(size)
                                         ),
-                                        None => group.key.clone(),
+                                        None => variant,
                                     },
                                     cx,
                                 )),

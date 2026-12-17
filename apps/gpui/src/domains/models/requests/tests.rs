@@ -71,6 +71,16 @@ async fn model_settings_and_download_round_trip_with_fake_daemon() -> Result<()>
             json!({"job_id":"fixture"}),
         ),
         (
+            "POST /api/v1/models/download/queue",
+            json!({"repo_id":"org/vision","filename":"model.gguf","revision":"main","engine":"llama.cpp"}),
+            json!({"job_id":"weights"}),
+        ),
+        (
+            "POST /api/v1/models/download/queue",
+            json!({"repo_id":"org/vision","filename":"mmproj.gguf","revision":"main","engine":"llama.cpp"}),
+            json!({"job_id":"projector"}),
+        ),
+        (
             "POST /api/v1/models/download/queue/snapshot/mlx",
             json!({
                 "repo_id":"org/vision","revision":"main","engine":"mlx-vlm"
@@ -79,6 +89,7 @@ async fn model_settings_and_download_round_trip_with_fake_daemon() -> Result<()>
         ),
     ];
     let server = tokio::spawn(async move {
+        let mut batch = None;
         for (route, body, response) in expected {
             let (mut stream, _) = listener.accept().await?;
             let mut request = Vec::new();
@@ -108,10 +119,18 @@ async fn model_settings_and_download_round_trip_with_fake_daemon() -> Result<()>
                 );
             }
             if len > 0 {
-                assert_eq!(
-                    serde_json::from_slice::<Value>(&request[end..end + len])?,
-                    body
-                );
+                let mut actual = serde_json::from_slice::<Value>(&request[end..end + len])?;
+                if body["engine"] == "llama.cpp" && body["repo_id"] == "org/vision" {
+                    let group: uuid::Uuid = serde_json::from_value(
+                        actual
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("download_group")
+                            .unwrap(),
+                    )?;
+                    assert_eq!(*batch.get_or_insert(group), group);
+                }
+                assert_eq!(actual, body);
             } else {
                 assert!(body.is_null());
             }
@@ -131,6 +150,13 @@ async fn model_settings_and_download_round_trip_with_fake_daemon() -> Result<()>
         "org/repo".into(),
         "whisper.cpp",
         vec!["ggml-base.bin".into()],
+    )
+    .await?;
+    queue_hub(
+        &api,
+        "org/vision".into(),
+        "llama.cpp",
+        vec!["model.gguf".into(), "mmproj.gguf".into()],
     )
     .await?;
     queue_hub(&api, "org/vision".into(), "mlx-vlm", vec![]).await?;
