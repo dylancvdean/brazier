@@ -1462,6 +1462,28 @@ async fn restoring_system_prompts_stages_only_the_prompt(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+async fn computer_settings_install_the_selected_fara_size(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let local = json!({
+            "repo_id":"bartowski/Fara1.5-4B-GGUF", "quant":"Q5_K_M",
+            "files":["model.gguf"], "companion_files":["mmproj.gguf"]
+        });
+        open_settings(view, Section::Computer, json!({
+            "action_settle_delay_ms":500, "max_screenshots_kept":3,
+            "setup":{
+                "browser":{"available":true},
+                "installed_models":[{"id":"Fara1.5-9B", "capabilities":{"computer_use":true}}],
+                "recommended":{"label":"Fara1.5 9B","repo_id":"bartowski/Fara1.5-9B-GGUF"},
+                "recipes":[{"label":"Fara1.5 4B","local":local,"vllm_serve":{"command":["vllm","serve"]}}]
+            }
+        }), w, cx);
+        assert_eq!(w.find("computer-setup-install").disabled(), Some(true));
+        w.click(("install-fara", 0usize), cx);
+        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::ComputerSetupInstall(entry))) if entry == local));
+    }).await;
+}
+
+#[gpui_kit::test]
 async fn settings_revert_and_save_only_edited_fields(cx: &mut TestAppContext) {
     in_workspace(cx,|view,requests,w,cx|{
         open_settings(view,Section::Web,json!({"web_search_provider":"duckduckgo","web_safesearch":"moderate","key_saved":true}),w,cx);
@@ -1469,6 +1491,11 @@ async fn settings_revert_and_save_only_edited_fields(cx: &mut TestAppContext) {
         w.click("revert-settings",cx);
         w.click("save-settings",cx);
         assert!(requests.try_recv().is_err());
+        let strict = w.find(("web_safesearch", 0usize)).bounds();
+        let moderate = w.find(("web_safesearch", 1usize)).bounds();
+        assert_eq!(strict.top(), moderate.top());
+        assert!(strict.right() <= moderate.left());
+        assert!(strict.size.height <= gpui_kit::px(26.));
         w.click(("web_safesearch",0usize),cx);
         w.click("save-settings",cx);
         assert!(matches!(requests.try_recv(),Ok(Job::Work(Command::Configure(Change::Settings(Section::Web,_,patch)))) if patch==json!({"web_safesearch":"strict"})));
@@ -3443,7 +3470,9 @@ async fn settings_pending_guard_offers_save_before_leaving(cx: &mut TestAppConte
         });
         w.render_frame(cx);
         assert!(w.try_find("keep-settings").is_some());
-        assert!(w.try_find("save-leave-settings").is_some());
+        let save = w.find("save-leave-settings").bounds();
+        assert!(save.top() > w.viewport_size().height * 0.3);
+        assert!(save.bottom() < w.viewport_size().height * 0.75);
         assert!(w.try_find("discard-settings").is_some());
         w.click("save-leave-settings", cx);
         assert!(matches!(
@@ -4813,6 +4842,12 @@ async fn manage_filter_hides_admin_entries_and_errors_are_humanized(cx: &mut Tes
         assert!(!visible.contains(&users));
         assert!(!visible.contains(&devices));
         assert!(visible.contains(&models));
+        let engine = index_of(Page::Preferences(Section::Engine));
+        assert!(
+            view.read(cx)
+                .manage_visible_indices("reasoning budget")
+                .contains(&engine)
+        );
         let cors = view.read(cx).manage_visible_indices("cors");
         assert!(cors.contains(&web));
         assert!(cors.contains(&server));

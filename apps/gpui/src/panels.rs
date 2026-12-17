@@ -978,11 +978,21 @@ impl Desktop {
         render: impl FnOnce(Stateful<Div>) -> Stateful<Div>,
     ) -> AnyElement {
         let generate = self.page == Page::Generate;
+        let settings = matches!(
+            self.page,
+            Page::Preferences(_)
+                | Page::Customization
+                | Page::Settings
+                | Page::Tools
+                | Page::Memories
+                | Page::Modes
+        );
         let outer = column()
             .w_full()
             .max_w(px(if generate { 896. } else { 868. }))
             .p_6()
             .gap_4()
+            .when(settings, |d| d.p_4().gap(px(10.)))
             .flex_shrink_0();
         let body = if matches!(
             self.page,
@@ -1003,21 +1013,14 @@ impl Desktop {
                 | Page::Users
                 | Page::Updates
                 | Page::Support
-                | Page::Preferences(
-                    settings::Section::Engine
-                        | settings::Section::Chat
-                        | settings::Section::Agent
-                        | settings::Section::Computer
-                        | settings::Section::Generate
-                        | settings::Section::Voice
-                        | settings::Section::Advanced
-                        | settings::Section::Web
-                        | settings::Section::Server
-                        | settings::Section::Mcp
-                        | settings::Section::Remote
-                )
+                | Page::Preferences(_)
         ) {
-            column().gap_4().flex_shrink_0()
+            column()
+                .gap_4()
+                .when(settings, |d| d.gap(px(10.)))
+                .flex_shrink_0()
+        } else if settings {
+            settings::settings_card(cx)
         } else {
             section_card(cx)
         }
@@ -1031,7 +1034,18 @@ impl Desktop {
                             row()
                                 .justify_between()
                                 .gap_2()
-                                .child(panel_title(self.page.panel_icon(), self.page.label(), cx))
+                                .child(if settings {
+                                    row()
+                                        .gap_2()
+                                        .child(
+                                            Icon::new(self.page.panel_icon())
+                                                .with_size(px(16.))
+                                                .text_color(cx.theme().primary),
+                                        )
+                                        .child(heading(self.page.label()))
+                                } else {
+                                    panel_title(self.page.panel_icon(), self.page.label(), cx)
+                                })
                                 .when(matches!(self.page, Page::Preferences(_)), |r| {
                                     r.child(div().flex_1().min_w_0()).child(
                                         caption(self.host_name(), cx)

@@ -124,9 +124,8 @@ impl Form {
                 let area = cx.new(|cx| {
                     TextareaState::new(w, cx)
                         .rows(match key {
-                            "default_agent_prompt" => 12,
-                            "dream_prompt" => 8,
-                            "default_chat_prompt" => 6,
+                            "default_agent_prompt" | "default_chat_prompt" => 6,
+                            "dream_prompt" => 5,
                             _ => 3,
                         })
                         .placeholder(label)
@@ -436,6 +435,42 @@ impl Form {
     }
 }
 
+// Keep actions and segmented choices at the same scale throughout Preferences.
+fn compact_button(button: Button) -> Button {
+    button
+        .h(px(25.))
+        .px(px(space::SM))
+        .text_size(px(12.))
+        .rounded(px(radius::CONTROL))
+}
+
+fn control(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    cx: &App,
+) -> Button {
+    compact_button(ember::control(id, label, active, cx))
+}
+
+fn choice_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    cx: &App,
+) -> Button {
+    compact_button(ember::choice_button(id, label, active, cx))
+}
+
+fn task(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    action: Command,
+    cx: &Context<Desktop>,
+) -> Button {
+    compact_button(panels::task(id, label, action, cx))
+}
+
 /// One settings row: label (and optional help) on the left, control on the right.
 fn setting_row(
     label: impl Into<SharedString>,
@@ -445,7 +480,7 @@ fn setting_row(
 ) -> Div {
     row()
         .w_full()
-        .gap(px(space::LG))
+        .gap(px(space::SM))
         .justify_between()
         .flex_wrap()
         .child(setting_label(label, help, cx))
@@ -461,7 +496,7 @@ fn setting_row(
 fn setting_label(label: impl Into<SharedString>, help: Option<&'static str>, cx: &App) -> Div {
     column()
         .flex_1()
-        .min_w(px(180.))
+        .min_w(px(144.))
         .gap(px(space::HAIR))
         .child(
             div()
@@ -477,9 +512,7 @@ fn divided(item: Div, first: &mut bool, cx: &App) -> Div {
     let item = if *first {
         item
     } else {
-        item.pt(px(space::MD))
-            .border_t_1()
-            .border_color(cx.theme().border)
+        item.pt(px(6.)).border_t_1().border_color(cx.theme().border)
     };
     *first = false;
     item
@@ -497,9 +530,9 @@ pub(crate) fn settings_card(cx: &App) -> Div {
     card(cx, radius::GROUP)
         .flex()
         .flex_col()
-        .gap(px(space::MD))
-        .px(px(space::LG))
-        .py(px(space::MD))
+        .gap(px(space::SM))
+        .px(px(space::MD))
+        .py(px(10.))
         .flex_shrink_0()
 }
 
@@ -555,7 +588,7 @@ impl Desktop {
         let mut content = column().gap_2().child(setting_row(
             label,
             schema::help(key),
-            crate::ember::select(
+            compact_button(crate::ember::select(
                 key,
                 if id.is_empty() {
                     "Automatic".to_owned()
@@ -564,7 +597,7 @@ impl Desktop {
                 },
                 Some(Glyph::Box),
                 cx,
-            )
+            ))
             .disabled(self.busy)
             .on_click(cx.listener(move |v, _, _, cx| {
                 v.settings.expanded = (!active).then_some(key);
@@ -620,15 +653,51 @@ impl Desktop {
                     })),
             );
         }
-        column().gap(px(space::SM))
-            .child(caption("Insert at the cursor. Hover for details. Dates and times use the model host’s clock.", cx))
+        column().gap(px(space::XS))
             .child(options)
-            .child(caption("For better prompt reuse, keep changing values last. {date} changes daily. {datetime} changes every second.", cx))
+            .child(caption("Click to insert at the cursor. Put changing values last for better prompt reuse. Dates and times use the host clock.", cx))
+    }
+
+    // Pair adjacent numeric controls. A pair wraps back into a single column
+    // when there isn't room for both labels and their inputs.
+    fn preference_rows(&self, fields: &[Field], cx: &Context<Self>) -> Div {
+        let numeric = |field: &Field| {
+            matches!(
+                field,
+                Field::Input(
+                    _,
+                    _,
+                    Kind::Integer(..) | Kind::Optional(..) | Kind::Decimal(..)
+                )
+            )
+        };
+        let mut rows = column().gap(px(6.));
+        let mut first = true;
+        for run in fields.chunk_by(|a, b| numeric(a) == numeric(b)) {
+            if !numeric(&run[0]) {
+                rows = rows.child(divided(self.settings_fields(run, cx), &mut first, cx));
+                continue;
+            }
+            for pair in run.chunks(2) {
+                let mut line = row().w_full().items_start().flex_wrap().gap(px(space::LG));
+                for field in pair {
+                    line = line.child(
+                        div()
+                            .w(px(312.))
+                            .min_w_0()
+                            .flex_grow(1.)
+                            .child(self.settings_fields(std::slice::from_ref(field), cx)),
+                    );
+                }
+                rows = rows.child(divided(line, &mut first, cx));
+            }
+        }
+        rows
     }
 
     fn settings_fields(&self, fields: &[Field], cx: &Context<Self>) -> Div {
         let form = &self.settings;
-        let mut content = column().gap(px(space::MD)).text_size(px(type_scale::BODY));
+        let mut content = column().gap(px(6.)).text_size(px(type_scale::BODY));
         let mut first = true;
         for &field in fields {
             let item: Div = match field {
@@ -722,6 +791,9 @@ impl Desktop {
                         _ => false,
                     };
                     let input = crate::ember::field(&form.inputs[key], cx)
+                        .small()
+                        .h(px(27.))
+                        .px(px(space::SM))
                         .aria_label(label)
                         .disabled(
                             self.busy
@@ -737,7 +809,7 @@ impl Desktop {
                         label,
                         schema::help(key),
                         div()
-                            .w(px(if wide { 280. } else { 160. }))
+                            .w(px(if wide { 264. } else { 112. }))
                             .max_w_full()
                             .child(input),
                         cx,
@@ -770,20 +842,10 @@ impl Desktop {
                             item = item.child(caption(format!("Saved key · ••••••••{suffix}"), cx));
                         }
                         item = item.child(
-                            row()
-                                .gap_2()
-                                .flex_wrap()
-                                .items_center()
-                                .child(
-                                    control("brave-key-docs", "Get a Brave Search API key", false, cx)
-                                        .on_click(|_, _, cx| {
-                                            cx.open_url("https://api-dashboard.search.brave.com/app/keys")
-                                        }),
-                                )
-                                .child(caption(
-                                    "Brave Search has a free tier (1,000 queries/month). Provider gating only uses this key when Brave Search API is selected.",
-                                    cx,
-                                )),
+                            control("brave-key-docs", "Get a Brave Search API key", false, cx)
+                                .on_click(|_, _, cx| {
+                                    cx.open_url("https://api-dashboard.search.brave.com/app/keys")
+                                }),
                         );
                     }
                     if key == "brave_api_key"
@@ -791,11 +853,8 @@ impl Desktop {
                         && form.inputs[key].read(cx).value().trim().is_empty()
                     {
                         item = item.child(
-                            caption(
-                                "Brave is selected but no API key is saved; web search will fail until one is set.",
-                                cx,
-                            )
-                            .text_color(cx.theme().danger),
+                            caption("Add a Brave API key to use web search.", cx)
+                                .text_color(cx.theme().danger),
                         );
                     }
                     if secret
@@ -1155,8 +1214,8 @@ impl Desktop {
             .w_full()
             .justify_end()
             .gap_2()
-            .px_5()
-            .py_3()
+            .px_4()
+            .py_2()
             .flex_shrink_0()
             .border_t_1()
             .border_color(cx.theme().border);
@@ -1260,41 +1319,17 @@ impl Desktop {
             Server => return self.server_panel(body, cx),
             _ => {}
         }
-        let summary = match section {
-            Engine => {
-                "Host-wide inference defaults: hardware target, context, sampling, loading, and runtime builds. Apply & Restart stops and restarts running local model engines when launch settings change; sampling applies to the next message."
-            }
-            Chat => "Default chat model and conversation memory preferences for this host.",
-            Agent => "Defaults for new agent tasks on this host.",
-            Computer => "Chat and agent computer use, permissions, and desktop safety.",
-            Generate => "Default image and video models and how generations are shared with chat.",
-            Voice => "Default native-tool duplex voice model, persona, and transcription defaults.",
-            Web => {
-                "Search provider, SafeSearch, and region for chat and tools. The Brave key is only used when Brave Search API is the selected provider; saving applies to the next search."
-            }
-            Server => "OpenAI-compatible API server for other apps on your network.",
-            Automations => "Global Zot settings, schedules, dreaming, and resource limits.",
-            Mcp | Remote => "",
-            Advanced => "Experimental features.",
-        };
-        if !summary.is_empty() {
-            body = body.child(hint(summary, cx));
-        }
-        let fields = schema::fields(section);
-        for group in fields.chunk_by(|_, next| !matches!(next, Field::Heading(_))) {
+        for group in schema::fields(section).chunk_by(|_, next| !matches!(next, Field::Heading(_)))
+        {
+            let mut card = settings_card(cx);
             let fields = if let [Field::Heading(label), rest @ ..] = group {
-                body = body.child(
-                    crate::ember::section_label(label.to_uppercase(), cx)
-                        .px(px(space::XS))
-                        .mt(px(space::SM))
-                        .mb(px(-space::SM)),
-                );
+                card = card.child(card_heading(*label));
                 rest
             } else {
                 group
             };
             if !fields.is_empty() {
-                body = body.child(settings_card(cx).child(self.settings_fields(fields, cx)));
+                body = body.child(card.child(self.preference_rows(fields, cx)));
             }
         }
         match section {
@@ -1413,7 +1448,7 @@ impl Desktop {
                 )
             }
             Agent => body.child(caption(
-                "These defaults apply on this host. Open an Agent task to change that session’s tools or permissions.",
+                "Change tools and permissions for individual tasks in Agent.",
                 cx,
             )),
             Computer => {
@@ -1514,7 +1549,7 @@ impl Desktop {
                                 })),
                         )
                         .child(caption(
-                            "When on in agent, computer_use approvals on this computer are answered automatically while Brazier is open. Every click and keystroke happens immediately.",
+                            "When enabled, agents can click and type without approval while Brazier is open.",
                             cx,
                         )),
                 )
@@ -1557,13 +1592,11 @@ impl Desktop {
         let mut card = settings_card(cx)
             .child(card_heading("Vision model and browser"))
             .child(caption(
-                "Computer Use needs a vision model and a Chromium-family browser. Fara1.5 is Microsoft Research's native computer-use agent family; OpenAI-compatible vision models can also be used with their adapter.",
+                "Use a local Fara model or connect a compatible vision model. Browser sessions require Chromium or Google Chrome.",
                 cx,
             ))
             .child(
                 row().flex_wrap().gap(px(space::SM))
-                    .flex_wrap()
-                    .gap_2()
                     .child(crate::ember::badge(
                         match browser_available {
                             Some(true) => "Chromium detected",
@@ -1832,11 +1865,6 @@ impl Desktop {
                 list = list.child(item);
             }
             card = card.child(list);
-        } else {
-            card = card.child(caption(
-                "No vision model setup has been started. Install the recommended model above; progress, pause, resume and cancel controls appear here.",
-                cx,
-            ));
         }
 
         let recipes = entries(&setup["recipes"]);
@@ -1850,7 +1878,7 @@ impl Desktop {
             for (index, recipe) in recipes.iter().enumerate() {
                 let id = text(&recipe["id"]);
                 let label = text(&recipe["label"]);
-                let params = text(&recipe["parameters"]);
+                let mut actions = row().flex_wrap().gap(px(space::SM));
                 let hf = text(&recipe["hf_id"]);
                 let summary = text(&recipe["summary"]);
                 let command = entries(&recipe["vllm_serve"]["command"])
@@ -1867,10 +1895,7 @@ impl Desktop {
                         row()
                             .flex_wrap()
                             .gap(px(space::SM))
-                            .flex_wrap()
-                            .gap_2()
                             .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
-                            .when(!params.is_empty(), |t| t.child(caption(params, cx)))
                             .when(!hf.is_empty(), |t| t.child(caption(hf, cx))),
                     );
                 if !summary.is_empty() {
@@ -1894,41 +1919,35 @@ impl Desktop {
                     } else {
                         format!("Install locally · {quant} · {size}")
                     };
-                    item = item.child(
-                        row().child(
-                            task(
-                                ("install-fara", index),
-                                label,
-                                Command::ComputerSetupInstall(local.clone()),
-                                cx,
-                            )
-                            .disabled(self.busy || setup_active || already_installed),
-                        ),
+                    actions = actions.child(
+                        task(
+                            ("install-fara", index),
+                            label,
+                            Command::ComputerSetupInstall(local.clone()),
+                            cx,
+                        )
+                        .disabled(self.busy || setup_active || already_installed),
                     );
                     if local["tight"] == true {
                         item = item.child(caption("Even the smallest version exceeds this host’s recommended memory budget.", cx));
                     }
                 }
                 if !command.is_empty() {
-                    item = item
-                        .child(row().flex_wrap().gap(px(space::SM)).child(
-                            crate::ember::copy_button(
-                                ("copy-fara-recipe", index),
-                                format!("fara-recipe-{id}"),
-                                "Copy vLLM command",
-                                command,
-                                self.copy_feedback_is_copied(&format!("fara-recipe-{id}")),
-                                cx,
-                            ),
-                        ));
+                    actions = actions.child(compact_button(crate::ember::copy_button(
+                        ("copy-fara-recipe", index),
+                        format!("fara-recipe-{id}"),
+                        "Copy vLLM command",
+                        command,
+                        self.copy_feedback_is_copied(&format!("fara-recipe-{id}")),
+                        cx,
+                    )));
                 }
-                section = section.child(item);
+                section = section.child(item.child(actions));
             }
             section = section.child(
                 row()
                     .flex_wrap()
                     .gap(px(space::SM))
-                    .flex_wrap()
                     .child(task(
                         "computer-setup-remote",
                         "Remote Models",

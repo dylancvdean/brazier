@@ -92,28 +92,22 @@ pub fn fields(section: Section) -> &'static [Field] {
             ),
         ],
         Engine => &[
-            Heading("Hardware"),
+            Heading("Hardware acceleration"),
             Targets,
-            Input(
-                "gpu_layers",
-                "GPU layers  ·  −1 for auto, 0 for CPU",
-                Integer(-1, 999),
-            ),
+            Input("gpu_layers", "GPU layers", Integer(-1, 999)),
             Input("threads", "CPU threads", Optional(1, 65535)),
             Flag("flash_attention", "Flash attention"),
-            Flag(
-                "jinja",
-                "Jinja templates · required for tool calling in llama.cpp",
-            ),
-            Heading("Context"),
+            Flag("jinja", "Jinja templates"),
+            Heading("Context and KV cache"),
             Input("context_size", "Context size", Integer(512, LIMIT)),
             Input("batch_size", "Batch size", Integer(32, 8192)),
             Choice("kv_cache_type_k", "Key cache", CACHE),
             Choice("kv_cache_type_v", "Value cache", CACHE),
-            Heading("Sampling and reasoning"),
+            Heading("Response generation"),
             Input("temperature", "Temperature", Decimal(0., 2.)),
             Input("top_p", "Top P", Decimal(0., 1.)),
             Input("max_tokens", "Response token limit", Optional(1, LIMIT)),
+            Heading("Reasoning and tools"),
             Flag("enable_reasoning", "Enable reasoning"),
             Flag(
                 "drop_reasoning_between_turns",
@@ -135,9 +129,9 @@ pub fn fields(section: Section) -> &'static [Field] {
                 "generation_memory_policy",
                 "While generating",
                 &[
-                    ("auto", "Auto — evict chat model only if needed"),
-                    ("coresident", "Keep both models loaded"),
-                    ("exclusive", "Always evict chat model"),
+                    ("auto", "Automatic"),
+                    ("coresident", "Keep both loaded"),
+                    ("exclusive", "Unload chat model"),
                 ],
             ),
             Input(
@@ -149,6 +143,7 @@ pub fn fields(section: Section) -> &'static [Field] {
                 "reload_llm_after_generation",
                 "Reload chat model after generation",
             ),
+            Heading("Chat feedback"),
             Flag(
                 "show_generated_images_to_model",
                 "Show generated images to the chat model",
@@ -171,10 +166,11 @@ pub fn fields(section: Section) -> &'static [Field] {
             Choice("sdcpp_release_channel", "stable-diffusion.cpp", CHANNELS),
             Input("build_jobs", "Parallel build jobs", Integer(1, 65535)),
             Hint(
-                "Apply & Restart stops and restarts running llama.cpp, MLX or vLLM servers when launch settings change; sampling changes apply to the next message.",
+                "Changing launch settings restarts running llama.cpp, MLX or vLLM servers. Sampling changes take effect on the next message.",
             ),
         ],
         Chat => &[
+            Heading("Model and prompt"),
             Model("default_chat_model", "Default chat and agent model"),
             Multiline("default_chat_prompt", "Default system prompt"),
             Hint(
@@ -182,6 +178,7 @@ pub fn fields(section: Section) -> &'static [Field] {
             ),
         ],
         Agent => &[
+            Heading("New sessions"),
             Multiline("default_agent_prompt", "Default system prompt"),
             Hint(
                 "Workspace prompts take precedence. Clearing this field restores the agent default.",
@@ -198,6 +195,7 @@ pub fn fields(section: Section) -> &'static [Field] {
             PowerTools,
         ],
         Computer => &[
+            Heading("Action timing and context"),
             Input(
                 "action_settle_delay_ms",
                 "Wait after each action (ms)",
@@ -232,6 +230,7 @@ pub fn fields(section: Section) -> &'static [Field] {
             ),
         ],
         Generate => &[
+            Heading("Generation defaults"),
             Model("default_image_gen_model", "Default image model"),
             Model("default_video_gen_model", "Default video model"),
             Flag(
@@ -244,20 +243,22 @@ pub fn fields(section: Section) -> &'static [Field] {
             ),
             Input(
                 "generation_timeout_secs",
-                "Timeout in seconds  ·  0 for auto",
+                "Timeout (seconds)",
                 Integer(0, 86400),
             ),
         ],
         Web => &[
+            Heading("Search provider"),
             Choice(
                 "web_search_provider",
-                "Search provider",
+                "Provider",
                 &[
                     ("duckduckgo", "DuckDuckGo (no key)"),
                     ("brave", "Brave Search API"),
                 ],
             ),
             Input("brave_api_key", "Brave API key", Password),
+            Heading("Search results"),
             Choice(
                 "web_safesearch",
                 "SafeSearch",
@@ -352,9 +353,7 @@ pub fn fields(section: Section) -> &'static [Field] {
 pub fn help(key: &str) -> Option<&'static str> {
     match key {
         "target" => Some("Hardware target used when loading local models on this host."),
-        "gpu_layers" => {
-            Some("Number of model layers offloaded to the GPU. Use −1 for automatic selection.")
-        }
+        "gpu_layers" => Some("Use −1 for automatic selection or 0 for CPU only."),
         "context_size" => {
             Some("Maximum prompt context in tokens. Larger contexts need more memory.")
         }
@@ -362,9 +361,7 @@ pub fn help(key: &str) -> Option<&'static str> {
         "top_p" => Some("Nucleus sampling cutoff from 0 to 1."),
         "threads" => Some("CPU worker threads. Blank uses the host default."),
         "flash_attention" => Some("Use flash attention when the engine supports it."),
-        "jinja" => {
-            Some("Use the model's Jinja chat template; required for tool calling in llama.cpp.")
-        }
+        "jinja" => Some("Required for tool calls in llama.cpp."),
         "batch_size" => Some("Prompt batch size processed per step (32–8192)."),
         "max_tokens" => {
             Some("Maximum tokens generated in one response. Blank uses the model default.")
@@ -388,15 +385,9 @@ pub fn help(key: &str) -> Option<&'static str> {
         }
         "server_port" => Some("TCP port for the local OpenAI-compatible server (1–65535)."),
         "timezone" => Some("IANA timezone used for schedules and notifications."),
-        "action_settle_delay_ms" => {
-            Some("Milliseconds to wait after each computer action (0–10000).")
-        }
-        "max_screenshots_kept" => {
-            Some("Recent screenshots retained in the computer-use context (1–20).")
-        }
-        "generation_timeout_secs" => {
-            Some("Image and video generation timeout in seconds. 0 selects an automatic timeout.")
-        }
+        "action_settle_delay_ms" => Some("Choose a delay from 0 to 10,000 ms."),
+        "max_screenshots_kept" => Some("Keep 1 to 20 screenshots per session context."),
+        "generation_timeout_secs" => Some("Set to 0 for an automatic timeout."),
         "kv_cache_type_k" => Some("Quantization for the key cache. Lower precision saves memory."),
         "kv_cache_type_v" => {
             Some("Quantization for the value cache. Lower precision saves memory.")
@@ -409,7 +400,7 @@ pub fn help(key: &str) -> Option<&'static str> {
             "Load a model on demand when a request arrives instead of requiring a manual load.",
         ),
         "generation_memory_policy" => {
-            Some("How chat and media models share memory while generating.")
+            Some("Automatic unloads the chat model only when the media model needs more memory.")
         }
         "reload_llm_after_generation" => {
             Some("Reload an evicted chat model after media generation finishes.")
@@ -446,9 +437,7 @@ pub fn help(key: &str) -> Option<&'static str> {
         "web_search_provider" => {
             Some("DuckDuckGo needs no key but may rate-limit. Brave requires an API key.")
         }
-        "brave_api_key" => Some(
-            "Brave Search API key from api-dashboard.search.brave.com. Leave blank to keep the saved key.",
-        ),
+        "brave_api_key" => Some("Leave blank to keep the saved key."),
         "web_safesearch" => Some("Filter level applied to web search results."),
         "web_search_region" => Some("Search locale such as us-en, de-de or wt-wt for worldwide."),
         "id" => {

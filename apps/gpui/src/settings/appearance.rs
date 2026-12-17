@@ -145,7 +145,7 @@ impl Desktop {
                 .items_center()
                 .justify_center()
                 .rounded_full()
-                .size(px(20.))
+                .size(px(16.))
                 .bg(rgb(swatch_color))
                 .border_1()
                 .border_color(if selected {
@@ -162,7 +162,7 @@ impl Desktop {
                 });
             swatches = swatches.child(
                 self.local_option("accent", a.id, a.name, selected, cx)
-                    .h(px(38.))
+                    .h(px(28.))
                     .when(selected, |b| b.bg(cx.theme().accent))
                     .child(swatch),
             );
@@ -175,17 +175,13 @@ impl Desktop {
         ] {
             modes = modes.child(self.local_option("titles", id, label, titles == id, cx));
         }
-        let help = concat!(
-            "Ask the current model for a short title after its first reply. ",
-            "Ask only when faster than 20 tok/s (faster than 20 generated tokens per second). ",
-            "Private chats are excluded. Theme follows your system appearance."
-        );
+        let help = "The current model suggests a title after the first reply. Private chats never get automatic titles.";
         body = body
             .child(
                 settings_card(cx)
                     .child(card_heading("Accent color").mt_0())
                     .child(caption(
-                        "Theme follows your system appearance; the accent color is saved for this computer.",
+                        "The theme follows your system. The accent color applies to this computer.",
                         cx,
                     ))
                     .child(swatches),

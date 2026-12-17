@@ -35,11 +35,6 @@ pub(crate) const MANAGE: &[(&str, Glyph, Page)] = &[
     ("Runtimes", Glyph::Box, Page::Runtimes),
     ("Downloads", Glyph::Download, Page::Downloads),
     ("Workspace Modes", Glyph::SlidersHorizontal, Page::Modes),
-    (
-        "Chat",
-        Glyph::MessagesSquare,
-        Page::Preferences(Section::Chat),
-    ),
     ("Agent", Glyph::Bot, Page::Preferences(Section::Agent)),
     (
         "Computer Use",
@@ -57,6 +52,11 @@ pub(crate) const MANAGE: &[(&str, Glyph, Page)] = &[
         "Automations",
         Glyph::RefreshCw,
         Page::Preferences(Section::Automations),
+    ),
+    (
+        "Chat",
+        Glyph::MessagesSquare,
+        Page::Preferences(Section::Chat),
     ),
     (
         "Chat Defaults & History",
@@ -826,27 +826,33 @@ fn page_keywords(page: &Page) -> &'static [&'static str] {
     }
 }
 
+// Sidebar names can be shorter than the stable names used for saved navigation.
+fn manage_label(label: &'static str, page: &Page) -> &'static str {
+    match page {
+        Page::Preferences(Section::Chat) => "Model & prompt",
+        Page::Settings => "Sampling & history",
+        _ => label,
+    }
+}
+
 fn manage_group_label(page: &Page) -> &'static str {
     match page {
-        Page::Modes => "Workspace Modes",
-        Page::Knowledge
-        | Page::Preferences(Section::Web | Section::Mcp | Section::Remote | Section::Server) => {
-            "Integrations & API"
-        }
-        Page::Devices | Page::Users | Page::Host => "Access",
-        Page::Customization | Page::Support | Page::Preferences(Section::Advanced) => "App",
-        Page::Preferences(
-            Section::Chat
-            | Section::Agent
+        Page::Modes
+        | Page::Preferences(
+            Section::Agent
             | Section::Computer
             | Section::Generate
             | Section::Voice
             | Section::Automations,
-        )
-        | Page::Settings
-        | Page::Tools
-        | Page::Memories => "Workspace & Chat",
-        _ => "Models & Engine",
+        ) => "Workspace",
+        Page::Preferences(Section::Chat) | Page::Settings | Page::Tools | Page::Memories => "Chat",
+        Page::Knowledge | Page::Preferences(Section::Web | Section::Mcp) => "Knowledge & tools",
+        Page::Preferences(Section::Remote | Section::Server)
+        | Page::Devices
+        | Page::Users
+        | Page::Host => "Connections & access",
+        Page::Customization | Page::Support | Page::Preferences(Section::Advanced) => "App",
+        _ => "Models & engine",
     }
 }
 
@@ -3161,14 +3167,30 @@ impl Desktop {
                     return true;
                 }
                 let mut haystack = format!(
-                    "{} manage settings {}",
+                    "{} manage settings {} {} {}",
                     label,
+                    manage_label(label, page),
+                    manage_group_label(page),
                     page_keywords(page).join(" ")
                 )
                 .to_lowercase();
                 if let Page::Preferences(section) = page {
                     haystack.push(' ');
                     haystack.push_str(&section.label().to_lowercase());
+                    for field in settings::schema::fields(*section) {
+                        use settings::schema::Field;
+                        let label = match field {
+                            Field::Heading(label)
+                            | Field::Flag(_, label)
+                            | Field::Choice(_, label, _)
+                            | Field::Model(_, label)
+                            | Field::Input(_, label, _)
+                            | Field::Multiline(_, label) => label,
+                            _ => continue,
+                        };
+                        haystack.push(' ');
+                        haystack.push_str(&label.to_lowercase());
+                    }
                 }
                 tokens.iter().all(|token| haystack.contains(token))
             })
@@ -3989,7 +4011,7 @@ impl Desktop {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(space::MD))
+            .px(px(space::SM))
             .pb(px(space::SM))
             .gap(px(space::HAIR));
         let mut last_group: Option<&'static str> = None;
@@ -4016,23 +4038,21 @@ impl Desktop {
             let roving = roving_visible && position == selected_pos;
             let page_for_click = (*page).clone();
             let page_for_menu = (*page).clone();
-            let label_for_menu = (*label).to_owned();
-            let nav_button = list_button(
-                ("manage", index),
-                (*label).to_string(),
-                section == *page,
-                cx,
-            )
-            .h(px(ember::size::ROW))
-            .px(px(space::SM))
-            .icon(Icon::new(*glyph).with_size(px(14.)))
-            .when(roving, |button| {
-                button.border_1().border_color(cx.theme().ring)
-            })
-            .on_click(cx.listener(move |v, _, w, cx| {
-                v.manage_selected = position;
-                v.execute(&Entry::Visit(page_for_click.clone()), w, cx);
-            }));
+            let label = manage_label(label, page);
+            let label_for_menu = label.to_owned();
+            let nav_button =
+                list_button(("manage", index), label.to_string(), section == *page, cx)
+                    .h(px(26.))
+                    .text_size(px(type_scale::LABEL))
+                    .px(px(space::SM))
+                    .icon(Icon::new(*glyph).with_size(px(14.)))
+                    .when(roving, |button| {
+                        button.border_1().border_color(cx.theme().ring)
+                    })
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.manage_selected = position;
+                        v.execute(&Entry::Visit(page_for_click.clone()), w, cx);
+                    }));
             let weak = cx.weak_entity();
             nav = nav.child(
                 div()
