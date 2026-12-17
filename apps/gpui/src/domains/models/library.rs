@@ -86,7 +86,10 @@ impl Desktop {
             &brazier_protocol::desktop::default_data_dir(),
         )?;
         Some(
-            control(("reveal-model", index), "Show File", false, cx)
+            icon_button(("reveal-model", index), Glyph::FileText, "Show file in Finder")
+                .ghost()
+                .size(px(26.))
+                .text_color(cx.theme().muted_foreground)
                 .on_click(move |_, _, cx| cx.reveal_path(&path)),
         )
     }

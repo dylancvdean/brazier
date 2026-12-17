@@ -3378,15 +3378,7 @@ impl Desktop {
                         menu
                     })
                     .child(modes)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::BOLD)
-                            .text_size(px(type_scale::HEADING))
-                            .when(!compact, |d| d.child("Brazier")),
-                    )
+                    .child(div().flex_1().min_w_0())
                     .when_some(background, |row, indicators| row.child(indicators))
                     .child(actions)
             });
@@ -3629,8 +3621,31 @@ impl Desktop {
                                 v.arm_delete_confirm(del_id.clone(), window, cx);
                             })),
                     );
-                row_item = row_item.child(
+                // Overlay the hover actions so hidden buttons do not reserve
+                // width and truncate every title early.
+                let dark = cx.theme().is_dark();
+                let shade: Hsla = if active {
+                    cx.theme().accent
+                } else {
+                    rgb(if dark { 0x19191c } else { 0xededf0 }).into()
+                };
+                row_item = row_item.relative().child(
                     div()
+                        .absolute()
+                        .occlude()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .flex()
+                        .items_center()
+                        .pl(px(18.))
+                        .pr(px(2.))
+                        .rounded_r(px(radius::CONTROL))
+                        .bg(linear_gradient(
+                            90.,
+                            linear_color_stop(shade.opacity(0.), 0.),
+                            linear_color_stop(shade, 0.28),
+                        ))
                         .opacity(0.0)
                         .group_hover(format!("chat-history-hover-{i}"), |style| style.opacity(1.))
                         .child(actions),

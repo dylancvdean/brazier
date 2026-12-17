@@ -832,6 +832,8 @@ pub fn control(
 ) -> Button {
     let button = button(id)
         .small()
+        .text_size(px(type_scale::LABEL))
+        .font_weight(FontWeight::MEDIUM)
         .label(label)
         .self_start()
         .min_w_0()

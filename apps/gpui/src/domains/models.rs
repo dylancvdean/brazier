@@ -113,8 +113,11 @@ impl Desktop {
         let model = id.to_owned();
         let current = bound.to_owned();
         let trigger = crate::ember::button(("library-runtime", index))
-            .secondary()
+            .ghost()
             .small()
+            .text_size(px(type_scale::LABEL))
+            .text_color(cx.theme().secondary_foreground)
+            .icon(Glyph::Cpu)
             .disabled(self.busy)
             .tooltip(format!("Choose runtime · {title}"))
             .child(
@@ -281,40 +284,43 @@ impl Desktop {
                                 .child(crate::ember::field(&self.manage.model_filter, cx).small()),
                         )
                         .child(
-                            control(
-                                "sort-name",
-                                "Name",
-                                self.manage.model_sort == manage_extras::ModelSort::Name,
-                                cx,
-                            )
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.manage.model_sort = manage_extras::ModelSort::Name;
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            control(
-                                "sort-largest",
-                                "Largest",
-                                self.manage.model_sort == manage_extras::ModelSort::Largest,
-                                cx,
-                            )
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.manage.model_sort = manage_extras::ModelSort::Largest;
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            control(
-                                "sort-smallest",
-                                "Smallest",
-                                self.manage.model_sort == manage_extras::ModelSort::Smallest,
-                                cx,
-                            )
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.manage.model_sort = manage_extras::ModelSort::Smallest;
-                                cx.notify();
-                            })),
+                            crate::ember::group(cx)
+                                .child(
+                                    crate::ember::segment(
+                                        "sort-name",
+                                        "Name",
+                                        self.manage.model_sort == manage_extras::ModelSort::Name,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.manage.model_sort = manage_extras::ModelSort::Name;
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    crate::ember::segment(
+                                        "sort-largest",
+                                        "Largest",
+                                        self.manage.model_sort == manage_extras::ModelSort::Largest,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.manage.model_sort = manage_extras::ModelSort::Largest;
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    crate::ember::segment(
+                                        "sort-smallest",
+                                        "Smallest",
+                                        self.manage.model_sort == manage_extras::ModelSort::Smallest,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.manage.model_sort = manage_extras::ModelSort::Smallest;
+                                        cx.notify();
+                                    })),
+                                ),
                         ),
                 );
             if let Some(err) = &self.manage.error {
@@ -476,9 +482,6 @@ impl Desktop {
                     .w_full()
                     .min_w_0()
                     .gap_2()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
                     .child(
                         Icon::new(if active {
                             Glyph::CircleCheck
@@ -535,7 +538,7 @@ impl Desktop {
                     content
                 };
                 let identity = line;
-                let mut line = row().w_full().min_w_0().gap_1().flex_wrap();
+                let mut line = row().w_full().min_w_0().gap_1().flex_wrap().pl(px(24.));
                 let deleting = self.manage.deleting_model.as_deref() == Some(id.as_str());
                 let del_id = id.clone();
                 let copy_id = id.clone();
@@ -600,27 +603,56 @@ impl Desktop {
                 let copy_key = format!("copy-model-{i}");
                 let copied = self.copy_feedback_is_copied(&copy_key);
                 let actions = line
-                    .child(crate::ember::copy_button(
-                        ("copy-model", i),
-                        copy_key,
-                        "Copy ID",
-                        copy_id.clone(),
-                        copied,
-                        cx,
-                    ))
-                    .child(task(
-                        ("configure", i),
-                        "Configure",
-                        Command::Visit(Page::Profile(id)),
-                        cx,
-                    ))
+                    .child(div().flex_1())
+                    .child(
+                        task(
+                            ("configure", i),
+                            "Configure",
+                            Command::Visit(Page::Profile(id)),
+                            cx,
+                        )
+                        .ghost()
+                        .icon(Glyph::Settings),
+                    )
+                    .child({
+                        let copy_key = copy_key.clone();
+                        icon_button(
+                            ("copy-model", i),
+                            if copied { Glyph::Check } else { Glyph::Copy },
+                            if copied { "Copied" } else { "Copy model ID" },
+                        )
+                        .ghost()
+                        .size(px(26.))
+                        .text_color(if copied {
+                            cx.theme().success
+                        } else {
+                            cx.theme().muted_foreground
+                        })
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.copy_to_clipboard(copy_key.clone(), copy_id.clone(), cx);
+                        }))
+                    })
                     .when_some(reveal, |line, button| line.child(button))
                     .when(m["read_only"] != true, |line| line.child(del_btn));
+                let hover = format!("model-row-hover-{i}");
                 library = library.child(
                     column()
+                        .id(("model-row", i))
+                        .group(hover)
                         .w_full()
                         .min_w_0()
                         .gap_1()
+                        .px(px(space::SM))
+                        .py(px(space::SM))
+                        .rounded(px(radius::GROUP))
+                        .border_1()
+                        .border_color(if active {
+                            cx.theme().primary.opacity(0.35)
+                        } else {
+                            cx.theme().transparent
+                        })
+                        .when(active, |d| d.bg(cx.theme().primary.opacity(0.05)))
+                        .hover(|s| s.bg(cx.theme().muted.opacity(0.6)))
                         .child(identity)
                         .child(actions),
                 );
