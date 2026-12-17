@@ -11,13 +11,12 @@ struct RateSample {
     rate_bps: Option<f64>,
 }
 
-/// Client-side transfer-rate and recent-completion tracker for the download tray
-/// and Downloads overlay.
+/// Client-side transfer-rate and recent-completion tracker for the download panel.
 #[derive(Debug, Default)]
 pub(crate) struct DownloadTracker {
     samples: HashMap<String, RateSample>,
     recently_finished: HashMap<String, Instant>,
-    pub(crate) tray_collapsed: bool,
+    pub(crate) expanded: bool,
 }
 
 impl DownloadTracker {
@@ -87,7 +86,7 @@ impl DownloadTracker {
         self.samples.get(job_id).and_then(|sample| sample.rate_bps)
     }
 
-    /// Jobs shown in the floating bottom-right Activity tray: all open jobs
+    /// Jobs shown in the toolbar activity indicator: all open jobs
     /// plus jobs that finished within the last 30 seconds.
     pub(crate) fn visible_tray_jobs<'a>(&self, jobs: &'a [Value], now: Instant) -> Vec<&'a Value> {
         let mut open = Vec::new();

@@ -1066,7 +1066,7 @@ impl Desktop {
                         view.advance_queues();
                         if (view.page == Page::Downloads
                             || view.page == Page::Recommendations
-                            || view.picker == Some(Picker::Downloads)
+                            || view.download_tracker.expanded
                             || view
                                 .manage
                                 .setups
@@ -1106,7 +1106,7 @@ impl Desktop {
                             .visible_tray_jobs(&view.downloads, std::time::Instant::now())
                             .is_empty();
                         next_fast = active_downloads
-                            || view.picker == Some(Picker::Downloads)
+                            || view.download_tracker.expanded
                             || (view.page == Page::Generate
                                 && (view.generation.active.is_object()
                                     || view.generation.waiting_for_other_user));
@@ -1137,7 +1137,7 @@ impl Desktop {
                         use session::Poll;
                         let poll = match &view.page {
                             _ if invites && view.connections.pending() => Poll::Devices,
-                            _ if view.picker == Some(Picker::Downloads) => Poll::Downloads,
+                            _ if view.download_tracker.expanded => Poll::Downloads,
                             _ if active_downloads
                                 && (view.page != Page::Chat || tick.is_multiple_of(2)) =>
                             {
@@ -2766,6 +2766,7 @@ impl Desktop {
         } else if let Page::Preferences(section) = self.page
             && self.settings.dirty(section, cx)
         {
+            self.confirm_focus.open(true, window, cx);
             self.settings.pending = Some(settings::PendingLeave::Job(Box::new(job)));
             cx.notify();
         } else {
@@ -2783,6 +2784,7 @@ impl Desktop {
         if let Page::Preferences(section) = self.page
             && self.settings.dirty(section, cx)
         {
+            self.confirm_focus.open(true, window, cx);
             self.settings.pending = Some(crate::settings::PendingLeave::Entry(shell::Entry::Quit));
             cx.stop_propagation();
             cx.notify();
@@ -3270,7 +3272,7 @@ impl Desktop {
                     | Command::ModelManage(domains::models::requests::Edit::ClearFinished)
             )
         );
-        if is_download_cmd && (self.picker == Some(Picker::Downloads) || self.picker.is_none()) {
+        if is_download_cmd && self.picker.is_none() {
             self.download_error = None;
             if self.jobs.send(job).is_ok() {
                 self.download_action = true;
@@ -3653,12 +3655,7 @@ impl Desktop {
             if let Err(error) = result {
                 self.download_error = Some(format!("{error:#}"));
             }
-            let tray_visible = !self
-                .download_tracker
-                .visible_tray_jobs(&self.downloads, std::time::Instant::now())
-                .is_empty();
-            if self.picker != Some(Picker::Downloads)
-                && !tray_visible
+            if !self.download_tracker.expanded
                 && let Some(error) = self.download_error.take()
             {
                 self.status = error;
@@ -4082,7 +4079,7 @@ impl Desktop {
                 self.polling = false;
                 if !self.busy {
                     if error.is_some()
-                        && (self.page == Page::Downloads || self.picker == Some(Picker::Downloads))
+                        && (self.page == Page::Downloads || self.download_tracker.expanded)
                     {
                         self.manage.downloads_stale = true;
                     }
@@ -5891,12 +5888,7 @@ impl Desktop {
                 }
                 if std::mem::take(&mut self.download_action) {
                     self.download_error = result.err().map(|e| format!("{e:#}"));
-                    let tray_visible = !self
-                        .download_tracker
-                        .visible_tray_jobs(&self.downloads, std::time::Instant::now())
-                        .is_empty();
-                    if self.picker != Some(Picker::Downloads)
-                        && !tray_visible
+                    if !self.download_tracker.expanded
                         && let Some(error) = self.download_error.take()
                     {
                         self.status = error;
@@ -6717,8 +6709,27 @@ impl Render for Desktop {
             );
         }
         root = root.child(self.toolbar(window, cx)).child(body_row);
-        if let Some(tray) = self.download_tray(cx) {
-            root = root.child(tray);
+        if self.download_tracker.expanded {
+            let menu_height = if !cfg!(target_os = "macos") && self.menu_bar.is_some() {
+                26.
+            } else {
+                0.
+            };
+            root = root.child(
+                card(cx, 12.)
+                    .id("download-tray")
+                    .absolute()
+                    .top(px(menu_height + ember::size::TOOLBAR + 4.))
+                    .left(px(8.))
+                    .w(px(510.))
+                    .max_w(relative(0.95))
+                    .max_h(relative(0.75))
+                    .p_2()
+                    .shadow_xl()
+                    .occlude()
+                    .overflow_y_scroll()
+                    .child(self.download_content(cx)),
+            );
         }
         if self.picker.is_some() {
             root = root.child(self.picker_overlay(window, cx));
@@ -6728,6 +6739,12 @@ impl Render for Desktop {
         }
         if let Some(modal) = self.updater.install_modal(cx) {
             root = root.child(modal);
+        }
+        if let Page::Preferences(section) = self.page
+            && self.settings.pending.is_some()
+            && self.pending_confirm.is_none()
+        {
+            root = root.child(self.settings_leave_dialog(section, cx));
         }
         if let Some(modal) = self.confirm_modal(cx) {
             root = root.child(modal);

@@ -500,7 +500,6 @@ pub(crate) fn remember_manage_page(appearance: &mut Value, page: &Page) {
 pub enum Picker {
     Hosts,
     Connections,
-    Downloads,
     Commands,
     Models,
     Settings,
@@ -1132,13 +1131,20 @@ impl Desktop {
         }
     }
 
-    pub(super) fn open_downloads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.picker_return = window.focused(cx);
-        self.picker = Some(Picker::Downloads);
+    fn toggle_downloads(&mut self, cx: &mut Context<Self>) {
+        if self.download_tracker.expanded {
+            self.download_tracker.expanded = false;
+            cx.notify();
+        } else {
+            self.open_downloads(cx);
+        }
+    }
+
+    pub(super) fn open_downloads(&mut self, cx: &mut Context<Self>) {
+        self.download_tracker.expanded = true;
         self.download_error = None;
         self.load_extension_recipes(cx);
         self.load_setups(cx);
-        self.overlay_focus.focus(window, cx);
         if !self.busy && !self.polling {
             self.polling = self.jobs.send(Job::Poll(session::Poll::Downloads)).is_ok();
         }
@@ -1398,6 +1404,7 @@ impl Desktop {
             && !matches!(entry,Entry::Visit(page) if *page==self.page)
             && self.settings.dirty(section, cx)
         {
+            self.confirm_focus.open(true, window, cx);
             self.settings.pending = Some(crate::settings::PendingLeave::Entry(entry.clone()));
             cx.notify();
             return;
@@ -1417,7 +1424,7 @@ impl Desktop {
                 self.sidebar_visible = !self.sidebar_visible;
                 self.persist_sidebar_preferences();
             }
-            Entry::Downloads => self.open_downloads(window, cx),
+            Entry::Downloads => self.toggle_downloads(cx),
             Entry::CheckUpdates if cfg!(sparkle) => self.updater.check(),
             Entry::About => self.navigate(Page::Support),
             Entry::Minimize => window.minimize_window(),
@@ -1822,7 +1829,7 @@ impl Desktop {
                 let mut keywords = vec!["manage", "settings"];
                 keywords.extend_from_slice(page_keywords(page));
                 let active = self.visible_section() == page.section()
-                    || (*page == Page::Downloads && self.picker == Some(Picker::Downloads));
+                    || (*page == Page::Downloads && self.download_tracker.expanded);
                 add(label, group.label(), &keywords, entry, group, active, None);
             }
             for chat in &self.chats {
@@ -2025,6 +2032,7 @@ impl Desktop {
             return;
         }
         if key.key == "escape" && self.settings.pending.is_some() {
+            self.confirm_focus.close(window, cx);
             self.settings.pending = None;
             window.prevent_default();
             cx.stop_propagation();
@@ -2098,6 +2106,12 @@ impl Desktop {
             window.prevent_default();
             cx.stop_propagation();
             cx.notify();
+            return;
+        }
+        if self.picker.is_none() && self.download_tracker.expanded && key.key == "escape" {
+            self.toggle_downloads(cx);
+            window.prevent_default();
+            cx.stop_propagation();
             return;
         }
         if self.picker.is_some() {
@@ -2299,12 +2313,7 @@ impl Desktop {
                     .when(
                         matches!(
                             self.picker,
-                            Some(
-                                Picker::Commands
-                                    | Picker::Downloads
-                                    | Picker::Connections
-                                    | Picker::Welcome,
-                            )
+                            Some(Picker::Commands | Picker::Connections | Picker::Welcome,)
                         ),
                         |d| d.bg(black().opacity(0.38)),
                     )
@@ -2368,36 +2377,6 @@ impl Desktop {
                     )
                     .when(self.busy, |d| d.child(caption(self.status.clone(), cx)))
                     .when_some(self.connections.error.as_ref(), |d, err| {
-                        d.child(notice(&humanize_error(err), cx))
-                    }),
-            );
-        }
-        if self.picker == Some(Picker::Downloads) {
-            return backdrop.child(
-                popup
-                    .w(px(510.))
-                    .max_h(relative(0.86))
-                    .track_focus(&self.overlay_focus)
-                    .focus_trap("downloads-focus-trap", &self.overlay_focus)
-                    .role(Role::Dialog)
-                    .aria_label("Downloads and Setup")
-                    .child(
-                        row()
-                            .justify_between()
-                            .child(page_title("Downloads & Setup"))
-                            .child(
-                                control("done-downloads", "Done", false, cx)
-                                    .on_click(cx.listener(|v, _, w, cx| v.dismiss_picker(w, cx))),
-                            ),
-                    )
-                    .child(
-                        column()
-                            .id("download-scroll")
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .child(self.download_content(cx)),
-                    )
-                    .when_some(self.download_error.as_ref(), |d, err| {
                         d.child(notice(&humanize_error(err), cx))
                     }),
             );
@@ -3226,6 +3205,10 @@ impl Desktop {
                     })),
             );
         }
+        let recent_activity = !self
+            .download_tracker
+            .visible_tray_jobs(&self.downloads, std::time::Instant::now())
+            .is_empty();
         let open_downloads = self
             .downloads
             .iter()
@@ -3246,55 +3229,6 @@ impl Desktop {
                 )
                 .ghost()
                 .on_click(cx.listener(|v, _, w, cx| v.show_picker(Picker::Commands, w, cx))),
-            )
-            .child(
-                crate::ember::button("downloads")
-                    .ghost()
-                    .h(px(CONTROL_HEIGHT))
-                    .px(px(if open_downloads > 0 { space::SM } else { 6. }))
-                    .rounded(px(radius::CONTROL))
-                    .accessibility_label("Downloads")
-                    .tooltip(format!("Downloads ({})", ember::shortcut_label("j", false)))
-                    .when(
-                        active_downloads > 0 || open_downloads > 0 || section == Page::Downloads,
-                        |d| d.text_color(cx.theme().primary),
-                    )
-                    .when(section == Page::Downloads, |d| d.bg(cx.theme().accent))
-                    .child(
-                        row()
-                            .gap(px(5.))
-                            .items_center()
-                            .when(active_downloads > 0, |r| r.child(ember::spinner(cx)))
-                            .child(Icon::new(Glyph::Download).with_size(px(15.)).text_color(
-                                if active_downloads > 0 || section == Page::Downloads {
-                                    cx.theme().primary
-                                } else {
-                                    cx.theme().foreground
-                                },
-                            ))
-                            .when(open_downloads > 0, |r| {
-                                r.child(
-                                    div()
-                                        .px(px(5.))
-                                        .py(px(1.))
-                                        .rounded_full()
-                                        .bg(if active_downloads > 0 {
-                                            cx.theme().primary
-                                        } else {
-                                            cx.theme().secondary
-                                        })
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if active_downloads > 0 {
-                                            cx.theme().primary_foreground
-                                        } else {
-                                            cx.theme().muted_foreground
-                                        })
-                                        .child(open_downloads.to_string()),
-                                )
-                            }),
-                    )
-                    .on_click(cx.listener(|v, _, w, cx| v.open_downloads(w, cx))),
             )
             .child(
                 icon_button(
@@ -3344,6 +3278,54 @@ impl Desktop {
                         .ghost()
                         .on_click(cx.listener(|v, _, w, cx| v.execute(&Entry::Sidebar, w, cx))),
                     ),
+            )
+            .child(
+                crate::ember::button("downloads")
+                    .ghost()
+                    .h(px(CONTROL_HEIGHT))
+                    .px(px(if open_downloads > 0 { space::SM } else { 6. }))
+                    .rounded(px(radius::CONTROL))
+                    .accessibility_label("Downloads")
+                    .tooltip(format!("Downloads ({})", ember::shortcut_label("j", false)))
+                    .when(recent_activity || section == Page::Downloads, |d| {
+                        d.text_color(cx.theme().primary)
+                    })
+                    .when(self.download_tracker.expanded, |d| d.bg(cx.theme().accent))
+                    .child(
+                        row()
+                            .gap(px(5.))
+                            .items_center()
+                            .when(active_downloads > 0, |r| r.child(ember::spinner(cx)))
+                            .child(Icon::new(Glyph::Download).with_size(px(15.)).text_color(
+                                if recent_activity || section == Page::Downloads {
+                                    cx.theme().primary
+                                } else {
+                                    cx.theme().foreground
+                                },
+                            ))
+                            .when(open_downloads > 0, |r| {
+                                r.child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(if active_downloads > 0 {
+                                            cx.theme().primary
+                                        } else {
+                                            cx.theme().secondary
+                                        })
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if active_downloads > 0 {
+                                            cx.theme().primary_foreground
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        })
+                                        .child(open_downloads.to_string()),
+                                )
+                            }),
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| v.toggle_downloads(cx))),
             )
             .child({
                 let weak = cx.weak_entity();

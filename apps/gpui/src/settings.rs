@@ -763,6 +763,12 @@ impl Desktop {
                         item = item.child(error);
                     }
                     if key == "brave_api_key" {
+                        if form.original["key_saved"] == true && !form.clear_key {
+                            let suffix = form.original["brave_key_suffix"]
+                                .as_str()
+                                .unwrap_or_default();
+                            item = item.child(caption(format!("Saved key · ••••••••{suffix}"), cx));
+                        }
                         item = item.child(
                             row()
                                 .gap_2()
@@ -1042,6 +1048,107 @@ impl Desktop {
         content
     }
 
+    pub fn settings_leave_dialog(&self, section: Section, cx: &Context<Self>) -> Div {
+        let editing = self.settings.has_editor(section);
+        let change = if editing || section == Server {
+            self.settings.current_change(section, cx)
+        } else {
+            Ok(None)
+        };
+        let can_save = matches!(&change, Ok(Some(_)));
+        let mut controls = row()
+            .w_full()
+            .justify_end()
+            .gap_2()
+            .flex_wrap()
+            .child(
+                control("keep-settings", "Cancel", false, cx)
+                    .track_focus(&self.confirm_focus.cancel)
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.confirm_focus.close(w, cx);
+                        v.settings.pending = None;
+                        cx.notify()
+                    })),
+            )
+            .child(
+                control("discard-settings", "Discard", false, cx)
+                    .danger()
+                    .track_focus(&self.confirm_tertiary_focus)
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.confirm_focus.close(w, cx);
+                        let pending = v.settings.pending.take();
+                        v.settings = Form::open(section, &v.panel, w, cx);
+                        if section != Automations {
+                            v.settings.tab = 0;
+                        }
+                        if let Some(pending) = pending {
+                            v.run_pending_leave(pending, w, cx);
+                        }
+                    })),
+            );
+        if editing || section == Server {
+            controls = controls.child(
+                control("save-leave-settings", "Save Changes", true, cx)
+                    .track_focus(&self.confirm_focus.confirm)
+                    .disabled(self.busy || !can_save)
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        if let Ok(Some(change)) = v.settings.current_change(section, cx) {
+                            v.confirm_focus.close(w, cx);
+                            if let Change::OpenAiServer(payload) = change {
+                                v.pending_confirm = Some(ConfirmAction::ServerSave { payload });
+                                v.confirm_focus.open(true, w, cx);
+                            } else {
+                                let pending = v.settings.pending.take();
+                                v.after_configure = pending;
+                                v.start(Job::Work(Command::Configure(change)));
+                            }
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        if let Err(error) = &change {
+            controls = controls.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(cx.theme().danger)
+                    .child(format!("{error:#}")),
+            );
+        }
+        let message = if self.settings.issued_key.is_some() {
+            "You generated a new API key. Save changes before leaving, or discard them?"
+        } else {
+            "Save changes before leaving this page?"
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .bg(gpui_kit::rgb(0x000000).opacity(0.42))
+            .child(
+                card(cx, radius::CARD)
+                    .id("settings-leave-dialog")
+                    .role(Role::AlertDialog)
+                    .aria_label("Unsaved changes")
+                    .aria_description(message)
+                    .track_focus(&self.confirm_focus.dialog)
+                    .focus_trap("settings-leave-focus", &self.confirm_focus.dialog)
+                    .flex()
+                    .flex_col()
+                    .w(px(440.))
+                    .max_w(relative(0.92))
+                    .p_5()
+                    .gap_3()
+                    .shadow_xl()
+                    .child(heading("Unsaved changes"))
+                    .child(message)
+                    .child(controls),
+            )
+    }
+
     pub fn settings_footer(&self, section: Section, cx: &Context<Self>) -> Option<Div> {
         let bar = row()
             .bg(cx.theme().group_box)
@@ -1053,80 +1160,6 @@ impl Desktop {
             .flex_shrink_0()
             .border_t_1()
             .border_color(cx.theme().border);
-        if self.settings.pending.is_some() {
-            let editing = self.settings.has_editor(section);
-            let change = if editing || section == Server {
-                self.settings.current_change(section, cx)
-            } else {
-                Ok(None)
-            };
-            let can_save = matches!(&change, Ok(Some(_)));
-            let mut controls = row()
-                .w_full()
-                .gap_2()
-                .items_center()
-                .flex_wrap()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(if self.settings.issued_key.is_some() {
-                            "You generated a new API key. Save changes before leaving, or discard them?"
-                        } else {
-                            "Save unsaved changes before leaving?"
-                        }),
-                )
-                .child(
-                    control("keep-settings", "Cancel", false, cx).on_click(cx.listener(
-                        |v, _, _, cx| {
-                            v.settings.pending = None;
-                            cx.notify()
-                        },
-                    )),
-                )
-                .child(
-                    control("discard-settings", "Discard", false, cx)
-                        .danger()
-                        .on_click(cx.listener(move |v, _, w, cx| {
-                            let pending = v.settings.pending.take();
-                            v.settings = Form::open(section, &v.panel, w, cx);
-                            if section != Automations {
-                                v.settings.tab = 0;
-                            }
-                            if let Some(pending) = pending {
-                                v.run_pending_leave(pending, w, cx);
-                            }
-                        })),
-                );
-            if editing || section == Server {
-                controls = controls.child(
-                    control("save-leave-settings", "Save Changes", true, cx)
-                        .disabled(self.busy || !can_save)
-                        .on_click(cx.listener(move |v, _, w, cx| {
-                            if let Ok(Some(change)) = v.settings.current_change(section, cx) {
-                                if let Change::OpenAiServer(payload) = change {
-                                    v.pending_confirm = Some(ConfirmAction::ServerSave { payload });
-                                    v.confirm_focus.open(true, w, cx);
-                                } else {
-                                    let pending = v.settings.pending.take();
-                                    v.after_configure = pending;
-                                    v.start(Job::Work(Command::Configure(change)));
-                                }
-                                cx.notify();
-                            }
-                        })),
-                );
-            }
-            if let Err(error) = &change {
-                controls = controls.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(cx.theme().danger)
-                        .child(format!("{error:#}")),
-                );
-            }
-            return Some(bar.child(controls));
-        }
         if section == Server {
             return None;
         }
@@ -1568,14 +1601,20 @@ impl Desktop {
 
         let recommended = &setup["recommended"];
         let installed_models = entries(&setup["installed_models"]);
-        let repo = text(&recommended["repo_id"]).to_lowercase();
-        let recommended_installed = !repo.is_empty()
-            && installed_models.iter().any(|model| {
-                let id = text(&model["id"]).to_lowercase();
-                id.contains(&repo)
-                    || text(&model["repo_id"]).to_lowercase() == repo
-                    || (model["capabilities"]["computer_use"] == true && id.contains("fara"))
-            });
+        let installed = |entry: &Value| {
+            let repo = text(&entry["repo_id"]).to_lowercase();
+            let name = repo
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches("-gguf");
+            !name.is_empty()
+                && installed_models.iter().any(|model| {
+                    text(&model["repo_id"]).to_lowercase() == repo
+                        || text(&model["id"]).to_lowercase().contains(name)
+                })
+        };
+        let recommended_installed = installed(recommended);
         let setups = entries(&self.panel["setups"]);
         let computer_setups: Vec<&Value> = setups
             .iter()
@@ -1837,9 +1876,41 @@ impl Desktop {
                 if !summary.is_empty() {
                     item = item.child(caption(summary, cx));
                 }
+                let local = &recipe["local"];
+                if local["files"]
+                    .as_array()
+                    .is_some_and(|files| !files.is_empty())
+                    && local["companion_files"]
+                        .as_array()
+                        .is_some_and(|files| !files.is_empty())
+                {
+                    let already_installed = installed(local);
+                    let size = crate::domains::models::downloads::format_bytes(
+                        local["bytes"].as_u64().unwrap_or(0),
+                    );
+                    let quant = text(&local["quant"]);
+                    let label = if already_installed {
+                        "Installed".to_owned()
+                    } else {
+                        format!("Install locally · {quant} · {size}")
+                    };
+                    item = item.child(
+                        row().child(
+                            task(
+                                ("install-fara", index),
+                                label,
+                                Command::ComputerSetupInstall(local.clone()),
+                                cx,
+                            )
+                            .disabled(self.busy || setup_active || already_installed),
+                        ),
+                    );
+                    if local["tight"] == true {
+                        item = item.child(caption("Even the smallest version exceeds this host’s recommended memory budget.", cx));
+                    }
+                }
                 if !command.is_empty() {
                     item = item
-                        .child(hint(format!("Serve with vLLM: {command}"), cx))
                         .child(row().flex_wrap().gap(px(space::SM)).child(
                             crate::ember::copy_button(
                                 ("copy-fara-recipe", index),

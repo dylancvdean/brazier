@@ -2444,13 +2444,7 @@ impl Desktop {
             .child(task("back", "Runtimes", Command::Visit(Page::Runtimes), cx))
             .child(heading("Build from source"));
         let current_engine = ENGINES[self.build.engine].0;
-        let engine_choices = section_card(cx)
-            .child(crate::ember::field_label("Engine", cx))
-            .child(caption(
-                "Only engines supported on this host's operating system and architecture are shown.",
-                cx,
-            ));
-        let mut engine_rows = column().gap_1();
+        let mut engine_rows = row().gap_1().flex_wrap();
         for (i, (engine, repository, _)) in ENGINES.iter().enumerate() {
             if !build_engine_supported_for(engine, &self.manage.hardware) {
                 continue;
@@ -2549,42 +2543,77 @@ impl Desktop {
             }
         }
         target_choices = target_choices.child(target_row).child(target_details);
+        let group = |label, width| {
+            column()
+                .w(px(width))
+                .min_w(px(0.))
+                .flex_grow(1.)
+                .gap_1()
+                .child(crate::ember::field_label(label, cx))
+        };
         body = body
-            .child(engine_choices.child(engine_rows))
             .child(
-                section_card(cx)
-                    .child(crate::ember::field_label("Acceleration target", cx))
-                    .child(target_choices),
+                section_card(cx).child(
+                    row()
+                        .w_full()
+                        .items_start()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(group("Engine", 320.).child(engine_rows).child(caption(
+                            "Only engines supported on this host are shown.",
+                            cx,
+                        )))
+                        .child(group("Acceleration target", 280.).child(target_choices)),
+                ),
             )
             .child(
                 section_card(cx)
-                    .child(crate::ember::field_label("Repository", cx))
                     .child(
-                        crate::ember::field(&self.build.repo, cx)
-                            .aria_label("Source repository URL")
-                            .disabled(self.busy),
+                        row()
+                            .w_full()
+                            .items_start()
+                            .flex_wrap()
+                            .gap_3()
+                            .child(
+                                group("Repository", 400.).child(
+                                    crate::ember::field(&self.build.repo, cx)
+                                        .aria_label("Source repository URL")
+                                        .disabled(self.busy),
+                                ),
+                            )
+                            .child(
+                                group("Revision", 180.).child(
+                                    crate::ember::field(&self.build.revision, cx)
+                                        .aria_label("Branch, tag or commit")
+                                        .disabled(self.busy),
+                                ),
+                            ),
                     )
-                    .child(crate::ember::field_label("Revision", cx))
                     .child(
-                        crate::ember::field(&self.build.revision, cx)
-                            .aria_label("Branch, tag or commit")
-                            .disabled(self.busy),
-                    )
-                    .child(crate::ember::field_label("Parallel build jobs", cx))
-                    .child(
-                        crate::ember::field(&self.build.jobs, cx)
-                            .aria_label("Parallel build jobs · automatic (1–65535)")
-                            .disabled(self.busy),
-                    )
-                    .child(caption(
-                        "Leave blank for automatic (half the available CPU threads).",
-                        cx,
-                    ))
-                    .child(crate::ember::field_label("Build name (optional)", cx))
-                    .child(
-                        crate::ember::field(&self.build.name, cx)
-                            .aria_label("Optional build name")
-                            .disabled(self.busy),
+                        row()
+                            .w_full()
+                            .items_start()
+                            .flex_wrap()
+                            .gap_3()
+                            .child(
+                                group("Parallel build jobs", 300.)
+                                    .child(
+                                        crate::ember::field(&self.build.jobs, cx)
+                                            .aria_label("Parallel build jobs · automatic (1–65535)")
+                                            .disabled(self.busy),
+                                    )
+                                    .child(caption(
+                                        "Leave blank to use half the available CPU threads.",
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                group("Build name (optional)", 280.).child(
+                                    crate::ember::field(&self.build.name, cx)
+                                        .aria_label("Optional build name")
+                                        .disabled(self.busy),
+                                ),
+                            ),
                     ),
             );
         // Toolchain checklist

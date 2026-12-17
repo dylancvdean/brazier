@@ -20,6 +20,18 @@ impl Section {
     }
 }
 
+fn redact_brave_key(data: &mut Value, section: Section) {
+    let secret = data["brave_api_key"].take();
+    let key = secret.as_str().unwrap_or_default().trim();
+    data["key_saved"] = json!(!key.is_empty());
+    if section == Web
+        && let Some((start, _)) = key.char_indices().rev().nth(3)
+        && start > 0
+    {
+        data["brave_key_suffix"] = json!(&key[start..]);
+    }
+}
+
 pub(crate) async fn load(api: &Daemon, section: Section) -> Result<Value> {
     if section == Server {
         if !api.is_local() {
@@ -49,8 +61,7 @@ pub(crate) async fn load(api: &Daemon, section: Section) -> Result<Value> {
     });
     let mut data = settings?;
     if section.path() == RUNTIME {
-        data["key_saved"] = json!(data["brave_api_key"].is_string());
-        data["brave_api_key"].take();
+        redact_brave_key(&mut data, section);
     }
     match section {
         Automations => {
@@ -393,6 +404,22 @@ mod tests {
     }
 
     #[test]
+    fn only_web_settings_show_a_partial_brave_key() {
+        for (section, key, suffix) in [
+            (super::Web, "test-only", json!("only")),
+            (super::Web, "abcd", Value::Null),
+            (super::Engine, "test-only", Value::Null),
+            (super::Web, "", Value::Null),
+        ] {
+            let mut data = json!({"brave_api_key": key});
+            super::redact_brave_key(&mut data, section);
+            assert!(data["brave_api_key"].is_null());
+            assert_eq!(data["brave_key_suffix"], suffix);
+            assert_eq!(data["key_saved"], !key.is_empty());
+        }
+    }
+
+    #[test]
     fn merge_keeps_unrelated_settings_and_detects_conflicts() {
         let initial = json!({"threads":2});
         let current = json!({"threads":2,"other":"new","brave_api_key":"saved"});
@@ -466,6 +493,7 @@ mod daemon_tests {
         .await?;
         let web = load(&api, Web).await?;
         assert_eq!(web["key_saved"], true);
+        assert_eq!(web["brave_key_suffix"], "only");
         assert!(web["brave_api_key"].is_null());
 
         save(

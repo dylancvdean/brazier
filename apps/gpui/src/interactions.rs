@@ -335,10 +335,12 @@ async fn downloads_stay_over_the_workspace(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         w.input("keep", cx);
         w.click("downloads", cx);
-        assert!(view.read(cx).picker == Some(Picker::Downloads));
+        assert!(w.try_find("download").is_some());
+        assert!(w.try_find("dismiss").is_none());
         assert!(view.read(cx).page == Page::Chat);
         assert!(matches!(requests.try_recv(), Ok(Job::Poll(_))));
-        w.click("done-downloads", cx);
+        w.click("downloads", cx);
+        assert!(w.try_find("download").is_none());
         assert!(view.read(cx).picker.is_none());
         assert!(view.read(cx).draft.read(cx).focus_handle(cx).is_focused(w));
         w.press(
@@ -349,8 +351,10 @@ async fn downloads_stay_over_the_workspace(cx: &mut TestAppContext) {
             },
             cx,
         );
-        assert!(view.read(cx).picker == Some(Picker::Downloads));
+        assert!(w.try_find("download").is_some());
+        assert!(w.try_find("dismiss").is_none());
         w.press("escape", cx);
+        assert!(w.try_find("download").is_none());
         assert_eq!(view.read(cx).draft.read(cx).value().as_ref(), "keep");
         assert!(w.is_action_available(&Entry::CheckUpdates, cx));
     })

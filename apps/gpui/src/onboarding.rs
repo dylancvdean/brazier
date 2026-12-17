@@ -379,7 +379,7 @@ impl Desktop {
             self.appearance = settings;
         }
         if show_downloads {
-            self.open_downloads(window, cx);
+            self.open_downloads(cx);
         } else {
             self.dismiss_picker(window, cx);
         }

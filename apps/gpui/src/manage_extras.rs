@@ -2002,7 +2002,7 @@ impl Desktop {
                 }
                 if v.page == Page::Runtimes && !v.busy {
                     v.start(Job::Work(Command::Visit(Page::Runtimes)));
-                } else if v.page == Page::Downloads || v.picker == Some(Picker::Downloads) {
+                } else if v.page == Page::Downloads || v.download_tracker.expanded {
                     v.start(Job::Refresh);
                 }
                 cx.notify();

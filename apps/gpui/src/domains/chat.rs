@@ -2523,15 +2523,15 @@ impl Desktop {
                 meta.push(format!("Updated {}", crate::ember::humanize_timestamp(updated)));
             }
             let mut content = column()
-                .flex_1()
+                .w_full()
                 .min_w_0()
                 .gap(px(2.))
+                .child(div().w_full().child(text(&m["text"])))
                 .child(
                     row()
                         .gap_2()
                         .flex_wrap()
                         .items_center()
-                        .child(text(&m["text"]))
                         .when(pinned, |r| {
                             r.child(crate::ember::badge(
                                 "Pinned",
@@ -2564,18 +2564,25 @@ impl Desktop {
                 card(cx, radius::GROUP)
                     .p(px(space::SM))
                     .flex()
-                    .flex_wrap()
+                    .flex_col()
+                    .flex_shrink_0()
                     .gap_2()
-                    .items_start()
                     .child(content)
-                    .child(edit)
-                    .child(delete)
-                    .child(task(
-                        ("pin", i),
-                        if pinned { "Unpin" } else { "Pin" },
-                        A::Pin(text(&m["id"]), !pinned),
-                        cx,
-                    )),
+                    .child(
+                        row()
+                            .w_full()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap_2()
+                            .child(edit)
+                            .child(delete)
+                            .child(task(
+                                ("pin", i),
+                                if pinned { "Unpin" } else { "Pin" },
+                                A::Pin(text(&m["id"]), !pinned),
+                                cx,
+                            )),
+                    ),
             );
         }
         let has_more = self.memory_has_more || self.panel["has_more"] == true;

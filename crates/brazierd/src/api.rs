@@ -4846,9 +4846,39 @@ async fn computer_setup(
     client: ClientAddr,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    let recipes: Value =
+    let mut recipes: Value =
         serde_json::from_str(COMPUTER_USE_RECIPES_JSON).map_err(ApiError::internal)?;
-    let Json(recommendations) = model_recommendations(State(state.clone())).await?;
+    let hardware = crate::hardware::detect();
+    let catalog = recommendations::catalog(&state.data_dir);
+    let memory = crate::hardware::recommendation_memory_bytes(&hardware);
+    let tier = memory.and_then(|bytes| catalog.tier_for(bytes));
+    let mut recommended = Value::Null;
+    if let (Some(memory), Some(tier)) = (memory, tier) {
+        let fraction = Some(recommendations::COMPUTER_USE_WEIGHT_FRACTION);
+        if let Some(entry) = &tier.computer_use {
+            recommended = resolve_repo_recommendation(&state, entry, memory, fraction).await;
+        }
+        if let Some(rows) = recipes["recipes"].as_array_mut() {
+            for recipe in rows {
+                let Some(repo) = recipe["gguf_repo"].as_str() else {
+                    continue;
+                };
+                if recommended["repo_id"] == repo {
+                    continue;
+                }
+                // Use the host's budget, not a larger tier's pinned quant.
+                if let Some(entry) = catalog
+                    .tiers
+                    .iter()
+                    .filter_map(|tier| tier.computer_use.as_ref())
+                    .find(|entry| entry.repo_id == repo && entry.quant.is_none())
+                {
+                    recipe["local"] =
+                        resolve_repo_recommendation(&state, entry, memory, fraction).await;
+                }
+            }
+        }
+    }
     let installed_models: Vec<Value> = state
         .runtime
         .models()
@@ -4866,9 +4896,9 @@ async fn computer_setup(
         .map_err(ApiError::internal)?;
     Ok(Json(json!({
         "recipes": recipes["recipes"],
-        "recommended": recommendations["categories"]["computer_use"],
-        "hardware": recommendations["hardware"],
-        "tier_gb": recommendations["tier_gb"],
+        "recommended": recommended,
+        "hardware": recommendation_hardware(&hardware),
+        "tier_gb": tier.map(|tier| tier.min_gb),
         "installed_models": installed_models,
         "targets": ["browser", "desktop"],
         "permission_modes": ["ask", "browser-only", "skip-permissions", "allow-all"],
@@ -6490,6 +6520,23 @@ fn recommendation_name_is_moe(name: &str) -> bool {
     })
 }
 
+#[derive(serde::Deserialize)]
+struct ShippedRepo {
+    gated: bool,
+    files: Vec<(String, Option<u64>)>,
+}
+
+fn shipped_repo(repo: &str) -> Option<&'static ShippedRepo> {
+    static FILES: std::sync::LazyLock<std::collections::HashMap<String, ShippedRepo>> =
+        std::sync::LazyLock::new(|| {
+            serde_json::from_str(include_str!(
+                "../../../model-recipes/recommendation-files.json"
+            ))
+            .expect("invalid shipped recommendation file metadata")
+        });
+    FILES.get(repo)
+}
+
 async fn resolve_repo_recommendation_inner(
     state: &AppState,
     entry: &recommendations::RepoRecommendation,
@@ -6512,28 +6559,39 @@ async fn resolve_repo_recommendation_inner(
         return resolved;
     }
 
-    let files =
-        match hf::list_repo_files(&state.http, &state.data_dir, &entry.repo_id, "main").await {
-            Ok(files) => files,
-            Err(error) => {
-                resolved["unresolved"] = json!(format!(
-                    "Could not reach Hugging Face to size this download: {error}"
-                ));
-                return resolved;
-            }
-        };
-    let listing: Vec<(String, Option<u64>)> = files
-        .into_iter()
-        .map(|file| (file.path, file.size))
-        .collect();
+    let listing;
+    let listing = if let Some(snapshot) = shipped_repo(&entry.repo_id) {
+        resolved["gated"] = json!(snapshot.gated || entry.gated);
+        snapshot.files.as_slice()
+    } else {
+        // Custom catalogues can point to repositories outside the release snapshot.
+        let files =
+            match hf::list_repo_files(&state.http, &state.data_dir, &entry.repo_id, "main").await {
+                Ok(files) => files,
+                Err(error) => {
+                    resolved["unresolved"] = json!(format!(
+                        "Could not reach Hugging Face to size this download: {error}"
+                    ));
+                    return resolved;
+                }
+            };
+        if let Ok(trust) = hf::model_trust(&state.http, &state.data_dir, &entry.repo_id).await {
+            resolved["gated"] = json!(trust.gated);
+        }
+        listing = files
+            .into_iter()
+            .map(|file| (file.path, file.size))
+            .collect::<Vec<_>>();
+        listing.as_slice()
+    };
 
     let choice = match entry.quant.as_deref() {
         Some("by_memory") | None => recommendations::choose_quant_with_fraction(
-            &listing,
+            listing,
             memory_bytes,
             weight_fraction.unwrap_or(recommendations::WEIGHT_MEMORY_FRACTION),
         ),
-        Some(quant) => recommendations::find_quant(&listing, quant),
+        Some(quant) => recommendations::find_quant(listing, quant),
     };
     match choice {
         Some(choice) => {
@@ -6554,18 +6612,10 @@ async fn resolve_repo_recommendation_inner(
         }
     }
 
-    // Recommendations need to surface a gated repository before the user
-    // starts its download, particularly during first-run setup where Discover
-    // (and its token field) has not been visited yet. Metadata failures should
-    // not hide an otherwise usable recommendation.
-    if let Ok(trust) = hf::model_trust(&state.http, &state.data_dir, &entry.repo_id).await {
-        resolved["gated"] = json!(trust.gated);
-    }
-
     // Vision projectors are optional companions, not part of the quant ladder.
     // Discover them for every recommendation instead of maintaining a fragile
     // per-model list. Prefer Q8 when a repository publishes several projectors.
-    let discovered_companion = preferred_projector(&listing);
+    let discovered_companion = preferred_projector(listing);
     if let Some(companion) = discovered_companion {
         resolved["companion_files"] = json!([companion]);
     }
@@ -6579,7 +6629,7 @@ async fn resolve_repo_recommendation_inner(
     // packed in a format mainline llama.cpp cannot load, and a broken optional
     // draft must not be recommended to every installer.
     if !entry.skip_drafts {
-        let discovered_draft = preferred_draft(&listing);
+        let discovered_draft = preferred_draft(listing);
         if let Some(draft) = discovered_draft {
             resolved["draft_files"] = json!([draft]);
         }
@@ -6645,10 +6695,8 @@ async fn resolve_recommended_repo(
     resolve_repo_recommendation(state, entry, memory, weight_fraction).await
 }
 
-/// What to install on this machine, and whether any of it has changed.
-async fn model_recommendations(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    let hardware = crate::hardware::detect();
-    let hardware_info = json!({
+fn recommendation_hardware(hardware: &crate::hardware::HardwareInfo) -> Value {
+    json!({
         "os": hardware.os,
         "architecture": hardware.architecture,
         "logical_cpus": hardware.logical_cpus,
@@ -6659,8 +6707,14 @@ async fn model_recommendations(State(state): State<AppState>) -> ApiResult<Json<
         "usable_model_memory_bytes": hardware.usable_model_memory_bytes,
         "gpu": hardware.gpu,
         "gpu_arch": hardware.gpu_arch,
-        "recommended_memory_bytes": crate::hardware::recommendation_memory_bytes(&hardware),
-    });
+        "recommended_memory_bytes": crate::hardware::recommendation_memory_bytes(hardware),
+    })
+}
+
+/// What to install on this machine, and whether any of it has changed.
+async fn model_recommendations(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let hardware = crate::hardware::detect();
+    let hardware_info = recommendation_hardware(&hardware);
     let catalog = recommendations::catalog(&state.data_dir);
     let recorded = recommendations::load_state(&state.data_dir);
     let has_token = crate::hf_auth::token_configured(&state.data_dir);
@@ -14179,6 +14233,37 @@ mod tests {
     }
 
     #[test]
+    fn shipped_recommendations_have_offline_files() {
+        let catalog: recommendations::Catalog =
+            serde_json::from_str(include_str!("../../../model-recipes/recommendations.json"))
+                .unwrap();
+        for tier in catalog.tiers {
+            for entry in tier
+                .text
+                .iter()
+                .chain(tier.agent.iter())
+                .chain(&tier.agent_options)
+                .chain(tier.computer_use.iter())
+            {
+                let files = &shipped_repo(&entry.repo_id).expect(&entry.repo_id).files;
+                assert!(!files.is_empty());
+                if let Some(quant) = entry.quant.as_deref().filter(|q| *q != "by_memory") {
+                    assert!(
+                        recommendations::find_quant(files, quant).is_some(),
+                        "{}",
+                        entry.id
+                    );
+                }
+            }
+            if let Some(entry) = tier.computer_use {
+                assert!(
+                    preferred_projector(&shipped_repo(&entry.repo_id).unwrap().files).is_some()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn recommendation_names_detect_moe_expert_counts() {
         assert!(recommendation_name_is_moe("org/Qwen3-30B-A3B-GGUF"));
         assert!(recommendation_name_is_moe("org/model-a12.5b"));
@@ -17727,6 +17812,18 @@ mod tests {
         let (status, setup) = get_request(&app, "/api/v1/computer/setup").await;
         assert_eq!(status, StatusCode::OK, "{setup}");
         assert!(setup["recipes"].as_array().is_some_and(|r| !r.is_empty()));
+        if setup["recommended"].is_object() {
+            for recipe in setup["recipes"].as_array().unwrap() {
+                let local = if recipe["gguf_repo"] == setup["recommended"]["repo_id"] {
+                    &setup["recommended"]
+                } else {
+                    &recipe["local"]
+                };
+                assert_eq!(local["repo_id"], recipe["gguf_repo"]);
+                assert!(local["files"][0].is_string());
+                assert!(local["companion_files"][0].is_string());
+            }
+        }
         assert!(setup["adapters"].is_array());
         assert!(setup["os_permissions"].is_object());
         assert!(setup["browser"]["available"].is_boolean());
