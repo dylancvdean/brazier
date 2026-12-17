@@ -330,7 +330,7 @@ pub fn plan_placement(
                     .map(|layer| layer.non_expert_bytes)
                     .sum::<u64>(),
             )
-            > gpu_capacity;
+            > unified_gpu_budget.unwrap_or(gpu_capacity);
 
     let (
         gpu_layers,
@@ -381,9 +381,16 @@ pub fn plan_placement(
                         .sum::<u64>(),
                 );
             if non_expert <= gpu_capacity {
+                let device_weights = if engram_offload {
+                    total.saturating_sub(summary.engram_bytes)
+                } else {
+                    total
+                };
                 let mut experts_on_cpu = 0u64;
                 let mut count = 0u32;
-                while count < layer_count && total.saturating_sub(experts_on_cpu) > gpu_capacity {
+                while count < layer_count
+                    && device_weights.saturating_sub(experts_on_cpu) > gpu_capacity
+                {
                     experts_on_cpu = experts_on_cpu.saturating_add(
                         summary
                             .layers
@@ -900,7 +907,7 @@ mod tests {
             ram_memory_gib: Some(10.0),
             ..TextProfile::default()
         };
-        let plan = plan(
+        let cached = plan(
             &summary,
             &hardware("linux", Some(40 * GIB_BYTES), Some(100 * GIB_BYTES)),
             Some(&profile),
@@ -908,11 +915,11 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(plan.n_cpu_moe, Some(2));
-        assert_eq!(plan.moe_cache_bytes, Some(20 * GIB_BYTES));
-        assert_eq!(plan.gpu_bytes, Some(40 * GIB_BYTES));
-        assert_eq!(plan.ram_bytes, Some(10 * GIB_BYTES));
-        assert_eq!(plan.ssd_bytes, Some(30 * GIB_BYTES));
+        assert_eq!(cached.n_cpu_moe, Some(2));
+        assert_eq!(cached.moe_cache_bytes, Some(20 * GIB_BYTES));
+        assert_eq!(cached.gpu_bytes, Some(40 * GIB_BYTES));
+        assert_eq!(cached.ram_bytes, Some(10 * GIB_BYTES));
+        assert_eq!(cached.ssd_bytes, Some(30 * GIB_BYTES));
 
         let tensor_parallel = TextProfile {
             ram_memory_gib: Some(10.0),
@@ -969,6 +976,42 @@ mod tests {
         assert_eq!(plan.n_cpu_moe, Some(2));
         assert_eq!(plan.moe_cache_bytes, Some(5 * GIB_BYTES));
         assert_eq!(plan.gpu_bytes, Some(25 * GIB_BYTES));
+    }
+
+    #[test]
+    fn host_engram_does_not_displace_experts_that_fit_on_a_discrete_gpu() {
+        let mut summary = summary("moe-engram.gguf", &[(10 * GIB_BYTES, 10 * GIB_BYTES); 2], 0);
+        summary.engram = true;
+        summary.engram_bytes = 30 * GIB_BYTES;
+        summary.total_bytes += summary.engram_bytes;
+        let plan = plan(
+            &summary,
+            &hardware("linux", Some(45 * GIB_BYTES), Some(100 * GIB_BYTES)),
+            None,
+            RuntimeTarget::Cuda,
+        )
+        .unwrap();
+        assert!(plan.engram_offload);
+        assert_eq!(plan.n_cpu_moe, Some(0));
+        assert_eq!(plan.gpu_bytes, Some(40 * GIB_BYTES));
+        assert_eq!(plan.ram_bytes, Some(30 * GIB_BYTES));
+    }
+
+    #[test]
+    fn metal_uses_the_unified_pool_for_engram_without_a_vram_report() {
+        let mut summary = summary("moe-engram.gguf", &[(10 * GIB_BYTES, 20 * GIB_BYTES); 2], 0);
+        summary.engram = true;
+        summary.engram_bytes = 10 * GIB_BYTES;
+        summary.total_bytes += summary.engram_bytes;
+        let plan = plan(
+            &summary,
+            &hardware("macos", None, Some(100 * GIB_BYTES)),
+            None,
+            RuntimeTarget::Metal,
+        )
+        .unwrap();
+        assert!(!plan.engram_offload);
+        assert_eq!(plan.gpu_bytes, Some(70 * GIB_BYTES));
     }
 
     #[test]
