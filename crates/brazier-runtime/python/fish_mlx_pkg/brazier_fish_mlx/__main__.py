@@ -486,6 +486,12 @@ async def _serve(
                     await send_event(
                         {"type": "response.audio_transcript.delta", "delta": spoken}
                     )
+                    await send_event(
+                        {
+                            "type": "response.audio_transcript.done",
+                            "transcript": spoken,
+                        }
+                    )
 
                 dispatched_tool_calls: list[dict[str, Any]] = []
                 for tc in tool_calls:
@@ -552,6 +558,11 @@ async def _serve(
                     await send_event({"type": "response.done"})
             except asyncio.CancelledError:
                 return
+            except Exception as exc:
+                await send_event(
+                    {"type": "error", "error": {"message": str(exc)}}
+                )
+                await send_event({"type": "response.done"})
 
         async def start_turn(audio_pcm16: bytes | None) -> None:
             nonlocal active_turn

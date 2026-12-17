@@ -1767,6 +1767,8 @@ struct LaunchPlan {
     /// Laguna S 2.1's 1M YaRN configuration uses llama.cpp's `--rope-scale`.
     rope_scale: Option<f32>,
     n_cpu_moe: Option<u32>,
+    moe_cache_bytes: u64,
+    engram_offload: bool,
     main_gpu: Option<u32>,
     tensor_split: Option<String>,
     split_mode: Option<String>,
@@ -1834,8 +1836,12 @@ impl LaunchPlan {
             jinja: profile
                 .and_then(|profile| profile.jinja)
                 .unwrap_or(settings.jinja),
-            mlock: !ssd_streaming && profile.and_then(|profile| profile.mlock).unwrap_or(false),
-            no_mmap: !ssd_streaming && profile.and_then(|profile| profile.no_mmap).unwrap_or(false),
+            mlock: !ssd_streaming
+                && !placement.engram_offload
+                && profile.and_then(|profile| profile.mlock).unwrap_or(false),
+            no_mmap: !ssd_streaming
+                && !placement.engram_offload
+                && profile.and_then(|profile| profile.no_mmap).unwrap_or(false),
             gpu_memory_gib: profile.and_then(|profile| profile.gpu_memory_gib),
             ram_memory_gib: profile.and_then(|profile| profile.ram_memory_gib),
             ssd_streaming: profile.and_then(|profile| profile.ssd_streaming),
@@ -1850,6 +1856,8 @@ impl LaunchPlan {
                 .or_else(|| laguna_1m.then_some(8_192)),
             rope_scale: laguna_1m.then_some(128.0),
             n_cpu_moe: placement.n_cpu_moe,
+            moe_cache_bytes: placement.moe_cache_bytes.unwrap_or_default(),
+            engram_offload: placement.engram_offload,
             main_gpu: profile.and_then(|profile| profile.main_gpu),
             tensor_split: profile.and_then(|profile| profile.tensor_split.clone()),
             split_mode: profile.and_then(|profile| profile.split_mode.clone()),
@@ -1989,6 +1997,25 @@ impl LaunchPlan {
         }
         if let Some(value) = self.n_cpu_moe {
             command.arg("--n-cpu-moe").arg(value.to_string());
+        }
+        if self.moe_cache_bytes > 0 {
+            command
+                .arg("--moe-cache-mib")
+                .arg((self.moe_cache_bytes / (1024 * 1024)).to_string());
+            if self.placement.ssd_bytes.is_some_and(|bytes| bytes > 0) {
+                // The placement plan has established that host experts exceed
+                // the RAM budget. Bypass page-cache faults for that SSD tier.
+                command.env("LLAMA_MOE_CACHE_DIRECT_IO", "1");
+            }
+        }
+        if self.engram_offload {
+            // Engram/PLE is not an MoE expert. Its table has a separate lazy
+            // mmap reader in llama.cpp and must not use whole-model dio mode.
+            command
+                .arg("--override-tensor")
+                .arg("per_layer_token_embd=CPU")
+                .arg("--lazy-mode")
+                .arg("on");
         }
         if let Some(value) = self.main_gpu {
             command.arg("--main-gpu").arg(value.to_string());
@@ -3745,6 +3772,46 @@ mod tests {
         );
         assert_eq!(one_large_stream.parallel, 1);
         assert_ne!(plan.key(false), one_large_stream.key(false));
+    }
+
+    #[test]
+    fn launch_plan_enables_ssd_expert_cache_and_lazy_engram() {
+        let mut plan = LaunchPlan::resolve(
+            &RuntimeSettings::default(),
+            None,
+            Vec::new(),
+            RuntimeTarget::Cuda,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        plan.n_cpu_moe = Some(40);
+        plan.moe_cache_bytes = 6 * 1024 * 1024 * 1024;
+        plan.engram_offload = true;
+        plan.placement.ssd_bytes = Some(1024);
+
+        let mut command = Command::new("llama-server");
+        plan.apply(&mut command, false);
+        let args: Vec<String> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.windows(2).any(|pair| pair == ["--n-cpu-moe", "40"]));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--moe-cache-mib", "6144"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--override-tensor", "per_layer_token_embd=CPU"])
+        );
+        assert!(args.windows(2).any(|pair| pair == ["--lazy-mode", "on"]));
+        assert!(command.as_std().get_envs().any(|(key, value)| {
+            key == "LLAMA_MOE_CACHE_DIRECT_IO" && value.is_some_and(|value| value == "1")
+        }));
+        assert!(!args.iter().any(|arg| arg == "--load-mode"));
     }
 
     #[test]

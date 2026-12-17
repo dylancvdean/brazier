@@ -310,6 +310,28 @@ pub fn resolve_model_path(data_dir: &Path, preferred: Option<&str>) -> Option<Pa
         .and_then(|model| path_for_model_id(data_dir, &model.id).ok())
 }
 
+/// Resolve a snapshot that belongs to the selected voice backend. In
+/// particular, never feed a vLLM-Omni checkpoint to the Fish MLX worker (or
+/// vice versa) merely because the preferred snapshot is missing.
+pub fn resolve_model_path_for_backend(
+    data_dir: &Path,
+    preferred: Option<&str>,
+    backend: VoiceBackend,
+) -> Option<PathBuf> {
+    let engine = backend.engine_name();
+    if let Some(id) = preferred
+        && id.starts_with(&format!("{engine}:"))
+        && let Ok(path) = path_for_model_id(data_dir, id)
+    {
+        return Some(path);
+    }
+    list_models(data_dir)
+        .ok()?
+        .into_iter()
+        .find(|model| model.engine == engine)
+        .and_then(|model| path_for_model_id(data_dir, &model.id).ok())
+}
+
 // ---------------------------------------------------------------------------
 // Python resolution (mirrors `streaming_asr::resolve_python`).
 // ---------------------------------------------------------------------------
@@ -949,6 +971,34 @@ mod tests {
         assert_eq!(
             resolve_model_path(dir.path(), Some("personaplex:nvidia/personaplex-7b-v1")),
             Some(snapshot)
+        );
+    }
+
+    #[test]
+    fn backend_model_resolution_never_crosses_voice_engines() {
+        let dir = tempfile::tempdir().unwrap();
+        let vllm = write_snapshot(
+            &vllm_omni_models_root(dir.path()),
+            FISH_REALTIME_THINKER_REPO,
+        );
+        let fish = write_snapshot(
+            &fish_mlx_models_root(dir.path()),
+            FISH_REALTIME_MLX_THINKER_REPO,
+        );
+        let missing_fish = "fish-mlx:pratikgx/missing";
+
+        assert_eq!(
+            resolve_model_path_for_backend(dir.path(), Some(missing_fish), VoiceBackend::FishMlx),
+            Some(fish)
+        );
+        assert_eq!(
+            resolve_model_path_for_backend(dir.path(), Some(missing_fish), VoiceBackend::VllmOmni),
+            Some(vllm)
+        );
+        std::fs::remove_dir_all(fish_mlx_models_root(dir.path())).unwrap();
+        assert_eq!(
+            resolve_model_path_for_backend(dir.path(), Some(missing_fish), VoiceBackend::FishMlx),
+            None
         );
     }
 

@@ -619,6 +619,22 @@ fn install_python_env(venv: &Path, engine: &str) -> anyhow::Result<PathBuf> {
         );
         return Ok(python);
     }
+    if matches!(
+        engine,
+        crate::voice::ENGINE_VLLM_OMNI | crate::voice::ENGINE_FISH_MLX
+    ) {
+        let expected = if engine == crate::voice::ENGINE_FISH_MLX {
+            crate::voice::VoiceBackend::FishMlx
+        } else {
+            crate::voice::VoiceBackend::VllmOmni
+        };
+        anyhow::ensure!(
+            crate::voice::detect_backend(&python) == Some(expected),
+            "Python environment at {} failed an import check for {engine}",
+            python.display()
+        );
+        return Ok(python);
+    }
     let kind = crate::mlx::MlxKind::from_engine_id(engine)
         .ok_or_else(|| anyhow::anyhow!("unsupported Python engine `{engine}`"))?;
     anyhow::ensure!(
@@ -1361,6 +1377,40 @@ mod tests {
         assert!(active.cancel("demo-1"));
         assert!(flag.load(Ordering::Relaxed));
         assert!(!active.cancel("missing"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_python_environments_use_voice_import_checks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (engine, accepted_module) in [
+            (crate::voice::ENGINE_VLLM_OMNI, "vllm_omni"),
+            (crate::voice::ENGINE_FISH_MLX, "brazier_fish_mlx"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            let python = bin.join("python");
+            std::fs::write(
+                &python,
+                format!(
+                    "#!/bin/sh\ncase \"$2\" in\n  *{accepted_module}*) exit 0 ;;\nesac\nexit 1\n"
+                ),
+            )
+            .unwrap();
+            let mut permissions = std::fs::metadata(&python).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&python, permissions).unwrap();
+
+            assert_eq!(install_python_env(dir.path(), engine).unwrap(), python);
+            let other = if engine == crate::voice::ENGINE_FISH_MLX {
+                crate::voice::ENGINE_VLLM_OMNI
+            } else {
+                crate::voice::ENGINE_FISH_MLX
+            };
+            assert!(install_python_env(dir.path(), other).is_err());
+        }
     }
 
     #[test]

@@ -2574,8 +2574,13 @@ async fn capabilities(
         settings.default_voice_model.as_deref(),
     );
     let voice_backend = voice_python.as_deref().and_then(voice::detect_backend);
-    let voice_model =
-        voice::resolve_model_path(&state.data_dir, settings.default_voice_model.as_deref());
+    let voice_model = voice_backend.and_then(|backend| {
+        voice::resolve_model_path_for_backend(
+            &state.data_dir,
+            settings.default_voice_model.as_deref(),
+            backend,
+        )
+    });
     let realtime_voice_available = voice_is_enabled
         && voice::realtime_voice_available(voice_python.as_deref(), voice_model.as_deref());
     let voice_engine = voice_backend
@@ -9239,7 +9244,9 @@ async fn create_voice_session(
             "The selected voice runtime does not provide vLLM-Omni or Fish MLX.",
         ));
     }
-    let model_path = voice::resolve_model_path(&state.data_dir, selected_model_id);
+    let model_path = detected_backend.and_then(|backend| {
+        voice::resolve_model_path_for_backend(&state.data_dir, selected_model_id, backend)
+    });
     let model_ref = selected_model_id
         .and_then(|id| {
             voice::repo_id_for_vllm_omni_model_id(id)

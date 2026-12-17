@@ -5,6 +5,7 @@ import unittest
 
 from brazier_fish_mlx.__main__ import (
     EnergyTurnDetector,
+    _serve,
     parse_thinker_output,
     pcm16_rms,
     resample_float_to_pcm16,
@@ -56,6 +57,65 @@ class FishMlxProtocolTests(unittest.TestCase):
                 verify_snapshot_script(tmp, "audio_encoder.py")
             with self.assertRaises(RuntimeError):
                 verify_snapshot_script(tmp, "evil.py")
+
+
+class FishMlxRealtimeProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_text_response_emits_transcript_done_before_response_done(self) -> None:
+        import asyncio
+        import socket
+
+        import aiohttp
+
+        class FakeEngine:
+            _talker = None
+
+            def generate(self, _messages, _tools, _audio_turn):
+                return "Hello from Fish."
+
+            def synthesize(self, _text):
+                return b""
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        server = asyncio.create_task(_serve(FakeEngine(), "127.0.0.1", port))
+        session = aiohttp.ClientSession()
+        try:
+            for _ in range(10):
+                if server.done():
+                    await server
+                try:
+                    ws = await asyncio.wait_for(
+                        session.ws_connect(
+                            f"http://127.0.0.1:{port}/v1/realtime?duplex=1"
+                        ),
+                        timeout=1,
+                    )
+                    break
+                except (aiohttp.ClientError, asyncio.TimeoutError):
+                    await asyncio.sleep(0.01)
+            else:
+                self.fail("Fish MLX test server did not start")
+
+            self.assertEqual((await ws.receive_json())["type"], "session.created")
+            await ws.send_json({"type": "response.create"})
+            events = [(await ws.receive_json())["type"] for _ in range(3)]
+            self.assertEqual(
+                events,
+                [
+                    "response.audio_transcript.delta",
+                    "response.audio_transcript.done",
+                    "response.done",
+                ],
+            )
+            await ws.close()
+            await session.close()
+        finally:
+            server.cancel()
+            try:
+                await server
+            except asyncio.CancelledError:
+                pass
 
 
 if __name__ == "__main__":

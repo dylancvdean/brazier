@@ -111,6 +111,16 @@ collapse them into a single Audio badge meaning.
    Dedicated Voice workspace mode and `/api/v1/voice/sessions` — not file-attach
    chat. PersonaPlex/Moshi support and LLM/ASR orchestration were removed.
 
+**Automatic weight placement.** llama.cpp launch planning reads the GGUF tensor
+layout on every launch, so restored defaults and upgrades do not retain derived
+placement values. On discrete-GPU systems the backbone and Engram/PLE table stay
+on the device when they fit; remaining device budget caches hot CPU-resident
+experts, host RAM holds the rest, and SSD overflow uses llama.cpp's direct-I/O
+expert reader. Unified-memory systems do not duplicate experts in a separate
+device cache: backbone and resident experts share the unified pool, while
+Engram uses CPU placement and lazy mmap reads when the pool is too small.
+Explicit profile placement and extra llama.cpp arguments remain overrides.
+
 **Remote servers.** A configured OpenAI-compatible endpoint is a fourth source
 of chat models beside llama.cpp, MLX, and the local catalogue. Connections are
 explicit — base URL, optional key, on/off — and their models appear as

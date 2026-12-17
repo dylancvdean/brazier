@@ -31,9 +31,11 @@ pub struct PlacementSummary {
     pub file_bytes: Option<u64>,
     pub total_bytes: u64,
     pub other_bytes: u64,
+    pub engram_bytes: u64,
     pub block_count: Option<u32>,
     pub layers: Vec<LayerBytes>,
     pub moe: bool,
+    pub engram: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -48,6 +50,8 @@ pub struct PlacementPlan {
     pub ram_budget_bytes: Option<u64>,
     pub gpu_layers: i32,
     pub n_cpu_moe: Option<u32>,
+    pub moe_cache_bytes: Option<u64>,
+    pub engram_offload: bool,
     pub speed: Option<String>,
     pub warning: Option<String>,
 }
@@ -66,6 +70,11 @@ pub fn summarize_layout(layout: &TensorLayout, model_name: impl Into<String>) ->
     for tensor in &layout.tensors {
         summary.total_bytes = summary.total_bytes.saturating_add(tensor.bytes);
         let name = &tensor.name;
+        if name.contains("per_layer_token_embd") {
+            summary.engram = true;
+            summary.engram_bytes = summary.engram_bytes.saturating_add(tensor.bytes);
+            continue;
+        }
         let Some((index, suffix)) = parse_block_tensor(name) else {
             summary.other_bytes = summary.other_bytes.saturating_add(tensor.bytes);
             continue;
@@ -292,6 +301,8 @@ pub fn plan_placement(
             ram_budget_bytes: ram_budget,
             gpu_layers,
             n_cpu_moe: profile.and_then(|profile| profile.n_cpu_moe),
+            moe_cache_bytes: None,
+            engram_offload: false,
             speed: None,
             warning: None,
         });
@@ -305,84 +316,132 @@ pub fn plan_placement(
         || settings.gpu_layers != -1
         || profile
             .is_some_and(|profile| profile.gpu_layers.is_some() || profile.n_cpu_moe.is_some());
+    // PLE/Engram is used like backbone state, not like a routed expert. Keep
+    // it beside the backbone when both fit; otherwise let llama.cpp read its
+    // rows lazily from the host mapping instead of evicting the whole backbone.
+    let engram_offload = summary.engram_bytes > 0
+        && summary
+            .other_bytes
+            .saturating_add(summary.engram_bytes)
+            .saturating_add(
+                summary
+                    .layers
+                    .iter()
+                    .map(|layer| layer.non_expert_bytes)
+                    .sum::<u64>(),
+            )
+            > gpu_capacity;
 
-    let (gpu_layers, n_cpu_moe, gpu_bytes, ram_bytes, ssd_bytes, effective_gpu_budget) =
-        if let Some(pool) = unified_gpu_budget {
-            let (layers, cpu_moe) = if metal_placement_pinned {
-                (metal_layers, metal_cpu_moe)
-            } else if total > pool {
-                unified_offload(summary, pool)
-            } else {
-                (-1, None)
-            };
-            let gpu = calculate_gpu_bytes(summary, layers, cpu_moe);
-            pinned_metal_overflow(gpu)?;
-            let cpu = total.saturating_sub(gpu);
-            // CPU mappings and Metal allocations share the same physical RAM.
-            let ram = cpu.min(ram_budget.unwrap_or(pool).saturating_sub(gpu));
-            (layers, cpu_moe, gpu, ram, cpu - ram, pool)
+    let (
+        gpu_layers,
+        initial_n_cpu_moe,
+        gpu_weight_bytes,
+        initial_ram_bytes,
+        initial_ssd_bytes,
+        effective_gpu_budget,
+    ) = if let Some(pool) = unified_gpu_budget {
+        let (layers, cpu_moe) = if metal_placement_pinned {
+            (metal_layers, metal_cpu_moe)
+        } else if total > pool {
+            unified_offload(summary, pool, engram_offload)
         } else {
-            let (layers, cpu_moe) = if user_pinned {
-                (
-                    if target == RuntimeTarget::Cpu {
-                        0
-                    } else {
-                        selected_layers
-                    },
-                    profile.and_then(|profile| profile.n_cpu_moe),
-                )
-            } else if total <= gpu_capacity {
-                (-1, None)
-            } else if summary.moe {
-                let non_expert = summary.other_bytes.saturating_add(
+            (-1, None)
+        };
+        let gpu = calculate_gpu_bytes(summary, layers, cpu_moe, engram_offload);
+        pinned_metal_overflow(gpu)?;
+        let cpu = total.saturating_sub(gpu);
+        // CPU mappings and Metal allocations share the same physical RAM.
+        let ram = cpu.min(ram_budget.unwrap_or(pool).saturating_sub(gpu));
+        (layers, cpu_moe, gpu, ram, cpu - ram, pool)
+    } else {
+        let (layers, cpu_moe) = if user_pinned {
+            (
+                if target == RuntimeTarget::Cpu {
+                    0
+                } else {
+                    selected_layers
+                },
+                profile.and_then(|profile| profile.n_cpu_moe),
+            )
+        } else if total <= gpu_capacity {
+            (-1, None)
+        } else if summary.moe {
+            let non_expert = summary
+                .other_bytes
+                .saturating_add(if engram_offload {
+                    0
+                } else {
+                    summary.engram_bytes
+                })
+                .saturating_add(
                     summary
                         .layers
                         .iter()
                         .map(|layer| layer.non_expert_bytes)
                         .sum::<u64>(),
                 );
-                if non_expert <= gpu_capacity {
-                    let mut experts_on_cpu = 0u64;
-                    let mut count = 0u32;
-                    while count < layer_count && total.saturating_sub(experts_on_cpu) > gpu_capacity
-                    {
-                        experts_on_cpu = experts_on_cpu.saturating_add(
-                            summary
-                                .layers
-                                .get(count as usize)
-                                .map_or(0, |layer| layer.expert_bytes),
-                        );
-                        count += 1;
-                    }
-                    (-1, Some(count))
-                } else {
-                    let layers = if non_expert == 0 || layer_count == 0 {
-                        0
-                    } else {
-                        (u64::from(layer_count)
-                            .saturating_mul(gpu_capacity)
-                            .checked_div(non_expert)
-                            .unwrap_or_default())
-                        .min(u64::from(layer_count)) as i32
-                    };
-                    (layers, Some(layer_count))
+            if non_expert <= gpu_capacity {
+                let mut experts_on_cpu = 0u64;
+                let mut count = 0u32;
+                while count < layer_count && total.saturating_sub(experts_on_cpu) > gpu_capacity {
+                    experts_on_cpu = experts_on_cpu.saturating_add(
+                        summary
+                            .layers
+                            .get(count as usize)
+                            .map_or(0, |layer| layer.expert_bytes),
+                    );
+                    count += 1;
                 }
-            } else if gpu_capacity == 0 || total == 0 || layer_count == 0 {
-                (0, None)
+                (-1, Some(count))
             } else {
-                let layers = (u64::from(layer_count)
-                    .saturating_mul(gpu_capacity)
-                    .checked_div(total)
-                    .unwrap_or_default())
-                .clamp(1, u64::from(layer_count));
-                (layers as i32, None)
-            };
-            let gpu = calculate_gpu_bytes(summary, layers, cpu_moe);
-            let cpu = total.saturating_sub(gpu);
-            let ram = cpu.min(ram_capacity);
-            let ssd = cpu.saturating_sub(ram);
-            (layers, cpu_moe, gpu, ram, ssd, gpu_capacity)
+                let layers = if non_expert == 0 || layer_count == 0 {
+                    0
+                } else {
+                    (u64::from(layer_count)
+                        .saturating_mul(gpu_capacity)
+                        .checked_div(non_expert)
+                        .unwrap_or_default())
+                    .min(u64::from(layer_count)) as i32
+                };
+                (layers, Some(layer_count))
+            }
+        } else if gpu_capacity == 0 || total == 0 || layer_count == 0 {
+            (0, None)
+        } else {
+            let layers = (u64::from(layer_count)
+                .saturating_mul(gpu_capacity)
+                .checked_div(total)
+                .unwrap_or_default())
+            .clamp(1, u64::from(layer_count));
+            (layers as i32, None)
         };
+        let gpu = calculate_gpu_bytes(summary, layers, cpu_moe, engram_offload);
+        let cpu = total.saturating_sub(gpu);
+        let ram = cpu.min(ram_capacity);
+        let ssd = cpu.saturating_sub(ram);
+        (layers, cpu_moe, gpu, ram, ssd, gpu_capacity)
+    };
+
+    let moe_cache_allowed = profile.and_then(|profile| profile.split_mode.as_deref())
+        != Some("tensor")
+        && !profile.is_some_and(|profile| {
+            profile
+                .extra_args
+                .iter()
+                .any(|arg| arg == "--moe-cache-mib" || arg.starts_with("--moe-cache-mib="))
+        });
+    let initial = InitialPlacement {
+        gpu_layers,
+        n_cpu_moe: initial_n_cpu_moe,
+        engram_offload,
+        moe_cache_allowed,
+        gpu_weight_bytes,
+        ram_bytes: initial_ram_bytes,
+        ssd_bytes: initial_ssd_bytes,
+        gpu_budget: effective_gpu_budget,
+    };
+    let (n_cpu_moe, moe_cache_bytes, gpu_bytes, ram_bytes, ssd_bytes) =
+        budget_moe_cache(summary, ram_budget, unified_gpu_budget, initial);
 
     let mut warning = None;
     if ssd_bytes > 0 {
@@ -394,8 +453,13 @@ pub fn plan_placement(
             );
         }
         let text = if summary.moe {
+            let weights = if engram_offload {
+                "expert and Engram weights"
+            } else {
+                "expert weights"
+            };
             format!(
-                "About {} GiB of expert weights will be read from the SSD as needed. Speed depends on the disk.",
+                "About {} GiB of {weights} will be read from the SSD as needed. Speed depends on the disk.",
                 format_gib(ssd_bytes)
             )
         } else {
@@ -431,30 +495,123 @@ pub fn plan_placement(
         ram_budget_bytes: ram_budget,
         gpu_layers,
         n_cpu_moe,
+        moe_cache_bytes: Some(moe_cache_bytes),
+        engram_offload,
         speed: Some(speed.to_owned()),
         warning,
     })
 }
 
-fn unified_offload(summary: &PlacementSummary, budget: u64) -> (i32, Option<u32>) {
+#[derive(Clone, Copy)]
+struct InitialPlacement {
+    gpu_layers: i32,
+    n_cpu_moe: Option<u32>,
+    engram_offload: bool,
+    moe_cache_allowed: bool,
+    gpu_weight_bytes: u64,
+    ram_bytes: u64,
+    ssd_bytes: u64,
+    gpu_budget: u64,
+}
+
+fn budget_moe_cache(
+    summary: &PlacementSummary,
+    ram_budget: Option<u64>,
+    unified_gpu_budget: Option<u64>,
+    initial: InitialPlacement,
+) -> (Option<u32>, u64, u64, u64, u64) {
+    const MIB: u64 = 1024 * 1024;
+
+    let unchanged = || {
+        (
+            initial.n_cpu_moe,
+            0,
+            initial.gpu_weight_bytes,
+            initial.ram_bytes,
+            initial.ssd_bytes,
+        )
+    };
+    // A separate device cache would duplicate weights in unified memory and
+    // reduce the resident model set. On discrete GPUs it instead turns spare
+    // VRAM into a hot-expert tier and avoids repeated RAM/SSD transfers.
+    if unified_gpu_budget.is_some() || initial.gpu_layers == 0 || !initial.moe_cache_allowed {
+        return unchanged();
+    }
+    let Some(mut cpu_moe) = initial.n_cpu_moe.filter(|count| *count > 0) else {
+        return unchanged();
+    };
+    let layer_count = summary.block_count.unwrap_or(summary.layers.len() as u32);
+    let expert_bytes = summary.layers.iter().fold(0u64, |total, layer| {
+        total.saturating_add(layer.expert_bytes)
+    });
+    // Upstream recommends roughly 10% of the experts as a starting cache. Cap
+    // it at 10% of the device budget as well, then reserve actual room by
+    // moving another expert layer to the host if necessary.
+    let mut cache = (expert_bytes / 10).min(initial.gpu_budget / 10) / MIB * MIB;
+    if cache == 0 {
+        return unchanged();
+    }
+    let mut gpu_weights = initial.gpu_weight_bytes;
+    while gpu_weights.saturating_add(cache) > initial.gpu_budget && cpu_moe < layer_count {
+        cpu_moe += 1;
+        gpu_weights = calculate_gpu_bytes(
+            summary,
+            initial.gpu_layers,
+            Some(cpu_moe),
+            initial.engram_offload,
+        );
+    }
+    // Offloading is quantized to whole expert layers. Reuse the space freed by
+    // the last layer for additional hot experts instead of leaving VRAM idle.
+    cache = initial.gpu_budget.saturating_sub(gpu_weights) / MIB * MIB;
+    if cache == 0 {
+        return unchanged();
+    }
+
+    let gpu_bytes = gpu_weights.saturating_add(cache);
+    let cpu_bytes = summary.total_bytes.saturating_sub(gpu_weights);
+    let ram_bytes = if let Some(pool) = unified_gpu_budget {
+        cpu_bytes.min(ram_budget.unwrap_or(pool).saturating_sub(gpu_bytes))
+    } else {
+        cpu_bytes.min(ram_budget.unwrap_or_default())
+    };
+    let ssd_bytes = cpu_bytes.saturating_sub(ram_bytes);
+    (Some(cpu_moe), cache, gpu_bytes, ram_bytes, ssd_bytes)
+}
+
+fn unified_offload(
+    summary: &PlacementSummary,
+    budget: u64,
+    engram_offload: bool,
+) -> (i32, Option<u32>) {
     // Only CPU-mapped weights can be paged out. Prefer placing routed experts
     // there first to keep the attention and shared weights on Metal.
     let count = summary.block_count.unwrap_or(summary.layers.len() as u32);
     let experts = summary.moe.then_some(count);
-    if calculate_gpu_bytes(summary, -1, experts) <= budget {
+    if calculate_gpu_bytes(summary, -1, experts, engram_offload) <= budget {
+        let host_engram = if engram_offload {
+            summary.engram_bytes
+        } else {
+            0
+        };
         let first_fit = (0..=count)
-            .scan(summary.total_bytes, |bytes, prefix| {
-                if let Some(layer) = prefix
-                    .checked_sub(1)
-                    .and_then(|i| summary.layers.get(i as usize))
-                {
-                    *bytes = bytes.saturating_sub(layer.expert_bytes);
-                }
-                Some((*bytes, prefix))
-            })
+            .scan(
+                summary.total_bytes.saturating_sub(host_engram),
+                |bytes, prefix| {
+                    if let Some(layer) = prefix
+                        .checked_sub(1)
+                        .and_then(|i| summary.layers.get(i as usize))
+                    {
+                        *bytes = bytes.saturating_sub(layer.expert_bytes);
+                    }
+                    Some((*bytes, prefix))
+                },
+            )
             .find(|(bytes, _)| *bytes <= budget)
             .map(|(_, prefix)| prefix);
-        return (-1, first_fit);
+        if let Some(first_fit) = first_fit {
+            return (-1, Some(first_fit));
+        }
     }
     let mut bytes = 0u64;
     let layers = summary
@@ -469,7 +626,12 @@ fn unified_offload(summary: &PlacementSummary, budget: u64) -> (i32, Option<u32>
     (layers as i32, experts)
 }
 
-fn calculate_gpu_bytes(summary: &PlacementSummary, gpu_layers: i32, n_cpu_moe: Option<u32>) -> u64 {
+fn calculate_gpu_bytes(
+    summary: &PlacementSummary,
+    gpu_layers: i32,
+    n_cpu_moe: Option<u32>,
+    engram_offload: bool,
+) -> u64 {
     let count = summary.block_count.unwrap_or(summary.layers.len() as u32);
     let all_layers = matches!(gpu_layers, -2 | -1) || gpu_layers > count as i32;
     let selected = if matches!(gpu_layers, -2 | -1) {
@@ -479,7 +641,15 @@ fn calculate_gpu_bytes(summary: &PlacementSummary, gpu_layers: i32, n_cpu_moe: O
     };
     let first_gpu_layer = count.saturating_sub(selected);
     let cpu_experts = n_cpu_moe.unwrap_or_default();
-    let mut gpu = if all_layers { summary.other_bytes } else { 0 };
+    let mut gpu = if all_layers {
+        summary.other_bytes.saturating_add(if engram_offload {
+            0
+        } else {
+            summary.engram_bytes
+        })
+    } else {
+        0
+    };
     for index in first_gpu_layer..count {
         if let Some(layer) = summary.layers.get(index as usize) {
             gpu = gpu.saturating_add(layer.non_expert_bytes);
@@ -582,8 +752,10 @@ mod tests {
             file_bytes: Some(total_bytes),
             total_bytes,
             other_bytes,
+            engram_bytes: 0,
             block_count: Some(layers.len() as u32),
             moe: layers.iter().any(|layer| layer.expert_bytes > 0),
+            engram: false,
             layers,
         }
     }
@@ -601,6 +773,35 @@ mod tests {
             profile,
             target,
         )
+    }
+
+    #[test]
+    fn layout_separates_engram_from_backbone_weights() {
+        let summary = summarize_layout(
+            &TensorLayout {
+                block_count: Some(1),
+                tensors: vec![
+                    gguf_meta::TensorInfo {
+                        name: "per_layer_token_embd.weight".into(),
+                        bytes: 30,
+                    },
+                    gguf_meta::TensorInfo {
+                        name: "token_embd.weight".into(),
+                        bytes: 10,
+                    },
+                    gguf_meta::TensorInfo {
+                        name: "blk.0.ffn_down_exps.weight".into(),
+                        bytes: 20,
+                    },
+                ],
+            },
+            "engram.gguf",
+        );
+        assert!(summary.engram);
+        assert_eq!(summary.engram_bytes, 30);
+        assert_eq!(summary.other_bytes, 10);
+        assert_eq!(summary.layers[0].expert_bytes, 20);
+        assert_eq!(summary.total_bytes, 60);
     }
 
     #[test]
@@ -646,6 +847,7 @@ mod tests {
         .unwrap();
         assert_eq!(plan.gpu_layers, -1);
         assert_eq!(plan.n_cpu_moe, Some(1));
+        assert_eq!(plan.moe_cache_bytes, Some(0));
         assert_eq!(plan.gpu_bytes, Some(40));
     }
 
@@ -685,6 +887,112 @@ mod tests {
     }
 
     #[test]
+    fn ssd_moe_reserves_an_expert_cache_within_the_gpu_budget() {
+        let summary = summary(
+            "moe.gguf",
+            &[
+                (10 * GIB_BYTES, 20 * GIB_BYTES),
+                (10 * GIB_BYTES, 20 * GIB_BYTES),
+            ],
+            0,
+        );
+        let profile = TextProfile {
+            ram_memory_gib: Some(10.0),
+            ..TextProfile::default()
+        };
+        let plan = plan(
+            &summary,
+            &hardware("linux", Some(40 * GIB_BYTES), Some(100 * GIB_BYTES)),
+            Some(&profile),
+            RuntimeTarget::Cuda,
+        )
+        .unwrap();
+
+        assert_eq!(plan.n_cpu_moe, Some(2));
+        assert_eq!(plan.moe_cache_bytes, Some(20 * GIB_BYTES));
+        assert_eq!(plan.gpu_bytes, Some(40 * GIB_BYTES));
+        assert_eq!(plan.ram_bytes, Some(10 * GIB_BYTES));
+        assert_eq!(plan.ssd_bytes, Some(30 * GIB_BYTES));
+
+        let tensor_parallel = TextProfile {
+            ram_memory_gib: Some(10.0),
+            split_mode: Some("tensor".into()),
+            ..TextProfile::default()
+        };
+        let plan = plan(
+            &summary,
+            &hardware("linux", Some(40 * GIB_BYTES), Some(100 * GIB_BYTES)),
+            Some(&tensor_parallel),
+            RuntimeTarget::Cuda,
+        )
+        .unwrap();
+        assert_eq!(plan.n_cpu_moe, Some(1));
+        assert_eq!(plan.moe_cache_bytes, Some(0));
+    }
+
+    #[test]
+    fn engram_stays_on_discrete_gpu_when_it_fits_with_the_backbone() {
+        let mut summary = summary("moe-engram.gguf", &[(10 * GIB_BYTES, 20 * GIB_BYTES); 2], 0);
+        summary.engram = true;
+        summary.engram_bytes = 10 * GIB_BYTES;
+        summary.total_bytes += summary.engram_bytes;
+
+        let plan = plan(
+            &summary,
+            &hardware("linux", Some(50 * GIB_BYTES), Some(100 * GIB_BYTES)),
+            None,
+            RuntimeTarget::Cuda,
+        )
+        .unwrap();
+        assert!(!plan.engram_offload);
+        assert_eq!(plan.n_cpu_moe, Some(2));
+        assert_eq!(plan.moe_cache_bytes, Some(20 * GIB_BYTES));
+        assert_eq!(plan.gpu_bytes, Some(50 * GIB_BYTES));
+    }
+
+    #[test]
+    fn engram_is_offloaded_before_the_backbone_when_gpu_space_is_tight() {
+        let mut summary = summary("moe-engram.gguf", &[(10 * GIB_BYTES, 20 * GIB_BYTES); 2], 0);
+        summary.engram = true;
+        summary.engram_bytes = 10 * GIB_BYTES;
+        summary.total_bytes += summary.engram_bytes;
+
+        let plan = plan(
+            &summary,
+            &hardware("linux", Some(25 * GIB_BYTES), Some(20 * GIB_BYTES)),
+            None,
+            RuntimeTarget::Cuda,
+        )
+        .unwrap();
+        assert!(plan.engram_offload);
+        assert_eq!(plan.gpu_layers, -1);
+        assert_eq!(plan.n_cpu_moe, Some(2));
+        assert_eq!(plan.moe_cache_bytes, Some(5 * GIB_BYTES));
+        assert_eq!(plan.gpu_bytes, Some(25 * GIB_BYTES));
+    }
+
+    #[test]
+    fn unified_memory_offloads_engram_without_duplicating_expert_cache() {
+        let mut summary = summary("moe-engram.gguf", &[(10 * GIB_BYTES, 20 * GIB_BYTES); 2], 0);
+        summary.engram = true;
+        summary.engram_bytes = 10 * GIB_BYTES;
+        summary.total_bytes += summary.engram_bytes;
+
+        let plan = plan(
+            &summary,
+            &hardware("macos", None, Some(35 * GIB_BYTES)),
+            None,
+            RuntimeTarget::Metal,
+        )
+        .unwrap();
+        assert!(plan.engram_offload);
+        assert_eq!(plan.n_cpu_moe, Some(2), "{plan:?}");
+        assert_eq!(plan.moe_cache_bytes, Some(0));
+        assert_eq!(plan.gpu_bytes, Some(20 * GIB_BYTES));
+        assert!(plan.ssd_bytes.is_some_and(|bytes| bytes > 0));
+    }
+
+    #[test]
     fn macos_uses_one_unified_memory_pool_and_streams_the_remainder() {
         let summary = summary("dense.gguf", &[(50, 0), (50, 0)], 0);
         let plan = plan(
@@ -717,6 +1025,7 @@ mod tests {
             plan_placement(&summary, &hardware, &settings, None, RuntimeTarget::Metal).unwrap();
         assert_eq!(plan.gpu_layers, -1);
         assert_eq!(plan.n_cpu_moe, Some(2));
+        assert_eq!(plan.moe_cache_bytes, Some(0));
         assert_eq!(plan.gpu_bytes, Some(96 * GIB_BYTES));
         assert_eq!(
             plan.ram_bytes.unwrap() + plan.gpu_bytes.unwrap(),
