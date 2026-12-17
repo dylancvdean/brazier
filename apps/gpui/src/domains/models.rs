@@ -892,7 +892,11 @@ impl Desktop {
         let rate = job["id"]
             .as_str()
             .and_then(|id| self.download_tracker.rate(id));
-        let detail = downloads::job_detail(job, rate);
+        let detail = if completed {
+            String::new()
+        } else {
+            downloads::job_detail(job, rate)
+        };
         let title = downloads::job_title(job);
         let resolved_model = downloads::resolve_completed_job_model(job, &self.models);
         let show_bar = open && (pct.is_some() || active);
@@ -1046,9 +1050,9 @@ impl Desktop {
             })
             .count();
         let mut summary = match (running, queued) {
-            (r, q) if r > 0 && q > 0 => format!("{r} running · {q} queued"),
+            (r, q) if r > 0 && q > 0 => format!("{r} running · {q} waiting"),
             (r, 0) if r > 0 => format!("{r} running"),
-            (0, q) if q > 0 => format!("{q} queued"),
+            (0, q) if q > 0 => format!("{q} waiting"),
             _ => "Finished".to_owned(),
         };
         if !active_setups.is_empty() {
@@ -1192,9 +1196,9 @@ impl Desktop {
             .count();
         let has_finished = finished_count > 0;
         let queue_summary = match (running, queued) {
-            (r, q) if r > 0 && q > 0 => Some(format!("{r} running · {q} queued")),
+            (r, q) if r > 0 && q > 0 => Some(format!("{r} running · {q} waiting")),
             (r, 0) if r > 0 => Some(format!("{r} running")),
-            (0, q) if q > 0 => Some(format!("{q} queued")),
+            (0, q) if q > 0 => Some(format!("{q} waiting")),
             _ => None,
         };
         let mut queue = section_card(cx).child(
@@ -1313,11 +1317,7 @@ impl Desktop {
                                 } else {
                                     let error =
                                         "Enter an owner/repo and a .gguf filename.".to_owned();
-                                    if view.picker == Some(Picker::Downloads) {
-                                        view.download_error = Some(error);
-                                    } else {
-                                        view.status = error;
-                                    }
+                                    view.download_error = Some(error);
                                 }
                                 cx.notify()
                             }),
@@ -1353,6 +1353,7 @@ impl Desktop {
                     A::Transfer(text(&job["id"]), (*op).to_owned()),
                     cx,
                 )
+                .ghost()
                 .disabled(self.busy),
             )
         }
@@ -1541,7 +1542,10 @@ impl Desktop {
                                     "Setup {}",
                                     setup_status.clone().unwrap_or_default()
                                 ),
-                                crate::ember::Tone::Info,
+                                setup_status
+                                    .as_deref()
+                                    .map(crate::ember::Tone::from_status)
+                                    .unwrap_or(crate::ember::Tone::Info),
                                 cx,
                             ))
                         }),
@@ -1558,7 +1562,7 @@ impl Desktop {
                 meta.push(quant.to_owned());
             }
             if let Some(bytes) = entry["bytes"].as_u64().filter(|b| *b > 0) {
-                meta.push(format!("{:.1} GB", bytes as f64 / 1e9));
+                meta.push(downloads::format_bytes(bytes));
             }
             if let Some(repo) = entry["repo_id"].as_str().filter(|r| !r.is_empty()) {
                 meta.push(repo.to_owned());
@@ -1663,7 +1667,7 @@ impl Desktop {
             }
             let setup_active = setup.is_some_and(|setup| setup["can_cancel"] == true);
             if !entries(&entry["files"]).is_empty() {
-                let gb = entry["bytes"].as_u64().unwrap_or_default() as f64 / 1e9;
+                let size = downloads::format_bytes(entry["bytes"].as_u64().unwrap_or_default());
                 let mut included = Vec::new();
                 if !companion_files.is_empty() && companions_enabled {
                     included.push("Image input".to_owned());
@@ -1694,16 +1698,19 @@ impl Desktop {
                 let label = if installed_entry {
                     "Installed".to_owned()
                 } else if let Some(status) = setup_status.as_deref() {
-                    format!(
-                        "{}…",
-                        match status {
-                            "paused" => "Setup paused",
-                            "pending" => "Setup queued",
-                            _ => "Setting up",
-                        }
-                    )
+                    match status {
+                        "failed" => "Retry setup".to_owned(),
+                        status => format!(
+                            "{}…",
+                            match status {
+                                "paused" => "Setup paused",
+                                "pending" => "Setup queued",
+                                _ => "Setting up",
+                            }
+                        ),
+                    }
                 } else {
-                    format!("Set up {} · {gb:.1} GB{included}", text(&entry["quant"]))
+                    format!("Set up {} · {size}{included}", text(&entry["quant"]))
                 };
                 card_div = card_div.child(
                     task(
@@ -2331,7 +2338,7 @@ impl Desktop {
             column()
                 .gap_1()
                 .child(
-                    control("runtime-target-auto", auto_label, selected_target == "auto", cx)
+                    ember::choice_button("runtime-target-auto", auto_label, selected_target == "auto", cx)
                         .disabled(self.busy)
                         .tooltip("Let Brazier choose the acceleration target for this host")
                         .on_click(cx.listener({
@@ -2382,7 +2389,7 @@ impl Desktop {
                 column()
                     .gap_1()
                     .child(
-                        control(("runtime-target", i), label, selected_target == id, cx)
+                        ember::choice_button(("runtime-target", i), label, selected_target == id, cx)
                             .tooltip(if detail.is_empty() {
                                 if available {
                                     format!("Use {}", text(&target["name"]))
@@ -2427,16 +2434,7 @@ impl Desktop {
                     "The target selects the acceleration backend and managed prebuilt install. Unavailable targets show why they cannot be used.",
                     cx,
                 ))
-                .child(target_row)
-                .when(
-                    selected_target == "auto" && !auto_recommended.is_empty(),
-                    |d| {
-                        d.child(caption(
-                            format!("Automatic currently resolves to {auto_recommended}."),
-                            cx,
-                        ))
-                    },
-                ),
+                .child(target_row),
         );
         for (key, label) in [
             ("llama_release_channel", "llama.cpp release channel"),
@@ -2445,11 +2443,11 @@ impl Desktop {
         ] {
             let current = runtime_settings[key].as_str().unwrap_or("stable");
             let original = runtime_settings.clone();
-            let mut choices = row().gap_1().flex_wrap().child(div().flex_1().child(label));
+            let mut segments = group(cx);
             for (i, (value, title)) in [("stable", "Stable"), ("nightly", "Nightly")].into_iter().enumerate() {
                 let original = original.clone();
-                choices = choices.child(
-                    control((key, i), title, current == value, cx)
+                segments = segments.child(
+                    segment((key, i), title, current == value, cx)
                         .disabled(self.busy)
                         .on_click(cx.listener(move |v, _, _, cx| {
                             let change = crate::workspace::preferences::Change::Settings(
@@ -2465,7 +2463,14 @@ impl Desktop {
                         })),
                 );
             }
-            body = body.child(choices);
+            body = body.child(
+                row()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(div().flex_1().child(label))
+                    .child(segments),
+            );
         }
         body = body
             .child(
@@ -3458,7 +3463,7 @@ impl Desktop {
             }
             result_list = result_list.child(model_card);
         }
-        body.child(section_card(cx).child(result_list))
+        body.child(result_list)
     }
 
     fn hub_inline_details(&self, repo: &str, engine: &'static str, cx: &Context<Self>) -> Div {

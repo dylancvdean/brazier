@@ -386,7 +386,8 @@ impl Desktop {
                         d.child(
                             icon_button("add-agent", Glyph::SquarePen, "New task")
                                 .ghost()
-                                .tooltip("New task")
+                                .size(px(ember::size::ICON_TARGET))
+                                .text_color(cx.theme().muted_foreground)
                                 .on_click(cx.listener(|v, _, _, cx| {
                                     v.agent_rename_id = None;
                                     v.start(Job::Work(A::Visit(Page::Agents)));
@@ -398,7 +399,8 @@ impl Desktop {
                         d.child(
                             icon_button("add-computer", Glyph::Plus, "New computer session")
                                 .ghost()
-                                .tooltip("New computer session")
+                                .size(px(ember::size::ICON_TARGET))
+                                .text_color(cx.theme().muted_foreground)
                                 .on_click(cx.listener(|v, _, _, cx| {
                                     v.start(Job::Work(A::Visit(Page::Computer)));
                                     cx.notify()
@@ -428,18 +430,21 @@ impl Desktop {
         }
         if agent_page {
             area = area.child(
-                div().px_1().pb_1().child(
-                    crate::ember::field(&self.fields.agent_search, cx)
-                        .small()
-                        .text_size(px(type_scale::LABEL))
-                        .min_h(px(27.))
-                        .prefix(
-                            Icon::new(Glyph::Search)
-                                .with_size(px(13.))
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .cleanable(true),
-                ),
+                div()
+                    .px(px(space::SM + space::HAIR))
+                    .pt(px(space::SM + space::HAIR))
+                    .child(
+                        crate::ember::field(&self.fields.agent_search, cx)
+                            .small()
+                            .text_size(px(type_scale::LABEL))
+                            .min_h(px(27.))
+                            .prefix(
+                                Icon::new(Glyph::Search)
+                                    .with_size(px(13.))
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .cleanable(true),
+                    ),
             );
         }
         if self.page == Page::Zots {
@@ -731,8 +736,10 @@ impl Desktop {
                     ),
                 )
                 .child(
-                    icon_button("agent-rename-save", Glyph::Check, "Save name").on_click(
-                        cx.listener(move |v, _, _, cx| {
+                    icon_button("agent-rename-save", Glyph::Check, "Save name")
+                        .ghost()
+                        .size(px(ember::size::ICON_TARGET))
+                        .on_click(cx.listener(move |v, _, _, cx| {
                             let title = v.fields.agent_rename.read(cx).value().trim().to_owned();
                             if title.is_empty() {
                                 v.notice = "Enter a session title.".into();
@@ -740,17 +747,18 @@ impl Desktop {
                             } else {
                                 v.rename_agent_session(save_id.clone(), title, cx);
                             }
-                        }),
-                    ),
+                        })),
                 )
                 .child(
-                    icon_button("agent-rename-cancel", Glyph::X, "Cancel rename").on_click(
-                        cx.listener(move |v, _, _, cx| {
+                    icon_button("agent-rename-cancel", Glyph::X, "Cancel rename")
+                        .ghost()
+                        .size(px(ember::size::ICON_TARGET))
+                        .text_color(cx.theme().muted_foreground)
+                        .on_click(cx.listener(move |v, _, _, cx| {
                             let _ = &cancel_id;
                             v.agent_rename_id = None;
                             cx.notify();
-                        }),
-                    ),
+                        })),
                 );
         }
         let detail = if self.paused_queues.contains(&id) {
@@ -983,6 +991,7 @@ impl Desktop {
                 | Page::Voice
                 | Page::Agent(_)
                 | Page::Runtimes
+                | Page::Recommendations
                 | Page::Knowledge
                 | Page::Archives(_)
                 | Page::Discover

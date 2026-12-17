@@ -5025,6 +5025,16 @@ async fn downloads_show_setup_cancel_progress_clear_count_and_stale_badge(cx: &m
             cx.notify();
         });
         w.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.repo.update(cx, |field, cx| field.set_value("invalid", w, cx));
+            v.file.update(cx, |field, cx| field.set_value("model.txt", w, cx));
+        });
+        w.click("download", cx);
+        assert_eq!(
+            view.read(cx).download_error.as_deref(),
+            Some("Enter an owner/repo and a .gguf filename.")
+        );
+        view.update(cx, |v, _| v.download_error = None);
         assert_eq!(
             w.find("clear-finished-downloads").label(),
             Some("Clear 2 finished")

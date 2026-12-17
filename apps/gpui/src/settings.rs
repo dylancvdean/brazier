@@ -916,7 +916,7 @@ impl Desktop {
                             .tooltip(if recommended.is_empty() {
                                 "Let Brazier choose the acceleration target"
                             } else {
-                                "Let Brazier choose; the recommended target is shown above"
+                                "Let Brazier choose; the recommended target is shown on the button"
                             }),
                     );
                     if automatic_selected {

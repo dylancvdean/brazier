@@ -206,6 +206,7 @@ impl Desktop {
             .child(
                 control("new-generation", "New generation", false, cx)
                     .icon(Glyph::Plus)
+                    .w_full()
                     .disabled(locked)
                     .on_click(cx.listener(|v, _, window, cx| {
                         if v.generation_locked() {
@@ -218,9 +219,17 @@ impl Desktop {
             .child(
                 crate::ember::field(&self.generation.history_search, cx)
                     .small()
-                    .aria_label("Search generations"),
+                    .aria_label("Search generations")
+                    .text_size(px(ember::type_scale::LABEL))
+                    .min_h(px(27.))
+                    .prefix(
+                        Icon::new(Glyph::Search)
+                            .with_size(px(13.))
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .cleanable(true),
             )
-            .child(caption("GENERATION HISTORY", cx));
+            .child(crate::ember::section_label("Generation History", cx));
         if rows.is_empty() {
             return list.child(caption("Your creations will appear here.", cx));
         }
@@ -240,8 +249,18 @@ impl Desktop {
             let date = history_date(&item);
             let tooltip = history_tooltip(&item);
             let delete_item = item.clone();
+            let active = self.generation.history_id.as_deref() == item["id"].as_str();
+            let hover = format!("generation-history-hover-{i}");
+            let shade: Hsla = if active {
+                cx.theme().accent
+            } else {
+                rgb(if cx.theme().is_dark() { 0x19191c } else { 0xededf0 }).into()
+            };
             list = list.child(
                 row()
+                    .id(("generation-history-row", i))
+                    .group(hover.clone())
+                    .relative()
                     .gap(px(ember::space::XS))
                     .w_full()
                     .items_start()
@@ -256,14 +275,11 @@ impl Desktop {
                             .tooltip(tooltip)
                             .accessibility_label(prompt.clone())
                             .disabled(locked)
-                            .when(
-                                self.generation.history_id.as_deref() == item["id"].as_str(),
-                                |b| {
-                                    b.bg(cx.theme().accent)
-                                        .text_color(cx.theme().primary)
-                                        .toggled(true)
-                                },
-                            )
+                            .when(active, |b| {
+                                b.bg(cx.theme().accent)
+                                    .text_color(cx.theme().primary)
+                                    .toggled(true)
+                            })
                             .child(
                                 row()
                                     .gap(px(ember::space::SM))
@@ -333,15 +349,37 @@ impl Desktop {
                             })),
                     )
                     .child(
-                        icon_button(("generation-delete", i), Glyph::Trash, "Delete from history")
-                            .ghost()
-                            .disabled(locked)
-                            .on_click(cx.listener(move |v, _, window, cx| {
-                                if v.generation_locked() {
-                                    return;
-                                }
-                                v.request_delete_generation(&delete_item, window, cx);
-                            })),
+                        div()
+                            .absolute()
+                            .occlude()
+                            .top_0()
+                            .bottom_0()
+                            .right_0()
+                            .flex()
+                            .items_center()
+                            .pl(px(18.))
+                            .pr(px(2.))
+                            .rounded_r(px(ember::radius::CONTROL))
+                            .bg(linear_gradient(
+                                90.,
+                                linear_color_stop(shade.opacity(0.), 0.),
+                                linear_color_stop(shade, 0.28),
+                            ))
+                            .opacity(0.0)
+                            .group_hover(hover, |style| style.opacity(1.))
+                            .child(
+                                icon_button(("generation-delete", i), Glyph::Trash, "Delete from history")
+                                    .ghost()
+                                    .size(px(ember::size::ICON_TARGET))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .disabled(locked)
+                                    .on_click(cx.listener(move |v, _, window, cx| {
+                                        if v.generation_locked() {
+                                            return;
+                                        }
+                                        v.request_delete_generation(&delete_item, window, cx);
+                                    })),
+                            ),
                     ),
             );
         }

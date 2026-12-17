@@ -901,7 +901,10 @@ impl Desktop {
                                 .child(name),
                         )
                         .child(
-                            control(("restore-zot", i), "Restore", false, cx)
+                            icon_button(("restore-zot", i), Glyph::RotateCcw, "Restore Zot")
+                                .ghost()
+                                .size(px(ember::size::ICON_TARGET))
+                                .text_color(cx.theme().muted_foreground)
                                 .disabled(!can_add || self.zots.loading)
                                 .on_click(cx.listener(move |v, _, _, cx| {
                                     v.zot_mutate(
