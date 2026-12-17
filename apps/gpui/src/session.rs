@@ -345,6 +345,7 @@ pub enum Event {
     Removed(String),
     Delta(String),
     ChatLoad(Option<String>),
+    ChatPrefill(String),
     Status(String),
     Ready,
     Saved(String),
@@ -907,6 +908,18 @@ fn frame(line: &[u8], events: &Events, answer: &mut String) -> Result<bool> {
     round_frame(line, events, answer, &mut Round::default())
 }
 
+pub(crate) fn prefill_label(progress: &Value) -> Option<String> {
+    let total = progress["total"].as_u64().filter(|n| *n > 0)?;
+    // llama.cpp includes reused tokens in processed.
+    let done = progress["processed"].as_u64()?.min(total);
+    let percent = u128::from(done) * 100 / u128::from(total);
+    Some(format!(
+        "Prefill {percent}% · {} / {}",
+        crate::format_count(done),
+        crate::format_count(total)
+    ))
+}
+
 fn round_frame(
     line: &[u8],
     events: &Events,
@@ -936,6 +949,9 @@ fn round_frame(
     }
     if let Value::Array(saved) = v["brazier"]["saved_messages"].take() {
         round.saved = saved;
+    }
+    if let Some(label) = prefill_label(&v["brazier"]["prefill"]) {
+        events.unbounded_send(Event::ChatPrefill(label))?;
     }
     let load = &v["brazier"]["load"];
     if load["phase"] == "ready" {
@@ -2956,6 +2972,16 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(rx.try_recv(), Ok(Event::ChatLoad(None))));
+        frame(
+            br#"data: {"brazier":{"prefill":{"processed":880,"cached":880,"total":1000}}}"#,
+            &tx,
+            &mut answer,
+        )
+        .unwrap();
+        assert!(
+            matches!(rx.try_recv(), Ok(Event::ChatPrefill(s)) if s == "Prefill 88% · 880 / 1,000")
+        );
+        assert!(prefill_label(&serde_json::json!({"processed":1,"total":0})).is_none());
         assert!(frame(b"data: [DONE]\r\n", &tx, &mut answer).unwrap());
         assert!(frame(br#"data: {"error":{"message":"failed"}}"#, &tx, &mut answer).is_err());
     }

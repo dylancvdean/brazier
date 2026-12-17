@@ -805,7 +805,7 @@ impl Desktop {
                                             },
                                             cx,
                                         ))
-                                        .child(crate::ember::spinner(cx)),
+                                        .child(self.reply_spinner(cx)),
                                 ),
                         ),
                 );
@@ -866,7 +866,7 @@ impl Desktop {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child("Brazier")
                                         .child(caption(model_name(&self.model), cx))
-                                        .child(crate::ember::spinner(cx))
+                                        .child(self.reply_spinner(cx))
                                         .when(!live_trace.is_empty(), |header| {
                                             header.child(
                                                 control(
@@ -1018,6 +1018,13 @@ impl Desktop {
                 ))
             })
             .child(self.composer(window, cx))
+    }
+
+    fn reply_spinner(&self, cx: &Context<Self>) -> Div {
+        row().gap(px(space::SM)).child(crate::ember::spinner(cx))
+            .when_some(self.chat_prefill.as_ref().filter(|_| !self.stopping), |header, label| {
+                header.child(caption(label.clone(), cx))
+            })
     }
 
     fn chat_loading_label(&self) -> Option<String> {

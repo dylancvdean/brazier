@@ -420,6 +420,7 @@ struct Desktop {
     chat_media: domains::chat::media::ChatMedia,
     residency: Value,
     chat_load: Option<String>,
+    chat_prefill: Option<String>,
     model_operation: Option<Command>,
     model_load_page: Option<Page>,
     model_picker_profiles: Value,
@@ -824,6 +825,7 @@ impl Desktop {
         revision: u64,
     ) {
         self.chat_load = None;
+        self.chat_prefill = None;
         self.streaming = self.jobs.send(Job::Turn(id, Box::new(job))).is_ok();
         self.turn_id = self.streaming.then_some(id);
         self.stopping = false;
@@ -1353,6 +1355,7 @@ impl Desktop {
             image_loading: Default::default(),
             residency: Value::Null,
             chat_load: None,
+            chat_prefill: None,
             model_operation: None,
             model_load_page: None,
             model_picker_profiles: Value::Null,
@@ -2288,14 +2291,8 @@ impl Desktop {
                 }
             }
             "prefill-progress" => {
-                let processed = event["processed"].as_u64().unwrap_or_default();
-                let total = event["total"].as_u64().unwrap_or_default();
-                if total > 0 {
-                    self.set_agent_live_progress(format!(
-                        "Reading context: {} / {}",
-                        format_count(processed),
-                        format_count(total)
-                    ));
+                if let Some(label) = session::prefill_label(&event) {
+                    self.set_agent_live_progress(label);
                 }
             }
             "message-committed" => {
@@ -4461,6 +4458,7 @@ impl Desktop {
                 self.matches = Some((q.to_lowercase(), items));
             }
             Event::Reasoning(t) => {
+                self.chat_prefill = None;
                 if self.streaming_revision == self.chat_revision {
                     let follow = self.follow_stream || self.is_near_bottom();
                     self.reasoning.push_str(&t);
@@ -4475,6 +4473,7 @@ impl Desktop {
                 }
             }
             Event::ChatTool(mut tool) => {
+                self.chat_prefill = None;
                 if self.streaming_here() && !self.options.private {
                     let follow = self.follow_stream || self.is_near_bottom();
                     tool.is_error |= chat_extras::looks_like_error(&tool.result);
@@ -4503,6 +4502,7 @@ impl Desktop {
                 }
             }
             Event::Stats(v) => {
+                self.chat_prefill = None;
                 self.fast_model = session::fast_model(&v);
                 let prompt = v["prompt_tokens"]
                     .as_u64()
@@ -5688,7 +5688,14 @@ impl Desktop {
                         .update(cx, |state, cx| state.set_value("", window, cx));
                 }
             }
+            Event::ChatPrefill(label) => {
+                if self.streaming_here() && !self.stopping {
+                    self.chat_load = None;
+                    self.chat_prefill = Some(label);
+                }
+            }
             Event::ChatLoad(message) => {
+                self.chat_prefill = None;
                 if !self.stopping && self.streaming_revision == self.chat_revision {
                     self.chat_load = message;
                     if self.status == "Sending…" {
@@ -5702,6 +5709,7 @@ impl Desktop {
                 }
             }
             Event::Delta(delta) => {
+                self.chat_prefill = None;
                 if self.streaming_revision != self.chat_revision {
                     return;
                 }
