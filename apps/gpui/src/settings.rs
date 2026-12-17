@@ -593,7 +593,7 @@ impl Desktop {
                 if id.is_empty() {
                     "Automatic".to_owned()
                 } else {
-                    model_name(&id)
+                    crate::domains::models::picker_name(&id)
                 },
                 Some(Glyph::Box),
                 cx,
@@ -622,7 +622,8 @@ impl Desktop {
                     _ => chat_model(m),
                 };
                 if usable {
-                    list = list.child(self.setting_choice(key, i + 1, &id, model_name(&id), cx));
+                    let name = crate::domains::models::picker_name(&id);
+                    list = list.child(self.setting_choice(key, i + 1, &id, name, cx));
                 }
             }
             content = content.child(list);

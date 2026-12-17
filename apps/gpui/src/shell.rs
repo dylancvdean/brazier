@@ -1864,7 +1864,7 @@ impl Desktop {
         }
         for model in self.picker_models() {
             let id = text(&model["id"]);
-            let name = model_name(&id);
+            let name = domains::models::picker_name(&id);
             let base_detail = model_detail(model);
             let detail = if base_detail.is_empty() {
                 id.clone()
@@ -2602,9 +2602,9 @@ impl Desktop {
                             .min_w_0()
                             .gap(px(2.))
                             .child(
-                                crate::ember::ellipsis(
+                                crate::ember::middle_ellipsis(
                                     ("picker-model-name", i),
-                                    model_name(id).to_owned(),
+                                    label.clone(),
                                     cx,
                                 )
                                 .text_size(px(13.))
@@ -2694,11 +2694,11 @@ impl Desktop {
                         && !self.options.private
                         && self.residency["model_id"].as_str() == Some(id.as_str())
                 })
-                .map(|id| {
+                .map(|_| {
                     icon_button(
                         ("picker-unload", i),
                         Glyph::Eject,
-                        format!("Unload {} from host memory", model_name(id)),
+                        format!("Unload {label} from host memory"),
                     )
                     .disabled(
                         self.busy
@@ -2749,9 +2749,9 @@ impl Desktop {
                 .when_some(settings_model, |row, id| {
                     let count = model_override_count(&self.model_picker_profiles[&id]);
                     let settings_tooltip = if count == 0 {
-                        format!("Settings for {}", model_name(&id))
+                        format!("Settings for {label}")
                     } else {
-                        format!("Settings for {} · {count} overrides", model_name(&id))
+                        format!("Settings for {label} · {count} overrides")
                     };
                     let tooltip = if commands {
                         format!("Configure model · {settings_tooltip}")

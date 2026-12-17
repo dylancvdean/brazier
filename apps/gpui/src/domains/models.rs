@@ -2,6 +2,8 @@ pub(crate) mod downloads;
 mod knowledge;
 pub(crate) mod library;
 pub(crate) mod pirate;
+mod names;
+pub(crate) use names::picker_name;
 mod quant;
 pub(crate) mod requests;
 pub(crate) mod sdcpp;
@@ -3205,7 +3207,7 @@ impl Desktop {
             } else {
                 "Download".to_owned()
             };
-            let short_name = downloads::model_title(&repo);
+            let short_name = names::model_title(&repo);
             let publisher = repo.split_once('/').map_or(repo.as_str(), |(owner, _)| owner);
             let description_open = self.manage.description_open.as_deref() == Some(repo.as_str());
             let desc_repo = repo.clone();
@@ -3474,7 +3476,7 @@ impl Desktop {
                     } else if is_draft {
                         "Faster decoding".to_owned()
                     } else {
-                        let name = downloads::model_title(repo);
+                        let name = names::model_title(repo);
                         if is_preferred {
                             format!("{name} · preferred")
                         } else {
@@ -3935,7 +3937,7 @@ impl Desktop {
             ))
             .child(
                 section_card(cx)
-                    .child(heading(downloads::model_title(repo)))
+                    .child(heading(names::model_title(repo)))
                     .child(caption("Choose a version by size and memory fit.", cx)),
             );
         if data["data"].is_array() {
@@ -3957,7 +3959,7 @@ impl Desktop {
                 content = content.child(caption("No compatible model files found.", cx));
             }
             for (index, group) in groups.into_iter().enumerate() {
-                let name = downloads::model_title(repo);
+                let name = names::model_title(repo);
                 let variant = quant::variant_label(repo, &group);
                 let fit = quant::generation_fit(group.size, &data["hardware"]);
                 let queued = group

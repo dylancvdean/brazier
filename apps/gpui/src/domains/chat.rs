@@ -1029,7 +1029,9 @@ impl Desktop {
 
     fn chat_loading_label(&self) -> Option<String> {
         match &self.model_operation {
-            Some(Command::Load(id)) => Some(format!("Preparing {}…", model_name(id))),
+            Some(Command::Load(id)) => {
+                Some(format!("Preparing {}…", crate::domains::models::picker_name(id)))
+            }
             Some(Command::Unload) => Some("Unloading model…".into()),
             _ if self.streaming_here() && !self.stopping => self.chat_load.clone(),
             _ => None,
@@ -1464,7 +1466,7 @@ impl Desktop {
             Some(Command::Load(_))
         );
         let model = self.loaded_picker_model();
-        let name = model_name(model);
+        let name = crate::domains::models::picker_name(model);
         let empty = name.is_empty();
         let label = if loading {
             format!("Preparing {name}…")
@@ -1522,7 +1524,9 @@ impl Desktop {
                 div()
                     .min_w_0()
                     .flex_1()
-                    .truncate()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis_middle()
                     .text_size(px(type_scale::LABEL))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(label),

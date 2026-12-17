@@ -1,3 +1,4 @@
+use super::names::{model_title, normalize_token};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -170,46 +171,6 @@ pub(crate) fn format_eta(seconds: f64) -> String {
             format!("{hours}h left")
         }
     }
-}
-
-/// Prefer the same labels as Recommended, including when another publisher
-/// distributes the same model. Unknown repositories still get readable titles.
-pub(super) fn model_title(repo: &str) -> String {
-    fn base(repo: &str) -> String {
-        let mut name = crate::ember::model_name(repo);
-        let lower = name.to_ascii_lowercase();
-        if lower.ends_with("-gguf") || lower.ends_with("_gguf") {
-            name.truncate(name.len() - 5);
-        }
-        name
-    }
-    static NAMES: std::sync::LazyLock<HashMap<String, String>> = std::sync::LazyLock::new(|| {
-        let catalog: Value = serde_json::from_str(include_str!(
-            "../../../../../model-recipes/recommendations.json"
-        ))
-        .expect("invalid recommendation catalog");
-        let mut names = HashMap::new();
-        for tier in catalog["tiers"].as_array().unwrap() {
-            for model in [&tier["text"], &tier["agent"], &tier["computer_use"]]
-                .into_iter()
-                .chain(tier["agent_options"].as_array().into_iter().flatten())
-            {
-                let mut entry = model;
-                while let (Some(repo), Some(label)) =
-                    (entry["repo_id"].as_str(), entry["label"].as_str())
-                {
-                    names.insert(normalize_token(&base(repo)), label.to_owned());
-                    entry = &entry["fallback"];
-                }
-            }
-        }
-        names
-    });
-    let name = base(repo);
-    NAMES
-        .get(&normalize_token(&name))
-        .cloned()
-        .unwrap_or_else(|| name.replace(['-', '_'], " "))
 }
 
 pub(crate) struct DownloadGroup<'a> {
@@ -428,14 +389,6 @@ pub(crate) fn action_label(op: &str, status: &str) -> &'static str {
         "dismiss" => "Dismiss",
         _ => "Action",
     }
-}
-
-fn normalize_token(input: &str) -> String {
-    input
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
 }
 
 fn strip_gguf_shard_suffix(name: &str) -> String {

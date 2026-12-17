@@ -2768,6 +2768,27 @@ async fn prepared_remote_model_survives_a_local_residency_poll(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+async fn model_picker_shows_quant_and_loads_the_original_id(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let id = "gguf:bartowski/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf";
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.models = vec![json!({"id":id, "engine":"llama.cpp"})];
+            v.show_picker(Picker::Models, w, cx);
+        });
+        w.render_frame(cx);
+        let entry = w.find(("entry", 0usize));
+        assert!(entry.label().unwrap().starts_with("Inkling 2 Mini · Q4_K_M"));
+        w.click(("entry", 0usize), cx);
+        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::Load(actual))) if actual == id));
+        view.update(cx, |v, cx| finish_model_load(v, id, w, cx));
+        w.render_frame(cx);
+        assert_eq!(w.find("picker").label(), Some("Inkling 2 Mini · Q4_K_M"));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn chat_model_picker_follows_preparation_and_residency(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
@@ -4695,7 +4716,7 @@ async fn command_palette_groups_scores_models_and_conversations(cx: &mut TestApp
         assert!(
             entries
                 .iter()
-                .any(|entry| entry.label == "model-Q4" && entry.active)
+                .any(|entry| entry.label == "model · Q4" && entry.active)
         );
         let orders: Vec<u8> = entries.iter().map(|entry| entry.group.order()).collect();
         assert!(orders.windows(2).all(|pair| pair[0] <= pair[1]));
@@ -4711,7 +4732,7 @@ async fn command_palette_groups_scores_models_and_conversations(cx: &mut TestApp
             .iter()
             .position(|entry| matches!(entry.entry, Entry::Model(_)))
             .expect("model entry");
-        assert_eq!(entries[model_index].label, "model-Q4");
+        assert_eq!(entries[model_index].label, "model · Q4");
         assert_eq!(entries[model_index].id_text.as_deref(), Some(model_id));
         assert!(w.try_find(("model-settings", model_index)).is_some());
         // Shift+Enter opens the model's secondary configure action.
