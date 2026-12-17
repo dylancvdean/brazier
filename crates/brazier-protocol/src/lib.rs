@@ -8,6 +8,7 @@ pub mod execution_location;
 pub mod knowledge_packs;
 pub mod message_format;
 pub mod progress;
+pub mod prompts;
 pub mod types;
 
 mod serde_util;

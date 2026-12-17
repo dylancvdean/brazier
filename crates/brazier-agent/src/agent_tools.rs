@@ -284,11 +284,7 @@ fn pi_definitions() -> Vec<OwnedDefinition> {
         (
             "read",
             (format!(
-                "Read the contents of a file. Supports text files and images (jpg, png, gif, \
-                 webp, bmp). Images are sent as attachments. For text files, output is truncated \
-                 to {PI_MAX_LINES} lines or {kb}KB (whichever is hit first). Use offset/limit \
-                 for large files. When you need the full file, continue with offset until \
-                 complete."
+                "Read text or attach a JPG, PNG, GIF, WebP or BMP. Text stops at {PI_MAX_LINES} lines or {kb}KB. Continue with offset."
             )),
             object(
                 json!({
@@ -302,11 +298,7 @@ fn pi_definitions() -> Vec<OwnedDefinition> {
         (
             "bash",
             (format!(
-                "Execute a bash command in the current working directory. Returns stdout and \
-                 stderr. Output is truncated to last {PI_MAX_LINES} lines or {kb}KB (whichever \
-                 is hit first). If truncated, full output is saved to a temp file. Optionally \
-                 provide a timeout in seconds. Set network to true when the command needs \
-                 outbound network access; that needs approval."
+                "Run bash in the working directory. Returns the last {PI_MAX_LINES} lines or {kb}KB of stdout and stderr, with a temp file for overflow. Network requires approval."
             )),
             object(
                 json!({
@@ -321,22 +313,19 @@ fn pi_definitions() -> Vec<OwnedDefinition> {
         ),
         (
             "edit",
-            "Edit a single file using exact text replacement. Every edits[].oldText must match a \
-             unique, non-overlapping region of the original file. If two changes affect the same \
-             block or nearby lines, merge them into one edit instead of emitting overlapping \
-             edits. Do not include large unchanged regions just to connect distant changes."
+            "Replace exact text in one file. Match all edits against the original. Merge overlapping edits."
                 .to_owned(),
             object(
                 json!({
                     "path": { "type": "string", "description": "Path to the file to edit (relative or absolute)" },
                     "edits": {
                         "type": "array",
-                        "description": "One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.",
+                        "description": "Non-overlapping replacements.",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "oldText": { "type": "string", "description": "Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call." },
-                                "newText": { "type": "string", "description": "Replacement text for this targeted edit." }
+                                "oldText": { "type": "string", "description": "Exact text unique in the original file." },
+                                "newText": { "type": "string", "description": "Replacement text." }
                             },
                             "required": ["oldText", "newText"],
                             "additionalProperties": false
@@ -348,8 +337,7 @@ fn pi_definitions() -> Vec<OwnedDefinition> {
         ),
         (
             "write",
-            "Write content to a file. Creates the file if it doesn't exist, overwrites if it \
-             does. Automatically creates parent directories."
+            "Create or overwrite a file, creating missing parent directories."
                 .to_owned(),
             object(
                 json!({
@@ -362,10 +350,7 @@ fn pi_definitions() -> Vec<OwnedDefinition> {
         (
             "grep",
             (format!(
-                "Search file contents for a pattern. Returns matching lines with file paths and \
-                 line numbers. Respects .gitignore. Output is truncated to \
-                 {PI_GREP_DEFAULT_LIMIT} matches or {kb}KB (whichever is hit first). Long lines \
-                 are truncated to {PI_GREP_MAX_LINE_LENGTH} chars."
+                "Find matching lines with paths and line numbers. Honors .gitignore. Limits: {PI_GREP_DEFAULT_LIMIT} matches, {kb}KB, {PI_GREP_MAX_LINE_LENGTH} chars per line."
             )),
             object(
                 json!({
@@ -383,9 +368,7 @@ fn pi_definitions() -> Vec<OwnedDefinition> {
         (
             "find",
             (format!(
-                "Search for files by glob pattern. Returns matching file paths relative to the \
-                 search directory. Respects .gitignore. Output is truncated to \
-                 {PI_FIND_DEFAULT_LIMIT} results or {kb}KB (whichever is hit first)."
+                "Find relative paths by glob. Honors .gitignore. Stops at {PI_FIND_DEFAULT_LIMIT} results or {kb}KB."
             )),
             object(
                 json!({
@@ -399,9 +382,7 @@ fn pi_definitions() -> Vec<OwnedDefinition> {
         (
             "ls",
             (format!(
-                "List directory contents. Returns entries sorted alphabetically, with '/' suffix \
-                 for directories. Includes dotfiles. Output is truncated to \
-                 {PI_LS_DEFAULT_LIMIT} entries or {kb}KB (whichever is hit first)."
+                "List sorted entries including dotfiles. Directories end in /. Stops at {PI_LS_DEFAULT_LIMIT} entries or {kb}KB."
             )),
             object(
                 json!({
@@ -470,11 +451,7 @@ fn brazier_definitions() -> Vec<RawDefinition> {
         ),
         (
             "doc_read",
-            "Read a PDF, RTF, DOC, or DOCX in the workspace — it does not accept URLs; for a \
-             PDF link use web_fetch first, then pass the document id it returns. For PDFs, pass \
-             start_page/end_page (default: first 3 pages) or set render_pages to true to get \
-             page images for scanned documents or layout-sensitive reading. For RTF/DOC/DOCX, \
-             pass start_line/end_line. Prefer this over shelling out to pdftotext.",
+            "Read workspace PDF pages or RTF/DOC/DOCX lines. For PDF links use web_fetch first, then its document id. PDFs default to three pages. Use render_pages for scans and layout.",
             object(
                 json!({
                     "path": path_property(workspace_relative),
@@ -901,11 +878,7 @@ fn brazier_definitions() -> Vec<RawDefinition> {
         ),
         (
             "spawn_subagent",
-            "Start one or more sandboxed child agents and wait for their answers. For \
-             independent work, pass several tasks in `prompts` in a single call (or emit \
-             multiple spawn_subagent tool calls in the same turn) so they run concurrently — \
-             do not wait for one child before starting the next. Nested subagents are not \
-             allowed.",
+            "Run sandboxed child agents and wait for results. Batch independent tasks in prompts for parallel execution. No nesting.",
             object_with_reason(
                 json!({
                     "prompt": {
@@ -929,7 +902,7 @@ fn brazier_definitions() -> Vec<RawDefinition> {
         ),
         (
             "knowledge_sources",
-            "List the offline knowledge sources installed on this machine: each one's id, what it covers, its snapshot date and which knowledge tools answer from it. Use an id as `source` in the other knowledge tools.",
+            "List installed offline sources, coverage, snapshot dates and tools. Use the returned id as source.",
             object(
                 json!({
                     "category": { "type": "string", "description": "Only sources in this category, for example `general`, `technical`, `scientific`, `legal`, `literature` or `geography`." }
@@ -939,7 +912,7 @@ fn brazier_definitions() -> Vec<RawDefinition> {
         ),
         (
             "knowledge_search",
-            "Search the offline knowledge sources installed on this machine (listed under knowledge_sources). Matches words in document titles; it is not a web search. Results name the source, its snapshot date and licence, and a `document` id to open with knowledge_read. Cite the source and snapshot date when you use a result.",
+            "Search offline document titles. Open document ids with knowledge_read. Cite source and snapshot date.",
             object(
                 json!({
                     "query": { "type": "string", "description": "Words to look for in document titles, for example `pacman mirror`." },
@@ -952,7 +925,7 @@ fn brazier_definitions() -> Vec<RawDefinition> {
         ),
         (
             "knowledge_read",
-            "Read one document from an installed offline knowledge source. `document` is an id from knowledge_search or a link target from a document already read. Links come back as [label](target); a target without http is another document in the same source. Pass `start` to continue a truncated document. Cite the source and snapshot date shown at the top.",
+            "Read an offline document by id or relative link target. Continue with start. Cite source and snapshot date.",
             object(
                 json!({
                     "document": { "type": "string", "description": "Document id or link target." },
@@ -990,12 +963,7 @@ fn brazier_definitions() -> Vec<RawDefinition> {
         ),
         (
             "wikipedia",
-            "Look up an article in an offline Wikipedia archive installed on this machine. \
-             `query` is the article title, such as \"Quantum mechanics\", not a web-style \
-             search and not a full-text search. Optional `language` selects an archive by \
-             name or code (`en`, `German`, `eng`). Pass `start` to continue a truncated \
-             article. If no archive is installed, tell the user they can download a text-only \
-             one in Manage → Knowledge bases.",
+            "Look up offline Wikipedia by article title. Select language by name or code. Continue with start. Install archives in Manage → Knowledge bases.",
             object(
                 json!({
                     "query": {
@@ -1025,11 +993,7 @@ fn brazier_definitions() -> Vec<RawDefinition> {
         // policy broker, so each call is approval-gated.
         (
             "web_search",
-            "Search the web for up-to-date information and return a ranked list of results \
-             with titles, URLs, and short snippets. Use it for facts that changed recently or \
-             are outside the workspace. Runs on DuckDuckGo by default (keyless, rate-limited); \
-             a Brave API key can be configured in Manage → Engine → Web search for a higher \
-             rate limit.",
+            "Find current information on the web. Returns ranked titles, URLs and snippets.",
             object(
                 json!({
                     "query": {
@@ -1057,10 +1021,7 @@ fn brazier_definitions() -> Vec<RawDefinition> {
         ),
         (
             "web_fetch",
-            "Fetch a URL and return its text content. Useful for reading a page the model \
-             cannot reach directly, such as documentation or an API reference. A PDF URL must \
-             go through web_fetch, not doc_read: fetching a PDF stores it and returns a document \
-             id you then pass to doc_read to read by page.",
+            "Fetch web page text. For PDF URLs, pass the returned document id to doc_read.",
             object(
                 json!({
                     "url": {
@@ -1150,8 +1111,9 @@ pub const DEFAULT_SYSTEM_PROMPT_TEMPLATE: &str = "{preamble}\n\n\
 {tool_list}\n\n\
 {rules}\n\n\
 {sandbox}\n\n\
+<model>{model}</model>\n\n\
 {project_context}\
-{cwd}";
+{cwd}\n\nLocal date: {date}";
 
 /// Workspace files loaded into `<project_context>`, in pi's order of
 /// preference. The first one present wins.
@@ -1386,7 +1348,7 @@ pub fn system_prompt_components(
             )
         })
         .unwrap_or_default();
-    vec![
+    let mut parts = vec![
         (
             "preamble",
             "You are a coding assistant running inside Brazier, a coding agent harness. Help \
@@ -1459,36 +1421,12 @@ pub fn system_prompt_components(
             "tools",
             format!("Available tools: {}.", tool_names.join(", ")),
         ),
-    ]
+    ];
+    parts.extend(brazier_protocol::prompts::components(&session.model));
+    parts
 }
 
-/// Expand known `{shortcut}` values once. Unknown shortcuts remain visible so
-/// a typo in an editable prompt is not silently discarded.
-pub fn render_system_prompt(template: &str, components: &[(&str, String)]) -> String {
-    let mut rendered = String::with_capacity(template.len());
-    let mut cursor = 0;
-    while cursor < template.len() {
-        let remaining = &template[cursor..];
-        let replacement = components.iter().find(|(name, _)| {
-            remaining.starts_with('{')
-                && remaining.strip_prefix('{').is_some_and(|tail| {
-                    tail.starts_with(name) && tail[name.len()..].starts_with('}')
-                })
-        });
-        if let Some((name, value)) = replacement {
-            rendered.push_str(value);
-            cursor += name.len() + 2;
-        } else {
-            let character = remaining
-                .chars()
-                .next()
-                .expect("cursor is within the template");
-            rendered.push(character);
-            cursor += character.len_utf8();
-        }
-    }
-    rendered
-}
+pub use brazier_protocol::prompts::render_system_prompt;
 
 /// Effective system prompt for an agent session. The application owns the
 /// operating rules; the runtime only carries them to the model.
@@ -1787,7 +1725,10 @@ mod tests {
              files\n</rules>\n\n<permissions>\n"
         ));
         assert!(prompt.contains("call request_permission"));
-        assert!(prompt.ends_with("</permissions>\n\n<cwd>\n/ws\n</cwd>"));
+        assert!(
+            prompt.contains("</permissions>\n\n<model>")
+                && prompt.contains("</model>\n\n<cwd>\n/ws\n</cwd>\n\nLocal date: ")
+        );
         // No template shortcut is left unexpanded, and the workspace has no
         // context file, so there is no project context section.
         assert!(!prompt.contains('{'));
@@ -1860,6 +1801,20 @@ mod tests {
     }
 
     #[test]
+    fn every_agent_shortcut_is_advertised_and_expands() {
+        use brazier_protocol::prompts::{AGENT, COMMON};
+        let components = system_prompt_components(
+            &session(AgentPermissionMode::Ask),
+            &seatbelt(),
+            &simple_names(),
+        );
+        assert_eq!(components.len(), COMMON.len() + AGENT.len());
+        for (name, _) in COMMON.iter().chain(AGENT) {
+            assert!(components.iter().any(|(key, _)| key == name), "{name}");
+        }
+    }
+
+    #[test]
     fn the_pi_tools_have_pi_schemas() {
         let catalog = definitions();
         let schema = |name: &str| {
@@ -1928,11 +1883,19 @@ mod tests {
             .iter()
             .find(|entry| entry["name"] == "read")
             .unwrap();
-        assert!(read["description"].as_str().unwrap().starts_with(
-            "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, \
-             bmp). Images are sent as attachments. For text files, output is truncated to 2000 \
-             lines or 50KB (whichever is hit first)."
-        ));
+        let description = read["description"].as_str().unwrap();
+        for detail in [
+            "JPG",
+            "PNG",
+            "GIF",
+            "WebP",
+            "BMP",
+            "2000 lines",
+            "50KB",
+            "offset",
+        ] {
+            assert!(description.contains(detail), "missing {detail}");
+        }
     }
 
     #[test]

@@ -157,6 +157,14 @@ pub fn fields(section: Section) -> &'static [Field] {
                 "show_generated_video_to_model",
                 "Show generated video frames to the chat model",
             ),
+            Heading("Prompt cache"),
+            Flag(
+                "persist_prompt_cache",
+                "Reuse prompts on disk for SSD-offloaded models",
+            ),
+            Hint(
+                "Supported llama.cpp builds can save prompt tokens from saved chats and agents, including conversation text. Up to 4 GiB per user per cache directory. Incognito chats are excluded. Turning this off stops future use on reload and leaves existing files in place.",
+            ),
             Heading("Runtime builds"),
             Choice("llama_release_channel", "llama.cpp", CHANNELS),
             Choice("whisper_release_channel", "whisper.cpp", CHANNELS),
@@ -170,13 +178,13 @@ pub fn fields(section: Section) -> &'static [Field] {
             Model("default_chat_model", "Default chat and agent model"),
             Multiline("default_chat_prompt", "Default system prompt"),
             Hint(
-                "Leave blank for no added instructions. A model’s own system prompt takes precedence.",
+                "A model’s own prompt takes precedence. Clear this field to omit the chat default.",
             ),
         ],
         Agent => &[
             Multiline("default_agent_prompt", "Default system prompt"),
             Hint(
-                "Workspace prompts take precedence. Keep template placeholders to include runtime and tool instructions.",
+                "Workspace prompts take precedence. Clearing this field restores the agent default.",
             ),
             Choice(
                 "default_runtime_id",

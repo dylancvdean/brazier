@@ -1099,10 +1099,11 @@ impl Runner<'_> {
                 }
             }
             require_request_blobs(self.state, &self.auth, &messages).await?;
-            let request: ChatCompletionRequest = serde_json::from_value(json!({
+            let mut request: ChatCompletionRequest = serde_json::from_value(json!({
                 "model": self.run.model, "messages": messages, "stream": true, "brazier_mode": "agent",
                 "llama_slot": 0, "tools": (!definitions.is_empty()).then_some(definitions),
             })).map_err(ApiError::internal)?;
+            request.prompt_cache_user = Some(self.auth.user_id.clone());
             let mut tokens =
                 queued_model_stream(self.state, &self.auth.user_id, request, true).await?;
             let mut splitter = agent_harness::stream::Splitter::default();

@@ -172,7 +172,13 @@ fn read_single_tensor_layout(path: &Path) -> anyhow::Result<TensorLayout> {
     let info_end = file
         .stream_position()
         .map_err(|error| anyhow::anyhow!("locate GGUF tensor data: {error}"))?;
-    let remainder = info_end % alignment;
+    // A metadata-only split can end immediately after the last key. There
+    // is no tensor data to align, but the metadata must still fit.
+    let remainder = if tensor_count == 0 {
+        0
+    } else {
+        info_end % alignment
+    };
     let padding = if remainder == 0 {
         0
     } else {
@@ -558,6 +564,24 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn unpadded_metadata_shard_preserves_block_count_and_later_experts() {
+        let dir = tempdir().unwrap();
+        let first = dir.path().join("model-00001-of-00002.gguf");
+        let second = dir.path().join("model-00002-of-00002.gguf");
+        let mut header = write_tensor_gguf(40, &[], 0);
+        header.truncate(header.len() - 1);
+        std::fs::write(&first, header).unwrap();
+        std::fs::write(
+            second,
+            write_tensor_gguf(0, &[("blk.1.ffn_up_exps.weight", 0)], 64),
+        )
+        .unwrap();
+        let layout = read_tensor_layout(&first).unwrap();
+        assert_eq!(layout.block_count, Some(40));
+        assert_eq!(layout.tensors[0].bytes, 64);
     }
 
     #[test]

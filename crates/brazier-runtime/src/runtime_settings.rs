@@ -175,8 +175,10 @@ pub struct RuntimeSettings {
     /// on install from the welcome recommendations.
     #[serde(default)]
     pub default_chat_model: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_chat_prompt")]
     pub default_chat_prompt: String,
+    #[serde(default = "default_true")]
+    pub persist_prompt_cache: bool,
     /// Parallel compile jobs for source builds (`cmake --build … --parallel`).
     #[serde(default = "default_build_jobs")]
     pub build_jobs: u16,
@@ -263,6 +265,10 @@ pub fn default_generation_headroom_mb() -> u32 {
     1024
 }
 
+fn default_chat_prompt() -> String {
+    brazier_protocol::prompts::DEFAULT_CHAT.to_owned()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -312,7 +318,8 @@ impl Default for RuntimeSettings {
             default_voice_model: None,
             default_voice_persona: None,
             default_chat_model: None,
-            default_chat_prompt: String::new(),
+            default_chat_prompt: default_chat_prompt(),
+            persist_prompt_cache: true,
             build_jobs: default_build_jobs(),
             extra_model_library_paths: Vec::new(),
             generation_memory_policy: GenerationMemoryPolicy::Auto,

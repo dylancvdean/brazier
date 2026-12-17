@@ -130,7 +130,7 @@ pub fn definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "calculator",
-                "description": "Evaluate an arithmetic expression. Supports + - * / % ^, parentheses, and unary minus. Numbers are 64-bit floats.",
+                "description": "Evaluate float64 arithmetic with + - * / % ^, parentheses and unary minus.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -147,7 +147,7 @@ pub fn definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "fetch_url",
-                "description": "Fetch a public http(s) URL and return text content. A PDF must be fetched here, never passed to doc_read: fetching a PDF stores it and returns a document id plus its page count for doc_read to page through — its contents are not included in this result. PDF links returned by MCP web tools use the same path. Private and local addresses are blocked. Long pages are truncated with a character count; pass start to fetch the next chunk.",
+                "description": "Read public HTTP(S) text. Local and private addresses are blocked. Continue with start. For PDF URLs (including MCP results), pass the returned document id to doc_read.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -163,7 +163,7 @@ pub fn definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "Search the web for up-to-date information and return a ranked list of results with titles, URLs, and short snippets. Use it for facts that changed recently or are outside your knowledge. DuckDuckGo (no key) or Brave (API key) can be chosen in Manage → Web search; if DuckDuckGo rate-limits this machine, the user can add a Brave key there.",
+                "description": "Find current information on the web. Returns ranked titles, URLs and snippets.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -195,7 +195,7 @@ pub fn definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "knowledge_sources",
-                "description": "List the offline knowledge sources installed on this machine: each one's id, what it covers, its snapshot date and which knowledge tools answer from it. Use an id as `source` in the other knowledge tools.",
+                "description": "List installed offline sources, coverage, snapshot dates and tools. Use the returned id as source.",
                 "parameters": { "type": "object", "properties": {
                     "category": { "type": "string", "description": "Only sources in this category, for example `general`, `technical`, `scientific`, `legal`, `literature` or `geography`." }
                 } }
@@ -205,7 +205,7 @@ pub fn definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "knowledge_search",
-                "description": "Search the offline knowledge sources installed on this machine (listed under knowledge_sources). Matches words in document titles; it is not a web search. Results name the source, its snapshot date and licence, and a `document` id to open with knowledge_read. Cite the source and snapshot date when you use a result.",
+                "description": "Search offline document titles. Open document ids with knowledge_read. Cite source and snapshot date.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -222,7 +222,7 @@ pub fn definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "knowledge_read",
-                "description": "Read one document from an installed offline knowledge source. `document` is an id from knowledge_search or a link target from a document already read. Links come back as [label](target); a target without http is another document in the same source. Pass `start` to continue a truncated document. Cite the source and snapshot date shown at the top.",
+                "description": "Read an offline document by id or relative link target. Continue with start. Cite source and snapshot date.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -239,7 +239,7 @@ pub fn definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "knowledge_query",
-                "description": "Query the tables of an installed offline knowledge pack with read-only SQL (SQLite dialect), for exact figures such as populations, statistics or nutrient values. Call it without `sql` first to see the tables, columns and units. Only a single SELECT is allowed. Cite the source and snapshot date shown with the result.",
+                "description": "Run one read-only SQLite SELECT on an offline pack. Omit sql to inspect tables, columns and units. Cite source and snapshot date.",
                 "parameters": { "type": "object", "properties": {
                     "source": { "type": "string", "description": "Pack id from knowledge_sources. Required when more than one pack has tables." },
                     "sql": { "type": "string", "description": "One SELECT statement. Omit to list the tables and columns." },
@@ -251,7 +251,7 @@ pub fn definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "knowledge_entity",
-                "description": "Look up an entity in an installed offline knowledge graph: its description and facts (property, value, unit, date). Pass `query` with a name, or `id` to open a specific entity; `property` narrows the facts, for example `population`. Cite the source and snapshot date shown with the result.",
+                "description": "Look up offline facts by entity id or name (query). Filter by property. Cite source and snapshot date.",
                 "parameters": { "type": "object", "properties": {
                     "query": { "type": "string", "description": "Name to look for, for example `Paris`." },
                     "id": { "type": "string", "description": "Entity id from an earlier result." },
@@ -264,7 +264,7 @@ pub fn definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "wikipedia",
-                "description": "Look up an article in an installed offline Wikipedia archive. `query` is the article title, such as \"Quantum mechanics\", not a web-style search. Optional `language` is a name or code (`en`, `German`, `eng`). Pass `start` to continue a truncated article. If nothing is installed, tell the user to download a text-only archive in Manage → Knowledge bases.",
+                "description": "Look up an offline Wikipedia article by title. Select language by name or code. Continue with start. Install archives in Manage → Knowledge bases.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -313,7 +313,7 @@ pub fn definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "doc_read",
-                "description": "Read a PDF, RTF, DOC, or DOCX the user attached. Pass the short document id from the attachment notice (about 12 hex characters). It does not accept URLs — to read a PDF from the web, call fetch_url first and use the document id it returns. For PDFs, choose a page range (default: first 3 pages) or set render_pages to true to receive page images — use that for scanned PDFs with no text layer, or when layout matters. For RTF/DOC/DOCX, choose a line range instead. Output is truncated when too long; narrow the range and call again.",
+                "description": "Read attached PDF pages or RTF/DOC/DOCX lines by id. For web PDFs use fetch_url first. Render scans or layouts as page images. Narrow the range if truncated.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -354,7 +354,7 @@ pub fn definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "generate_image",
-                "description": "Generate an image with the configured local stable-diffusion.cpp model. Returns a brazier_blob reference the user can view. Requires an installed sd-cli runtime and a default image generation model.",
+                "description": "Create an image with sd-cli and the default local image model. Returns a brazier_blob.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -383,7 +383,7 @@ pub fn definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "generate_video",
-                "description": "Generate a short video with the configured local stable-diffusion.cpp Wan/LTX model. Returns a brazier_blob reference. Requires an installed sd-cli runtime and a default video generation model. Video models come in two kinds: text-to-video builds the clip from the prompt alone, while image-to-video starts from a picture passed as `init_image`. Only pass `init_image` when the configured model supports it.",
+                "description": "Create a local video with sd-cli and the default video model. Supply init_image only for image-to-video models. Returns a brazier_blob.",
                 "parameters": {
                     "type": "object",
                     "properties": {

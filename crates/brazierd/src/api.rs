@@ -7836,7 +7836,7 @@ async fn prepare_in_turn(
         Ok(permit) => {
             let source = state
                 .runtime
-                .prepare_model_stream(model_id, agent_mode)
+                .prepare_model_stream_for_user(model_id, agent_mode, Some(auth.user_id.clone()))
                 .await
                 .map_err(ApiError::from_anyhow)?;
             tokio::spawn(drain(source, permit, tx));
@@ -7863,7 +7863,7 @@ async fn prepare_in_turn(
                 }
                 match state
                     .runtime
-                    .prepare_model_stream(&model_id, agent_mode)
+                    .prepare_model_stream_for_user(&model_id, agent_mode, Some(user_id.clone()))
                     .await
                 {
                     Ok(source) => drain(source, permit, tx).await,
@@ -11654,12 +11654,11 @@ async fn chat_completions(
     Json(mut request): Json<ChatCompletionRequest>,
 ) -> ApiResult<Response> {
     require_request_blobs(&state, &auth, &request.messages).await?;
-    if headers
+    if let Some(mode @ ("chat" | "agent")) = headers
         .get("x-brazier-mode")
         .and_then(|value| value.to_str().ok())
-        == Some("agent")
     {
-        request.brazier_mode = Some("agent".to_owned());
+        request.brazier_mode = Some(mode.to_owned());
     }
     if let Some(raw) = headers
         .get("x-brazier-slot")
@@ -11760,6 +11759,9 @@ async fn chat_completions(
         }
         None => None,
     };
+    if persisted.is_some() {
+        request.prompt_cache_user = Some(auth.user_id.clone());
+    }
     let source = queued_stream(&state, &auth.user_id, request).await?;
     let saved_turn = Arc::new(std::sync::Mutex::new(None::<Value>));
     let mut token_rx = relay_turn(source, persisted, Arc::clone(&saved_turn));
@@ -11898,7 +11900,7 @@ async fn chat_completions(
                     });
                     yield Ok::<Event, Infallible>(Event::default().data(chunk.to_string()));
                 }
-                Ok(StreamEvent::GenerationStats { prompt_tokens, completion_tokens, decode_duration_ms }) => {
+                Ok(StreamEvent::GenerationStats { prompt_tokens, cached_tokens, completion_tokens, decode_duration_ms }) => {
                     let chunk = json!({
                         "id": completion_id,
                         "object": "chat.completion.chunk",
@@ -11910,6 +11912,7 @@ async fn chat_completions(
                         }],
                         "brazier": { "generation": {
                             "prompt_tokens": prompt_tokens,
+                            "cached_tokens": cached_tokens,
                             "completion_tokens": completion_tokens,
                             "decode_duration_ms": decode_duration_ms
                         }}
@@ -12571,6 +12574,7 @@ async fn responses(
         brazier_mode: None,
         brazier_memory: None,
         skip_profile_system_prompt: false,
+        prompt_cache_user: None,
     };
     require_request_blobs(&state, &auth, &chat_request.messages).await?;
     let response_id = format!("resp_{}", Uuid::new_v4().simple());
@@ -16569,7 +16573,9 @@ mod tests {
         let resolved = default["resolved_prompt"].as_str().unwrap();
         assert!(resolved.starts_with("You are a coding assistant running inside Brazier"));
         assert!(resolved.contains("<tools>\n- read: Read file contents\n"));
-        assert!(resolved.contains("</permissions>\n\n<cwd>\n"));
+        assert!(resolved.contains("</permissions>\n\n<model>"));
+        assert!(resolved.contains("</model>\n\n<cwd>\n"));
+        assert!(resolved.contains("</cwd>\n\nLocal date: "));
         // The pi-shaped sections, and the older shortcuts a stored workspace
         // prompt may still use.
         let components: Vec<&str> = default["components"]

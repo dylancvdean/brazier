@@ -2269,6 +2269,10 @@ impl Editor {
                         area_widget = area_widget.font_family("monospace").text_size(px(12.));
                     }
                     let mut editor_column = column().flex_1().min_w_0().child(area_widget);
+                    if *key == "system_prompt" {
+                        editor_column =
+                            editor_column.child(Desktop::prompt_options(disabled, area, false, cx));
+                    }
                     if *key == "chat_template" {
                         let raw = area.read(cx).value().to_string();
                         let note = if self

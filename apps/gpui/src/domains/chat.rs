@@ -189,7 +189,7 @@ impl Desktop {
             .gap(px(space::LG + space::SM))
             .px(px(space::LG + space::SM))
             .py(px(space::LG));
-        if self.messages.is_empty() && !self.busy && self.reply.is_empty() {
+        if self.messages.is_empty() && !self.busy && self.reply.is_empty() && self.model_operation.is_none() {
             let private = self.options.private;
             let chat_models = self
                 .models
@@ -205,11 +205,6 @@ impl Desktop {
             let selected_missing = !self.model.is_empty()
                 && chat_models > 0
                 && !self.models.iter().any(|model| model["id"] == self.model.as_str());
-            let loading_model = match &self.model_operation {
-                Some(Command::Load(id)) => Some(model_name(id)),
-                Some(Command::Unload) => Some("Unloading model".to_owned()),
-                _ => None,
-            };
             let mut empty = column()
                 .flex_1()
                 .items_center()
@@ -278,23 +273,6 @@ impl Desktop {
                     );
             } else if loading {
                 empty = empty.child(crate::ember::loading("Loading workspace…", cx));
-            } else if let Some(name) = loading_model.as_ref() {
-                empty = empty
-                    .child(crate::ember::spinner(cx))
-                    .child(
-                        div()
-                            .text_size(px(type_scale::TITLE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("Preparing {name}…")),
-                    )
-                    .child(caption(
-                        if self.status.is_empty() || self.status == "Loading…" {
-                            "Getting the model ready for chat.".to_owned()
-                        } else {
-                            self.status.clone()
-                        },
-                        cx,
-                    ));
             } else if let Some(error) = &self.model_error {
                 empty = empty
                     .child(
@@ -467,37 +445,6 @@ impl Desktop {
                     });
             }
             thread = thread.child(empty);
-        }
-        if let Some(Command::Load(id)) = &self.model_operation {
-            thread = thread.child(
-                row()
-                    .id("model-preparation-banner")
-                    .role(Role::Status)
-                    .w_full()
-                    .max_w(px(780.))
-                    .flex_shrink_0()
-                    .gap(px(space::SM))
-                    .px(px(space::MD))
-                    .py(px(space::SM))
-                    .rounded(px(radius::GROUP))
-                    .bg(cx.theme().primary.opacity(0.08))
-                    .border_1()
-                    .border_color(cx.theme().primary.opacity(0.25))
-                    .child(crate::ember::spinner(cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(12.5))
-                            .child(format!("Preparing {}…", model_name(id))),
-                    )
-                    .when(
-                        !self.status.is_empty()
-                            && self.status != "Loading…"
-                            && self.status != "Sending…",
-                        |r| r.child(caption(self.status.clone(), cx)),
-                    ),
-            );
         }
         let rows = chat_extras::display_rows(branch(&self.messages, self.leaf.as_deref()));
         for (i, display_row) in rows.into_iter().enumerate() {
@@ -858,15 +805,7 @@ impl Desktop {
                                             },
                                             cx,
                                         ))
-                                        .child(crate::ember::spinner(cx))
-                                        .child(caption(
-                                            if self.status.is_empty() {
-                                                "Thinking…".to_owned()
-                                            } else {
-                                                self.status.clone()
-                                            },
-                                            cx,
-                                        )),
+                                        .child(crate::ember::spinner(cx)),
                                 ),
                         ),
                 );
@@ -1042,8 +981,8 @@ impl Desktop {
                     ),
             );
         }
-        if self.watching {
-            thread = thread.child(caption("Finishing the reply on the host…", cx));
+        if self.watching && !self.streaming_here() {
+            thread = thread.child(crate::ember::spinner(cx));
         }
         column()
             .id("chat-drop")
@@ -1067,7 +1006,27 @@ impl Desktop {
                 )
             })
             .when_some(self.slash_popup(cx), |d, popup| d.child(popup))
+            .when_some(self.chat_loading_label(), |pane, label| {
+                pane.child(row().w_full().flex_shrink_0().justify_center().px_4().pb_2().child(
+                    row().id("model-preparation-banner").role(Role::Status)
+                        .w_full().max_w(px(780.)).gap(px(space::SM))
+                        .px(px(space::MD)).py(px(space::SM)).rounded(px(radius::GROUP))
+                        .bg(cx.theme().primary.opacity(0.08)).border_1()
+                        .border_color(cx.theme().primary.opacity(0.25))
+                        .child(crate::ember::spinner(cx))
+                        .child(div().flex_1().min_w_0().text_size(px(12.5)).child(label))
+                ))
+            })
             .child(self.composer(window, cx))
+    }
+
+    fn chat_loading_label(&self) -> Option<String> {
+        match &self.model_operation {
+            Some(Command::Load(id)) => Some(format!("Preparing {}…", model_name(id))),
+            Some(Command::Unload) => Some("Unloading model…".into()),
+            _ if self.streaming_here() && !self.stopping => self.chat_load.clone(),
+            _ => None,
+        }
     }
 
     pub(crate) fn composer_trigger(&self, picker: Picker, button: Button) -> Div {

@@ -219,6 +219,14 @@ qualification metrics. Dictation and WAV transcription are separate paths over
 the batch/streaming ASR endpoints. See
 [voice-agent-integration.md](voice-agent-integration.md) for the component map.
 
+### Prompt templates and reuse
+
+Chat and Agent have separate editable defaults. The host expands placeholders once, leaving unknown names alone. Model-specific system prompts can use the common placeholders too. Put stable instructions first and frequently changing values last. The defaults use `{date}` because `{datetime}` changes every second. A model's chat template may place tool schemas after the system message, so even a trailing timestamp can prevent reuse of those schemas.
+
+For SSD-offloaded GGUF models, supported llama.cpp builds can persist KV state for saved chats and agent runs. The Engine setting `persist_prompt_cache` controls automatic persistence. The cache can contain conversation content, including tool results. Brazier separates directories by user and server build under `prompt-cache` in the host data directory. Each has a 4096 MiB budget and a 256-token minimum. Turning persistence off leaves existing files on disk. Explicit server cache flags are managed separately.
+
+Automatic caching is process-wide. Switching users or entering a private chat can reload the model. The server decides which compatible prefixes to restore. On Unix, ejection and daemon shutdown allow time for a best-effort save. A forced quit can lose unsaved entries.
+
 ## Agent mode
 
 Agent mode is a workspace mode beside Chat, Voice, and Generate, not a separate

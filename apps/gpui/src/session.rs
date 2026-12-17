@@ -344,6 +344,7 @@ pub enum Event {
     Polled(Option<String>),
     Removed(String),
     Delta(String),
+    ChatLoad(Option<String>),
     Status(String),
     Ready,
     Saved(String),
@@ -936,8 +937,11 @@ fn round_frame(
     if let Value::Array(saved) = v["brazier"]["saved_messages"].take() {
         round.saved = saved;
     }
-    if let Some(msg) = v["brazier"]["load"]["message"].as_str() {
-        events.unbounded_send(Event::Status(msg.into()))?
+    let load = &v["brazier"]["load"];
+    if load["phase"] == "ready" {
+        events.unbounded_send(Event::ChatLoad(None))?;
+    } else if let Some(msg) = load["message"].as_str() {
+        events.unbounded_send(Event::ChatLoad(Some(msg.into())))?
     }
     if let Some(t) = v["choices"][0]["delta"]["reasoning_content"].as_str() {
         events.unbounded_send(Event::Reasoning(t.into()))?;
@@ -2938,6 +2942,20 @@ mod tests {
         assert!(
             matches!(rx.try_recv(),Ok(Event::ChatTool(tool)) if tool.name=="lookup" && tool.result=="found")
         );
+        frame(
+            br#"data: {"brazier":{"load":{"phase":"loading","message":"Loading weights"}}}"#,
+            &tx,
+            &mut answer,
+        )
+        .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Event::ChatLoad(Some(s))) if s == "Loading weights"));
+        frame(
+            br#"data: {"brazier":{"load":{"phase":"ready","message":"Ready"}}}"#,
+            &tx,
+            &mut answer,
+        )
+        .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Event::ChatLoad(None))));
         assert!(frame(b"data: [DONE]\r\n", &tx, &mut answer).unwrap());
         assert!(frame(br#"data: {"error":{"message":"failed"}}"#, &tx, &mut answer).is_err());
     }

@@ -64,6 +64,7 @@ pub enum StreamEvent {
     /// OpenAI-compatible servers do not promise an equivalent metric.
     GenerationStats {
         prompt_tokens: Option<u64>,
+        cached_tokens: Option<u64>,
         completion_tokens: u64,
         decode_duration_ms: u64,
     },
@@ -194,7 +195,10 @@ pub struct VoiceState {
 
 #[derive(Debug)]
 enum ActiveBackend {
-    Llama(String),
+    Llama {
+        path: String,
+        cache_root: Option<PathBuf>,
+    },
     Mlx,
     Vllm,
     Extension(String),
@@ -266,6 +270,7 @@ pub struct GenerationMemoryPlan {
     /// Human-readable explanation of the decision (for logs/telemetry).
     pub reason: String,
     reload_llama_path: Option<PathBuf>,
+    reload_cache_root: Option<PathBuf>,
     reload_llama_model_id: Option<String>,
     reload_llama_profile: Option<crate::model_settings::TextProfile>,
 }
@@ -276,6 +281,7 @@ impl GenerationMemoryPlan {
             ejected: false,
             reason: reason.into(),
             reload_llama_path: None,
+            reload_cache_root: None,
             reload_llama_model_id: None,
             reload_llama_profile: None,
         }
@@ -956,7 +962,8 @@ impl Runtime {
             any_changed,
         ) = {
             let current = self.settings.lock().await;
-            let llama_changed = current.target != settings.target
+            let llama_changed = current.persist_prompt_cache != settings.persist_prompt_cache
+                || current.target != settings.target
                 || current.context_size != settings.context_size
                 || current.batch_size != settings.batch_size
                 || current.threads != settings.threads
@@ -1493,7 +1500,7 @@ impl Runtime {
             return GenerationMemoryPlan::noop("policy: keep chat and generation models resident");
         }
 
-        let (llama_path, llama_model_id, llama_profile, llama_bytes) = {
+        let (llama_path, llama_model_id, llama_profile, llama_bytes, reload_cache_root) = {
             let guard = self.llama.lock().await;
             match guard.server.as_ref() {
                 Some(server) => {
@@ -1504,9 +1511,10 @@ impl Runtime {
                         guard.last_model_id.clone(),
                         guard.last_profile.clone(),
                         bytes,
+                        server.cache_root.clone(),
                     )
                 }
-                None => (None, None, None, 0),
+                None => (None, None, None, 0, None),
             }
         };
         let (mlx_resident, mlx_bytes) = {
@@ -1585,6 +1593,7 @@ impl Runtime {
             ejected: true,
             reason,
             reload_llama_path,
+            reload_cache_root,
             reload_llama_model_id,
             reload_llama_profile,
         }
@@ -1599,6 +1608,7 @@ impl Runtime {
                     &path,
                     plan.reload_llama_profile.as_ref(),
                     plan.reload_llama_model_id.as_deref(),
+                    plan.reload_cache_root.as_deref(),
                 )
                 .await
         {
@@ -2133,6 +2143,7 @@ impl Runtime {
         model_path: &std::path::Path,
         profile: Option<&crate::model_settings::TextProfile>,
         model_id: Option<&str>,
+        cache_root: Option<&std::path::Path>,
     ) -> anyhow::Result<()> {
         let _op_guard = self.llama_op.lock().await;
         let settings = self.settings.lock().await.clone();
@@ -2185,6 +2196,7 @@ impl Runtime {
             if let Some(server) = guard.server.as_mut()
                 && server.model_path == model_path
                 && server.projector_path == models_store::projector_for_model(model_path)
+                && server.accepts_cache_scope(cache_root)
                 && server.launch_key == wanted_key
                 && server.is_running()
             {
@@ -2200,8 +2212,8 @@ impl Runtime {
             let _ = server.stop().await;
         }
 
-        let mut server = LlamaServer::start_with_profile(
-            &binary, model_path, &settings, harmony, profile, loras,
+        let mut server = LlamaServer::start_scoped(
+            &binary, model_path, &settings, harmony, profile, loras, cache_root,
         )
         .await?;
         let mut guard = self.llama.lock().await;
@@ -2448,7 +2460,10 @@ impl Runtime {
                 models_store::path_for_model_id(&self.data_dir, model, extra_library_paths)?;
             anyhow::ensure!(model_path.is_file(), "model file not found for {model}");
             return Ok((
-                ActiveBackend::Llama(model_path.display().to_string()),
+                ActiveBackend::Llama {
+                    path: model_path.display().to_string(),
+                    cache_root: None,
+                },
                 model.to_owned(),
             ));
         }
@@ -2514,7 +2529,13 @@ impl Runtime {
 
         emit(&load_tx, "resolve", "Locating model files…").await;
         let extra = self.extra_library_paths().await;
-        let (backend, model_id) = self.resolve_model(&request.model, &extra)?;
+        let (mut backend, model_id) = self.resolve_model(&request.model, &extra)?;
+        if let ActiveBackend::Llama { cache_root, .. } = &mut backend
+            && let Some(user) = request.prompt_cache_user.as_deref()
+            && self.settings.lock().await.persist_prompt_cache
+        {
+            *cache_root = Some(llama::prompt_cache_root(&self.data_dir, user));
+        }
         let profile = crate::model_settings::load(&self.data_dir)
             .text(&model_id)
             .cloned();
@@ -2566,7 +2587,10 @@ impl Runtime {
             ActiveBackend::Remote { base_url, .. } => {
                 emit(&load_tx, "server", &format!("Using {base_url}…")).await;
             }
-            ActiveBackend::Llama(model_path) => {
+            ActiveBackend::Llama {
+                path: model_path,
+                cache_root,
+            } => {
                 emit(&load_tx, "server", "Starting llama.cpp server…").await;
                 emit(&load_tx, "load", "Loading GGUF weights into memory…").await;
                 if let Err(error) = self
@@ -2574,6 +2598,7 @@ impl Runtime {
                         std::path::Path::new(model_path),
                         effective_profile.as_ref(),
                         Some(&model_id),
+                        cache_root.as_deref(),
                     )
                     .await
                 {
@@ -2715,16 +2740,15 @@ impl Runtime {
                 .as_mut()
                 .is_some_and(|s| s.model_id == *id && s.running()),
             ActiveBackend::Remote { .. } => true,
-            ActiveBackend::Llama(path) => {
-                self.llama
-                    .lock()
-                    .await
-                    .server
-                    .as_mut()
-                    .is_some_and(|server| {
-                        server.model_path.display().to_string() == *path && server.is_running()
-                    })
-            }
+            ActiveBackend::Llama { path, .. } => self
+                .llama
+                .lock()
+                .await
+                .server
+                .as_mut()
+                .is_some_and(|server| {
+                    server.model_path.display().to_string() == *path && server.is_running()
+                }),
             ActiveBackend::Mlx => {
                 let Some(kind) = MlxKind::from_model_id(model_id) else {
                     return false;
@@ -2856,11 +2880,16 @@ impl Runtime {
                     http: server.client.clone(),
                 })
             }
-            ActiveBackend::Llama(_) => {
+            ActiveBackend::Llama { path, cache_root } => {
                 let guard = self.llama.lock().await;
                 let Some(server) = guard.server.as_ref() else {
                     anyhow::bail!("llama-server is not running");
                 };
+                anyhow::ensure!(
+                    server.model_path == std::path::Path::new(path)
+                        && server.accepts_cache_scope(cache_root.as_deref()),
+                    "llama-server model or prompt cache owner changed during turn"
+                );
                 Ok(Endpoint {
                     base_url: server.base_url.clone(),
                     api_key: None,
@@ -2955,36 +2984,35 @@ impl Runtime {
         profile: Option<&crate::model_settings::TextProfile>,
         load_tx: &LoadNotifier,
     ) -> anyhow::Result<Endpoint> {
-        let alive = match backend {
-            ActiveBackend::Extension(id) => self
-                .extension
-                .lock()
-                .await
-                .as_mut()
-                .is_some_and(|s| s.model_id == *id && s.running()),
-            ActiveBackend::Remote { .. } => true,
-            ActiveBackend::Llama(_) => self
-                .llama
-                .lock()
-                .await
-                .server
-                .as_mut()
-                .is_some_and(LlamaServer::is_running),
-            ActiveBackend::Mlx => self
-                .mlx
-                .lock()
-                .await
-                .server
-                .as_mut()
-                .is_some_and(MlxServer::is_running),
-            ActiveBackend::Vllm => self
-                .vllm
-                .lock()
-                .await
-                .server
-                .as_mut()
-                .is_some_and(vllm::Server::is_running),
-        };
+        let alive =
+            match backend {
+                ActiveBackend::Extension(id) => self
+                    .extension
+                    .lock()
+                    .await
+                    .as_mut()
+                    .is_some_and(|s| s.model_id == *id && s.running()),
+                ActiveBackend::Remote { .. } => true,
+                ActiveBackend::Llama { cache_root, .. } => {
+                    self.llama.lock().await.server.as_mut().is_some_and(|s| {
+                        s.accepts_cache_scope(cache_root.as_deref()) && s.is_running()
+                    })
+                }
+                ActiveBackend::Mlx => self
+                    .mlx
+                    .lock()
+                    .await
+                    .server
+                    .as_mut()
+                    .is_some_and(MlxServer::is_running),
+                ActiveBackend::Vllm => self
+                    .vllm
+                    .lock()
+                    .await
+                    .server
+                    .as_mut()
+                    .is_some_and(vllm::Server::is_running),
+            };
         if !alive {
             let jit_loading = self.settings.lock().await.jit_loading;
             if !jit_loading {
@@ -3001,11 +3029,15 @@ impl Runtime {
                     .await;
             }
             match backend {
-                ActiveBackend::Llama(model_path) => {
+                ActiveBackend::Llama {
+                    path: model_path,
+                    cache_root,
+                } => {
                     self.ensure_server_for_model_with_profile(
                         std::path::Path::new(model_path),
                         profile,
                         Some(model_id),
+                        cache_root.as_deref(),
                     )
                     .await?;
                 }
@@ -3113,6 +3145,16 @@ impl Runtime {
         model_id: &str,
         agent_mode: bool,
     ) -> anyhow::Result<tokio::sync::mpsc::Receiver<anyhow::Result<StreamEvent>>> {
+        self.prepare_model_stream_for_user(model_id, agent_mode, None)
+            .await
+    }
+
+    pub async fn prepare_model_stream_for_user(
+        self: &Arc<Self>,
+        model_id: &str,
+        agent_mode: bool,
+        prompt_cache_user: Option<String>,
+    ) -> anyhow::Result<tokio::sync::mpsc::Receiver<anyhow::Result<StreamEvent>>> {
         let runtime = Arc::clone(self);
         let request = ChatCompletionRequest {
             model: model_id.to_owned(),
@@ -3138,6 +3180,7 @@ impl Runtime {
             brazier_mode: agent_mode.then(|| "agent".to_owned()),
             brazier_memory: None,
             skip_profile_system_prompt: false,
+            prompt_cache_user,
         };
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
@@ -3250,6 +3293,17 @@ impl Runtime {
         };
         if let Some(mut server) = vllm_server {
             let _ = server.stop().await;
+        }
+    }
+
+    /// Give llama.cpp a bounded window to save KV state before watchdog cleanup.
+    #[cfg(unix)]
+    pub async fn flush_prompt_cache(&self) {
+        let Ok(mut guard) = self.llama.try_lock() else {
+            return;
+        };
+        if let Some(server) = guard.server.as_mut().filter(|s| s.disk_cache_enabled) {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server.stop()).await;
         }
     }
 
@@ -3771,7 +3825,6 @@ async fn stream_tool_rounds(
     };
     let mut audio_fallback_attempted = false;
     let mut completion_tokens = 0u64;
-    let mut prompt_tokens = None;
     let mut first_token_at: Option<Instant> = None;
     // The fraction shown to the user must use the context the server actually
     // launched with, not merely the model's native maximum.
@@ -3833,6 +3886,9 @@ async fn stream_tool_rounds(
                 return Err(error);
             }
         };
+        let mut prompt_tokens = None;
+        let mut cached_tokens = None;
+        let prior_completions = completion_tokens;
         let mut accumulator = llama::ToolCallAccumulator::default();
         let mut round_text = String::new();
         let mut round_reasoning = String::new();
@@ -3846,11 +3902,13 @@ async fn stream_tool_rounds(
                     return Err(error);
                 }
             };
-            if let Some(usage) = chunk.usage {
-                prompt_tokens = usage.prompt_tokens.or(prompt_tokens);
-                if let Some(reported) = usage.completion_tokens {
-                    completion_tokens = reported;
-                }
+            // Older llama.cpp builds may send prefill totals without a final
+            // usage frame. The total already includes the cached prefix.
+            if let Some(progress) = &chunk.prompt_progress
+                && progress.total > 0
+            {
+                prompt_tokens = Some(progress.total);
+                cached_tokens = Some(progress.cache);
             }
             if let Some(progress) = chunk.prompt_progress
                 && tx
@@ -3932,6 +3990,14 @@ async fn stream_tool_rounds(
                     return Ok(());
                 }
             }
+            // Usage is authoritative even when sent alongside the last delta.
+            if let Some(usage) = chunk.usage {
+                prompt_tokens = usage.prompt_tokens.or(prompt_tokens);
+                cached_tokens = usage.cached_tokens.or(cached_tokens);
+                if let Some(reported) = usage.completion_tokens {
+                    completion_tokens = prior_completions + reported;
+                }
+            }
             accumulator.absorb(&chunk.tool_calls);
         }
         let calls = accumulator.into_calls();
@@ -3942,12 +4008,26 @@ async fn stream_tool_rounds(
             {
                 return Ok(());
             }
-            send_generation_end(tx, prompt_tokens, completion_tokens, first_token_at).await;
+            send_generation_end(
+                tx,
+                prompt_tokens,
+                cached_tokens,
+                completion_tokens,
+                first_token_at,
+            )
+            .await;
             return Ok(());
         }
         if agent_broker_owns_tools {
             let _ = tx.send(Ok(StreamEvent::ClientToolCalls(calls))).await;
-            send_generation_end(tx, prompt_tokens, completion_tokens, first_token_at).await;
+            send_generation_end(
+                tx,
+                prompt_tokens,
+                cached_tokens,
+                completion_tokens,
+                first_token_at,
+            )
+            .await;
             return Ok(());
         }
         let mut invocations = Vec::new();
@@ -3981,7 +4061,14 @@ async fn stream_tool_rounds(
                 let _ = tx
                     .send(Ok(StreamEvent::ClientToolCalls(client_tool_calls)))
                     .await;
-                send_generation_end(tx, prompt_tokens, completion_tokens, first_token_at).await;
+                send_generation_end(
+                    tx,
+                    prompt_tokens,
+                    cached_tokens,
+                    completion_tokens,
+                    first_token_at,
+                )
+                .await;
                 return Ok(());
             }
             AppendRoundOutcome::ChannelClosed => return Ok(()),
@@ -3993,6 +4080,7 @@ async fn stream_tool_rounds(
 async fn send_generation_end(
     tx: &tokio::sync::mpsc::Sender<anyhow::Result<StreamEvent>>,
     prompt_tokens: Option<u64>,
+    cached_tokens: Option<u64>,
     completion_tokens: u64,
     first_token_at: Option<Instant>,
 ) {
@@ -4000,6 +4088,7 @@ async fn send_generation_end(
         let _ = tx
             .send(Ok(StreamEvent::GenerationStats {
                 prompt_tokens,
+                cached_tokens,
                 completion_tokens,
                 decode_duration_ms: started.elapsed().as_millis() as u64,
             }))
@@ -4749,6 +4838,7 @@ mod tests {
                 brazier_mode: None,
                 brazier_memory: None,
                 skip_profile_system_prompt: false,
+                prompt_cache_user: None,
             })
             .await
             .unwrap_err();
@@ -4784,6 +4874,7 @@ mod tests {
                 brazier_mode: None,
                 brazier_memory: None,
                 skip_profile_system_prompt: false,
+                prompt_cache_user: None,
             })
             .await
             .unwrap_err();

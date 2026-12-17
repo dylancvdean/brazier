@@ -663,10 +663,24 @@ pub fn translate_chat_request(
         && let Some(prompt) = profile
             .and_then(|profile| profile.system_prompt.as_deref())
             .filter(|prompt| !prompt.trim().is_empty())
-            .or(Some(settings.default_chat_prompt.as_str()))
+            .or_else(|| {
+                // Only Brazier chat opts into the factory prompt. Keep plain
+                // OpenAI clients and internal requests free of injected defaults.
+                let default = settings.default_chat_prompt.as_str();
+                match request.brazier_mode.as_deref() {
+                    Some("agent") => None,
+                    Some("chat") => Some(default),
+                    _ if default != brazier_protocol::prompts::DEFAULT_CHAT => Some(default),
+                    _ => None,
+                }
+            })
             .map(str::trim)
             .filter(|prompt| !prompt.is_empty())
     {
+        let prompt = brazier_protocol::prompts::render_system_prompt(
+            prompt,
+            &brazier_protocol::prompts::components(&request.model),
+        );
         messages.insert(
             0,
             serde_json::json!({ "role": "system", "content": prompt }),
@@ -699,6 +713,7 @@ pub fn translate_chat_request(
     // MLX and remote OpenAI-compatible servers may reject unknown fields.
     if dialect == SamplerDialect::LlamaCpp && stream {
         body["return_progress"] = serde_json::json!(true);
+        body["stream_options"] = serde_json::json!({"include_usage": true});
     }
     // Prefix-cache the prompt and pin a slot so multi-round tool loops (and
     // concurrent subagents on their own slots) reuse KV state predictably.
@@ -820,7 +835,7 @@ pub struct StreamChunk {
     pub reasoning: Option<String>,
     pub tool_calls: Vec<ToolCallFragment>,
     pub finish_reason: Option<String>,
-    /// OpenAI-compatible final usage emitted by MLX servers.
+    /// OpenAI-compatible final usage, when reported.
     pub usage: Option<StreamUsage>,
     /// llama.cpp prompt-evaluation progress. Other OpenAI-compatible servers
     /// simply omit this extension.
@@ -829,6 +844,7 @@ pub struct StreamChunk {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StreamUsage {
+    pub cached_tokens: Option<u64>,
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
 }
@@ -940,6 +956,10 @@ pub fn parse_stream_chunk(data: &str) -> ChunkParse {
         .get("usage")
         .and_then(serde_json::Value::as_object)
         .map(|usage| StreamUsage {
+            cached_tokens: usage
+                .get("prompt_tokens_details")
+                .and_then(|v| v.get("cached_tokens"))
+                .and_then(serde_json::Value::as_u64),
             prompt_tokens: usage
                 .get("prompt_tokens")
                 .and_then(serde_json::Value::as_u64),
@@ -1739,6 +1759,9 @@ pub struct LlamaServer {
     /// already loaded still has to check that it is loaded the way the model is
     /// now configured, and restart it when it is not.
     pub launch_key: String,
+    // Native prompt persistence applies to the entire process, never a single slot.
+    pub(crate) cache_root: Option<PathBuf>,
+    pub disk_cache_enabled: bool,
 }
 
 /// What llama-server is actually started with, once the model's overrides have
@@ -1994,6 +2017,15 @@ impl LaunchPlan {
         }
         if let Some(value) = self.rope_scale {
             command.arg("--rope-scale").arg(value.to_string());
+        }
+        // Repacking materializes CPU tensors that should stay file-backed.
+        if self.placement.ssd_bytes.is_some_and(|bytes| bytes > 0)
+            && !self
+                .extra_args
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "--repack" | "--no-repack" | "-nr"))
+        {
+            command.arg("--no-repack");
         }
         if let Some(value) = self.n_cpu_moe {
             command.arg("--n-cpu-moe").arg(value.to_string());
@@ -2302,7 +2334,75 @@ fn speculative_draft_for_model(
     Some((draft, draft_type))
 }
 
+pub(crate) fn prompt_cache_root(data_dir: &Path, user: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    data_dir
+        .join("prompt-cache")
+        .join(hex::encode(Sha256::digest(user.as_bytes())))
+}
+
+async fn enable_disk_cache(
+    binary: &Path,
+    root: &Path,
+    command: &mut Command,
+) -> anyhow::Result<bool> {
+    // Managed and user-selected builds can have different server options.
+    let mut help = Command::new(binary);
+    if let Some(dir) = binary.parent() {
+        prepend_library_path(help.as_std_mut(), dir);
+    }
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        help.arg("--help")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    let flags = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if !output.status.success()
+        || ![
+            "--cache-disk",
+            "--cache-disk-max-size",
+            "--cache-disk-min-tokens",
+        ]
+        .iter()
+        .all(|flag| flags.split_whitespace().any(|word| word == *flag))
+    {
+        return Ok(false);
+    }
+    // llama.cpp checks model, adapters, projection, draft, RoPE and KV
+    // compatibility before reuse. Separate binaries across upgrades as well.
+    use sha2::{Digest, Sha256};
+    let metadata = std::fs::metadata(binary)?;
+    let version = format!("{binary:?}-{}-{:?}", metadata.len(), metadata.modified()?);
+    let dir = root.join(hex::encode(Sha256::digest(version.as_bytes())));
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir)?;
+    command.arg("--cache-disk").arg(dir).args([
+        "--cache-disk-max-size",
+        "4096",
+        "--cache-disk-min-tokens",
+        "256",
+    ]);
+    Ok(true)
+}
+
 impl LlamaServer {
+    pub(crate) fn accepts_cache_scope(&self, root: Option<&Path>) -> bool {
+        self.placement_plan.ssd_bytes.unwrap_or_default() == 0 || self.cache_root.as_deref() == root
+    }
+
     /// Spawn llama-server for a single GGUF model on an ephemeral loopback port.
     pub async fn start(
         binary: &Path,
@@ -2321,6 +2421,18 @@ impl LlamaServer {
         harmony: bool,
         profile: Option<&TextProfile>,
         loras: Vec<(PathBuf, f32)>,
+    ) -> anyhow::Result<Self> {
+        Self::start_scoped(binary, model_path, settings, harmony, profile, loras, None).await
+    }
+
+    pub(crate) async fn start_scoped(
+        binary: &Path,
+        model_path: &Path,
+        settings: &RuntimeSettings,
+        harmony: bool,
+        profile: Option<&TextProfile>,
+        loras: Vec<(PathBuf, f32)>,
+        cache_root: Option<&Path>,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             binary.is_file(),
@@ -2381,6 +2493,23 @@ impl LlamaServer {
         )?;
         let launch_key = plan.key(harmony);
         plan.apply(&mut command, harmony);
+        tracing::info!(target_device = ?effective_target, placement = ?plan.placement, "starting llama-server");
+        let mut disk_cache_enabled = false;
+        if let Some(root) = cache_root
+            && settings.persist_prompt_cache
+            && plan.placement.ssd_bytes.is_some_and(|bytes| bytes > 0)
+            && !plan.extra_args.iter().any(|arg| {
+                arg.starts_with("--cache-disk")
+                    || matches!(arg.as_str(), "-cdisk" | "-cram" | "--cache-ram")
+            })
+        {
+            match enable_disk_cache(binary, root, &mut command).await {
+                Ok(enabled) => disk_cache_enabled = enabled,
+                Err(error) => tracing::warn!(%error, "disk prompt cache unavailable"),
+            }
+            tracing::info!(disk_cache_enabled, "llama.cpp prompt cache");
+        }
+        let load_started = std::time::Instant::now();
         // Level 4 exposes the fitter's effective layer/KV placement. Keep this
         // after advanced arguments so a user-supplied verbosity does not
         // accidentally hide the diagnostics needed for residency.
@@ -2517,6 +2646,11 @@ impl LlamaServer {
             .unwrap_or_else(|error| error.into_inner())
             .clone();
         let memory_report = parse_memory_report(&String::from_utf8_lossy(&startup_stderr));
+        tracing::info!(
+            elapsed_ms = load_started.elapsed().as_millis() as u64,
+            ?memory_report,
+            "llama-server ready"
+        );
 
         Ok(Self {
             child,
@@ -2530,6 +2664,8 @@ impl LlamaServer {
             parallel_slots: plan.parallel,
             kv_offload: plan.kv_offload_enabled(),
             memory_report,
+            cache_root: cache_root.map(Path::to_owned),
+            disk_cache_enabled,
             placement_plan: plan.placement,
             launch_key,
         })
@@ -2544,6 +2680,20 @@ impl LlamaServer {
 
     pub async fn stop(&mut self) -> anyhow::Result<()> {
         if self.child.try_wait()?.is_none() {
+            // Give llama.cpp time to flush idle slots before forced termination.
+            #[cfg(unix)]
+            if self.disk_cache_enabled
+                && let Some(pid) = self.child.id()
+            {
+                // SAFETY: this is the unreaped child owned by this handle.
+                if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == 0
+                    && let Ok(status) =
+                        tokio::time::timeout(Duration::from_secs(15), self.child.wait()).await
+                {
+                    status?;
+                    return Ok(());
+                }
+            }
             self.child.start_kill().context("kill llama-server")?;
             let _ = self.child.wait().await;
         }
@@ -3271,6 +3421,7 @@ mod tests {
             brazier_mode: None,
             brazier_memory: None,
             skip_profile_system_prompt: false,
+            prompt_cache_user: None,
         };
         let settings = RuntimeSettings::default();
         let body = translate_chat_request(&request, ChatContext::local(&settings, "local", false));
@@ -3287,6 +3438,8 @@ mod tests {
             translate_chat_request(&request, ChatContext::local(&settings, "local", true));
         assert!(streamed["stream"].as_bool().unwrap());
         assert_eq!(streamed["return_progress"], true);
+        assert_eq!(streamed["stream_options"]["include_usage"], true);
+        assert!(body.get("stream_options").is_none());
     }
 
     /// Floats make the round trip through JSON as doubles, so they are read
@@ -3320,7 +3473,90 @@ mod tests {
             brazier_mode: None,
             brazier_memory: None,
             skip_profile_system_prompt: false,
+            prompt_cache_user: None,
         }
+    }
+
+    #[test]
+    fn factory_prompt_only_leads_brazier_chat() {
+        let settings = RuntimeSettings::default();
+        let ctx = ChatContext::local(&settings, "local", true);
+        let mut request = plain_request();
+        assert_eq!(
+            translate_chat_request(&request, ctx)["messages"][0]["role"],
+            "user"
+        );
+        request.brazier_mode = Some("chat".into());
+        let body = translate_chat_request(&request, ctx);
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert!(
+            body["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains(&request.model)
+        );
+        assert_eq!(body["messages"][1]["content"], "Hello");
+    }
+
+    #[test]
+    fn prompt_variables_only_expand_in_the_configured_template() {
+        let settings = RuntimeSettings {
+            default_chat_prompt: "{model} on {date} {unknown}".into(),
+            ..Default::default()
+        };
+        let mut request = plain_request();
+        request.messages[0].content = json!("{datetime}");
+        let ctx = ChatContext::local(&settings, "local", true);
+        let body = translate_chat_request(&request, ctx);
+        let prompt = body["messages"][0]["content"].as_str().unwrap();
+        assert!(prompt.starts_with("gguf:acme/model.gguf on "));
+        assert!(!prompt.contains("{date}"));
+        assert!(prompt.ends_with("{unknown}"));
+        assert_eq!(body["messages"][1]["content"], "{datetime}");
+        request.brazier_mode = Some("agent".into());
+        let agent = translate_chat_request(&request, ctx);
+        assert_eq!(agent["messages"][0]["role"], "user");
+    }
+
+    #[test]
+    fn clients_cannot_choose_a_disk_cache_owner() {
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "messages": [], "prompt_cache_user": "another user"
+        }))
+        .unwrap();
+        assert!(request.prompt_cache_user.is_none());
+        let dir = Path::new("/test");
+        assert_ne!(prompt_cache_root(dir, "a"), prompt_cache_root(dir, "b"));
+        assert_eq!(
+            prompt_cache_root(dir, "../../escape").parent().unwrap(),
+            dir.join("prompt-cache")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disk_cache_requires_supported_flags_and_creates_a_private_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("llama-server");
+        std::fs::write(&bin, "#!/bin/sh\necho --cache-ram\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = prompt_cache_root(dir.path(), "u");
+        let mut command = Command::new(&bin);
+        assert!(!enable_disk_cache(&bin, &root, &mut command).await.unwrap());
+        assert!(!root.exists());
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\necho --cache-disk --cache-disk-max-size --cache-disk-min-tokens\n",
+        )
+        .unwrap();
+        assert!(enable_disk_cache(&bin, &root, &mut command).await.unwrap());
+        let args = command.as_std().get_args().collect::<Vec<_>>();
+        assert_eq!(args[0], "--cache-disk");
+        let cache = Path::new(args[1]);
+        assert!(cache.starts_with(root));
+        assert_eq!(cache.metadata().unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(args[3], "4096");
     }
 
     #[test]
@@ -3625,6 +3861,7 @@ mod tests {
             brazier_mode: None,
             brazier_memory: None,
             skip_profile_system_prompt: false,
+            prompt_cache_user: None,
         };
         let body = translate_chat_request(
             &request,
@@ -3799,6 +4036,7 @@ mod tests {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         assert!(args.windows(2).any(|pair| pair == ["--n-cpu-moe", "40"]));
+        assert!(args.iter().any(|arg| arg == "--no-repack"));
         assert!(
             args.windows(2)
                 .any(|pair| pair == ["--moe-cache-mib", "6144"])
@@ -4234,13 +4472,13 @@ llama_kv_cache_init:   ROCm_Host KV buffer size = 2048.00 MiB
 
     #[test]
     fn parse_stream_chunk_captures_final_usage_without_content() {
-        let data =
-            r#"{"usage":{"prompt_tokens":131072,"completion_tokens":42,"total_tokens":131114}}"#;
+        let data = r#"{"usage":{"prompt_tokens":131072,"completion_tokens":42,"total_tokens":131114,"prompt_tokens_details":{"cached_tokens":8192}}}"#;
         match parse_stream_chunk(data) {
             ChunkParse::Chunk(chunk) => assert_eq!(
                 chunk.usage,
                 Some(StreamUsage {
                     prompt_tokens: Some(131_072),
+                    cached_tokens: Some(8192),
                     completion_tokens: Some(42),
                 })
             ),
@@ -4343,6 +4581,7 @@ llama_kv_cache_init:   ROCm_Host KV buffer size = 2048.00 MiB
             brazier_mode: None,
             brazier_memory: None,
             skip_profile_system_prompt: false,
+            prompt_cache_user: None,
         };
         let settings = RuntimeSettings {
             drop_reasoning_between_turns: true,
@@ -4407,6 +4646,7 @@ llama_kv_cache_init:   ROCm_Host KV buffer size = 2048.00 MiB
             brazier_mode: None,
             brazier_memory: None,
             skip_profile_system_prompt: false,
+            prompt_cache_user: None,
         };
         let settings = RuntimeSettings {
             drop_reasoning_between_turns: true,

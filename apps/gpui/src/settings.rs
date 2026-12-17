@@ -123,7 +123,12 @@ impl Form {
             if let Field::Multiline(key, label) = field {
                 let area = cx.new(|cx| {
                     TextareaState::new(w, cx)
-                        .rows(if key == "dream_prompt" { 8 } else { 3 })
+                        .rows(match key {
+                            "default_agent_prompt" => 12,
+                            "dream_prompt" => 8,
+                            "default_chat_prompt" => 6,
+                            _ => 3,
+                        })
                         .placeholder(label)
                 });
                 area.update(cx, |s, cx| s.set_value(text(&source[key]), w, cx));
@@ -592,6 +597,35 @@ impl Desktop {
         content
     }
 
+    pub(crate) fn prompt_options(
+        disabled: bool,
+        area: &Entity<TextareaState>,
+        agent: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        use brazier_protocol::prompts::{AGENT, COMMON};
+        let mut options = row().flex_wrap().gap_1();
+        let symbols = COMMON.iter().chain(AGENT.iter().filter(|_| agent));
+        for (index, &(name, help)) in symbols.enumerate() {
+            let token = format!("{{{name}}}");
+            let area = area.clone();
+            options = options.child(
+                control(("prompt-symbol", index), token.clone(), false, cx)
+                    .tooltip(help)
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        area.update(cx, |input, cx| input.replace(token.clone(), window, cx));
+                        area.read(cx).focus_handle(cx).focus(window, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        column().gap(px(space::SM))
+            .child(caption("Insert at the cursor. Hover for details. Dates and times use the model host’s clock.", cx))
+            .child(options)
+            .child(caption("For better prompt reuse, keep changing values last. {date} changes daily. {datetime} changes every second.", cx))
+    }
+
     fn settings_fields(&self, fields: &[Field], cx: &Context<Self>) -> Div {
         let form = &self.settings;
         let mut content = column().gap(px(space::MD)).text_size(px(type_scale::BODY));
@@ -605,14 +639,20 @@ impl Desktop {
                     .when(
                         matches!(key, "default_chat_prompt" | "default_agent_prompt"),
                         |d| {
-                            d.child(
+                            d.child(Self::prompt_options(
+                                self.busy,
+                                &form.areas[key],
+                                key == "default_agent_prompt",
+                                cx,
+                            ))
+                            .child(
                                 control("restore-system-prompt", "Restore default", false, cx)
                                     .disabled(self.busy)
                                     .on_click(cx.listener(move |v, _, w, cx| {
                                         let default = if key == "default_agent_prompt" {
                                             text(&v.settings.original["factory_agent_prompt"])
                                         } else {
-                                            String::new()
+                                            brazier_protocol::prompts::DEFAULT_CHAT.to_owned()
                                         };
                                         v.settings.areas[key]
                                             .update(cx, |area, cx| area.set_value(default, w, cx));

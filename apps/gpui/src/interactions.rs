@@ -1406,10 +1406,35 @@ fn open_settings(
 }
 
 #[gpui_kit::test]
+async fn chat_prompt_symbols_insert_editable_templates(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        open_settings(
+            view,
+            Section::Chat,
+            json!({"default_chat_prompt":""}),
+            w,
+            cx,
+        );
+        w.click(("prompt-symbol", 3usize), cx);
+        w.click("save-settings", cx);
+        assert!(
+            matches!(requests.try_recv(), Ok(Job::Work(Command::Configure(
+            Change::Settings(Section::Chat, _, patch)
+        ))) if patch == json!({"default_chat_prompt":"{datetime}"}))
+        );
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn restoring_system_prompts_stages_only_the_prompt(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         for (section, key, default) in [
-            (Section::Chat, "default_chat_prompt", ""),
+            (
+                Section::Chat,
+                "default_chat_prompt",
+                brazier_protocol::prompts::DEFAULT_CHAT,
+            ),
             (Section::Agent, "default_agent_prompt", "{preamble}"),
         ] {
             open_settings(

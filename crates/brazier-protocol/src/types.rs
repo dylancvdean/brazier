@@ -320,6 +320,9 @@ pub struct ChatCompletionRequest {
     /// utility calls (dreaming, goal review, approval review, compaction).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_profile_system_prompt: bool,
+    /// Assigned only by the host for authenticated, durable turns.
+    #[serde(skip)]
+    pub prompt_cache_user: Option<String>,
 }
 
 /// A turn that uses the host's memory, and where a memory it saves came from.

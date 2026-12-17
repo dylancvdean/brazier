@@ -39,12 +39,7 @@ pub fn definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": SAVE_TOOL,
-                "description": "Save a durable fact, preference, or relationship about the user so it is \
-                    remembered across future conversations. Use for information the user states \
-                    about themselves or asks you to remember; do not use for one-off trivia of the \
-                    current conversation. Prefer a specific, self-contained sentence. When the fact \
-                    is time-sensitive, include the specific date or time frame it applies to so \
-                    dreaming can judge how fresh it is later.",
+                "description": "Remember user-stated facts, preferences or relationships across chats. Exclude one-off trivia. Date time-sensitive facts.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -66,9 +61,7 @@ pub fn definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": RECALL_TOOL,
-                "description": "Search the user's saved long-term memories for something relevant to the current \
-                    question. Call this when the user refers to something from a past conversation, a \
-                    preference, or a relationship that is not in the visible conversation.",
+                "description": "Look up past conversations, preferences or relationships missing from the current chat.",
                 "parameters": {
                     "type": "object",
                     "properties": {

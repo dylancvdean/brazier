@@ -1243,6 +1243,7 @@ dependencies = [
 name = "brazier-protocol"
 version = "0.5.7-beta.8"
 dependencies = [
+ "chrono",
  "hex",
  "serde",
  "serde_json",

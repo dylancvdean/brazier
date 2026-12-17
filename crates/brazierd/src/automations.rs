@@ -856,6 +856,7 @@ fn simple_request(
         brazier_memory: None,
         llama_slot: None,
         skip_profile_system_prompt: true,
+        prompt_cache_user: None,
     }
 }
 
@@ -2555,6 +2556,7 @@ pub async fn send_zot_chat_message(
             }),
             llama_slot: None,
             skip_profile_system_prompt: false,
+            prompt_cache_user: None,
         };
 
         let mut stream = state.runtime.generate_stream(&request).await?;

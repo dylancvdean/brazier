@@ -419,6 +419,7 @@ struct Desktop {
     image_loading: std::collections::HashSet<String>,
     chat_media: domains::chat::media::ChatMedia,
     residency: Value,
+    chat_load: Option<String>,
     model_operation: Option<Command>,
     model_load_page: Option<Page>,
     model_picker_profiles: Value,
@@ -822,6 +823,7 @@ impl Desktop {
         coordinator_key: Option<String>,
         revision: u64,
     ) {
+        self.chat_load = None;
         self.streaming = self.jobs.send(Job::Turn(id, Box::new(job))).is_ok();
         self.turn_id = self.streaming.then_some(id);
         self.stopping = false;
@@ -1350,6 +1352,7 @@ impl Desktop {
             image_cache: Default::default(),
             image_loading: Default::default(),
             residency: Value::Null,
+            chat_load: None,
             model_operation: None,
             model_load_page: None,
             model_picker_profiles: Value::Null,
@@ -4501,7 +4504,18 @@ impl Desktop {
             }
             Event::Stats(v) => {
                 self.fast_model = session::fast_model(&v);
-                let prompt = v["prompt_tokens"].as_u64().unwrap_or(0);
+                let prompt = v["prompt_tokens"]
+                    .as_u64()
+                    .map(
+                        |count| match v["cached_tokens"].as_u64().filter(|&n| n <= count) {
+                            Some(cached) => format!(
+                                "{count} prompt tokens ({cached} cached, {} new) · ",
+                                count - cached
+                            ),
+                            None => format!("{count} prompt tokens · "),
+                        },
+                    )
+                    .unwrap_or_default();
                 let completion = v["completion_tokens"].as_u64().unwrap_or(0);
                 let ms = v["decode_duration_ms"].as_f64().unwrap_or(0.);
                 let rate = if ms > 0. {
@@ -4509,10 +4523,7 @@ impl Desktop {
                 } else {
                     String::new()
                 };
-                self.stats = format!(
-                    "{prompt} prompt tokens · {completion} generated · {:.0} ms{rate}",
-                    ms
-                )
+                self.stats = format!("{prompt}{completion} generated · {:.0} ms{rate}", ms)
             }
             Event::AgentCreated(id) => {
                 self.abort_agent_stream();
@@ -5677,6 +5688,14 @@ impl Desktop {
                         .update(cx, |state, cx| state.set_value("", window, cx));
                 }
             }
+            Event::ChatLoad(message) => {
+                if !self.stopping && self.streaming_revision == self.chat_revision {
+                    self.chat_load = message;
+                    if self.status == "Sending…" {
+                        self.status.clear();
+                    }
+                }
+            }
             Event::Status(msg) => {
                 if !self.stopping {
                     self.status = msg;
@@ -5780,6 +5799,8 @@ impl Desktop {
                     && result.is_ok()
                     && self.streaming
                     && !self.options.private
+                    // A one-off title request would replace a long SSD-backed prompt.
+                    && self.residency["ssd_bytes"].as_u64().unwrap_or_default() == 0
                     && self.appearance["titles"] != "never"
                     && (self.appearance["titles"] != "fast" || self.fast_model)
                     && let Some(client) = &self.queue_client
@@ -6358,7 +6379,14 @@ impl Render for Desktop {
             }
             pane = pane.child(banner);
         }
-        if self.fatal.is_none() && self.loading_page.is_none() && !self.status.is_empty() {
+        let chat_progress = self.page == Page::Chat
+            && ((self.model_operation.is_some() && self.status == "Loading…")
+                || (self.streaming_here() && self.status == "Sending…"));
+        if self.fatal.is_none()
+            && self.loading_page.is_none()
+            && !self.status.is_empty()
+            && !chat_progress
+        {
             let raw = self.status.clone();
             let status_role = if notice_kind_for_text(&raw) == NoticeKind::Error {
                 Role::Alert
