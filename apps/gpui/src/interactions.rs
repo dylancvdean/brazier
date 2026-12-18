@@ -335,6 +335,9 @@ async fn downloads_stay_over_the_workspace(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         w.input("keep", cx);
         w.click("downloads", cx);
+        assert!(w.try_find("download-tray-open").is_some());
+        assert!(w.try_find("download").is_none());
+        w.click("download-tray-open", cx);
         assert!(w.try_find("download").is_some());
         assert!(w.try_find("dismiss").is_none());
         assert!(view.read(cx).page == Page::Chat);
@@ -351,10 +354,10 @@ async fn downloads_stay_over_the_workspace(cx: &mut TestAppContext) {
             },
             cx,
         );
-        assert!(w.try_find("download").is_some());
+        assert!(w.try_find("download-tray-open").is_some());
         assert!(w.try_find("dismiss").is_none());
         w.press("escape", cx);
-        assert!(w.try_find("download").is_none());
+        assert!(w.try_find("download-tray-open").is_none());
         assert_eq!(view.read(cx).draft.read(cx).value().as_ref(), "keep");
         assert!(w.is_action_available(&Entry::CheckUpdates, cx));
     })
@@ -2238,6 +2241,50 @@ fn compatible_voice_model_fixture() -> serde_json::Value {
             "tools": true
         }
     })
+}
+
+#[cfg(voice_enabled)]
+#[gpui_kit::test]
+async fn chat_voice_only_starts_from_an_empty_first_turn(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        assert!(w.try_find("chat-voice").is_none());
+        view.update(cx, |v, cx| {
+            v.modes = json!({"voice": true});
+            v.models = vec![compatible_voice_model_fixture()];
+            v.messages = vec![json!({"role":"user","content":"Earlier"})];
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("chat-voice").is_none());
+        view.update(cx, |v, cx| {
+            v.messages.clear();
+            v.modes = json!({"voice": false});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("chat-voice").is_none());
+        view.update(cx, |v, cx| {
+            v.modes = json!({"voice": true});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("chat-voice").is_some());
+        w.input("hello", cx);
+        assert!(w.try_find("send").is_some());
+        view.update(cx, |v, cx| {
+            v.draft.update(cx, |draft, cx| draft.set_value("", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("chat-voice", cx);
+        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::Visit(Page::Voice)))));
+        view.update(cx, |v, cx| {
+            v.receive(Event::Panel(Page::Voice, voice_panel_fixture(true), String::new()), w, cx);
+        });
+        assert!(matches!(requests.try_recv(), Ok(Job::Controlled(Command::Voice(
+            crate::domains::voice::types::VoiceAction::Start(config)
+        ), _)) if config.persona == "Be concise."));
+    }).await;
 }
 
 #[gpui_kit::test]

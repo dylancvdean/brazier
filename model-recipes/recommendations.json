@@ -449,7 +449,7 @@
       "architectures": ["aarch64"],
       "requires_discrete_gpu": false,
       "experimental": true,
-      "summary": "Experimental community 4-bit MLX port of Fish Realtime1-Mini Thinker (~22 GB peak memory) paired with 8-bit MLX S2-Pro speech synthesis for Apple Silicon.",
+      "summary": "Download both models for voice on Apple Silicon. Thinker processes speech and generates replies (~22 GB peak memory). S2-Pro reads the replies aloud.",
       "license": {
         "id": "fish-audio-realtime1-mini-s2-pro",
         "name": "Fish Audio Community License v1.1 + Fish Audio Research License",

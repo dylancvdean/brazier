@@ -1084,6 +1084,18 @@ impl Desktop {
         let composer = cx.weak_entity();
         let focused = self.draft.read(cx).focus_handle(cx).is_focused(window);
         let stopping = self.streaming_here() || self.watching;
+        // Duplex sessions cannot import the current chat history.
+        let offer_voice = cfg!(voice_enabled)
+            && self.modes["voice"] == true
+            && self.messages.is_empty()
+            && self.reply.is_empty()
+            && self.edit_parent.is_none()
+            && !attached
+            && !stopping
+            && !self.stopping
+            && !self.streaming
+            && !self.voice_live
+            && self.draft.read(cx).value().trim().is_empty();
         let disabled = self.stopping || !stopping
             && (self.busy
                 || self.streaming
@@ -1218,7 +1230,16 @@ impl Desktop {
                     .primary()
                     .on_click(cx.listener(|v, _, _, cx| v.interrupt_and_send(cx))),
             ))
-            .child(
+            .child(if offer_voice {
+                icon_button("chat-voice", Glyph::AudioWaveform, "Start full-duplex voice chat")
+                    .primary()
+                    .disabled(self.busy || self.dictating || self.loading_page.is_some())
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.navigate(Page::Voice);
+                        v.start_voice_from_chat = v.loading_page == Some(Page::Voice);
+                        cx.notify();
+                    }))
+            } else {
                 icon_button(
                     "send",
                     if stopping {
@@ -1245,8 +1266,8 @@ impl Desktop {
                         v.send(w, cx);
                     }
                     cx.notify()
-                })),
-            );
+                }))
+            });
         let hint = if self.edit_parent.is_some() {
             "Editing a message · sending starts a new branch · Cancel to discard the edit"
         } else if self.leaf.is_some() {

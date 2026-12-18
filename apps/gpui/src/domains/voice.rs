@@ -961,6 +961,15 @@ impl Desktop {
         }
     }
 
+    pub(crate) fn start_ready_voice(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.voice_live || !self.voice_readiness().ready {
+            return;
+        }
+        let cfg = self.current_voice_config(cx);
+        self.start(Job::Work(A::Voice(VoiceAction::Start(Box::new(cfg)))));
+        cx.notify();
+    }
+
     pub(crate) fn current_voice_config(&self, cx: &App) -> LiveSessionConfig {
         let readiness = self.voice_readiness();
         let persona = self.fields.persona.read(cx).value().trim().to_owned();
@@ -1768,12 +1777,7 @@ impl Desktop {
                 .disabled(!can_start)
                 .tooltip(reason)
                 .on_click(cx.listener(move |v, _, _, cx| {
-                    if v.busy || !v.voice_readiness().ready {
-                        return;
-                    }
-                    let cfg = v.current_voice_config(cx);
-                    v.start(Job::Work(A::Voice(VoiceAction::Start(Box::new(cfg)))));
-                    cx.notify();
+                    v.start_ready_voice(cx);
                 }));
             header = header.child(start_btn);
         } else {

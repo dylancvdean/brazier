@@ -18,6 +18,7 @@ pub(crate) struct DownloadTracker {
     samples: HashMap<String, RateSample>,
     recently_finished: HashMap<String, Instant>,
     pub(crate) expanded: bool,
+    pub(crate) show_details: bool,
 }
 
 impl DownloadTracker {

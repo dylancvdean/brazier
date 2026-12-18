@@ -18,7 +18,6 @@ import os
 import re
 import shutil
 import struct
-import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -222,7 +221,7 @@ class EnergyTurnDetector:
 
 
 class FishMlxEngine:
-    """Loads `pratikgx/realtime1-mini-thinker-mlx-4bit` and optional S2-Pro MLX."""
+    """Loads `pratikgx/realtime1-mini-thinker-mlx-4bit` and S2-Pro MLX."""
 
     def __init__(
         self,
@@ -233,6 +232,8 @@ class FishMlxEngine:
     ) -> None:
         self.model_dir = os.path.abspath(model_dir)
         self.talker_dir = os.path.abspath(talker_dir) if talker_dir else None
+        if not self.talker_dir or not os.path.isdir(self.talker_dir):
+            raise RuntimeError("Fish MLX requires an installed S2-Pro speech model (--talker)")
         self.enable_thinking = enable_thinking
         self.max_tokens = max_tokens
         self._load()
@@ -272,19 +273,12 @@ class FishMlxEngine:
         )
         self._lm = self._model.language_model.model
 
-        self._talker = None
-        if self.talker_dir and os.path.isdir(self.talker_dir):
-            try:
-                from mlx_audio.tts.utils import load_model as load_tts
+        from mlx_audio.tts.utils import load_model as load_tts
 
-                self._talker = load_tts(self.talker_dir)
-            except Exception as exc:
-                print(
-                    f"[fish-mlx] warning: failed to load S2-Pro MLX talker at "
-                    f"{self.talker_dir}: {exc}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+        try:
+            self._talker = load_tts(self.talker_dir)
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load S2-Pro at {self.talker_dir}: {exc}") from exc
 
     def encode_audio(self, audio_pcm16: bytes) -> tuple[int, Any] | None:
         import numpy as np
@@ -386,7 +380,7 @@ class FishMlxEngine:
         )
 
     def synthesize(self, text: str) -> bytes:
-        if self._talker is None or not text.strip():
+        if not text.strip():
             return b""
         chunks: list[float] = []
         sample_rate = getattr(self._talker, "sample_rate", OUTPUT_SAMPLE_RATE)
@@ -528,7 +522,9 @@ async def _serve(
                     pcm_out = await loop.run_in_executor(
                         executor, engine.synthesize, spoken
                     )
-                    if pcm_out and not cancel_generation:
+                    if not pcm_out and not cancel_generation:
+                        raise RuntimeError("Fish S2-Pro produced no speech audio")
+                    if not cancel_generation:
                         step = AUDIO_CHUNK_SAMPLES * 2
                         # Send a small initial jitter buffer (400 ms) then pace
                         # subsequent frames near real-time so GPUI's bounded
@@ -640,7 +636,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--model", required=True, help="Path to MLX Thinker snapshot")
     parser.add_argument(
-        "--talker", default=None, help="Optional path to MLX S2-Pro snapshot"
+        "--talker", required=True, help="Path to MLX S2-Pro snapshot"
     )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8091)

@@ -664,7 +664,7 @@ impl Desktop {
                 .child(self.library_paths_card(cx))
                 .child(self.adapters_card(cx));
         } else {
-            panel = panel.child(self.download_content(cx));
+            panel = panel.child(self.download_content(false, cx));
         }
         column()
             .id(self.page.label())
@@ -1050,7 +1050,7 @@ impl Desktop {
             )
     }
 
-    pub(crate) fn download_content(&self, cx: &Context<Self>) -> Div {
+    pub(crate) fn download_content(&self, compact: bool, cx: &Context<Self>) -> Div {
         let groups = downloads::groups(&self.downloads, &self.manage.setups);
         let running = groups
             .iter()
@@ -1076,6 +1076,130 @@ impl Desktop {
             (0, q) if q > 0 => Some(format!("{q} waiting")),
             _ => None,
         };
+        let visible_setups: Vec<&Value> = self
+            .manage
+            .setups
+            .iter()
+            .filter(|setup| setup["status"] != "cancelled" && setup["status"] != "canceled")
+            .filter(|setup| {
+                let steps = entries(&setup["steps"]);
+                steps.is_empty()
+                    || steps.iter().any(|step| step["kind"] != "gguf")
+                    || (setup["can_cancel"] == true
+                        && !groups.iter().any(|group| group.setup == Some(*setup)))
+            })
+            .rev()
+            .take(8)
+            .collect();
+        let content = column()
+            .w_full()
+            .gap_3()
+            .flex_shrink_0()
+            .when_some(self.download_error.as_ref(), |column, error| {
+                column.child(notice(error, cx))
+            })
+            .when_some(self.manage.setup_error.as_ref(), |column, error| {
+                column.child(crate::ember::notice_kind(
+                    error.clone(),
+                    crate::ember::NoticeKind::Error,
+                    cx,
+                ))
+            })
+            .when_some(self.manage.setups_error.as_ref(), |column, error| {
+                column.child(caption(
+                    format!("Could not refresh setup progress: {error}"),
+                    cx,
+                ))
+            });
+        if compact {
+            let mut tray =
+                column().w_full().flex_shrink_0().child(
+                    row()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Icon::new(Glyph::Download)
+                                .with_size(px(14.))
+                                .text_color(cx.theme().primary),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Downloads"),
+                        )
+                        .when_some(queue_summary, |r, text| {
+                            r.child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded_full()
+                                    .bg(cx.theme().secondary)
+                                    .text_size(px(11.))
+                                    .text_color(if running > 0 {
+                                        cx.theme().primary
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .child(text),
+                            )
+                        })
+                        .child(div().flex_1())
+                        .child(control("download-tray-open", "Open", false, cx).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.download_tracker.show_details = true;
+                                cx.notify();
+                            }),
+                        )),
+                );
+            if self.manage.downloads_stale || self.manage.setups_stale {
+                tray = tray.child(div().px_3().pb_2().child(ember::badge(
+                    "offline · last known",
+                    ember::Tone::Warning,
+                    cx,
+                )));
+            }
+            let recent = self
+                .download_tracker
+                .visible_tray_jobs(&self.downloads, std::time::Instant::now());
+            let mut groups: Vec<_> = groups
+                .iter()
+                .filter(|group| {
+                    group
+                        .jobs
+                        .iter()
+                        .any(|job| recent.iter().any(|visible| std::ptr::eq(*job, *visible)))
+                })
+                .collect();
+            groups.sort_by_key(|group| !downloads::is_open_status(group.status()));
+            let visible_setups: Vec<_> = visible_setups
+                .into_iter()
+                .filter(|setup| {
+                    setup["can_cancel"] == true
+                        || matches!(
+                            setup["status"].as_str(),
+                            Some("failed" | "paused" | "running" | "pending")
+                        )
+                })
+                .collect();
+            if groups.is_empty() && visible_setups.is_empty() {
+                tray = tray.child(
+                    div()
+                        .px_3()
+                        .pb_2()
+                        .child(caption("No active downloads", cx)),
+                );
+            }
+            for (i, group) in groups.iter().enumerate() {
+                tray = tray.child(self.download_job_row("modal-dl", i, group, true, cx));
+            }
+            for setup in visible_setups {
+                tray = tray.child(self.setup_row(setup, true, cx));
+            }
+            return tray.child(content.px_3());
+        }
         let mut queue = section_card(cx).child(
             row()
                 .justify_between()
@@ -1103,11 +1227,16 @@ impl Desktop {
                             )
                         }),
                 )
-                .when(self.manage.downloads_stale || self.manage.setups_stale, |r| {
-                    r.child(
-                        ember::badge("offline · last known", ember::Tone::Warning, cx),
-                    )
-                })
+                .when(
+                    self.manage.downloads_stale || self.manage.setups_stale,
+                    |r| {
+                        r.child(ember::badge(
+                            "offline · last known",
+                            ember::Tone::Warning,
+                            cx,
+                        ))
+                    },
+                )
                 .when(has_finished, |r| {
                     r.child(
                         task(
@@ -1121,21 +1250,6 @@ impl Desktop {
                     )
                 }),
         );
-        let visible_setups: Vec<&Value> = self
-            .manage
-            .setups
-            .iter()
-            .filter(|setup| setup["status"] != "cancelled" && setup["status"] != "canceled")
-            .filter(|setup| {
-                let steps = entries(&setup["steps"]);
-                steps.is_empty()
-                    || steps.iter().any(|step| step["kind"] != "gguf")
-                    || (setup["can_cancel"] == true
-                        && !groups.iter().any(|group| group.setup == Some(*setup)))
-            })
-            .rev()
-            .take(8)
-            .collect();
         if self.downloads.is_empty() && visible_setups.is_empty() {
             queue = queue.child(crate::ember::empty_state(
                 Glyph::Download,
@@ -1150,26 +1264,7 @@ impl Desktop {
         for (i, group) in groups.iter().enumerate() {
             queue = queue.child(self.download_job_row("modal-dl", i, group, false, cx));
         }
-        column()
-            .w_full()
-            .gap_3()
-            .flex_shrink_0()
-            .when_some(self.download_error.as_ref(), |column, error| {
-                column.child(notice(error, cx))
-            })
-            .when_some(self.manage.setup_error.as_ref(), |column, error| {
-                column.child(crate::ember::notice_kind(
-                    error.clone(),
-                    crate::ember::NoticeKind::Error,
-                    cx,
-                ))
-            })
-            .when_some(self.manage.setups_error.as_ref(), |column, error| {
-                column.child(caption(
-                    format!("Could not refresh setup progress: {error}"),
-                    cx,
-                ))
-            })
+        content
             .child(queue)
             .child(
                 section_card(cx)
@@ -1185,25 +1280,26 @@ impl Desktop {
                             .aria_label("Model filename ending in .gguf"),
                     )
                     .child(
-                        row().child(control("download", "Queue download", true, cx)
-                            .disabled(self.busy)
-                            .on_click(
-                            cx.listener(|view, _, _, cx| {
-                                if view.busy {
-                                    return;
-                                }
-                                let repo = view.repo.read(cx).value().trim().to_owned();
-                                let file = view.file.read(cx).value().trim().to_owned();
-                                if repo.contains('/') && file.to_lowercase().ends_with(".gguf") {
-                                    view.start(Job::Work(Command::Download(repo, file)))
-                                } else {
-                                    let error =
-                                        "Enter an owner/repo and a .gguf filename.".to_owned();
-                                    view.download_error = Some(error);
-                                }
-                                cx.notify()
-                            }),
-                        )),
+                        row().child(
+                            control("download", "Queue download", true, cx)
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    if view.busy {
+                                        return;
+                                    }
+                                    let repo = view.repo.read(cx).value().trim().to_owned();
+                                    let file = view.file.read(cx).value().trim().to_owned();
+                                    if repo.contains('/') && file.to_lowercase().ends_with(".gguf")
+                                    {
+                                        view.start(Job::Work(Command::Download(repo, file)))
+                                    } else {
+                                        let error =
+                                            "Enter an owner/repo and a .gguf filename.".to_owned();
+                                        view.download_error = Some(error);
+                                    }
+                                    cx.notify()
+                                })),
+                        ),
                     ),
             )
             .child(self.recipe_downloads_card(cx))

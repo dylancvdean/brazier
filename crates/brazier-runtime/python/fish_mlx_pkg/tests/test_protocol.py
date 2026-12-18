@@ -5,6 +5,7 @@ import unittest
 
 from brazier_fish_mlx.__main__ import (
     EnergyTurnDetector,
+    FishMlxEngine,
     _serve,
     parse_thinker_output,
     pcm16_rms,
@@ -14,6 +15,10 @@ from brazier_fish_mlx.__main__ import (
 
 
 class FishMlxProtocolTests(unittest.TestCase):
+    def test_missing_talker_prevents_silent_startup(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "S2-Pro"):
+            FishMlxEngine(".")
+
     def test_parses_tool_call_and_strips_thinking(self) -> None:
         raw = (
             "<think>\nNeed to check weather.\n</think>\n\n"
@@ -67,13 +72,13 @@ class FishMlxRealtimeProtocolTests(unittest.IsolatedAsyncioTestCase):
         import aiohttp
 
         class FakeEngine:
-            _talker = None
+            _talker = object()
 
             def generate(self, _messages, _tools, _audio_turn):
                 return "Hello from Fish."
 
             def synthesize(self, _text):
-                return b""
+                return struct.pack("<2h", 512, -512)
 
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -99,12 +104,13 @@ class FishMlxRealtimeProtocolTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual((await ws.receive_json())["type"], "session.created")
             await ws.send_json({"type": "response.create"})
-            events = [(await ws.receive_json())["type"] for _ in range(3)]
+            events = [(await ws.receive_json())["type"] for _ in range(4)]
             self.assertEqual(
                 events,
                 [
                     "response.audio_transcript.delta",
                     "response.audio_transcript.done",
+                    "response.audio.delta",
                     "response.done",
                 ],
             )

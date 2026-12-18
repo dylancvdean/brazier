@@ -1148,6 +1148,7 @@ impl Desktop {
 
     pub(super) fn open_downloads(&mut self, cx: &mut Context<Self>) {
         self.download_tracker.expanded = true;
+        self.download_tracker.show_details = false;
         self.download_error = None;
         self.load_extension_recipes(cx);
         self.load_setups(cx);
@@ -3244,6 +3245,54 @@ impl Desktop {
         let background = self.background_indicators(compact, cx);
         let actions = group(cx)
             .child(
+                crate::ember::button("downloads")
+                    .ghost()
+                    .h(px(CONTROL_HEIGHT))
+                    .px(px(if open_downloads > 0 { space::SM } else { 6. }))
+                    .rounded(px(radius::CONTROL))
+                    .accessibility_label("Downloads")
+                    .tooltip(format!("Downloads ({})", ember::shortcut_label("j", false)))
+                    .when(recent_activity || section == Page::Downloads, |d| {
+                        d.text_color(cx.theme().primary)
+                    })
+                    .when(self.download_tracker.expanded, |d| d.bg(cx.theme().accent))
+                    .child(
+                        row()
+                            .gap(px(5.))
+                            .items_center()
+                            .when(active_downloads > 0, |r| r.child(ember::spinner(cx)))
+                            .child(Icon::new(Glyph::Download).with_size(px(15.)).text_color(
+                                if recent_activity || section == Page::Downloads {
+                                    cx.theme().primary
+                                } else {
+                                    cx.theme().foreground
+                                },
+                            ))
+                            .when(open_downloads > 0, |r| {
+                                r.child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(if active_downloads > 0 {
+                                            cx.theme().primary
+                                        } else {
+                                            cx.theme().secondary
+                                        })
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if active_downloads > 0 {
+                                            cx.theme().primary_foreground
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        })
+                                        .child(open_downloads.to_string()),
+                                )
+                            }),
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| v.toggle_downloads(cx))),
+            )
+            .child(
                 icon_button(
                     "commands",
                     Glyph::Command,
@@ -3300,54 +3349,6 @@ impl Desktop {
                         .ghost()
                         .on_click(cx.listener(|v, _, w, cx| v.execute(&Entry::Sidebar, w, cx))),
                     ),
-            )
-            .child(
-                crate::ember::button("downloads")
-                    .ghost()
-                    .h(px(CONTROL_HEIGHT))
-                    .px(px(if open_downloads > 0 { space::SM } else { 6. }))
-                    .rounded(px(radius::CONTROL))
-                    .accessibility_label("Downloads")
-                    .tooltip(format!("Downloads ({})", ember::shortcut_label("j", false)))
-                    .when(recent_activity || section == Page::Downloads, |d| {
-                        d.text_color(cx.theme().primary)
-                    })
-                    .when(self.download_tracker.expanded, |d| d.bg(cx.theme().accent))
-                    .child(
-                        row()
-                            .gap(px(5.))
-                            .items_center()
-                            .when(active_downloads > 0, |r| r.child(ember::spinner(cx)))
-                            .child(Icon::new(Glyph::Download).with_size(px(15.)).text_color(
-                                if recent_activity || section == Page::Downloads {
-                                    cx.theme().primary
-                                } else {
-                                    cx.theme().foreground
-                                },
-                            ))
-                            .when(open_downloads > 0, |r| {
-                                r.child(
-                                    div()
-                                        .px(px(5.))
-                                        .py(px(1.))
-                                        .rounded_full()
-                                        .bg(if active_downloads > 0 {
-                                            cx.theme().primary
-                                        } else {
-                                            cx.theme().secondary
-                                        })
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if active_downloads > 0 {
-                                            cx.theme().primary_foreground
-                                        } else {
-                                            cx.theme().muted_foreground
-                                        })
-                                        .child(open_downloads.to_string()),
-                                )
-                            }),
-                    )
-                    .on_click(cx.listener(|v, _, _, cx| v.toggle_downloads(cx))),
             )
             .child({
                 let weak = cx.weak_entity();

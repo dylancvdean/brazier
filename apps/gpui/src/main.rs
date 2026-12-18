@@ -397,6 +397,7 @@ struct Desktop {
     slash_draft: String,
     decision: Option<tokio::sync::oneshot::Sender<bool>>,
     voice_live: bool,
+    start_voice_from_chat: bool,
     muted: bool,
     voice_text: String,
     voice_model: String,
@@ -1332,6 +1333,7 @@ impl Desktop {
             slash_draft: String::new(),
             decision: None,
             voice_live: false,
+            start_voice_from_chat: false,
             muted: false,
             voice_text: String::new(),
             voice_model: String::new(),
@@ -3218,6 +3220,9 @@ impl Desktop {
             return;
         }
         let requested_kind = job.kind();
+        if requested_kind == session::JobKind::Navigate {
+            self.start_voice_from_chat = false;
+        }
         if requested_kind == session::JobKind::Model && self.model_operation.is_some() {
             return;
         }
@@ -5264,6 +5269,9 @@ impl Desktop {
                 } else {
                     None
                 };
+                let start_voice = page == Page::Voice
+                    && std::mem::take(&mut self.start_voice_from_chat)
+                    && self.loading_page == Some(Page::Voice);
                 self.loading_page = None;
                 let auto_select_zot =
                     if page == Page::Zots && data["settings"]["persistent_agent_enabled"] == true {
@@ -5342,6 +5350,9 @@ impl Desktop {
                         }
                     }
                     self.panel = data;
+                }
+                if start_voice && self.page == Page::Voice {
+                    self.start_ready_voice(cx);
                 }
                 if let Some((live_session, _)) = &self.computer.live_thought {
                     let current = match &self.page {
@@ -6716,19 +6727,26 @@ impl Render for Desktop {
                 0.
             };
             root = root.child(
-                card(cx, 12.)
+                column()
                     .id("download-tray")
+                    .rounded(px(ember::radius::CARD))
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().border)
                     .absolute()
                     .top(px(menu_height + ember::size::TOOLBAR + 4.))
-                    .left(px(8.))
-                    .w(px(510.))
+                    .right(px(8.))
+                    .w(px(if self.download_tracker.show_details {
+                        510.
+                    } else {
+                        348.
+                    }))
                     .max_w(relative(0.95))
                     .max_h(relative(0.75))
-                    .p_2()
-                    .shadow_xl()
+                    .shadow_lg()
                     .occlude()
                     .overflow_y_scroll()
-                    .child(self.download_content(cx)),
+                    .child(self.download_content(!self.download_tracker.show_details, cx)),
             );
         }
         if self.picker.is_some() {

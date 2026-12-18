@@ -489,6 +489,18 @@ fn has_cli_flag(args: &[String], flag: &str) -> bool {
         .any(|arg| arg == flag || arg.starts_with(&format!("{flag}=")))
 }
 
+fn fish_mlx_talker(model_dir: &Path) -> anyhow::Result<PathBuf> {
+    model_dir.parent().and_then(Path::parent)
+        .map(|root| root.join(FISH_REALTIME_MLX_TALKER_REPO))
+        .filter(|path| {
+            // The codec downloads first and alone passes directory_is_voice_model.
+            ["codec.safetensors", "model.safetensors", "config.json", "tokenizer.json"]
+                .iter()
+                .all(|file| path.join(file).is_file())
+        })
+        .context("Fish MLX needs Fish S2-Pro (8-bit MLX) for speech output. Download it from the voice recommendations and restart voice.")
+}
+
 impl VoiceServer {
     /// Spawn the appropriate voice server on an ephemeral loopback port and
     /// wait for it to start accepting connections.
@@ -594,14 +606,8 @@ impl VoiceServer {
                     .arg("127.0.0.1")
                     .arg("--port")
                     .arg(port.to_string());
-                if !has_cli_flag(&options.extra_args, "--talker")
-                    && let Some(talker_dir) = model_dir
-                        .parent()
-                        .and_then(Path::parent)
-                        .map(|root| root.join(FISH_REALTIME_MLX_TALKER_REPO))
-                        .filter(|path| directory_is_voice_model(path))
-                {
-                    command.arg("--talker").arg(talker_dir);
+                if !has_cli_flag(&options.extra_args, "--talker") {
+                    command.arg("--talker").arg(fish_mlx_talker(model_dir)?);
                 }
             }
         }
@@ -626,8 +632,15 @@ impl VoiceServer {
             VoiceBackend::VllmOmni => 900,
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-        wait_until_http_healthy(&mut child, &base_url, deadline, &stderr_output, stderr_task)
-            .await?;
+        wait_until_http_healthy(
+            backend,
+            &mut child,
+            &base_url,
+            deadline,
+            &stderr_output,
+            stderr_task,
+        )
+        .await?;
 
         Ok(Self {
             child,
@@ -673,6 +686,7 @@ impl Drop for VoiceServer {
 
 /// Poll `GET /health` until the voice server reports ready (or exits/times out).
 async fn wait_until_http_healthy(
+    backend: VoiceBackend,
     child: &mut Child,
     base_url: &str,
     deadline: tokio::time::Instant,
@@ -697,6 +711,19 @@ async fn wait_until_http_healthy(
         if let Ok(response) = client.get(&health_url).send().await
             && response.status().is_success()
         {
+            // Older bundled workers report HTTP 200 even when synthesis failed.
+            if backend == VoiceBackend::FishMlx {
+                let health = response
+                    .json::<serde_json::Value>()
+                    .await
+                    .unwrap_or_default();
+                if health["talker_loaded"] != true {
+                    let _ = child.kill().await;
+                    anyhow::bail!(
+                        "Fish MLX could not load S2-Pro for speech output. Check the S2-Pro snapshot and Fish MLX runtime."
+                    );
+                }
+            }
             return Ok(());
         }
         if tokio::time::Instant::now() > deadline {
@@ -1032,8 +1059,18 @@ mod tests {
     fn fish_mlx_model_ids_round_trip_and_hide_companions() {
         let dir = tempfile::tempdir().unwrap();
         let root = fish_mlx_models_root(dir.path());
-        write_snapshot(&root, FISH_REALTIME_MLX_THINKER_REPO);
-        write_snapshot(&root, FISH_REALTIME_MLX_TALKER_REPO);
+        let thinker = write_snapshot(&root, FISH_REALTIME_MLX_THINKER_REPO);
+        assert!(
+            fish_mlx_talker(&thinker)
+                .unwrap_err()
+                .to_string()
+                .contains("S2-Pro")
+        );
+        let talker = write_snapshot(&root, FISH_REALTIME_MLX_TALKER_REPO);
+        assert!(fish_mlx_talker(&thinker).is_err());
+        std::fs::write(talker.join("codec.safetensors"), b"codec").unwrap();
+        std::fs::write(talker.join("tokenizer.json"), b"{}").unwrap();
+        assert_eq!(fish_mlx_talker(&thinker).unwrap(), talker);
 
         assert!(is_fish_model_repo(FISH_REALTIME_MLX_THINKER_REPO));
         assert!(is_fish_model_repo(FISH_REALTIME_MLX_TALKER_REPO));
