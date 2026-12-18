@@ -166,6 +166,16 @@ async fn reopening_a_streaming_conversation_selects_it_again(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+async fn chat_image_button_opens_a_picker(cx: &mut TestAppContext) {
+    in_workspace(cx, |_, _, w, cx| {
+        w.render_frame(cx);
+        w.click("attach-image", cx);
+    })
+    .await;
+    assert!(cx.did_prompt_for_paths());
+}
+
+#[gpui_kit::test]
 async fn attachment_picker_does_not_open_while_streaming(cx: &mut TestAppContext) {
     in_workspace(cx, |view, _, w, cx| {
         view.update(cx, |v, cx| {
@@ -935,9 +945,11 @@ async fn chat_message_trace_offers_reasoning_and_tool_copy_controls(cx: &mut Tes
             cx.notify();
         });
         w.render_frame(cx);
-        w.click(("details", 1usize), cx);
-        w.render_frame(cx);
+        assert!(w.try_find("copy-reasoning-button-row-1-a1").is_none());
         w.click("reasoning-toggle-row-1-a1", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("copy-reasoning-button-row-1-a1").is_some());
+        w.click(("details", 1usize), cx);
         w.render_frame(cx);
         w.click("copy-reasoning-button-row-1-a1", cx);
         assert_eq!(
@@ -1053,6 +1065,19 @@ async fn standalone_chat_defaults_and_thinking_controls(cx: &mut TestAppContext)
             assert_eq!(
                 v.chat_turn_options().body("test", &[], "", "")["enable_reasoning"],
                 false
+            );
+            v.options.reasoning = Some(true);
+            v.options.reasoning_budget = Some(4096);
+            assert!(
+                v.chat_turn_options()
+                    .body("test", &[], "", "")
+                    .get("reasoning_budget_tokens")
+                    .is_none()
+            );
+            v.models[0]["capabilities"]["reasoning_modes"] = json!(["off", "on", "budget"]);
+            assert_eq!(
+                v.chat_turn_options().body("test", &[], "", "")["reasoning_budget_tokens"],
+                4096
             );
             v.residency = json!({"model_id":"test"});
             cx.notify();
@@ -1375,7 +1400,7 @@ async fn invitation_review_can_be_backed_out_without_pairing(cx: &mut TestAppCon
 #[gpui_kit::test]
 async fn switching_from_incognito_waits_for_confirmation(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
-        w.click("private", cx);
+        w.click("new-incognito", cx);
         w.input("private draft", cx);
         w.click("host", cx);
         w.click(("host-option", 2usize), cx);

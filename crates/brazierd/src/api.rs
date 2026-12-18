@@ -12249,6 +12249,7 @@ fn relay_turn(
         let mut transcript = Vec::new();
         let mut answer = String::new();
         let mut reasoning = String::new();
+        let mut thinking = brazier_protocol::thinking::ThinkingTimer::default();
         let mut media = Vec::new();
         let mut client_tools = None;
         // Why the turn ended early, and the error the client is still owed.
@@ -12260,6 +12261,17 @@ fn relay_turn(
             let Some(item) = item else {
                 break ("failed", None);
             };
+            match &item {
+                Ok(StreamEvent::Reasoning(text)) if !text.is_empty() => thinking.start(),
+                Ok(StreamEvent::Content(text)) if !text.is_empty() => thinking.pause(),
+                Ok(
+                    StreamEvent::TranscriptMessage(_)
+                    | StreamEvent::Tool(_)
+                    | StreamEvent::ClientToolCalls(_)
+                    | StreamEvent::End,
+                ) => thinking.pause(),
+                _ => {}
+            }
             let ended = match &item {
                 Ok(StreamEvent::Content(text)) => {
                     answer.push_str(text);
@@ -12298,7 +12310,7 @@ fn relay_turn(
                         &turn,
                         transcript,
                         answer,
-                        reasoning,
+                        (reasoning, thinking.millis()),
                         media,
                         client_tools,
                         None,
@@ -12341,7 +12353,7 @@ fn relay_turn(
                 &turn,
                 transcript,
                 answer,
-                reasoning,
+                (reasoning, thinking.millis()),
                 media,
                 None,
                 Some(unfinished),
@@ -12408,7 +12420,7 @@ async fn save_turn(
     turn: &PersistedTurn,
     transcript: Vec<OpenAiMessage>,
     answer: String,
-    reasoning: String,
+    (reasoning, thinking_ms): (String, Option<u64>),
     media: Vec<(String, brazier_runtime::tools::ToolMedia)>,
     mut client_tool_calls: Option<Value>,
     // "cancelled" or "failed" for a reply that did not run to its end.
@@ -12487,6 +12499,15 @@ async fn save_turn(
             status: unfinished.map(str::to_owned),
             metadata: reasoning_metadata(Some(&reasoning)),
         });
+    }
+    // Only one duration per turn, even when several tool rounds contain reasoning.
+    if let Some(ms) = thinking_ms
+        && let Some(metadata) = drafts
+            .iter_mut()
+            .filter_map(|d| d.metadata.as_mut())
+            .find(|m| m["reasoning_content"].is_string())
+    {
+        metadata["reasoning_ms"] = json!(ms);
     }
     let mut seen = std::collections::HashSet::new();
     let blobs: Vec<Value> = media
@@ -17110,10 +17131,11 @@ mod tests {
         );
         assert_eq!(stored[1].parent_id.as_deref(), Some(user.id.as_str()));
         assert_eq!(
-            stored[3].metadata,
-            Some(json!({ "reasoning_content": "It is Paris." })),
+            stored[3].metadata.as_ref().unwrap()["reasoning_content"],
+            "It is Paris.",
             "the thinking behind the answer is kept with it"
         );
+        assert!(stored[3].metadata.as_ref().unwrap()["reasoning_ms"].is_u64());
         assert_eq!(stored[3].parent_id.as_deref(), Some(stored[2].id.as_str()));
 
         // A connected client is told what was stored, so it stores nothing itself.
@@ -17143,6 +17165,7 @@ mod tests {
             reported[0]["metadata"]["reasoning_content"], "Asked twice.",
             "the reasoning is saved where the desktop app saves it"
         );
+        assert!(reported[0]["metadata"]["reasoning_ms"].is_u64());
 
         // A turn that is stopped keeps what was written, marked as cut short.
         let (tx, source) = mpsc::channel(8);

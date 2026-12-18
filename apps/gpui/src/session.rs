@@ -21,6 +21,7 @@ pub struct Options {
     pub(crate) chat_computer_grants: ChatComputerGrants,
     pub memory: bool,
     pub reasoning: Option<bool>,
+    pub reasoning_budget: Option<u32>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub tokens: Option<u32>,
@@ -44,6 +45,12 @@ impl Options {
     pub(crate) fn body(&self, model: &str, history: &[Value], id: &str, parent: &str) -> Value {
         let mut body =
             json!({"model":model,"stream":true,"messages":completion(history,self.private)});
+        if let Some(on) = self.reasoning {
+            body["enable_reasoning"] = json!(on);
+            if on && let Some(tokens) = self.reasoning_budget {
+                body["reasoning_budget_tokens"] = json!(tokens);
+            }
+        }
         if self.private {
             return body;
         }
@@ -60,9 +67,6 @@ impl Options {
         }
         if self.memory || !self.tools.is_empty() || self.chat_computer.is_some() {
             body["tool_choice"] = json!("auto");
-        }
-        if let Some(on) = self.reasoning {
-            body["enable_reasoning"] = json!(on)
         }
         if let Some(temp) = self.temperature {
             body["temperature"] = json!(temp)

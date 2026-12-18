@@ -27,18 +27,9 @@ pub enum TurnSegment {
 }
 
 pub struct TurnTrace {
+    pub reasoning_ms: Option<u64>,
     pub reasoning: String,
     pub tools: Vec<ToolTrace>,
-}
-
-#[derive(Default)]
-pub struct RunHistory {
-    pub chat: String,
-    pub runs: Vec<Value>,
-    pub loading: bool,
-    pub error: Option<String>,
-    pub open: bool,
-    pub request: u64,
 }
 
 pub(crate) fn format_bytes(bytes: u64) -> String {
@@ -175,12 +166,41 @@ impl TurnTrace {
     }
 
     pub fn summary(&self) -> String {
-        match (self.reasoning.is_empty(), self.tools.len()) {
-            (false, 0) => "Reasoning".into(),
-            (true, 1) => "1 tool call".into(),
-            (true, n) => format!("{n} tool calls"),
-            (false, 1) => "Reasoning · 1 tool".into(),
-            (false, n) => format!("Reasoning · {n} tools"),
+        tool_summary(self.tools.len())
+    }
+}
+
+pub fn tool_summary(count: usize) -> String {
+    if count == 1 {
+        "1 tool call".into()
+    } else {
+        format!("{count} tool calls")
+    }
+}
+
+fn thought_label(ms: Option<u64>) -> String {
+    let Some(ms) = ms else {
+        return "Thoughts".into();
+    };
+    let seconds = ms / 1000;
+    match seconds {
+        0 => "Thought for less than a second".into(),
+        1 => "Thought for 1 second".into(),
+        2..60 => format!("Thought for {seconds} seconds"),
+        _ => {
+            let minutes = seconds / 60;
+            let rest = seconds % 60;
+            let mut label = format!(
+                "Thought for {minutes} minute{}",
+                if minutes == 1 { "" } else { "s" }
+            );
+            if rest > 0 {
+                label.push_str(&format!(
+                    " {rest} second{}",
+                    if rest == 1 { "" } else { "s" }
+                ));
+            }
+            label
         }
     }
 }
@@ -219,7 +239,14 @@ pub fn structured_display(path: Vec<Value>) -> Vec<(Value, TurnTrace)> {
                 });
             }
         }
-        rows.push((message, TurnTrace { reasoning, tools }));
+        rows.push((
+            message,
+            TurnTrace {
+                reasoning,
+                tools,
+                reasoning_ms: None,
+            },
+        ));
     }
     rows
 }
@@ -273,6 +300,7 @@ pub fn display_rows(path: Vec<Value>) -> Vec<DisplayRow> {
             message,
             trace: TurnTrace {
                 reasoning: String::new(),
+                reasoning_ms: None,
                 tools: Vec::new(),
             },
             answer: String::new(),
@@ -303,6 +331,7 @@ pub fn display_rows(path: Vec<Value>) -> Vec<DisplayRow> {
                     message,
                     trace: TurnTrace {
                         reasoning: String::new(),
+                        reasoning_ms: None,
                         tools: Vec::new(),
                     },
                     answer,
@@ -339,6 +368,10 @@ pub fn display_rows(path: Vec<Value>) -> Vec<DisplayRow> {
                     .trim()
                     .to_owned();
                 if !reasoning.is_empty() {
+                    if let Some(ms) = message["metadata"]["reasoning_ms"].as_u64() {
+                        row.trace.reasoning_ms =
+                            Some(row.trace.reasoning_ms.unwrap_or(0).saturating_add(ms));
+                    }
                     let before = row.trace.reasoning.len();
                     merge_reasoning(&mut row.trace.reasoning, &reasoning);
                     if row.trace.reasoning.len() > before {
@@ -554,63 +587,64 @@ impl Desktop {
         &self,
         reasoning: &str,
         scope: &str,
+        ms: Option<u64>,
+        thinking: bool,
         cx: &Context<Self>,
     ) -> Div {
-        let open_key = format!("reasoning-open-{scope}");
-        let open = self.details.contains(&open_key);
-        let copy_key = format!("copy-reasoning-{scope}");
-        let preview_id = format!("reasoning-preview-{scope}");
-        let full_id = format!("reasoning-{scope}");
-        let mut reasoning_card = card(cx, 9.).p_3().flex().flex_col().gap(px(6.)).child(
-            row()
-                .gap_2()
-                .flex_wrap()
-                .child(
-                    Icon::new(Glyph::Brain)
-                        .small()
-                        .text_color(cx.theme().primary),
-                )
-                .child(div().flex_1().min_w_0().child(caption("Reasoning", cx)))
-                .child(
-                    control(
-                        format!("reasoning-toggle-{scope}"),
-                        if open {
-                            "Hide reasoning"
-                        } else {
-                            "Show reasoning"
-                        },
-                        open,
-                        cx,
-                    )
-                    .on_click(cx.listener({
-                        let open_key = open_key.clone();
-                        move |view, _, _, cx| {
-                            if !view.details.remove(&open_key) {
-                                view.details.insert(open_key.clone());
-                            }
-                            cx.notify();
-                        }
-                    })),
-                )
-                .child(crate::ember::copy_button(
-                    format!("copy-reasoning-button-{scope}"),
-                    copy_key.clone(),
-                    "Copy reasoning",
-                    reasoning.to_owned(),
-                    self.copy_feedback_is_copied(&copy_key),
-                    cx,
-                )),
-        );
-        if open {
-            reasoning_card = reasoning_card.child(crate::domains::chat::rich_text::markdown(
-                full_id, reasoning,
-            ));
+        let key = format!("reasoning-open-{scope}");
+        let open = self.details.contains(&key);
+        let label = if thinking {
+            "Thinking…".to_owned()
         } else {
-            reasoning_card = reasoning_card.child(
-                crate::domains::chat::rich_text::markdown_limited(preview_id, reasoning, 3),
-            );
+            thought_label(ms)
+        };
+        let toggle = crate::ember::button(format!("reasoning-toggle-{scope}"))
+            .ghost()
+            .cursor_pointer()
+            .px_0()
+            .h(px(24.))
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(label)
+            .child(
+                Icon::new(if open {
+                    Glyph::ChevronDown
+                } else {
+                    Glyph::ChevronRight
+                })
+                .small(),
+            )
+            .on_click(cx.listener(move |view, _, _, cx| {
+                if !view.details.remove(&key) {
+                    view.details.insert(key.clone());
+                }
+                cx.notify();
+            }));
+        let mut header = row().gap_2().child(toggle);
+        if open {
+            let copy_key = format!("copy-reasoning-{scope}");
+            header = header.child(crate::ember::copy_button(
+                format!("copy-reasoning-button-{scope}"),
+                copy_key.clone(),
+                "Copy reasoning",
+                reasoning.to_owned(),
+                self.copy_feedback_is_copied(&copy_key),
+                cx,
+            ));
         }
-        reasoning_card
+        column().gap_1().child(header).when(open, |body| {
+            body.child(
+                div()
+                    .pl_3()
+                    .border_l_1()
+                    .border_color(cx.theme().border)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(crate::domains::chat::rich_text::markdown(
+                        format!("reasoning-{scope}"),
+                        reasoning,
+                    )),
+            )
+        })
     }
 
     pub(crate) fn render_tool_card(
@@ -738,88 +772,6 @@ impl Desktop {
         tool_card
     }
 
-    pub(crate) fn render_turn_trace(
-        &self,
-        trace: &TurnTrace,
-        scope: &str,
-        cx: &Context<Self>,
-    ) -> Div {
-        let mut box_div = column().gap_2();
-        if !trace.reasoning.is_empty() {
-            box_div = box_div.child(self.render_reasoning_card(&trace.reasoning, scope, cx));
-        }
-        for (index, tool) in trace.tools.iter().enumerate() {
-            box_div = box_div.child(self.render_tool_card(tool, scope, index, cx));
-        }
-        box_div
-    }
-
-    pub(crate) fn refresh_run_history(&mut self, cx: &mut Context<Self>) {
-        if self.options.private || self.chat.is_empty() {
-            self.run_history = RunHistory::default();
-            return;
-        }
-        let chat = self.chat.clone();
-        let Some(api) = self.queue_client.as_ref().map(|client| client.api()) else {
-            self.run_history = RunHistory {
-                chat,
-                loading: false,
-                error: Some("Connect to a host to load run history.".into()),
-                ..Default::default()
-            };
-            return;
-        };
-        self.run_history.request = self.run_history.request.wrapping_add(1);
-        let request = self.run_history.request;
-        if self.run_history.chat != chat {
-            self.run_history = RunHistory {
-                chat: chat.clone(),
-                loading: true,
-                ..Default::default()
-            };
-        } else {
-            self.run_history.loading = true;
-            self.run_history.error = None;
-        }
-        let host = api.generation;
-        let task = self.runtime.spawn(async move {
-            let path = format!(
-                "/api/v1/conversations/{}/runs",
-                crate::workspace::segment(&chat)?
-            );
-            let result = checked(api.request(Method::GET, &path))
-                .await?
-                .json::<Value>()
-                .await?;
-            anyhow::Ok(result["data"].as_array().cloned().unwrap_or_default())
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|result| result);
-            let _ = this.update(cx, |view, cx| {
-                if view.connection_generation != host
-                    || view.run_history.request != request
-                    || view.chat.is_empty()
-                {
-                    return;
-                }
-                view.run_history.loading = false;
-                match result {
-                    Ok(runs) => {
-                        view.run_history.runs = runs;
-                        view.run_history.error = None;
-                    }
-                    Err(error) => {
-                        view.run_history.error = Some(format!("{error:#}"));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
 }
 
 impl Desktop {
@@ -1455,6 +1407,20 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn thought_durations_and_legacy_messages() {
+        assert_eq!(super::thought_label(None), "Thoughts");
+        assert_eq!(super::thought_label(Some(1200)), "Thought for 1 second");
+        assert_eq!(super::thought_label(Some(60_000)), "Thought for 1 minute");
+        let rows =
+            super::display_rows(vec![json!({"id":"a","role":"assistant","content":"answer",
+            "metadata":{"reasoning_content":"thought","reasoning_ms":122_000}})]);
+        assert_eq!(
+            super::thought_label(rows[0].trace.reasoning_ms),
+            "Thought for 2 minutes 2 seconds"
+        );
+    }
+
+    #[::core::prelude::v1::test]
     fn structured_display_pairs_tool_calls_and_reasoning() {
         let path = vec![
             json!({
@@ -1478,7 +1444,7 @@ mod tests {
         assert_eq!(rows[0].1.tools.len(), 1);
         assert_eq!(rows[0].1.tools[0].name, "search");
         assert_eq!(rows[0].1.tools[0].result, "found 3 hits");
-        assert_eq!(rows[0].1.summary(), "Reasoning · 1 tool");
+        assert_eq!(rows[0].1.summary(), "1 tool call");
     }
 
     #[::core::prelude::v1::test]

@@ -173,7 +173,7 @@ fn profile_field_help(key: &str) -> Option<String> {
             "How many recent tokens the repetition penalty considers (-1 = context size)."
         }
         "presence_penalty" | "frequency_penalty" => "OpenAI-style token penalty from -2 to 2.",
-        "reasoning_budget_tokens" => "Thinking token budget used when reasoning mode is budget.",
+        "reasoning_budget_tokens" => "Maximum thinking tokens.",
         "gpu_layers" => {
             "Layers offloaded to the GPU. -1 lets llama.cpp choose automatically; 0 keeps weights on CPU."
         }
@@ -181,7 +181,7 @@ fn profile_field_help(key: &str) -> Option<String> {
         "batch_size" => "Prompt batch size processed per step (32–8192).",
         "ubatch_size" => "Physical micro-batch size (1–8192).",
         "flash_attention" => "Enable flash attention for lower memory use on supported GPUs.",
-        "enable_reasoning" => "Let a reasoning model think before answering.",
+        "enable_reasoning" => "Think before answering.",
         "drop_reasoning_between_turns" => {
             "Omit earlier thinking from multi-turn context to save tokens."
         }

@@ -654,7 +654,7 @@ impl Desktop {
                         "temperature" => "Sampling randomness from 0 (deterministic) to 2 (creative).".to_owned(),
                         "top_p" => "Nucleus sampling cutoff from 0 to 1.".to_owned(),
                         "max_tokens" => "Maximum tokens per response. Leave blank for the model default.".to_owned(),
-                        "reasoning_budget_tokens" => "Thinking token budget when reasoning mode is budget.".to_owned(),
+                        "reasoning_budget_tokens" => "Maximum thinking tokens.".to_owned(),
                         "max_tool_rounds" => "Most tool-call rounds one reply may take. Blank allows as many as the model asks for.".to_owned(),
                         _ => kind.hint(),
                     };
@@ -1276,37 +1276,6 @@ impl Desktop {
             &form.inputs["max_tool_rounds"],
             cx,
         ));
-        body = body.child(heading("Reasoning").mt_2());
-        body = body.child(
-            crate::ember::toggle("chat-enable-reasoning")
-                .label("Enable reasoning")
-                .checked(form.draft["enable_reasoning"] == true)
-                .disabled(disabled)
-                .on_change(cx.listener(|v, on, _, cx| {
-                    if let Some(form) = v.chat_settings.form.as_mut() {
-                        form.draft["enable_reasoning"] = json!(*on);
-                        cx.notify();
-                    }
-                })),
-        );
-        body = body.child(field_row(
-            "Thinking budget",
-            "reasoning_budget_tokens",
-            &form.inputs["reasoning_budget_tokens"],
-            cx,
-        ));
-        body = body.child(
-            crate::ember::toggle("chat-drop-reasoning")
-                .label("Omit previous reasoning from context")
-                .checked(form.draft["drop_reasoning_between_turns"] == true)
-                .disabled(disabled)
-                .on_change(cx.listener(|v, on, _, cx| {
-                    if let Some(form) = v.chat_settings.form.as_mut() {
-                        form.draft["drop_reasoning_between_turns"] = json!(*on);
-                        cx.notify();
-                    }
-                })),
-        );
         body
     }
 }

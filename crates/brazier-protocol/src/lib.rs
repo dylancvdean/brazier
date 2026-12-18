@@ -12,3 +12,5 @@ pub mod prompts;
 pub mod types;
 
 mod serde_util;
+
+pub mod thinking;

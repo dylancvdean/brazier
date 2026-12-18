@@ -3409,7 +3409,7 @@ impl Desktop {
         cx.notify();
     }
 
-    fn history(&self, cx: &Context<Self>) -> Div {
+    fn history(&self, window: &Window, cx: &Context<Self>) -> Div {
         let raw_query = self.search.read(cx).value().trim().to_owned();
         let query = raw_query.to_lowercase();
         let content_results = self
@@ -3530,8 +3530,11 @@ impl Desktop {
                     )
                     .into_any_element()
             } else {
-                list_button(("chat", i), display_title.clone(), active, cx)
-                    .tooltip(display_title.clone())
+                crate::ember::list_button_content(("chat", i), display_title.clone(), active, cx)
+                    .when(
+                        window.is_window_hovered() && window.is_window_active(),
+                        |b| b.tooltip(display_title.clone()),
+                    )
                     .on_click(cx.listener(move |v, event: &ClickEvent, window, cx| {
                         if event.click_count() == 2 {
                             v.start_inline_rename(
@@ -3753,7 +3756,7 @@ impl Desktop {
                     }),
             ));
         }
-        let mut container = column()
+        let container = column()
             .flex_1()
             .min_h_0()
             .child(
@@ -3840,164 +3843,6 @@ impl Desktop {
                     ),
             )
             .child(list);
-        if !self.chat.is_empty() && !self.options.private {
-            let history = &self.run_history;
-            let count = history.runs.len();
-            let toggle_label = if count > 0 {
-                format!("Run history · {count}")
-            } else {
-                "Run history".to_owned()
-            };
-            let mut panel = column()
-                .mx(px(8.))
-                .mb(px(8.))
-                .rounded(px(radius::GROUP))
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().group_box)
-                .child(crate::observed(
-                    row()
-                        .id("run-history-toggle")
-                        .role(Role::Button)
-                        .aria_label(toggle_label.clone())
-                        .cursor_pointer()
-                        .px(px(space::SM))
-                        .py(px(6.))
-                        .gap_2()
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.run_history.open = !v.run_history.open;
-                            if v.run_history.open
-                                && v.run_history.runs.is_empty()
-                                && !v.run_history.loading
-                            {
-                                v.refresh_run_history(cx);
-                            }
-                            cx.notify();
-                        }))
-                        .child(
-                            Icon::new(if history.open {
-                                Glyph::ChevronDown
-                            } else {
-                                Glyph::ChevronRight
-                            })
-                            .small()
-                            .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(12.))
-                                .child(toggle_label),
-                        )
-                        .when(history.loading, |r| r.child(crate::ember::spinner(cx))),
-                ));
-            if history.open {
-                if let Some(error) = &history.error {
-                    panel = panel.child(
-                        column()
-                            .px(px(space::SM))
-                            .pb(px(space::SM))
-                            .gap_1()
-                            .child(caption(error.clone(), cx).text_color(cx.theme().danger))
-                            .child(
-                                control("run-history-retry", "Retry", false, cx)
-                                    .on_click(cx.listener(|v, _, _, cx| v.refresh_run_history(cx))),
-                            ),
-                    );
-                } else if history.loading && history.runs.is_empty() {
-                    panel = panel.child(
-                        row()
-                            .px(px(space::SM))
-                            .pb(px(space::SM))
-                            .gap_2()
-                            .child(crate::ember::spinner(cx))
-                            .child(caption("Loading run history…", cx)),
-                    );
-                } else if history.runs.is_empty() {
-                    panel = panel.child(
-                        div()
-                            .px(px(space::SM))
-                            .pb(px(space::SM))
-                            .child(caption("No recorded runs for this conversation.", cx)),
-                    );
-                } else {
-                    for (i, run) in history.runs.iter().rev().take(12).enumerate() {
-                        let model = text(&run["model"]);
-                        let created = crate::ember::humanize_timestamp(&text(&run["created_at"]));
-                        let error = run["error"].as_str().unwrap_or_default().to_owned();
-                        let response = run["response_text"].as_str().unwrap_or_default().to_owned();
-                        let status = if !error.is_empty() {
-                            "Failed"
-                        } else {
-                            "Completed"
-                        };
-                        panel = panel.child(crate::observed(
-                            column()
-                                .id(("run-history-row", i))
-                                .px(px(space::SM))
-                                .py(px(6.))
-                                .gap(px(2.))
-                                .border_t_1()
-                                .border_color(cx.theme().border)
-                                .child(
-                                    row()
-                                        .gap_2()
-                                        .child(
-                                            crate::ember::ellipsis(
-                                                ("run-history-model", i),
-                                                if model.is_empty() {
-                                                    "Run".to_owned()
-                                                } else {
-                                                    model_name(&model)
-                                                },
-                                                cx,
-                                            )
-                                            .flex_1()
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM),
-                                        )
-                                        .child(crate::ember::badge(
-                                            status,
-                                            if error.is_empty() {
-                                                crate::ember::Tone::Neutral
-                                            } else {
-                                                crate::ember::Tone::Danger
-                                            },
-                                            cx,
-                                        )),
-                                )
-                                .when(!created.is_empty(), |d| d.child(caption(created, cx)))
-                                .when(!error.is_empty(), |d| {
-                                    d.child(
-                                        crate::ember::clamped_text(
-                                            ("run-history-error", i),
-                                            error,
-                                            2,
-                                            cx,
-                                        )
-                                        .text_size(px(11.))
-                                        .text_color(cx.theme().danger),
-                                    )
-                                })
-                                .when(!response.is_empty(), |d| {
-                                    d.child(crate::observed(
-                                        crate::ember::clamped_text(
-                                            ("run-history-response", i),
-                                            response,
-                                            2,
-                                            cx,
-                                        )
-                                        .text_size(px(11.))
-                                        .text_color(cx.theme().secondary_foreground),
-                                    ))
-                                }),
-                        ));
-                    }
-                }
-            }
-            container = container.child(panel);
-        }
         container
     }
 
@@ -4121,7 +3966,7 @@ impl Desktop {
             .child(nav)
     }
 
-    pub fn sidebar(&self, cx: &Context<Self>) -> Div {
+    pub fn sidebar(&self, window: &Window, cx: &Context<Self>) -> Div {
         let online = self.queue_client.is_some() && self.sync_error.is_none();
         let health = self.active_health().cloned().unwrap_or_default();
         let state = match health.state {
@@ -4165,7 +4010,7 @@ impl Desktop {
         }
         let host = self.host_name();
         let content = match self.visible_section() {
-            Page::Chat | Page::Voice => self.history(cx).into_any_element(),
+            Page::Chat | Page::Voice => self.history(window, cx).into_any_element(),
             Page::Agents | Page::Generate | Page::Computer | Page::Zots => {
                 self.workspace_history(cx).into_any_element()
             }

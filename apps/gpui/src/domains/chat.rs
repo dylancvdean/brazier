@@ -8,6 +8,12 @@ use crate::shell::Picker;
 use crate::workspace::Action as A;
 use crate::*;
 
+enum ChatFile {
+    Import,
+    Image,
+    Attachment,
+}
+
 pub(crate) fn clipboard_image_type(format: ImageFormat) -> Option<(&'static str, &'static str)> {
     Some(match format {
         ImageFormat::Png => ("image/png", "png"),
@@ -94,7 +100,11 @@ impl Desktop {
         let mut options = self.options.clone();
         // Sampling and limits come from host defaults and per-model overrides on
         // the daemon; never from per-chat overrides persisted on this computer.
-        if !self.supports_thinking() {
+        let (thinking, budget) = self.thinking_support();
+        if !budget {
+            options.reasoning_budget = None;
+        }
+        if !thinking {
             options.reasoning = None;
         }
         options.temperature = None;
@@ -507,7 +517,7 @@ impl Desktop {
                             ))
                         }),
                 )
-                .when(!trace.is_empty(), |d| {
+                .when(!trace.tools.is_empty(), |d| {
                     d.child(control(("details", i), trace.summary(), show, cx).on_click(
                         cx.listener(move |view, _, _, cx| {
                             if !view.details.remove(&details_id) {
@@ -692,7 +702,15 @@ impl Desktop {
                 .flex_1()
                 .gap(px(space::XS))
                 .child(header);
-            let mut reasoning_drawn = false;
+            if !trace.reasoning.is_empty() {
+                content = content.child(self.render_reasoning_card(
+                    &trace.reasoning,
+                    &trace_scope,
+                    trace.reasoning_ms,
+                    false,
+                    cx,
+                ));
+            }
             for (segment_index, segment) in segments.iter().enumerate() {
                 match segment {
                     chat_extras::TurnSegment::Text { text, .. } => {
@@ -701,16 +719,7 @@ impl Desktop {
                             text,
                         ));
                     }
-                    chat_extras::TurnSegment::Reasoning { .. } => {
-                        if show && !reasoning_drawn && !trace.reasoning.is_empty() {
-                            reasoning_drawn = true;
-                            content = content.child(self.render_reasoning_card(
-                                &trace.reasoning,
-                                &trace_scope,
-                                cx,
-                            ));
-                        }
-                    }
+                    chat_extras::TurnSegment::Reasoning { .. } => {}
                     chat_extras::TurnSegment::Tool { index } => {
                         if let Some(tool) = trace.tools.get(*index) {
                             if show {
@@ -765,13 +774,10 @@ impl Desktop {
                     .child(content),
             );
         }
-        let live_trace = chat_extras::TurnTrace {
-            reasoning: self.reasoning.clone(),
-            tools: self.chat_tools.clone(),
-        };
         if self.streaming_here() {
             let expanded = !self.details.contains("live-trace");
-            if live_trace.is_empty()
+            if self.reasoning.is_empty()
+                && self.chat_tools.is_empty()
                 && self.reply.is_empty()
                 && self.live_segments.is_empty()
             {
@@ -811,10 +817,21 @@ impl Desktop {
                 );
             } else {
                 let mut live_content = column().min_w_0().flex_1().gap(px(space::SM));
+                if !self.reasoning.is_empty() {
+                    live_content = live_content.child(self.render_reasoning_card(
+                        &self.reasoning,
+                        "live",
+                        self.thinking_timer.millis(),
+                        self.thinking_timer.active(),
+                        cx,
+                    ));
+                }
                 if self.live_segments.is_empty() {
                     if expanded {
-                        live_content = live_content
-                            .child(self.render_turn_trace(&live_trace, "live", cx));
+                        for (index, tool) in self.chat_tools.iter().enumerate() {
+                            live_content =
+                                live_content.child(self.render_tool_card(tool, "live", index, cx));
+                        }
                     }
                     if !self.reply.is_empty() {
                         live_content = live_content.child(markdown("reply", &self.reply));
@@ -826,13 +843,6 @@ impl Desktop {
                                 live_content = live_content.child(markdown(
                                     format!("live-text-{segment_index}"),
                                     text,
-                                ));
-                            }
-                            crate::LiveSegment::Reasoning(text) if expanded => {
-                                live_content = live_content.child(self.render_reasoning_card(
-                                    text,
-                                    &format!("live-reasoning-{segment_index}"),
-                                    cx,
                                 ));
                             }
                             crate::LiveSegment::Tool(index) if expanded => {
@@ -867,11 +877,13 @@ impl Desktop {
                                         .child("Brazier")
                                         .child(caption(model_name(&self.model), cx))
                                         .child(self.reply_spinner(cx))
-                                        .when(!live_trace.is_empty(), |header| {
+                                        .when(!self.chat_tools.is_empty(), |header| {
                                             header.child(
                                                 control(
                                                     "live-details",
-                                                    live_trace.summary(),
+                                                    chat_extras::tool_summary(
+                                                        self.chat_tools.len(),
+                                                    ),
                                                     expanded,
                                                     cx,
                                                 )
@@ -1058,9 +1070,12 @@ impl Desktop {
             .is_none_or(|model| model["capabilities"]["tools"] != false)
     }
 
-    fn supports_thinking(&self) -> bool {
-        !self.options.private && self.models.iter().any(|m| m["id"] == self.model
-            && inference::reasoning_support(&m["capabilities"]).0)
+    fn thinking_support(&self) -> (bool, bool) {
+        self.models
+            .iter()
+            .find(|m| m["id"] == self.model)
+            .map(|m| inference::reasoning_support(&m["capabilities"]))
+            .unwrap_or_default()
     }
 
     pub(crate) fn model_slot(&self, cx: &Context<Self>) -> Div {
@@ -1116,9 +1131,9 @@ impl Desktop {
                     .on_click(cx.listener(|v, _, _, cx| v.pick_file(false, cx))),
             )
             .child(
-                icon_button("paste-img", Glyph::Image, "Paste image from clipboard")
+                icon_button("attach-image", Glyph::Image, "Attach images")
                     .disabled(!self.can_attach())
-                    .on_click(cx.listener(|v, _, _, cx| v.paste_clipboard_image(cx))),
+                    .on_click(cx.listener(|v, _, _, cx| v.pick_attachment(ChatFile::Image, cx))),
             )
             .child(
                 self.composer_trigger(
@@ -1153,42 +1168,6 @@ impl Desktop {
                         })),
                 ),
             )
-            .when(self.supports_thinking(), |bar| {
-                let current = self.options.reasoning;
-                bar.child(
-                    icon_button(
-                        "thinking",
-                        Glyph::Brain,
-                        match current {
-                            None => "Thinking · Model default",
-                            Some(true) => "Thinking on",
-                            Some(false) => "Thinking off",
-                        },
-                    )
-                    .toggled(current == Some(true))
-                    .disabled(self.busy)
-                    .dropdown_menu(move |mut menu, _, _| {
-                        for (value, label) in [
-                            (None, "Model default"),
-                            (Some(true), "Thinking on"),
-                            (Some(false), "Thinking off"),
-                        ] {
-                            let weak = weak.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(label)
-                                    .checked(current == value)
-                                    .on_click(move |_, _, cx| {
-                                        let _ = weak.update(cx, |v, cx| {
-                                            v.options.reasoning = value;
-                                            cx.notify();
-                                        });
-                                    }),
-                            );
-                        }
-                        menu
-                    }),
-                )
-            })
             .child(
                 self.composer_trigger(
                     Picker::Settings,
@@ -1208,22 +1187,59 @@ impl Desktop {
                         cx.notify()
                     })),
             )
-            .child(
-                icon_button(
-                    "private",
-                    Glyph::EyeOff,
-                    if private {
-                        "Exit incognito"
-                    } else {
-                        "New incognito chat"
-                    },
+            .when(self.thinking_support().0, |bar| {
+                let budget = self.thinking_support().1;
+                let current = (
+                    self.options.reasoning,
+                    self.options.reasoning_budget.filter(|_| budget),
+                );
+                let mut choices = vec![
+                    ((None, None), "Default", "Model default"),
+                    ((Some(false), None), "Off", "Off"),
+                    ((Some(true), None), "On", "On"),
+                ];
+                if budget {
+                    choices.extend([
+                        ((Some(true), Some(1024)), "Low", "Low · 1,024 tokens"),
+                        ((Some(true), Some(4096)), "Medium", "Medium · 4,096 tokens"),
+                        ((Some(true), Some(8192)), "High", "High · 8,192 tokens"),
+                    ]);
+                }
+                let label = choices
+                    .iter()
+                    .find(|c| c.0 == current)
+                    .map_or("Default", |c| c.1);
+                bar.child(
+                    crate::ember::button("thinking")
+                        .ghost()
+                        .child(Icon::new(Glyph::Brain).small())
+                        .child(if current.0.is_none() {
+                            "Thinking"
+                        } else {
+                            label
+                        })
+                        .tooltip(format!("Thinking · {label}"))
+                        .toggled(current.0 == Some(true))
+                        .disabled(self.busy)
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for &(value, _, label) in &choices {
+                                let weak = weak.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(label)
+                                        .checked(current == value)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = weak.update(cx, |v, cx| {
+                                                (v.options.reasoning, v.options.reasoning_budget) =
+                                                    value;
+                                                cx.notify();
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
                 )
-                .when(private, |b| {
-                    b.bg(cx.theme().accent).text_color(cx.theme().primary)
-                })
-                .disabled(self.busy)
-                .on_click(cx.listener(|v, _, w, cx| v.new_chat(!v.options.private, w, cx))),
-            )
+            })
             .when(self.can_interrupt_chat(cx), |bar| bar.child(
                 icon_button("interrupt-chat", Glyph::Zap, "Interrupt")
                     .tooltip("Stop the current reply and send this now (Ctrl/⌘+Enter)")
@@ -1560,6 +1576,19 @@ impl Desktop {
     }
 
     pub(crate) fn pick_file(&mut self, import: bool, cx: &mut Context<Self>) {
+        self.pick_attachment(
+            if import {
+                ChatFile::Import
+            } else {
+                ChatFile::Attachment
+            },
+            cx,
+        );
+    }
+
+    fn pick_attachment(&mut self, kind: ChatFile, cx: &mut Context<Self>) {
+        let import = matches!(kind, ChatFile::Import);
+        let images = matches!(kind, ChatFile::Image);
         if !import && !self.can_attach() {
             return;
         }
@@ -1568,7 +1597,7 @@ impl Desktop {
             files: true,
             directories: false,
             multiple: !import,
-            prompt: None,
+            prompt: images.then(|| "Attach images".into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(files))) = paths.await {
@@ -1580,6 +1609,14 @@ impl Desktop {
                         if let Some(file) = files.first() {
                             view.start(Job::Work(A::Import(file.to_string_lossy().into_owned())));
                         }
+                    } else if images
+                        && files.iter().any(|p| {
+                            mime_guess::from_path(p).first_or_octet_stream().type_() != "image"
+                        })
+                    {
+                        view.attachment_error = Some(
+                            "Choose image files, or use the paperclip for other files.".into(),
+                        );
                     } else {
                         view.attach_paths(files, cx);
                     }
@@ -1724,18 +1761,6 @@ impl Desktop {
             cx.notify();
         }
         handled
-    }
-
-    fn paste_clipboard_image(&mut self, cx: &mut Context<Self>) {
-        if !cx
-            .read_from_clipboard()
-            .is_some_and(|item| self.attach_clipboard(&item, cx))
-        {
-            let message = "No image or files found in the clipboard.";
-            self.attachment_error = Some(message.into());
-            self.status = message.into();
-            cx.notify();
-        }
     }
 
     fn attachment_glyph(name: &str, mime: &str) -> Glyph {

@@ -660,6 +660,15 @@ pub fn confirm_dialog(
 }
 
 pub fn list_button(id: impl Into<ElementId>, title: String, active: bool, cx: &App) -> Button {
+    list_button_content(id, title.clone(), active, cx).tooltip(title)
+}
+
+pub fn list_button_content(
+    id: impl Into<ElementId>,
+    title: String,
+    active: bool,
+    cx: &App,
+) -> Button {
     button(id)
         .ghost()
         .cursor_pointer()
@@ -669,7 +678,6 @@ pub fn list_button(id: impl Into<ElementId>, title: String, active: bool, cx: &A
         .px(px(10.))
         .toggled(active)
         .accessibility_label(title.clone())
-        .tooltip(title.clone())
         .when(active, |b| {
             b.bg(cx.theme().accent).text_color(cx.theme().primary)
         })

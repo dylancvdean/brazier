@@ -11,21 +11,13 @@ use ratex_types::{color::Color, math_style::MathStyle};
 use std::sync::{Arc, Mutex};
 
 pub(crate) fn markdown(id: impl Into<ElementId>, body: &str) -> TextView {
-    markdown_view(id, body, None)
-}
-
-pub(crate) fn markdown_limited(id: impl Into<ElementId>, body: &str, lines: usize) -> TextView {
-    markdown_view(id, body, Some(lines.max(1)))
-}
-
-fn markdown_view(id: impl Into<ElementId>, body: &str, max_lines: Option<usize>) -> TextView {
     let id: ElementId = id.into();
     let id_key = id.to_string();
     let body_key = body.to_owned();
     let mut table = StyleRefinement::default();
     table.overflow.x = Some(Overflow::Scroll);
     let style = TextViewStyle::default().table(table);
-    let mut view = TextView::markdown(id, body.to_owned())
+    TextView::markdown(id, body.to_owned())
         .selectable(true)
         .style(style)
         .text_size(px(14.))
@@ -89,11 +81,7 @@ fn markdown_view(id: impl Into<ElementId>, body: &str, max_lines: Option<usize>)
         })
         .plugin(Formula(false))
         .plugin(Formula(true))
-        .plugin(SafeImages);
-    if let Some(lines) = max_lines {
-        view = view.max_lines(lines);
-    }
-    view
+        .plugin(SafeImages)
 }
 
 #[derive(Clone)]

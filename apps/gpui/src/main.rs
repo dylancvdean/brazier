@@ -185,7 +185,6 @@ impl ChatJobPayload {
 
 enum LiveSegment {
     Text(String),
-    Reasoning(String),
     Tool(usize),
 }
 
@@ -328,6 +327,7 @@ struct Desktop {
     sync_error: Option<String>,
     paused_queues: std::collections::HashSet<String>,
     reasoning: String,
+    thinking_timer: brazier_protocol::thinking::ThinkingTimer,
     chat_tools: Vec<chat_extras::ToolTrace>,
     live_segments: Vec<LiveSegment>,
     stats: String,
@@ -385,7 +385,6 @@ struct Desktop {
     model_error: Option<String>,
     models_loaded: bool,
     hardware: Value,
-    run_history: chat_extras::RunHistory,
     rename_chat: Entity<InputState>,
     rename_chat_id: Option<String>,
     searching: bool,
@@ -473,6 +472,12 @@ struct Desktop {
 }
 
 impl Desktop {
+    fn clear_thinking(&mut self) {
+        self.reasoning.clear();
+        self.thinking_timer = Default::default();
+        self.details.remove("reasoning-open-live");
+    }
+
     pub fn access_json(&self) -> Value {
         if self.session["access"].is_object() {
             return self.session["access"].clone();
@@ -836,7 +841,7 @@ impl Desktop {
             self.streaming_chat = chat_id;
             self.streaming_revision = revision;
             self.reply.clear();
-            self.reasoning.clear();
+            self.clear_thinking();
             self.chat_tools.clear();
             self.live_segments.clear();
             self.status = "Sending…".into();
@@ -1286,6 +1291,7 @@ impl Desktop {
             sync_error: None,
             paused_queues: Default::default(),
             reasoning: String::new(),
+            thinking_timer: Default::default(),
             chat_tools: Vec::new(),
             live_segments: Vec::new(),
             stats: String::new(),
@@ -1323,7 +1329,6 @@ impl Desktop {
             model_error: None,
             models_loaded: false,
             hardware: Value::Null,
-            run_history: Default::default(),
             rename_chat: cx.new(|cx| InputState::new(window, cx).placeholder("Conversation title")),
             rename_chat_id: None,
             searching: false,
@@ -1531,7 +1536,7 @@ impl Desktop {
             self.edit_parent = None;
             self.edit_snapshot = None;
             self.reply.clear();
-            self.reasoning.clear();
+            self.clear_thinking();
             self.chat_tools.clear();
             self.preview = None;
             self.chat_media = Default::default();
@@ -2022,7 +2027,7 @@ impl Desktop {
         self.edit_snapshot = None;
         self.delete_confirm.disarm();
         self.confirm_delete = false;
-        self.reasoning.clear();
+        self.clear_thinking();
         self.chat_tools.clear();
         self.live_segments.clear();
         self.chat_computer_proposal = None;
@@ -2036,6 +2041,7 @@ impl Desktop {
         self.sync_error = None;
         self.options.private = private;
         self.options.reasoning = None;
+        self.options.reasoning_budget = None;
         self.options.clear_attachments();
         self.draft.update(cx, |s, cx| {
             s.set_value("", window, cx);
@@ -2044,7 +2050,6 @@ impl Desktop {
         self.draft_nonempty = false;
         self.fields.clear_title(window, cx);
         self.rename_chat_id = None;
-        self.run_history = Default::default();
         self.page = Page::Chat;
     }
     pub(crate) fn abort_agent_stream(&mut self) {
@@ -3258,7 +3263,7 @@ impl Desktop {
             }
             self.notice.clear();
             self.stats.clear();
-            self.reasoning.clear();
+            self.clear_thinking();
             self.chat_tools.clear();
             self.live_segments.clear();
             self.chat_computer_proposal = None;
@@ -3325,7 +3330,7 @@ impl Desktop {
             Job::Send { .. } | Job::Regenerate { .. } | Job::Open(_)
         ) {
             self.stats.clear();
-            self.reasoning.clear();
+            self.clear_thinking();
             self.reply.clear();
         }
         if let Job::Work(Command::Rename(id, _) | Command::Remove(id)) = &job
@@ -4435,7 +4440,7 @@ impl Desktop {
                             self.leaf = None
                         }
                         self.reply.clear();
-                        self.reasoning.clear();
+                        self.clear_thinking();
                         if follow {
                             self.scroll.scroll_to_bottom();
                         }
@@ -4463,11 +4468,9 @@ impl Desktop {
                 self.chat_prefill = None;
                 if self.streaming_revision == self.chat_revision {
                     let follow = self.follow_stream || self.is_near_bottom();
-                    self.reasoning.push_str(&t);
-                    if let Some(LiveSegment::Reasoning(text)) = self.live_segments.last_mut() {
-                        text.push_str(&t);
-                    } else {
-                        self.live_segments.push(LiveSegment::Reasoning(t));
+                    if !t.is_empty() {
+                        self.thinking_timer.start();
+                        self.reasoning.push_str(&t);
                     }
                     if follow {
                         self.scroll.scroll_to_bottom();
@@ -4480,6 +4483,7 @@ impl Desktop {
                     let follow = self.follow_stream || self.is_near_bottom();
                     tool.is_error |= chat_extras::looks_like_error(&tool.result);
                     let index = self.chat_tools.len();
+                    self.thinking_timer.pause();
                     self.chat_tools.push(tool);
                     self.live_segments.push(LiveSegment::Tool(index));
                     if follow {
@@ -4850,7 +4854,6 @@ impl Desktop {
                 self.model_error = None;
                 self.models_loaded = false;
                 self.hardware = Value::Null;
-                self.run_history = Default::default();
                 self.rename_chat_id = None;
                 self.searching = false;
                 self.computer.reset_permissions();
@@ -5636,8 +5639,15 @@ impl Desktop {
                         self.messages
                             .retain(|message| message["id"] != pending.optimistic_id.as_str());
                     }
-                    for msg in messages {
+                    for mut msg in messages {
                         if !self.messages.iter().any(|m| m["id"] == msg["id"]) {
+                            // Incognito replies have no daemon record. Keep the disclosure
+                            // in memory without adding private thoughts to the next prompt.
+                            if msg["role"] == "assistant" && !self.reasoning.is_empty() {
+                                msg["reasoning"] = json!(self.reasoning);
+                                msg["metadata"]["reasoning_ms"] =
+                                    json!(self.thinking_timer.millis());
+                            }
                             self.messages.push(msg);
                         }
                     }
@@ -5645,7 +5655,7 @@ impl Desktop {
                     self.messages = messages;
                 }
                 self.load_chat_images(cx);
-                self.reasoning.clear();
+                self.clear_thinking();
                 self.chat_tools.clear();
                 self.chat = id.clone();
                 self.restore_current_draft(window, cx);
@@ -5671,7 +5681,6 @@ impl Desktop {
                 self.page = Page::Chat;
                 self.send_error = None;
                 self.failed_send = None;
-                self.refresh_run_history(cx);
                 if follow {
                     self.scroll.scroll_to_bottom();
                 }
@@ -5722,6 +5731,9 @@ impl Desktop {
                     return;
                 }
                 let stick = self.follow_stream || self.is_near_bottom();
+                if !delta.is_empty() {
+                    self.thinking_timer.pause();
+                }
                 self.reply.push_str(&delta);
                 if let Some(LiveSegment::Text(existing)) = self.live_segments.last_mut() {
                     existing.push_str(&delta);
@@ -5849,16 +5861,13 @@ impl Desktop {
                     self.stats.clear();
                 }
                 self.reply.clear();
-                self.reasoning.clear();
+                self.clear_thinking();
                 self.chat_tools.clear();
                 self.live_segments.clear();
                 if self.streaming_revision == self.chat_revision {
                     self.status = error_text
                         .map(|error| format!("Chat stream failed: {error}"))
                         .unwrap_or_default();
-                }
-                if result.is_ok() && chat_id == self.chat && !self.options.private {
-                    self.refresh_run_history(cx);
                 }
                 if chat_id != self.chat {
                     self.resume_chat_computer();
@@ -6655,7 +6664,7 @@ impl Render for Desktop {
         let narrow = window.viewport_size().width < px(ember::breakpoint::NARROW);
         let mut body_row = row().flex_1().min_h_0().relative();
         if self.sidebar_visible && !narrow {
-            body_row = body_row.child(self.sidebar(cx));
+            body_row = body_row.child(self.sidebar(window, cx));
         }
         body_row = body_row.child(pane);
         if self.sidebar_visible && narrow {
@@ -6681,7 +6690,7 @@ impl Render for Desktop {
                         .bottom_0()
                         .occlude()
                         .shadow_xl()
-                        .child(self.sidebar(cx)),
+                        .child(self.sidebar(window, cx)),
                 );
         }
         let mut root = column()
