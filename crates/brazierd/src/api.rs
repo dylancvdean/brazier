@@ -12228,6 +12228,44 @@ fn persisted_turn(headers: &HeaderMap) -> Option<(String, Option<String>)> {
     ))
 }
 
+impl turns::Preview {
+    fn observe(&mut self, event: &StreamEvent) {
+        match event {
+            StreamEvent::Content(text) => self.text.push_str(text),
+            StreamEvent::Reasoning(text) => self.reasoning.push_str(text),
+            StreamEvent::TranscriptMessage(message) if message.role == "assistant" => {
+                self.text.clear();
+                self.reasoning.clear();
+                if let Some(calls) = message.tool_calls.as_ref().and_then(Value::as_array) {
+                    for call in calls {
+                        self.calls.push(json!({
+                            "call_id": call["id"],
+                            "name": call["function"]["name"],
+                            "arguments": call["function"]["arguments"],
+                            "output": "", "is_error": false, "pending": true
+                        }));
+                    }
+                }
+            }
+            StreamEvent::Tool(invocation) => {
+                let mut result = json!(invocation);
+                // Full results are saved with the transcript.
+                result["output"] = json!(invocation.output.chars().take(4000).collect::<String>());
+                if let Some(slot) = self
+                    .calls
+                    .iter_mut()
+                    .find(|c| c["pending"] == true && c["call_id"] == invocation.call_id)
+                {
+                    *slot = result;
+                } else {
+                    self.calls.push(result);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Passes the model's stream on to the client. With `persisted`, the turn no
 /// longer depends on that client: it runs to the end, is stored, and stops
 /// early only when asked to through the turn registry.
@@ -12271,6 +12309,9 @@ fn relay_turn(
                     | StreamEvent::End,
                 ) => thinking.pause(),
                 _ => {}
+            }
+            if let Ok(event) = &item {
+                turn.running.update(|preview| preview.observe(event));
             }
             let ended = match &item {
                 Ok(StreamEvent::Content(text)) => {
@@ -12573,6 +12614,8 @@ const MAX_WAIT_SECS: u64 = 3600;
 
 #[derive(Debug, Deserialize)]
 struct TurnQuery {
+    #[serde(default)]
+    preview: bool,
     /// Seconds to hold the request while the turn is running.
     #[serde(default)]
     wait: Option<u64>,
@@ -12589,6 +12632,10 @@ async fn conversation_turn(
     // Someone else's conversation looks like one with nothing running.
     if owned_conversation(&state, &auth, &id).await.is_err() {
         return Json(json!({ "active": false }));
+    }
+    if query.preview {
+        let preview = turns::preview(&id);
+        return Json(json!({ "active": preview.is_some(), "preview": preview }));
     }
     let active = match query.wait {
         Some(seconds) => turns::wait(&id, Duration::from_secs(seconds.min(MAX_WAIT_SECS))).await,
@@ -17106,10 +17153,23 @@ mod tests {
             StreamEvent::TranscriptMessage(message("tool", json!("Paris"), None, Some("call-1"))),
             StreamEvent::Reasoning("It is Paris.".to_owned()),
             StreamEvent::Content("Paris.".to_owned()),
-            StreamEvent::End,
         ] {
             tx.send(Ok(event)).await.unwrap();
         }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let preview = turns::preview(&conversation.id).unwrap();
+                if preview["text"] == "Paris." {
+                    assert_eq!(preview["reasoning"], "It is Paris.");
+                    assert_eq!(preview["calls"][0]["name"], "web_search");
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tx.send(Ok(StreamEvent::End)).await.unwrap();
         assert!(!turns::wait(&conversation.id, Duration::from_secs(5)).await);
         let stored = state
             .db

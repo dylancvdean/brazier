@@ -1,22 +1,23 @@
+import { ArrowUp, Square } from 'lucide-react-native';
 import { VoiceButton, type VoiceHost } from './Voice.tsx';
 import { fetch } from 'expo/fetch';
 import { createBottomFollower } from './bottomFollower.ts';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, Keyboard, Modal, Pressable, SafeAreaView, ScrollView, Text, View,
+  ActivityIndicator, Alert, AppState, Keyboard, Modal, Pressable, SafeAreaView, ScrollView, Text, View,
 } from 'react-native';
 import { AgentController } from './agent/controller.ts';
 import { agentApi } from './agent/rest.ts';
 import {
   agentErrorText, applyEvent, argsPreview, emptyView, locationLine, PERMISSION_LABELS, permissionModesFor,
-  CONTINUE_PROMPT, runWasInterrupted, selectableTools, summaryLine, unsentPrompt, transcriptRows, viewFromDetail,
+  CONTINUE_PROMPT, runIsActive, runWasInterrupted, selectableTools, summaryLine, unsentPrompt, transcriptRows, viewFromDetail,
   type AgentApproval, type AgentCapabilities, type AgentPermissionMode, type AgentSessionSummary, type AgentTool,
   type AgentView, type TimelineEntry,
 } from './agent/state.ts';
 import { daemonClient, DaemonError, type Credential, type Model } from './api.ts';
 import { Markdown } from './Markdown.tsx';
 import { useTheme } from './theme.ts';
-import { Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
+import { Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, ToolBar, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
 import { runStatusLabel } from './errors.ts';
 
 type Draft = { model: string; workspace: string; mode: AgentPermissionMode; tools: string[] | null };
@@ -120,8 +121,8 @@ function ApprovalCard({ approval, busy, onDecide }: {
 
 const refused = (cause: unknown) => cause instanceof DaemonError && (cause.status === 401 || cause.status === 403);
 
-export function Agent({ voiceHost, credential, hostName, onUnauthorized, onOpenChat, onOpenSettings }: {
-  voiceHost?: VoiceHost;
+export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthorized, onOpenChat, onOpenSettings }: {
+  chatModel: string; voiceHost?: VoiceHost;
   credential: Credential; hostName: string; onUnauthorized: (error: unknown) => void;
   onOpenChat: () => void; onOpenSettings: () => void;
 }) {
@@ -150,6 +151,68 @@ export function Agent({ voiceHost, credential, hostName, onUnauthorized, onOpenC
     if (sessionId === activeId.current) setView((current) => applyEvent(current, event));
   }), [credential]);
   useEffect(() => () => controller.dispose(), [controller]);
+  // A host run outlives this screen. Only its event subscription belongs to the phone.
+  const [watch, setWatch] = useState<{ session: string; run: string; after: number } | null>(null);
+  const followRun = (session: string, run: string) => {
+    setRunningElsewhere(false);
+    cutShort.current.delete(session);
+    setView(current => ({ ...current, running: true, error: '', summary: null }));
+    setSessions(current => current.map(item => item.id === session ? { ...item, last_run_status: 'running' } : item));
+    setWatch({ session, run, after: 0 });
+  };
+  useEffect(() => {
+    if (!watch) return;
+    const { session, run } = watch;
+    let stream: AbortController | undefined;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const disconnect = () => {
+      stream?.abort();
+      clearTimeout(retry);
+    };
+    const connect = async () => {
+      disconnect();
+      stream = new AbortController();
+      const { signal } = stream;
+      try {
+        await api.events(session, run, watch.after, signal, event => {
+          if (event.sequence <= watch.after) return;
+          watch.after = event.sequence;
+          setView(current => {
+            // Reopening a running task starts with messages already in its history.
+            if (event.type === 'message-committed' && current.messages.some(m =>
+              m.timestamp === event.message.timestamp && m.role === event.message.role)) return current;
+            return { ...applyEvent(current, event), running: true };
+          });
+        });
+        if (signal.aborted) return;
+        const record = (await api.runs(session)).find(item => item.id === run);
+        if (!record || runIsActive(record.status)) throw Error('Task stream disconnected.');
+        const detail = await api.session(session);
+        if (signal.aborted) return;
+        replace(detail.session);
+        setView(current => ({ ...viewFromDetail(detail), summary: current.summary,
+          error: record.error || current.error || (record.status === 'cancelled' ? 'Task stopped.' : '') }));
+        setWatch(null);
+      } catch (cause) {
+        if (signal.aborted) return;
+        if (cause instanceof DaemonError && cause.status && cause.status < 500) {
+          report(cause);
+          setView(current => ({ ...current, running: false, progress: '' }));
+          setWatch(null);
+          return;
+        }
+        setView(current => ({ ...current, progress: 'Reconnecting to task…' }));
+        retry = setTimeout(connect, 2000);
+      }
+    };
+    const listener = AppState.addEventListener('change', state => {
+      if (state === 'active') void connect();
+      else if (state === 'background') disconnect();
+    });
+    void connect();
+    return () => { listener.remove(); disconnect(); };
+  }, [api, watch]);
+
   /** Sessions whose local run did not finish. */
   const cutShort = useRef(new Set<string>());
 
@@ -208,8 +271,9 @@ export function Agent({ voiceHost, credential, hostName, onUnauthorized, onOpenC
   const reload = async (id: string) => replace((await api.session(id)).session);
 
   const refresh = () => attempt('Refreshing…', async () => {
-    const [available, stored, tools, limits] = await Promise.all([
-      daemonClient(fetch, credential).models(), api.sessions(), api.tools(), api.capabilities(),
+    const host = daemonClient(fetch, credential);
+    const [available, stored, tools, limits, loaded] = await Promise.all([
+      host.models(), api.sessions(), api.tools(), api.capabilities(), host.loadedModel().catch(() => null),
     ]);
     setModels(available);
     setSessions(stored);
@@ -217,12 +281,17 @@ export function Agent({ voiceHost, credential, hostName, onUnauthorized, onOpenC
     setCapabilities(limits);
     // A new task starts where the last one was, like the desktop's remembered folder.
     setDraft((current) => ({
-      ...current, model: current.model || stored[0]?.model || '',
+      ...current, model: current.model || [chatModel, loaded, stored[0]?.model].find(
+        candidate => available.some(({ id }) => id === candidate)) || '',
       workspace: current.workspace || stored[0]?.workspace_path || '',
     }));
   });
 
   useEffect(() => { void refresh(); }, []);
+
+  useEffect(() => {
+    if (models.some(({ id }) => id === chatModel)) setDraft(current => ({ ...current, model: chatModel }));
+  }, [chatModel, models]);
 
   function newTask() {
     unsend();
@@ -244,6 +313,19 @@ export function Agent({ voiceHost, credential, hostName, onUnauthorized, onOpenC
       setSessions((current) => current.map((entry) => entry.id === session.id ? detail.session : entry));
       select(detail.session, elsewhere);
       setView(viewFromDetail(detail));
+      if (!elsewhere && detail.session.last_run_status === 'failed') {
+        const latest = await api.runs(session.id).then(runs => runs[0], () => undefined);
+        if (latest?.status === 'failed' && latest.error) setError(agentErrorText(latest.error));
+      }
+      if (elsewhere) {
+        const live = (await api.runs(session.id)).find(run => runIsActive(run.status));
+        if (live) followRun(session.id, live.id);
+        else {
+          const latest = await api.session(session.id);
+          select(latest.session);
+          setView(viewFromDetail(latest));
+        }
+      }
     });
   }
 
@@ -348,8 +430,18 @@ export function Agent({ voiceHost, credential, hostName, onUnauthorized, onOpenC
       messages: [...current.messages, { role: 'user', text: prompt, timestamp: new Date().toISOString() }],
     }));
     cutShort.current.delete(id);
+    let hosted = false;
     try {
-      await controller.run(id, prompt);
+      try {
+        const run = await api.start(id, prompt);
+        hosted = true;
+        followRun(id, run.id);
+        return;
+      } catch (cause) {
+        // Only hosts without the runs endpoint need the phone's legacy loop.
+        if (!(cause instanceof DaemonError && (cause.status === 404 || cause.status === 405))) throw cause;
+        await controller.run(id, prompt);
+      }
     } catch (cause) {
       cutShort.current.add(id);
       if (activeId.current === id) {
@@ -357,7 +449,7 @@ export function Agent({ voiceHost, credential, hostName, onUnauthorized, onOpenC
         report(cause);
       }
     } finally {
-      void api.session(id).then(({ session: stored }) => {
+      if (!hosted) void api.session(id).then(({ session: stored }) => {
         setSessions((current) => current.map((entry) => entry.id === id ? stored : entry));
         if (activeId.current === id) setActive(stored);
       }).catch(() => undefined);
@@ -371,6 +463,18 @@ export function Agent({ voiceHost, credential, hostName, onUnauthorized, onOpenC
     let prompt = CONTINUE_PROMPT;
     const read = await attempt('Loading task…', async () => {
       const detail = await api.session(id);
+      const runs = await api.runs(id).catch(cause => {
+        if (cause instanceof DaemonError && (cause.status === 404 || cause.status === 405)) return [];
+        throw cause;
+      });
+      const existing = runs.find(run => runIsActive(run.status) || run.status === 'interrupted');
+      if (existing) {
+        if (existing.status === 'interrupted') await api.resume(id, existing.id);
+        prompt = '';
+        setView(viewFromDetail(detail));
+        followRun(id, existing.id);
+        return;
+      }
       const asked = unsentPrompt(view.messages, detail.messages.map((record) => record.payload));
       if (asked === null) return;
       prompt = asked;
@@ -378,14 +482,15 @@ export function Agent({ voiceHost, credential, hostName, onUnauthorized, onOpenC
       await controller.close(id).catch(() => undefined);
       if (activeId.current === id) setView(viewFromDetail(detail));
     });
-    if (read && activeId.current === id) void send(prompt);
+    if (read && prompt && activeId.current === id) void send(prompt);
   }
 
   async function stop() {
     unsend();
     if (!active) return;
     try {
-      await controller.cancel(active.id);
+      if (watch) await api.stop(active.id, watch.run);
+      else await controller.cancel(active.id);
     } catch (cause) {
       report(cause);
     }
@@ -407,6 +512,19 @@ export function Agent({ voiceHost, credential, hostName, onUnauthorized, onOpenC
   const unfinished = !!active && !view.running && !runningElsewhere && !busy && !queued.length &&
     (!!view.error || active.last_run_status === 'failed' || runWasInterrupted(active.last_run_status) || cutShort.current.has(active.id));
   const rows = useMemo(() => transcriptRows(view), [view.messages, view.timeline]);
+  const groups = useMemo(() => {
+    const grouped = new Map<string, TimelineEntry[]>();
+    let group: TimelineEntry[] | undefined;
+    for (const row of rows) {
+      if (row.kind === 'message') {
+        if (row.message.role === 'user') group = undefined;
+      } else {
+        if (!group) grouped.set(row.key, group = []);
+        group.push(row.entry);
+      }
+    }
+    return grouped;
+  }, [rows]);
   const modes = permissionModesFor(capabilities);
   const folders = [...new Set(sessions.flatMap((session) => session.workspace_path ? [session.workspace_path] : []))];
   const status = busy || view.progress || (runningElsewhere ? 'Running elsewhere. Reopen this task to refresh.'
@@ -448,7 +566,14 @@ export function Agent({ voiceHost, credential, hostName, onUnauthorized, onOpenC
       scrollEventThrottle={64} onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) =>
         follower.scrolled({ top: contentOffset.y, contentHeight: contentSize.height, viewHeight: layoutMeasurement.height })} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
       {rows.map((row) => {
-        if (row.kind === 'tool') return <ToolRow key={row.key} entry={row.entry} />;
+        if (row.kind === 'tool') {
+          const group = groups.get(row.key);
+          if (!group) return null;
+          const latest = group.at(-1)!;
+          return <ToolBar key={row.key} label={latest.tool + ' · ' + latest.status} count={group.length}>
+            {group.map(entry => <ToolRow key={entry.toolCallId} entry={entry} />)}
+          </ToolBar>;
+        }
         const message = row.message;
         if (message.role === 'user') {
           return <View key={row.key} style={styles.userBubble}><Text selectable style={styles.body}>{message.text}</Text></View>;
@@ -479,10 +604,10 @@ export function Agent({ voiceHost, credential, hostName, onUnauthorized, onOpenC
       <TextInput accessibilityLabel="Task" placeholder={`Give ${hostName} a task`}
         style={styles.composeInput} value={text} onChangeText={setText} multiline />
       {view.running ? <Pressable accessibilityRole="button" accessibilityLabel="Stop" hitSlop={6} style={styles.send} onPress={() => void stop()}>
-        <Text style={styles.sendText}>■</Text></Pressable> : null}
+        <Square size={15} color={palette.onAccent} fill={palette.onAccent} /></Pressable> : null}
       {!view.running || text.trim() ? <Pressable accessibilityRole="button" accessibilityLabel={locked ? 'Queue task' : 'Send'} hitSlop={6}
         disabled={runningElsewhere || !text.trim()} style={[styles.send, (runningElsewhere || !text.trim()) && styles.disabled]} onPress={submit}>
-        <Text style={styles.sendText}>↑</Text></Pressable> : null}
+        <ArrowUp size={21} color={palette.onAccent} /></Pressable> : null}
     </View>
 
     <Sheet title="Agent model" visible={sheet === 'models'} onClose={() => setSheet(null)}>

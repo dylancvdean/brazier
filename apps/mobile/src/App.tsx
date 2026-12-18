@@ -93,6 +93,7 @@ function Shell({ preferences, onPreferences }: {
   const [banner, setBanner] = useState<{ title: string; body: string; target: NotificationTarget } | null>(null);
   // Agent is mounted on first use and then kept, so a running task survives a visit to Chat.
   const [disabledAgentTools, setDisabledAgentTools] = useState<string[]>(WEB_TOOLS);
+  const [chatModel, setChatModel] = useState('');
   const [agent, setAgent] = useState<'unopened' | 'shown' | 'hidden'>('unopened');
   const [access, setAccess] = useState<Access | null>(null);
   const [storageError, setStorageError] = useState('');
@@ -108,6 +109,7 @@ function Shell({ preferences, onPreferences }: {
   const [modelsRevision, setModelsRevision] = useState(0);
 
   useEffect(() => {
+    setChatModel('');
     setAgent('unopened');
     setDisabledAgentTools(WEB_TOOLS);
   }, [activeId]);
@@ -551,7 +553,7 @@ function Shell({ preferences, onPreferences }: {
         onUnauthorized={reportAccess} onClose={() => setView('chat')} />
     </View> : null}
     <View style={main === 'chat' ? styles.flex : { display: 'none' }}>
-      <Chat hiddenModes={preferences.hiddenModes} titles={preferences.titles} voiceHost={main === 'chat' ? voiceHost : undefined} key={hostId(credential) + userKey(identity)} backend={hostBackend} credential={credential} hostName={name} modelsRevision={modelsRevision}
+      <Chat hiddenModes={preferences.hiddenModes} titles={preferences.titles} voiceHost={main === 'chat' ? voiceHost : undefined} key={hostId(credential) + userKey(identity)} backend={hostBackend} onModel={setChatModel} credential={credential} hostName={name} modelsRevision={modelsRevision}
         disabledTools={preferences.disabledTools} onDisabledTools={(disabledTools) => onPreferences({ disabledTools })}
         onUnauthorized={reportAccess} onOpenSettings={() => setView('settings')} onOpenAgent={() => setAgent('shown')}
         onOpenZots={zotsEnabled ? () => { setZotsOpened(true); setView('zots'); } : undefined}
@@ -561,7 +563,7 @@ function Shell({ preferences, onPreferences }: {
     </View>
     {agent === 'unopened' ? null : <View style={main === 'agent' ? styles.flex : { display: 'none' }}>
       {host.scopes.includes('agent')
-        ? <Agent voiceHost={main === 'agent' ? voiceHost : undefined} key={hostId(credential) + userKey(identity)} credential={credential} hostName={name} onUnauthorized={reportAccess}
+        ? <Agent chatModel={chatModel} voiceHost={main === 'agent' ? voiceHost : undefined} key={hostId(credential) + userKey(identity)} credential={credential} hostName={name} onUnauthorized={reportAccess}
           onOpenChat={() => setAgent('hidden')} onOpenSettings={() => setView('settings')} />
         : <AgentUnavailable hostName={name} userName={host.user?.role === 'member' && !host.user.agent_allowed ? host.user.name : undefined}
           onRetry={() => setRevision((value) => value + 1)} onBack={() => setAgent('hidden')} />}

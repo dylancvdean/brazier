@@ -85,3 +85,29 @@ test('says what to do when the host refuses a folder, and keeps other refusals v
   await assert.rejects(agentApi(host(401, {}), credential).sessions(), (error: DaemonError) => error.status === 401);
   await assert.rejects(agentApi(async () => { throw new Error('offline'); }, credential).sessions(), UnreachableError);
 });
+
+test('remote runs reconnect from the last sequence without starting another task', async () => {
+  const calls: Call[] = [];
+  const api = agentApi(async (url, init) => {
+    calls.push({ url, init });
+    if (url.includes('/events?')) {
+      const frames = [3, 4].map(sequence => 'data: ' + JSON.stringify({
+        type: 'text-delta', sequence, channel: 'reasoning', delta: 'progress',
+      }) + '\n\n');
+      return new Response(frames.join(''));
+    }
+    return Response.json({ id: 'r', status: 'running' });
+  }, credential);
+  const run = await api.start('s/1', 'task');
+  const received: number[] = [];
+  await api.events('s/1', run.id, 3, new AbortController().signal, event => received.push(event.sequence));
+  assert.deepEqual(received, [4]);
+  assert.deepEqual(calls.map(c => [c.init.method, c.url.slice(credential.origin.length)]), [
+    ['POST', '/api/v1/agent/sessions/s%2F1/runs'],
+    ['GET', '/api/v1/agent/sessions/s%2F1/runs/r/events?after=3'],
+  ]);
+  assert.equal(calls[1].init.headers?.authorization, 'Bearer paired-key');
+  assert.deepEqual(JSON.parse(calls[0].init.body!), { text: 'task' });
+  await api.stop('s/1', run.id);
+  assert.match(calls[2].url, /runs\/r\/cancel$/);
+});

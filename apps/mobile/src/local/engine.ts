@@ -6,6 +6,7 @@ import type { InstalledModel } from './models.ts';
 
 /** What Chat needs to produce a reply. A paired host and this device both provide it. */
 export type ChatEngine = {
+  loadedModel?(): Promise<string | null>;
   models(): Promise<Model[]>;
   /** Load the model so the first reply does not wait for it. */
   /** A host says through `onWaiting` when the load is held behind another user's request. */
@@ -45,6 +46,7 @@ export type ChatBackend = ChatEngine & {
   /** On this device: a reason to ask before loading the model, such as one too large for memory. */
   loadWarning?(modelId: string): Promise<string | null>;
   /** On a host: whether it is still writing a reply it will save to the conversation. */
+  turnProgress?(id: string): Promise<import('../api.ts').TurnProgress>;
   turnActive?(id: string, waitSeconds?: number): Promise<boolean>;
   turnState?(id: string, waitSeconds?: number): Promise<'active' | 'idle' | 'unsupported'>;
   /** On a host: stop the reply it is writing for the conversation. */

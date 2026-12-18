@@ -1,12 +1,14 @@
 /** Agent routes of a paired host. Every one of them needs the key's `agent` scope. */
-import { DaemonError, UnreachableError, type Credential } from '../api.ts';
+import { consumeEventStream, CHAT_STALL_MS, DaemonError, UnreachableError, type Credential } from '../api.ts';
 import {
-  agentErrorText, runIsActive, type AgentApproval, type AgentCapabilities, type AgentPermissionMode, type AgentSessionDetail,
+  agentErrorText, runIsActive, type AgentEvent, type AgentApproval, type AgentCapabilities, type AgentPermissionMode, type AgentSessionDetail,
   type AgentSessionSummary, type AgentTool,
 } from './state.ts';
 
-type Init = { method?: string; body?: string; headers?: Record<string, string>; credentials?: 'omit'; redirect?: 'error' };
-export type AgentFetch = (url: string, init: Init) => Promise<Pick<Response, 'ok' | 'status' | 'json'>>;
+type HostRun = { id: string; status: string; error?: string | null };
+type RunEvent = AgentEvent & { sequence: number };
+type Init = { signal?: AbortSignal; method?: string; body?: string; headers?: Record<string, string>; credentials?: 'omit'; redirect?: 'error' };
+export type AgentFetch = (url: string, init: Init) => Promise<Pick<Response, 'ok' | 'status' | 'json'> & { body?: ReadableStream<Uint8Array> | null }>;
 
 export type SessionDraft = {
   title: string; workspace_path: string; model: string; permission_mode: AgentPermissionMode;
@@ -34,9 +36,11 @@ export function agentApi(fetch: AgentFetch, credential: Credential) {
 
   const sessionPath = (id: string) => `/api/v1/agent/sessions/${encodeURIComponent(id)}`;
   const session = (id: string) => call<AgentSessionDetail>(sessionPath(id));
+  const runPath = (id: string, run: string) => sessionPath(id) + '/runs/' + encodeURIComponent(run);
+  const runs = async (id: string) => (await call<{ data: HostRun[] }>(sessionPath(id) + '/runs')).data;
   async function hasLiveRun(id: string): Promise<boolean> {
     try {
-      const { data } = await call<{ data: { status: string }[] }>(sessionPath(id) + '/runs');
+      const data = await runs(id);
       return data.some((run) => runIsActive(run.status));
     } catch (error) {
       if (error instanceof DaemonError && (error.status === 404 || error.status === 405)) return false;
@@ -51,7 +55,21 @@ export function agentApi(fetch: AgentFetch, credential: Credential) {
       .data.filter((tool) => tool.opt_in !== true),
     /** Only the sessions this device started: the host hides everyone else's from a paired key. */
     sessions: async () => (await call<{ data: AgentSessionSummary[] }>('/api/v1/agent/sessions')).data,
-    session,
+    session, runs,
+    start: (id: string, text: string) => call<HostRun>(sessionPath(id) + '/runs', 'POST', { text }),
+    stop: (id: string, run: string) => call<HostRun>(runPath(id, run) + '/cancel', 'POST', {}),
+    resume: (id: string, run: string) => call<HostRun>(runPath(id, run) + '/resume', 'POST', {}),
+    async events(id: string, run: string, after: number, signal: AbortSignal, receive: (event: RunEvent) => void) {
+      const response = await fetch(credential.origin + runPath(id, run) + '/events?after=' + after, {
+        method: 'GET', signal, credentials: 'omit', redirect: 'error',
+        headers: { authorization: 'Bearer ' + credential.apiKey, accept: 'text/event-stream' },
+      });
+      if (!response.ok || !response.body) throw new DaemonError('Cannot follow task (' + response.status + ').', response.status);
+      await consumeEventStream<RunEvent>(response.body, signal, event => {
+        if (!signal.aborted && event.sequence > after) receive(event);
+        return false;
+      }, CHAT_STALL_MS);
+    },
     async openSession(id: string, isRunningHere: () => boolean) {
       let detail = await session(id);
       if (await hasLiveRun(id)) return { detail, runningElsewhere: true, interrupted: false };

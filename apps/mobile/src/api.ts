@@ -110,7 +110,12 @@ export type Attachment = { id: string; name: string; type: string; sha256: strin
 /** What the host and the chosen model can be sent besides text and documents. */
 export type AttachmentSupport = { image: boolean; audio: boolean; video: boolean };
 export type Tool = { name: string; title: string; description?: string; network: boolean; source?: string; server_name?: string };
+export type TurnProgress = {
+  active: boolean;
+  preview?: { text: string; reasoning: string; calls: ToolCall[] } | null;
+};
 export type ToolCall = {
+  pending?: boolean;
   call_id: string; name: string; arguments: string; output: string; is_error: boolean;
   /** Files the tool produced, such as a generated image. */
   media?: { sha256: string; mime_type: string; name?: string | null }[];
@@ -507,6 +512,7 @@ export function daemonClient(fetch: Request, credential: Credential) {
       const user = hostUser(info.user);
       return { displayName: info.daemon.display_name, scopes: info.client.scopes, ...(user ? { user } : {}) };
     },
+    loadedModel: async () => (await json<{ model_id: string | null }>('/api/v1/models/loaded')).model_id,
     async models(): Promise<Model[]> {
       return (await json<{ data: Model[] }>('/v1/models')).data.filter(isChatModel);
     },
@@ -762,7 +768,7 @@ export function daemonClient(fetch: Request, credential: Credential) {
       if (!response.body) throw new DaemonError('The host did not return a chat stream.');
       return consumeChatStream(response.body, signal, events, CHAT_STALL_MS);
     },
-    /** Whether the host is still writing a reply it will save to the conversation. Hosts without this say no. */
+    turnProgress: (id: string) => json<TurnProgress>(turnPath(id) + '?preview=true'),
     async turnActive(id: string, waitSeconds = 0): Promise<boolean> {
       return await this.turnState(id, waitSeconds) === 'active';
     },
@@ -1124,13 +1130,24 @@ export async function consumeZotStream(
   onEvent: (event: ZotChatStreamEvent) => void,
   stallMs?: number,
 ): Promise<void> {
+  return consumeEventStream<ZotChatStreamEvent>(body, signal, parsed => {
+    onEvent(parsed);
+    if (parsed.type === 'error') throw new DaemonError(parsed.message || 'Zot reply failed.');
+    return parsed.type === 'done';
+  }, stallMs, 'Zot reply stopped.');
+}
+
+export async function consumeEventStream<T>(
+  body: ReadableStream<Uint8Array>, signal: AbortSignal, receive: (event: T) => boolean,
+  stallMs?: number, stopped = 'Stream stopped.',
+): Promise<void> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   let completed = false;
   const cancel = () => { void reader.cancel().catch(() => undefined); };
   const checkAbort = () => {
-    if (signal.aborted) throw new DaemonError('Zot reply stopped.');
+    if (signal.aborted) throw new DaemonError(stopped);
   };
   signal.addEventListener('abort', cancel, { once: true });
   try {
@@ -1150,17 +1167,13 @@ export async function consumeZotStream(
         const data = frame.split(/\r?\n/).filter((line) => line.startsWith('data:'))
           .map((line) => line.slice(5).trimStart()).join('\n');
         if (!data) continue;
-        let parsed: ZotChatStreamEvent;
+        let parsed: T;
         try {
-          parsed = JSON.parse(data) as ZotChatStreamEvent;
+          parsed = JSON.parse(data) as T;
         } catch {
           continue;
         }
-        onEvent(parsed);
-        if (parsed.type === 'error') {
-          throw new DaemonError(parsed.message || 'Zot reply failed.');
-        }
-        if (parsed.type === 'done') {
+        if (receive(parsed)) {
           completed = true;
           return;
         }

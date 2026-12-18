@@ -811,3 +811,16 @@ test('Zots API methods hit the automations endpoints, stream SSE events, and bui
   assert.deepEqual(calls[8]?.[2], { status: 'paused' });
   assert.deepEqual(calls[9]?.[2], { notify_webhook_url: 'https://ntfy.sh/new' });
 });
+
+test('remote model and in-progress chat are recovered from the host', async () => {
+  const preview = { text: 'partial', reasoning: 'thinking', calls: [
+    { name: 'read', arguments: '{}', call_id: 'a', output: 'result', is_error: false },
+  ] };
+  const client = daemonClient(async url => {
+    if (url.endsWith('/api/v1/models/loaded')) return Response.json({ model_id: 'm' });
+    assert.equal(url, origin + '/api/v1/conversations/c%201/turn?preview=true');
+    return Response.json({ active: true, preview });
+  }, credential);
+  assert.equal(await client.loadedModel(), 'm');
+  assert.deepEqual(await client.turnProgress('c 1'), { active: true, preview });
+});

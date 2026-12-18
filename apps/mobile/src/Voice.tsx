@@ -1,3 +1,4 @@
+import { Mic } from 'lucide-react-native';
 import { useEffect, useRef, useState } from 'react';
 import { AppState, NativeEventEmitter, NativeModules, PermissionsAndroid, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 import type { daemonClient } from './api.ts';
@@ -222,7 +223,7 @@ export function VoiceButton({ host, mode, insert, disabled }: {
     {mode === 'setup' ? <Action label="Voice" quiet onPress={() => setOpen(true)} /> :
       mode === 'voice' ? <Pressable accessibilityRole="button" accessibilityLabel="Start full-duplex voice chat"
         disabled={disabled} style={styles.send} onPress={() => setOpen(true)}><Waveform primary /></Pressable>
-        : <IconButton glyph="🎙" label="Dictate" disabled={disabled} onPress={() => setOpen(true)} />}
+        : <IconButton icon={Mic} label="Dictate" disabled={disabled} onPress={() => setOpen(true)} />}
     {open ? <VoiceSheet host={host} mode={mode} close={() => setOpen(false)} insert={insert} /> : null}
   </>;
 }

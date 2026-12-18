@@ -287,7 +287,8 @@ export function applyEvent(view: AgentView, event: AgentEvent): AgentView {
       return isVisible(event.message) ? { ...next, messages: [...next.messages, event.message] } : next;
     }
     case 'run-completed':
-      return { ...stopped(view, event.timestamp), summary: event.summary };
+      // Desktop hosts send a text summary and separate counts, older cores send an object.
+      return { ...stopped(view, event.timestamp), summary: typeof event.summary === 'object' ? event.summary : null };
     case 'run-cancelled':
       return stopped(view, event.timestamp);
     case 'run-failed':

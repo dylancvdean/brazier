@@ -1,3 +1,4 @@
+import { ArrowUp, Square, Paperclip, Wrench, CircleOff } from 'lucide-react-native';
 import { friendlyName } from './hostModels.ts';
 import { offerVoice } from './voice.ts';
 import { HostPreferences } from './HostPreferences.tsx';
@@ -28,12 +29,29 @@ import { forgetBlobFile } from './blobFiles.ts';
 import { MediaList } from './Media.tsx';
 import { pickFiles, pickLibraryMedia, type PickedFile } from './photos.ts';
 import { useTheme } from './theme.ts';
-import { Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
+import { Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, ToolBar, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
+
+// Keep one expandable list for all rounds of a reply.
+function groupCalls(messages: readonly Message[], calls: Map<string, ToolCall[]>) {
+  const groups = new Map<string, ToolCall[]>();
+  let group: ToolCall[] | undefined;
+  for (const message of messages) {
+    if (message.role === 'user') group = undefined;
+    const round = calls.get(message.id);
+    if (!round?.length) continue;
+    if (!group) groups.set(message.id, group = []);
+    else groups.set(message.id, []);
+    group.push(...round);
+  }
+  return groups;
+}
 
 function ToolCalls({ calls }: { calls: readonly ToolCall[] }) {
   const styles = useStyles();
   const [open, setOpen] = useState<string | null>(null);
-  return <>{calls.map((call) => <Pressable key={call.call_id} accessibilityRole="button" style={styles.card}
+  const latest = calls.find(call => call.pending) ?? calls.at(-1);
+  if (!latest) return null;
+  return <ToolBar label={latest.name + (latest.pending ? '…' : latest.is_error ? ' failed' : '')} count={calls.length}>{calls.map((call) => <Pressable key={call.call_id} accessibilityRole="button" style={styles.card}
     onPress={() => setOpen(open === call.call_id ? null : call.call_id)}>
     <Text style={call.is_error ? styles.error : styles.listMeta}>
       {call.is_error ? '✕' : '⚙'} {call.name}{call.is_error ? ' failed' : ''}</Text>
@@ -41,7 +59,7 @@ function ToolCalls({ calls }: { calls: readonly ToolCall[] }) {
       <Text selectable style={styles.mono}>{call.arguments}</Text>
       {call.output ? <Text selectable style={styles.mono}>{call.output.slice(0, 4000)}</Text> : null}
     </> : null}
-  </Pressable>)}</>;
+  </Pressable>)}</ToolBar>;
 }
 
 const reasoningMetadata = (reasoning?: string | null) =>
@@ -97,13 +115,13 @@ function BranchSwitch({ messages, id, disabled, onSelect }: {
  * run on the phone. A device agent has an isolated workspace for each task.
  */
 export function Chat({
-  hiddenModes = [], titles, voiceHost, backend: api, workspace, credential, hostName, modelsRevision = 0, disabledTools, onDisabledTools, onUnauthorized, onOpenSettings,
+  hiddenModes = [], titles, voiceHost, backend: api, onModel, workspace, credential, hostName, modelsRevision = 0, disabledTools, onDisabledTools, onUnauthorized, onOpenSettings,
   onOpenGenerate, onOpenAgent, onOpenZots, zotUnreadCount = 0, requestedConversation = null, onOpenModels, location,
 }: {
   hiddenModes?: string[];
   titles?: 'always' | 'fast' | 'never';
   voiceHost?: VoiceHost;
-  backend: ChatBackend; workspace?: AgentWorkspace; credential: Credential | null; hostName: string; modelsRevision?: number;
+  backend: ChatBackend; onModel?: (id: string) => void; workspace?: AgentWorkspace; credential: Credential | null; hostName: string; modelsRevision?: number;
   disabledTools: readonly string[];
   onDisabledTools: (names: string[]) => void; onUnauthorized: (error: unknown) => void; onOpenSettings: () => void;
   onOpenGenerate: () => void; onOpenAgent: () => void; onOpenZots?: () => void; zotUnreadCount?: number;
@@ -121,6 +139,7 @@ export function Chat({
   };
   const [models, setModels] = useState<Model[]>([]);
   const [model, setModel] = useState('');
+  useEffect(() => { onModel?.(model); }, [model, onModel]);
   const [selected, setSelected] = useState<Conversation | null>(null);
   const [hostDefault, setDefault] = useState('');
   const management = voiceHost?.manage ? voiceHost.client : undefined;
@@ -234,11 +253,11 @@ export function Chat({
     setError('');
     try {
       // A host too old to list tools still chats; it just offers none.
-      const [available, history, offered] = await Promise.all([
+      const [available, history, offered, loaded] = await Promise.all([
         api.models(), api.conversations(), api.tools().catch((cause) => {
           if (cause instanceof DaemonError && cause.status === 401) throw cause;
           return [];
-        }),
+        }), api.loadedModel?.().catch(() => null),
       ]);
       setTools(offered);
       setModels(available);
@@ -248,7 +267,8 @@ export function Chat({
         setEditing(null);
         show([], []);
       }
-      if (model && !available.some(({ id }) => id === model)) setModel('');
+      setModel(current => available.some(({ id }) => id === current) ? current
+        : loaded && available.some(({ id }) => id === loaded) ? loaded : '');
     } catch (cause) {
       report(cause);
     } finally {
@@ -290,7 +310,17 @@ export function Chat({
       // A wait that fails is asked again: the network is often not back the moment the app is.
       for (let failures = 0; active && mounted.current && shownChat.current?.id === chat.id;) {
         try {
-          active = await api.turnActive(chat.id, 20);
+          const progress = await api.turnProgress?.(chat.id);
+          if (progress?.preview) {
+            if (!mounted.current || shownChat.current?.id !== chat.id) return true;
+            setThinking(progress.preview.reasoning);
+            setStreamed(progress.preview.text);
+            setRunning(progress.preview.calls);
+            await new Promise(resolve => setTimeout(resolve, 750));
+          } else {
+            // Older hosts support waiting but have no live preview.
+            active = progress?.active === false ? false : await api.turnActive(chat.id, 20);
+          }
           failures = 0;
         } catch (cause) {
           if ((cause instanceof DaemonError && cause.status !== undefined) || (failures += 1) > 20) throw cause;
@@ -307,6 +337,9 @@ export function Chat({
       clearInterval(turnQueue);
       if (hostTurn.current?.id === chat.id) {
         hostTurn.current = null;
+        setThinking('');
+        setStreamed('');
+        setRunning([]);
         setStatus('');
         setBusy((current) => current === 'Generating…' ? '' : current);
       }
@@ -321,12 +354,17 @@ export function Chat({
       cancelCompletionNotice(watchedJob.current);
       watchedJob.current = null;
     }
-    // A stream open when the app was suspended is usually dead without saying so: wait for the saved reply instead.
+    // A stream open when the app was suspended is usually dead without saying so: follow the host’s live preview instead.
     // A host too old to save replies is left alone: its stream is the only copy.
     const turn = currentTurn.current;
     const chat = hostTurn.current;
     if (chat && turn) {
-      void api.turnState?.(chat.id).then((state) => {
+      if (!api.turnState) return;
+      void withReconnect({
+        attempt: () => api.turnState!(chat.id),
+        transient: cause => !(cause instanceof DaemonError) || cause.status === undefined,
+        wanted: () => mounted.current && currentTurn.current === turn,
+      }).then((state) => {
         if (state === 'unsupported' || currentTurn.current !== turn) return;
         detached.current = true;
         turn.abort();
@@ -682,7 +720,13 @@ export function Chat({
         },
         onToken: (token) => { setStatus(''); setStreamed((text) => text + token); },
         onReasoning: (text) => { thought += text; setStatus(''); setThinking(thought); },
-        onToolCall: (call) => { calls.push(call); setRunning([...calls]); setStatus(''); },
+        onToolCall: (call) => {
+          const index = calls.findIndex(item => item.pending && item.call_id === call.call_id);
+          if (index < 0) calls.push(call);
+          else calls[index] = call;
+          setRunning([...calls]);
+          setStatus('');
+        },
         onStatus: (text, queued) => setStatus(queued ? waitingForTurn(hostName) : text),
         onSaved: (stored) => { hostSaved = stored; },
         onTranscript: (message) => {
@@ -691,9 +735,9 @@ export function Chat({
             thought = '';
             setThinking('');
             setStreamed('');
-            // A device runs the calls itself, one after another; a host names its calls as they stream.
-            if (local) setStatus(`Calling ${toolCallsOf([{ ...message, id: '', parent_id: null }]).get('')
-              ?.map(({ name }) => name).join(', ') ?? 'a tool'}…`);
+            const pending = toolCallsOf([{ ...message, id: '', parent_id: null }]).get('') ?? [];
+            calls.push(...pending.map(call => ({ ...call, pending: true })));
+            setRunning([...calls]);
           } else transcript.push(message);
         },
       }, enabledTools.map(({ name }) => name), workspace ? { conversation: chat.id, parent: user.id } : saving);
@@ -736,7 +780,6 @@ export function Chat({
         (detached.current || !(cause instanceof DaemonError) || cause.status === undefined || cause.status === 409);
       if (lost) {
         currentTurn.current = null;
-        setStreamed(''); setRunning([]);
         if (await follow(opened!, known).catch(() => false)) {
           // What the host saved of a reply that was stopped elsewhere, or failed, is not an answer: the queue waits.
           const ends = shown.current.slice(known).map(({ status }) => status);
@@ -785,7 +828,7 @@ export function Chat({
   const launch = !hiddenModes.includes('Voice') && offerVoice(voiceHost?.features, !messages.length && !tree.length, draft,
     !idle || !!editing || !!attaching || !!attachments.length || !!streamed || !!thinking || incognito);
   const sendable = !!draft.trim() || attachments.length > 0;
-  const savedCalls = useMemo(() => toolCallsOf(messages), [messages]);
+  const savedCalls = useMemo(() => groupCalls(messages, toolCallsOf(messages)), [messages]);
   const savedMedia = useMemo(() => mediaByMessage(messages), [messages]);
   const toggleTool = (name: string) => onDisabledTools(disabledTools.includes(name)
     ? disabledTools.filter((other) => other !== name) : [...disabledTools, name]);
@@ -880,7 +923,7 @@ export function Chat({
         return [<View key={message.id} style={styles.assistant}>
           <Reasoning text={reasoningOf(message)} />
           {text ? <Markdown text={text} /> : null}
-          {calls ? <ToolCalls calls={calls} /> : null}
+          {calls?.length ? <ToolCalls calls={calls} /> : null}
           {media && credential ? <MediaList credential={credential} blobs={media} /> : null}
         </View>, under];
       })}
@@ -914,17 +957,17 @@ export function Chat({
       </Pressable>)}
     </View> : null}
     <View style={styles.composer}>
-      {api.uploadAttachment || local ? <IconButton glyph="📎" label="Attach files" disabled={!!attaching} onPress={() => setShowAttach(true)} /> : null}
-      {offeredTools.length ? <IconButton glyph={enabledTools.length ? '⚙' : '⊘'}
+      {api.uploadAttachment || local ? <IconButton icon={Paperclip} label="Attach files" disabled={!!attaching} onPress={() => setShowAttach(true)} /> : null}
+      {offeredTools.length ? <IconButton icon={enabledTools.length ? Wrench : CircleOff}
         disabled={!!workspace && !!busy} label={`Tools, ${enabledTools.length} of ${offeredTools.length} on`} onPress={() => setShowTools(true)} /> : null}
       {voiceHost ? <VoiceButton host={voiceHost} mode="dictate" disabled={!idle} insert={insert} /> : null}
       <TextInput accessibilityLabel="Message" placeholder={workspace ? 'Describe a task' : local ? 'Message a model on this device' : `Message ${hostName}`}
         style={styles.composeInput} value={draft} onChangeText={setDraft} multiline />
       {generating ? <Pressable accessibilityRole="button" accessibilityLabel="Stop" hitSlop={6} style={styles.send}
-        onPress={stop}><Text style={styles.sendText}>■</Text></Pressable> : null}
+        onPress={stop}><Square size={15} color={palette.onAccent} fill={palette.onAccent} /></Pressable> : null}
       {launch && voiceHost ? <VoiceButton host={voiceHost} mode="voice" insert={insert} /> : !generating || sendable ? <Pressable accessibilityRole="button" accessibilityLabel={busy ? 'Queue message' : 'Send'} hitSlop={6}
         disabled={!sendable || !!attaching || (!model && !busy)} style={[styles.send, (!sendable || !!attaching || (!model && !busy)) && styles.disabled]}
-        onPress={submit}><Text style={styles.sendText}>↑</Text></Pressable> : null}
+        onPress={submit}><ArrowUp size={21} color={palette.onAccent} /></Pressable> : null}
     </View>
 
     {voiceHost && voiceSetup ? <VoiceSheet host={voiceHost} mode="setup" close={() => setVoiceSetup(false)} insert={insert} /> : null}

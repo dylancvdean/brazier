@@ -1,3 +1,4 @@
+import { ChevronDown, ChevronRight, Wrench, type LucideIcon } from 'lucide-react-native';
 import { useEffect, useMemo, useRef, useState, type ComponentPropsWithRef, type ReactNode } from 'react';
 import {
   ActivityIndicator, Dimensions, Keyboard, KeyboardAvoidingView, LayoutAnimation, Modal, Platform, Pressable, SafeAreaView, StatusBar, StyleSheet, Text,
@@ -153,13 +154,29 @@ export function Queued({ messages, onRemove }: { messages: string[]; onRemove: (
   </Pressable>)}</>;
 }
 
-export function IconButton({ glyph, label, onPress, disabled }: {
-  glyph: string; label: string; onPress: () => void; disabled?: boolean;
+export function ToolBar({ label, count, children }: { label: string; count: number; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const styles = useStyles();
+  const palette = useTheme();
+  const Chevron = open ? ChevronDown : ChevronRight;
+  return <View>
+    <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} onPress={() => setOpen(!open)}
+      style={[styles.row, { minHeight: 40, flexWrap: 'nowrap' }]}>
+      <Wrench size={16} color={palette.soft} />
+      <Text numberOfLines={1} style={[styles.listMeta, styles.flex]}>{label} · {count} {count === 1 ? 'call' : 'calls'}</Text>
+      <Chevron size={18} color={palette.soft} />
+    </Pressable>
+    {open ? children : null}
+  </View>;
+}
+
+export function IconButton({ glyph, icon: Icon, label, onPress, disabled }: {
+  glyph?: string; icon?: LucideIcon; label: string; onPress: () => void; disabled?: boolean;
 }) {
   const styles = useStyles();
   return <Pressable accessibilityRole="button" accessibilityLabel={label} disabled={disabled} onPress={onPress}
     accessibilityState={{ disabled: !!disabled }} hitSlop={4} style={[styles.iconButton, disabled && styles.disabled]}>
-    <Text maxFontSizeMultiplier={barTextScale} style={styles.iconText}>{glyph}</Text>
+    {Icon ? <Icon size={21} color={styles.iconText.color} /> : <Text maxFontSizeMultiplier={barTextScale} style={styles.iconText}>{glyph}</Text>}
   </Pressable>;
 }
 
