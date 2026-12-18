@@ -221,7 +221,14 @@ pub fn plan(request: BuildPlanRequest) -> anyhow::Result<BuildPlan> {
                 "-C".into(),
                 "{source}".into(),
                 "checkout".into(),
-                "--detach".into(),
+                // A non-default branch exists only as origin/<branch> after
+                // cloning. Git creates its local tracking branch on checkout,
+                // which conflicts with --detach. Tags and SHAs detach naturally.
+                if request.revision.is_empty() {
+                    "--detach".into()
+                } else {
+                    "--guess".into()
+                },
                 if request.revision.is_empty() {
                     "HEAD".into()
                 } else {
@@ -324,6 +331,74 @@ mod tests {
         .unwrap();
         assert!(plan.trusted_origin);
         assert!(plan.warning.is_none());
+    }
+
+    #[test]
+    fn checkout_populates_a_fresh_clone_for_branches_tags_and_commits() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(temp.path())
+                .args(["-c", "core.hooksPath=", "-c", "commit.gpgSign=false"])
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-b", "main", "upstream"]);
+        let file = temp.path().join("upstream/version");
+        std::fs::write(&file, "default").unwrap();
+        git(&["-C", "upstream", "add", "version"]);
+        git(&["-C", "upstream", "commit", "-m", "default"]);
+        git(&["-C", "upstream", "checkout", "-b", "mistral5"]);
+        std::fs::write(&file, "fork").unwrap();
+        git(&["-C", "upstream", "commit", "-am", "fork"]);
+        git(&["-C", "upstream", "tag", "v1"]);
+        let sha = git(&["-C", "upstream", "rev-parse", "HEAD"]);
+        git(&["-C", "upstream", "checkout", "main"]);
+
+        for (i, revision) in ["mistral5", "origin/mistral5", "v1", &sha, "main", ""]
+            .iter()
+            .enumerate()
+        {
+            let source = format!("source {i}");
+            git(&["clone", "--no-checkout", "upstream", &source]);
+            let plan = plan(BuildPlanRequest {
+                engine: "llama.cpp".into(),
+                repository: "https://github.com/example/llama.cpp".into(),
+                revision: revision.to_string(),
+                platform: "macos-arm64".into(),
+                target: "cpu".into(),
+            })
+            .unwrap();
+            let args: Vec<_> = plan.checkout[1]
+                .args
+                .iter()
+                .map(|arg| {
+                    if arg == "{source}" {
+                        source.as_str()
+                    } else {
+                        arg.as_str()
+                    }
+                })
+                .collect();
+            git(&args);
+            let expected = if matches!(*revision, "main" | "") {
+                "default"
+            } else {
+                "fork"
+            };
+            assert_eq!(
+                std::fs::read_to_string(temp.path().join(source).join("version")).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]

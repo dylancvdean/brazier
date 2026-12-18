@@ -2778,9 +2778,16 @@ async fn model_picker_shows_quant_and_loads_the_original_id(cx: &mut TestAppCont
         });
         w.render_frame(cx);
         let entry = w.find(("entry", 0usize));
-        assert!(entry.label().unwrap().starts_with("Inkling 2 Mini · Q4_K_M"));
+        assert!(
+            entry
+                .label()
+                .unwrap()
+                .starts_with("Inkling 2 Mini · Q4_K_M")
+        );
         w.click(("entry", 0usize), cx);
-        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::Load(actual))) if actual == id));
+        assert!(
+            matches!(requests.try_recv(), Ok(Job::Work(Command::Load(actual))) if actual == id)
+        );
         view.update(cx, |v, cx| finish_model_load(v, id, w, cx));
         w.render_frame(cx);
         assert_eq!(w.find("picker").label(), Some("Inkling 2 Mini · Q4_K_M"));
@@ -5091,19 +5098,28 @@ async fn configure_unsaved_changes_require_confirmation_before_leaving(cx: &mut 
 async fn download_models_expands_versions_and_queues_the_whole_selection(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         let repo = "bartowski/Inkling-2-Mini-GGUF";
-        let parts = ["Inkling-2-Mini-Q4-00001-of-00002.gguf", "Inkling-2-Mini-Q4-00002-of-00002.gguf"];
+        let parts = [
+            "Inkling-2-Mini-Q4-00001-of-00002.gguf",
+            "Inkling-2-Mini-Q4-00002-of-00002.gguf",
+        ];
         view.update(cx, |v, cx| {
             v.page = Page::Discover;
             v.manage.discover_for_engine = "llama.cpp".into();
             v.manage.discover_results = json!({"data":[{"id":repo}]});
-            v.manage.hub_files.insert(repo.into(), json!({
-                "data":[{"path":parts[0]}, {"path":parts[1]}],
-                "projector_filename":"mmproj.gguf"
-            }));
+            v.manage.hub_files.insert(
+                repo.into(),
+                json!({
+                    "data":[{"path":parts[0]}, {"path":parts[1]}],
+                    "projector_filename":"mmproj.gguf"
+                }),
+            );
             cx.notify();
         });
         w.render_frame(cx);
-        assert_eq!(w.find(("hub-toggle", 0usize)).label(), Some("Choose version"));
+        assert_eq!(
+            w.find(("hub-toggle", 0usize)).label(),
+            Some("Choose version")
+        );
         w.click(("hub-toggle", 0usize), cx);
         assert!(w.try_find(("hub-quant", 1usize)).is_none());
         w.click(("hub-quant", 0usize), cx);

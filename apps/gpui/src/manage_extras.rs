@@ -2119,7 +2119,9 @@ impl Desktop {
                             "message": "Compiling…",
                             "percent": event["percent"].clone(),
                         });
-                    } else if let Some(build_id) = event["result"]["build_id"].as_str() {
+                    } else if phase == "build"
+                        && let Some(build_id) = event["result"]["build_id"].as_str()
+                    {
                         v.manage.build_id = Some(build_id.to_owned());
                         v.manage.build_progress = event.clone();
                     } else if phase == "error" {

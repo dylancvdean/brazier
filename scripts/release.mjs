@@ -58,7 +58,6 @@ function requireAvailableTag(tag) {
 }
 
 function prepare() {
-  requireCleanCheckout()
   const version = currentVersion()
   parsedVersion(version)
   const next = nextBetaVersion(version, bump)
@@ -82,7 +81,6 @@ function prepare() {
 }
 
 function publish() {
-  requireCleanCheckout()
   const version = currentVersion()
   parsedVersion(version)
   const tag = `v${version}`
@@ -104,5 +102,7 @@ function publish() {
   console.log(`Published ${tag}; the gated release workflow now owns packaging and publication.`)
 }
 
+requireCleanCheckout()
+execFileSync('cargo', ['fmt', '--all', '--check'], { cwd: root, stdio: 'inherit' })
 if (mode === 'prepare') prepare()
 else publish()

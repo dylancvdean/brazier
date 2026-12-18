@@ -9843,11 +9843,21 @@ async fn build_runtime(
             );
             return;
         }
+        let (terminal_tx, terminal_rx) = tokio::sync::oneshot::channel();
+        let mut terminal_tx = Some(terminal_tx);
         let result = builds::run_build_with_progress(
             &data_dir,
             request,
             &active_builds,
             Box::new(move |event| {
+                // The job must settle and the runtime must activate before the
+                // SSE stream closes on its first terminal event.
+                if event.done == Some(true) {
+                    if let Some(sender) = terminal_tx.take() {
+                        let _ = sender.send(event);
+                    }
+                    return;
+                }
                 let db = progress_db.clone();
                 let job_id = progress_job_id.clone();
                 if let Some(build_id) = event
@@ -9906,10 +9916,12 @@ async fn build_runtime(
                 activate_newly_built_runtime(&cache_state, &binary).await;
                 push_progress(
                     &tx,
-                    ProgressEvent::done(json!({
-                        "binary": binary.display().to_string(),
-                        "status": "ready"
-                    })),
+                    terminal_rx.await.unwrap_or_else(|_| {
+                        ProgressEvent::done(json!({
+                            "binary": binary.display().to_string(),
+                            "status": "ready"
+                        }))
+                    }),
                 );
             }
             Err(report) => {
