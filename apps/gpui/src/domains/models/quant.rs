@@ -151,7 +151,7 @@ pub(super) fn variant_label(repo: &str, group: &QuantGroup) -> String {
         .unwrap_or(&base);
     let tail = name
         .get(..base.len())
-        .filter(|prefix| prefix.eq_ignore_ascii_case(&base))
+        .filter(|prefix| prefix.eq_ignore_ascii_case(base))
         .map(|_| name[base.len()..].trim_start_matches(['-', '_', '.']))
         .unwrap_or(name);
     if tail.is_empty() {
