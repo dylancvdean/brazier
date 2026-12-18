@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { AppState, NativeEventEmitter, NativeModules, PermissionsAndroid, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { AppState, NativeEventEmitter, NativeModules, PermissionsAndroid, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 import type { daemonClient } from './api.ts';
 import { voiceStream } from './voiceStream.ts';
 import { decode, wav } from './pcm.ts';
 import { canDictate, voiceUrl, type AudioFeatures, type VoiceSession } from './voice.ts';
 import { useTheme } from './theme.ts';
 import { SettingSwitch } from './SettingsUI.tsx';
-import { Action, ErrorText, IconButton, Sheet, errorText, useStyles } from './ui.tsx';
+import { Action, ErrorText, IconButton, Sheet, errorText, TextInput, useStyles } from './ui.tsx';
 
 type Client = ReturnType<typeof daemonClient>;
 export type VoiceHost = { client: Client; features: AudioFeatures; origin: string; manage: boolean; name: string; asr?: 'batch' | 'streaming' };

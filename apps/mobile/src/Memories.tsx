@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
-import { Alert, FlatList, Switch, Text, TextInput, View } from 'react-native';
+import { Alert, FlatList, Text, View } from 'react-native';
 import { DaemonError } from './api.ts';
 import type { Memory, MemoryPreference } from './memories.ts';
-import { useTheme } from './theme.ts';
-import { Action, barTextScale, Busy, ErrorText, errorText, IconButton, useStyles } from './ui.tsx';
+import { SettingSwitch } from './SettingsUI.tsx';
+import { Action, barTextScale, Busy, ErrorText, errorText, IconButton, TextInput, useStyles } from './ui.tsx';
 
 export type MemoryClient = {
   memories(query?: string, limit?: number): Promise<Memory[]>;
@@ -18,7 +18,6 @@ export function Memories({ client, onDevice, hostName, onClose }: {
   client: MemoryClient | null; onDevice: boolean; hostName: string; onClose: () => void;
 }) {
   const styles = useStyles();
-  const palette = useTheme();
   const [memories, setMemories] = useState<Memory[] | null>(null);
   const [query, setQuery] = useState('');
   const [error, setError] = useState('');
@@ -87,10 +86,9 @@ export function Memories({ client, onDevice, hostName, onClose }: {
             <Text style={styles.listMeta}>{enabled ? 'On for you on this host, on every device you use.'
               : 'Off. Nothing below is used in your chats, and nothing new is saved.'}</Text>
           </View>
-          <Switch accessibilityLabel="Use memory in my chats" value={enabled} disabled={saving} onValueChange={toggle}
-            trackColor={{ true: palette.accent }} />
+          <SettingSwitch accessibilityLabel="Use memory in my chats" value={enabled} disabled={saving} onValueChange={toggle} />
         </View>}
-        <TextInput accessibilityLabel="Search memories" placeholder="Search memories" placeholderTextColor={palette.muted}
+        <TextInput accessibilityLabel="Search memories" placeholder="Search memories"
           autoCapitalize="none" autoCorrect={false} style={styles.input} value={query} onChangeText={setQuery} />
         {error ? <ErrorText message={error} /> : null}
         {memories === null && !error ? <Busy inline label="Loading memories…" /> : null}

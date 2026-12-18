@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Alert, Pressable, ScrollView, Text, View } from 'react-native';
 import type { Conversation } from './api.ts';
 import { conversationDay } from './conversationDates.ts';
 import type { ChatBackend } from './local/engine.ts';
 import { useTheme } from './theme.ts';
-import { dragDismiss, errorText, IconButton, useStyles } from './ui.tsx';
+import { dragDismiss, errorText, IconButton, TextInput, useStyles } from './ui.tsx';
 
 /**
  * The drawer's conversations: search by title or message text, open, rename and delete. The same for a host's
@@ -89,7 +89,7 @@ export function Conversations({ task, api, conversations, selectedId, disabled, 
   return <View style={styles.flex}>
     {conversations.length ? <View style={{ paddingHorizontal: 18, paddingTop: 8 }}>
       <TextInput accessibilityLabel="Search conversations" style={styles.input} value={query} onChangeText={setQuery}
-        placeholder="Search conversations" placeholderTextColor={palette.muted} autoCapitalize="none"
+        placeholder="Search conversations" autoCapitalize="none"
         autoCorrect={false} clearButtonMode="while-editing" returnKeyType="search" />
     </View> : null}
     <ScrollView style={styles.flex} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>

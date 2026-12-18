@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Alert, Keyboard, KeyboardAvoidingView, Linking, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { Alert, Keyboard, KeyboardAvoidingView, Linking, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 import type { Model } from './api.ts';
 import {
   catalogue, choiceFit, fitNote, quantisation, recommend, suggestedChoice, type CatalogueEntry, type Recommendation,
@@ -17,7 +17,7 @@ import {
   type SearchFormat, type SearchPage, type SearchRequest, type SearchResult, type SearchSort,
 } from './local/search.ts';
 import { useTheme } from './theme.ts';
-import { Action, barTextScale, dragDismiss, errorText, IconButton, useStyles } from './ui.tsx';
+import { Action, barTextScale, dragDismiss, errorText, IconButton, TextInput, useStyles } from './ui.tsx';
 
 const runtimeNames: Record<RuntimeId, string> = { 'llama.cpp': 'llama.cpp', mlx: 'MLX', apple: 'Apple Intelligence', 'sd.cpp': 'stable-diffusion.cpp · images',
 };
@@ -317,7 +317,7 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
       {format ? <>
         <Text style={styles.section} onLayout={(event) => { searchTop.current = event.nativeEvent.layout.y; }}>Search Hugging Face</Text>
         <TextInput accessibilityLabel="Search Hugging Face models" autoCapitalize="none" autoCorrect={false} style={styles.input}
-          placeholder="Search, or paste owner/name" placeholderTextColor={palette.muted} value={query} onChangeText={setQuery}
+          placeholder="Search, or paste owner/name" value={query} onChangeText={setQuery}
           onSubmitEditing={() => { if (text && format) { setSearching(true); search.request({ query: text, format, sort, key }, true); } }}
           onFocus={() => { focused.current = true; toSearch(); }} onBlur={() => { focused.current = false; }}
           returnKeyType="search" clearButtonMode="while-editing" />

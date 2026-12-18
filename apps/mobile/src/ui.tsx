@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ComponentPropsWithRef, type ReactNode } from 'react';
 import {
   ActivityIndicator, Dimensions, Keyboard, KeyboardAvoidingView, LayoutAnimation, Modal, Platform, Pressable, SafeAreaView, StatusBar, StyleSheet, Text,
-  useWindowDimensions, View,
+  TextInput as NativeTextInput, useWindowDimensions, View,
 } from 'react-native';
 import { keyboardInset } from './navigation.ts';
 import { useTheme, type Palette } from './theme.ts';
@@ -116,6 +116,21 @@ export type Styles = ReturnType<typeof makeStyles>;
 export function useStyles(): Styles {
   const palette = useTheme();
   return useMemo(() => makeStyles(palette), [palette]);
+}
+
+export function TextInput({ style, ...props }: ComponentPropsWithRef<typeof NativeTextInput>) {
+  const palette = useTheme();
+  const styles = useStyles();
+  return <NativeTextInput
+    style={style ?? styles.input}
+    placeholderTextColor={palette.muted}
+    keyboardAppearance={palette.dark ? 'dark' : 'light'}
+    selectionColor={Platform.OS === 'ios' ? palette.accent : `${palette.accent}47`}
+    selectionHandleColor={palette.accent}
+    cursorColor={palette.accent}
+    underlineColorAndroid="transparent"
+    {...props}
+  />;
 }
 
 export function Action({ label, onPress, disabled, quiet = false, danger = false }: {

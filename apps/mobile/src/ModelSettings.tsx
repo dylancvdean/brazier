@@ -1,6 +1,6 @@
 import { SettingSwitch, SettingDescription, SettingsCard } from './SettingsUI.tsx';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, BackHandler, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { Alert, BackHandler, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 import { type daemonClient, DaemonError, UnreachableError } from './api.ts';
 import { engineLabel, modelEngine, modelName, type ChatTemplate, type DraftOptions, type HostModel } from './hostModels.ts';
 import {
@@ -10,7 +10,7 @@ import {
 } from './modelSettings.ts';
 import { withReconnect } from './reconnect.ts';
 import { useTheme } from './theme.ts';
-import { Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Sheet, useStyles } from './ui.tsx';
+import { Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Sheet, TextInput, useStyles } from './ui.tsx';
 
 type Client = ReturnType<typeof daemonClient>;
 type Choice = { value: string; label: string };
@@ -126,8 +126,7 @@ export function ModelSettings({ client, model, kind, profile, defaults, models, 
     ]);
 
   const { name } = modelName(model);
-  const input = { placeholderTextColor: palette.muted, keyboardAppearance: palette.dark ? 'dark' as const : 'light' as const,
-    autoCapitalize: 'none' as const, autoCorrect: false };
+  const input = { autoCapitalize: 'none' as const, autoCorrect: false };
   const label = (field: Field) => <Text style={styles.label}>{field.label}</Text>;
   const hint = (field: Field) => field.hint ? <Text style={styles.listMeta}>{field.hint}</Text> : null;
   const choiceRow = (field: Field, shown: string, choices: Choice[], current: string, onPick: (value: string) => void) =>

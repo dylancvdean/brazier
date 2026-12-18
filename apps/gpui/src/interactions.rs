@@ -2302,14 +2302,24 @@ async fn chat_voice_only_starts_from_an_empty_first_turn(cx: &mut TestAppContext
         });
         w.render_frame(cx);
         w.click("chat-voice", cx);
-        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::Visit(Page::Voice)))));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Visit(Page::Voice)))
+        ));
         view.update(cx, |v, cx| {
-            v.receive(Event::Panel(Page::Voice, voice_panel_fixture(true), String::new()), w, cx);
+            v.receive(
+                Event::Panel(Page::Voice, voice_panel_fixture(true), String::new()),
+                w,
+                cx,
+            );
         });
-        assert!(matches!(requests.try_recv(), Ok(Job::Controlled(Command::Voice(
+        assert!(
+            matches!(requests.try_recv(), Ok(Job::Controlled(Command::Voice(
             crate::domains::voice::types::VoiceAction::Start(config)
-        ), _)) if config.persona == "Be concise."));
-    }).await;
+        ), _)) if config.persona == "Be concise.")
+        );
+    })
+    .await;
 }
 
 #[gpui_kit::test]

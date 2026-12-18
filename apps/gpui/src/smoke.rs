@@ -117,10 +117,15 @@ pub async fn run() -> Result<()> {
 // Exercise real AppKit appearance notifications without changing system preferences.
 #[cfg(target_os = "macos")]
 pub fn appearance(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    use crate::ember::{PALETTES, hex};
     use gpui_kit::{
+        Hsla,
         WindowAppearance::{Dark, Light},
         component::{ActiveTheme, ThemeMode},
+        rgb, rgba,
     };
+    let (dark, light, _, fill) =
+        crate::settings::appearance::colors(&crate::settings::appearance::load()["accent"]);
     let initial = cx.window_appearance();
     let opposite = if ThemeMode::from(initial) == ThemeMode::Dark {
         Light
@@ -146,14 +151,22 @@ pub fn appearance(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
                         window.appearance(),
                         cx.theme().mode
                     );
-                    let accent = if mode == ThemeMode::Dark {
-                        0xff8a3d
+                    let (palette, accent, tint) = if mode == ThemeMode::Dark {
+                        (&PALETTES.dark, dark, Hsla::from(rgb(fill)))
                     } else {
-                        0xb44300
+                        let palette = &PALETTES.light;
+                        let opacity = (hex(palette.accent_soft) & 0xff) as f32 / 255.;
+                        (palette, light, Hsla::from(rgb(light)).opacity(opacity))
                     };
+                    let theme = cx.theme();
+                    let accent = Hsla::from(rgb(accent));
                     if ThemeMode::from(window.appearance()) != mode
-                        || cx.theme().mode != mode
-                        || cx.theme().button_primary != gpui_kit::Hsla::from(gpui_kit::rgb(accent))
+                        || theme.mode != mode
+                        || theme.button_primary != accent
+                        || theme.slider_bar != accent
+                        || theme.accent != tint
+                        || theme.tokens.accent.color != tint
+                        || theme.overlay != Hsla::from(rgba(hex(palette.overlay)))
                     {
                         std::process::exit(1);
                     }

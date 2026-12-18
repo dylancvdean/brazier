@@ -254,7 +254,7 @@ impl Desktop {
             let shade: Hsla = if active {
                 cx.theme().accent
             } else {
-                rgb(if cx.theme().is_dark() { 0x19191c } else { 0xededf0 }).into()
+                cx.theme().list_hover
             };
             list = list.child(
                 row()

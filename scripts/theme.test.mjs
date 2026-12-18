@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import test from 'node:test';
+import accents from '../packages/theme/accents.json' with { type: 'json' };
 import palette from '../packages/theme/palette.json' with { type: 'json' };
 
 test('shared theme uses RGB colors and explicit RGBA overlays', () => {
@@ -12,6 +13,30 @@ test('shared theme uses RGB colors and explicit RGBA overlays', () => {
     }
   }
   assert.equal(palette.light.accentSoft.slice(0, 7), palette.light.accent);
+});
+
+test('muted text meets 4.5:1 contrast on shared surfaces and selected panels', () => {
+  const rgb = hex => hex.slice(1, 7).match(/../g).map(channel => parseInt(channel, 16) / 255);
+  const luminance = (channels) => channels
+    .map(channel => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4)
+    .reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index], 0);
+  for (const [mode, colors] of Object.entries(palette)) {
+    const text = luminance(rgb(colors.muted));
+    const check = (surface, name) => {
+      const background = luminance(surface);
+      const contrast = (Math.max(text, background) + 0.05) / (Math.min(text, background) + 0.05);
+      assert.ok(contrast >= 4.5, `${mode}.${name} has ${contrast.toFixed(2)}:1 contrast`);
+    };
+    for (const surface of ['bg', 'panel', 'raised']) check(rgb(colors[surface]), surface);
+
+    const alpha = parseInt(palette.light.accentSoft.slice(7), 16) / 255;
+    const panel = rgb(colors.panel);
+    for (const choice of [{ id: 'ember', light: colors.accent, fill: colors.accentSoft }, ...accents]) {
+      const fill = mode === 'dark' ? rgb(choice.fill) : rgb(choice.light)
+        .map((channel, index) => channel * alpha + panel[index] * (1 - alpha));
+      check(fill, choice.id);
+    }
+  }
 });
 
 test('settings screens use theme colors and typography', () => {

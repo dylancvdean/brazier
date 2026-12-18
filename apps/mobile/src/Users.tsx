@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Alert, ScrollView, Share, Switch, Text, TextInput, View } from 'react-native';
+import { Alert, ScrollView, Share, Text, View } from 'react-native';
 import type { PairingScope } from '../../../packages/pairing/src/invite.ts';
 import type { ManagedUser, PairingWarning } from './api.ts';
 import { agentBlock, inviteScopes, inviteText, type CreatedPairing, type InviteHost } from './invites.ts';
-import { useTheme } from './theme.ts';
-import { Action, barTextScale, Busy, ErrorText, errorText, IconButton, useStyles } from './ui.tsx';
+import { SettingSwitch } from './SettingsUI.tsx';
+import { Action, barTextScale, Busy, ErrorText, errorText, IconButton, TextInput, useStyles } from './ui.tsx';
 
 export type UsersClient = {
   users(): Promise<{ data: ManagedUser[]; agent_access_warning?: string }>;
@@ -31,7 +31,6 @@ export function Users({ client, hostName, invite, onChanged, onClose }: {
   client: UsersClient | null; hostName: string; onChanged: () => void; onClose: () => void;
 }) {
   const styles = useStyles();
-  const palette = useTheme();
   const [users, setUsers] = useState<ManagedUser[] | null>(null);
   const [warning, setWarning] = useState('');
   const [error, setError] = useState('');
@@ -141,13 +140,12 @@ export function Users({ client, hostName, invite, onChanged, onClose }: {
           <Text style={styles.body}>{label}</Text>
           <Text style={styles.listMeta}>{detail}</Text>
         </View>
-        <Switch accessibilityLabel={label} value={value} disabled={busy || disabled} onValueChange={set}
-          trackColor={{ true: palette.accent }} />
+        <SettingSwitch accessibilityLabel={label} value={value} disabled={busy || disabled} onValueChange={set} />
       </View>;
     return <View style={{ gap: 10 }}>
       <Text style={styles.body}>Invite a device for {user.name}</Text>
       <TextInput accessibilityLabel="Device name (optional)" style={styles.input} value={inviting.device} placeholder="Device name (optional)"
-        placeholderTextColor={palette.muted} keyboardAppearance={palette.dark ? 'dark' : 'light'} maxLength={60}
+        maxLength={60}
         onChangeText={(device) => setInviting({ ...inviting, device })} />
       <Text style={styles.listMeta}>Leave the name blank to use the device’s system name. The device can chat and generate with {hostName}’s models as {user.name}.</Text>
       {toggle('Agent and Computer Use', blocked || 'Run tasks that read and change files and run commands on the host.',
@@ -185,7 +183,7 @@ export function Users({ client, hostName, invite, onChanged, onClose }: {
       {users?.map((user) => <View key={user.id} style={styles.card}>
         {renaming?.id === user.id ? <>
           <TextInput accessibilityLabel="User name" autoFocus selectTextOnFocus style={styles.input} value={renaming.name}
-            placeholder="Name" placeholderTextColor={palette.muted} keyboardAppearance={palette.dark ? 'dark' : 'light'}
+            placeholder="Name"
             maxLength={60} onChangeText={(next) => setRenaming({ id: user.id, name: next })} />
           <View style={styles.row}>
             <Action label="Save" disabled={busy || !renaming.name.trim()} onPress={() => {
@@ -200,15 +198,14 @@ export function Users({ client, hostName, invite, onChanged, onClose }: {
           <Text style={styles.listMeta}>{devices(user.device_count)}</Text>
           {user.role === 'admin' ? null : <View style={[styles.row, { alignItems: 'center', justifyContent: 'space-between' }]}>
             <Text style={[styles.listMeta, { flex: 1 }]}>Agent</Text>
-            <Switch accessibilityLabel={`Agent for ${user.name}`} value={user.agent_allowed} disabled={busy}
-              onValueChange={(allowed) => allowAgent(user, allowed)} trackColor={{ true: palette.accent }} />
+            <SettingSwitch accessibilityLabel={`Agent for ${user.name}`} value={user.agent_allowed} disabled={busy}
+              onValueChange={(allowed) => allowAgent(user, allowed)} />
           </View>}
           {user.remote_computer_use === undefined ? null : <View style={[styles.row, { alignItems: 'center', justifyContent: 'space-between' }]}>
             <Text style={[styles.listMeta, { flex: 1 }]}>Remote computer use</Text>
-            <Switch accessibilityLabel={`Remote computer use for ${user.name}`} value={user.remote_computer_use === true}
+            <SettingSwitch accessibilityLabel={`Remote computer use for ${user.name}`} value={user.remote_computer_use === true}
               disabled={busy || (user.role !== 'admin' && !user.agent_allowed && !user.remote_computer_use)}
-              onValueChange={(allowed) => { if (client) change(() => client.updateUser(user.id, { remote_computer_use: allowed })); }}
-              trackColor={{ true: palette.accent }} />
+              onValueChange={(allowed) => { if (client) change(() => client.updateUser(user.id, { remote_computer_use: allowed })); }} />
           </View>}
           <View style={styles.row}>
             {invite ? <Action label="Invite a device" quiet disabled={busy || !!inviting?.created}
@@ -221,7 +218,7 @@ export function Users({ client, hostName, invite, onChanged, onClose }: {
       {users ? <View style={styles.card}>
         <Text style={styles.body}>Add a user</Text>
         <TextInput accessibilityLabel="New user name" style={styles.input} value={name} placeholder="Name"
-          placeholderTextColor={palette.muted} keyboardAppearance={palette.dark ? 'dark' : 'light'} maxLength={60}
+          maxLength={60}
           returnKeyType="done" onChangeText={setName} onSubmitEditing={add} />
         <Action label="Add user" disabled={busy || !name.trim()} onPress={add} />
       </View> : null}

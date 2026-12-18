@@ -1,15 +1,13 @@
 import { useEffect, useState } from 'react';
-import { Pressable, ScrollView, Share, Text, TextInput, View } from 'react-native';
+import { Pressable, ScrollView, Share, Text, View } from 'react-native';
 import { type AgentWorkspace } from './local/agent.ts';
 import { SHELL_HELP, type workspace } from './local/shell.ts';
-import { useTheme } from './theme.ts';
-import { Action, Busy, ErrorText, errorText, Sheet, useStyles } from './ui.tsx';
+import { Action, Busy, ErrorText, errorText, Sheet, TextInput, useStyles } from './ui.tsx';
 
 export function AgentWorkspaceSheet({ api, id, close }: {
   api: AgentWorkspace; id: string; close: () => void;
 }) {
   const styles = useStyles();
-  const palette = useTheme();
   const [shell, setShell] = useState<ReturnType<typeof workspace> | null>(null);
   const [command, setCommand] = useState('');
   const [busy, setBusy] = useState(false);
@@ -43,7 +41,7 @@ export function AgentWorkspaceSheet({ api, id, close }: {
         <Text style={styles.section}>Terminal · {shell.cwd()}</Text>
         <View style={styles.row}>
           <TextInput style={[styles.input, styles.flex, styles.mono]} accessibilityLabel="Shell command"
-            placeholder="ls" placeholderTextColor={palette.muted} autoCorrect={false} autoCapitalize="none"
+            placeholder="ls" autoCorrect={false} autoCapitalize="none"
             editable={!busy} value={command} maxLength={8192} onChangeText={setCommand} onSubmitEditing={() => void run()} />
           <Action label="Run" disabled={busy || !command.trim()} onPress={() => void run()} />
         </View>

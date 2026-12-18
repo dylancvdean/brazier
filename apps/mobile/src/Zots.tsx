@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AppState, Keyboard, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { AppState, Keyboard, Pressable, ScrollView, Text, View } from 'react-native';
 import {
   DaemonError,
   type AutomationSettings,
@@ -16,7 +16,7 @@ import { Markdown } from './Markdown.tsx';
 import { withReconnect } from './reconnect.ts';
 import { useTheme } from './theme.ts';
 import {
-  Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Sheet, useStyles,
+  Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Sheet, TextInput, useStyles,
 } from './ui.tsx';
 
 export type ZotClient = {
@@ -609,10 +609,8 @@ export function Zots({
                   accessibilityLabel="Response to resume task"
                   style={[styles.input, styles.flex]}
                   placeholder="Reply to resume this task…"
-                  placeholderTextColor={palette.muted}
                   value={respondingNote}
                   onChangeText={setRespondingNote}
-                  keyboardAppearance={palette.dark ? 'dark' : 'light'}
                 />
                 <Action
                   label="Send"
@@ -645,9 +643,7 @@ export function Zots({
         <TextInput
           accessibilityLabel={`Message ${selectedAgent.name}`}
           placeholder={`Message ${selectedAgent.name}`}
-          placeholderTextColor={palette.muted}
           style={styles.composeInput}
-          keyboardAppearance={palette.dark ? 'dark' : 'light'}
           value={draft}
           onChangeText={setDraft}
           multiline
@@ -734,10 +730,8 @@ export function Zots({
               accessibilityLabel={`Steer ${goal.title}`}
               style={[styles.input, styles.flex]}
               placeholder={needsInput ? 'Reply to resume this task…' : 'Guidance for the next check-in…'}
-              placeholderTextColor={palette.muted}
               value={respondingNote}
               onChangeText={setRespondingNote}
-              keyboardAppearance={palette.dark ? 'dark' : 'light'}
             />
             <Action
               label="Save"
@@ -780,11 +774,9 @@ export function Zots({
           value={webhookDraft}
           onChangeText={setWebhookDraft}
           placeholder="https://ntfy.sh/your-topic"
-          placeholderTextColor={palette.muted}
           autoCapitalize="none"
           autoCorrect={false}
           keyboardType="url"
-          keyboardAppearance={palette.dark ? 'dark' : 'light'}
           editable={!savingWebhook}
         />
         <View style={styles.row}>

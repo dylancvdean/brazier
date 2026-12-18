@@ -98,7 +98,7 @@ pub fn backdrop(cx: &App) -> AnyElement {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Palette<'a> {
-    overlay: &'a str,
+    pub overlay: &'a str,
     bg: &'a str,
     panel: &'a str,
     raised: &'a str,
@@ -195,35 +195,24 @@ pub fn sync(window: &mut Window, cx: &mut App) {
         theme.info_foreground = color(0x081a33, 0xffffff);
         theme.link = theme.primary;
         theme.link_hover = theme.primary_hover;
+        theme.link_active = theme.primary_active;
         theme.overlay = gpui_kit::rgba(hex(p.overlay)).into();
         theme.group_box_foreground = theme.foreground;
         theme.popover = color(0x080809, 0xffffff);
         theme.popover_foreground = theme.foreground;
-        theme.list_hover = theme.muted;
+        theme.list_hover = theme.button_hover;
         theme.list_active = theme.accent;
         theme.list_active_border = theme.ring;
         theme.list_highlight_foreground = theme.primary;
         theme.selection = theme.primary.opacity(0.28);
-        // Switches read the component tokens directly, including after an accent change.
-        theme.tokens.primary = theme.primary.into();
-        theme.tokens.switch = color(0x424248, 0xbcbcc4).into();
-        theme.tokens.switch_thumb = color(0xededef, 0xffffff).into();
-        theme.tokens.slider_bar = theme.primary.into();
-        theme.tokens.slider_thumb = theme.tokens.switch_thumb.clone();
-        theme.tokens.button = theme.button.into();
-        theme.tokens.button_hover = theme.button_hover.into();
-        theme.tokens.button_active = theme.button_active.into();
-        theme.tokens.button_primary = theme.button_primary.into();
-        theme.tokens.button_primary_hover = theme.button_primary_hover.into();
-        theme.tokens.button_primary_active = theme.button_primary_active.into();
-        theme.tokens.button_secondary = theme.button_secondary.into();
-        theme.tokens.button_secondary_hover = theme.button_secondary_hover.into();
-        theme.tokens.button_secondary_active = theme.button_secondary_active.into();
-        theme.tokens.button_danger = theme.button_danger.into();
-        theme.tokens.button_danger_hover = theme.button_danger_hover.into();
-        theme.tokens.button_danger_active = theme.button_danger_active.into();
-        // Ghost hover should stay neutral rather than washing rows in accent.
-        theme.tokens.accent = color(0x19191c, 0xededf0).into();
+        theme.switch = color(0x424248, 0xbcbcc4);
+        theme.switch_thumb = color(0xededef, 0xffffff);
+        theme.slider_bar = theme.primary;
+        theme.slider_thumb = theme.switch_thumb;
+        theme.skeleton = theme.muted;
+        theme.drag_border = theme.ring;
+        theme.scrollbar_thumb = theme.muted_foreground.opacity(0.45);
+        theme.scrollbar_thumb_hover = theme.muted_foreground;
         theme.radius = px(radius::CONTROL);
         theme.radius_lg = px(radius::CARD);
         theme.shadow = false;
@@ -232,7 +221,7 @@ pub fn sync(window: &mut Window, cx: &mut App) {
 
 pub fn field(state: &Entity<InputState>, cx: &App) -> Input {
     Input::new(state)
-        .bg(field_surface(cx))
+        .bg(cx.theme().group_box)
         .h(px(CONTROL_HEIGHT + 4.))
         .px(px(space::MD))
         .rounded(px(radius::CONTROL))
@@ -241,21 +230,12 @@ pub fn field(state: &Entity<InputState>, cx: &App) -> Input {
 
 pub fn text_area(state: &Entity<TextareaState>, cx: &App) -> Textarea {
     Textarea::new(state)
-        .bg(field_surface(cx))
+        .bg(cx.theme().group_box)
         .px(px(space::MD))
         .py(px(space::SM))
         .rounded(px(radius::CONTROL))
         .text_size(px(type_scale::BODY))
         .line_height(relative(1.5))
-}
-
-fn field_surface(cx: &App) -> Hsla {
-    rgb(if cx.theme().is_dark() {
-        0x0a0a0b
-    } else {
-        0xf7f7f8
-    })
-    .into()
 }
 
 pub fn spinner(cx: &App) -> Spinner {
@@ -597,7 +577,7 @@ pub fn confirm_dialog(
         .items_center()
         .justify_center()
         .occlude()
-        .bg(black().opacity(0.42))
+        .bg(cx.theme().overlay)
         .on_click(move |_, window, cx| cancel_backdrop(window, cx));
 
     let cancel_button = control(format!("{id}-cancel"), "Cancel", false, cx)
@@ -902,7 +882,11 @@ pub fn control(
         .min_w_0()
         .max_w_full()
         .cursor_pointer();
-    if active { accent_tint(button, cx) } else { button }
+    if active {
+        accent_tint(button, cx)
+    } else {
+        button
+    }
 }
 
 /// Sidebar-style selection: soft accent fill with accent text, no solid block.

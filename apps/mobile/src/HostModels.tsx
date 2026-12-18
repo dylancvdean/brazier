@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, AppState, Linking, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { Alert, AppState, Linking, Pressable, ScrollView, Text, View } from 'react-native';
 import type { PairingScope } from '../../../packages/pairing/src/invite.ts';
 import { type daemonClient, DaemonError, UnreachableError, type DownloadJob } from './api.ts';
 import {
@@ -14,7 +14,7 @@ import { formatBytes } from './local/huggingface.ts';
 import { ModelSettings } from './ModelSettings.tsx';
 import { modelKindFor, profileCount, type HostDefaults } from './modelSettings.ts';
 import { useTheme } from './theme.ts';
-import { Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Sheet, useStyles } from './ui.tsx';
+import { Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Sheet, TextInput, useStyles } from './ui.tsx';
 
 type Client = ReturnType<typeof daemonClient>;
 type Tab = 'library' | 'recommended' | 'download';
@@ -266,7 +266,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
 
   const library = models === null ? (error ? null : <Busy label={`Loading models on ${hostName}…`} />) : <>
     {models.length ? <>
-      <TextInput accessibilityLabel="Filter models" placeholder="Filter by name, folder, or projector" placeholderTextColor={palette.muted}
+      <TextInput accessibilityLabel="Filter models" placeholder="Filter by name, folder, or projector"
         autoCapitalize="none" autoCorrect={false} style={styles.input} value={query} onChangeText={setQuery} />
       <View accessibilityRole="radiogroup" accessibilityLabel="Sort models" style={styles.segment}>
         {LIBRARY_SORTS.map(([id, label]) => <Pressable key={id} accessibilityRole="radio" accessibilityState={{ checked: sort === id }}
@@ -414,7 +414,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
         : `Gated models need a token. It is sent to ${hostName} and kept there, not on this phone.`}</Text>
     {token.source === 'environment' ? null : <>
       <TextInput accessibilityLabel="Hugging Face access token" secureTextEntry autoCapitalize="none" autoCorrect={false}
-        placeholder="hf_…" placeholderTextColor={palette.muted} style={styles.input} value={tokenDraft} onChangeText={setTokenDraft} />
+        placeholder="hf_…" style={styles.input} value={tokenDraft} onChangeText={setTokenDraft} />
       <View style={styles.row}>
         <Action label="Save token" disabled={busy !== null || !tokenDraft.trim()} onPress={() => void run('token', async () => {
           await client!.saveHubToken(tokenDraft.trim());
@@ -606,7 +606,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
         label={allBundles ? 'Show only the recommended models' : `Show all ${bundles.length} preconfigured models`}
         onPress={() => setAllBundles((shown) => !shown)} /> : null}
     </> : <>
-      <TextInput accessibilityLabel="Search Hugging Face" placeholder="Model name or author" placeholderTextColor={palette.muted}
+      <TextInput accessibilityLabel="Search Hugging Face" placeholder="Model name or author"
         autoCapitalize="none" autoCorrect={false} returnKeyType="search" style={styles.input} value={search} onChangeText={setSearch} />
       {searchError ? <ErrorText message={searchError} /> : results === null ? <Busy inline label={search.trim() ? 'Searching…' : 'Loading suggestions…'} />
         : <Text style={styles.listMeta}>{search.trim() ? `${results.length} result${results.length === 1 ? '' : 's'}` : 'Suggested · popular & recent'}</Text>}

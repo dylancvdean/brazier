@@ -6,7 +6,7 @@ import { withReconnect } from './reconnect.ts';
 import { createBottomFollower } from './bottomFollower.ts';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
-  ActivityIndicator, Alert, AppState, Keyboard, Modal, Platform, Pressable, SafeAreaView, ScrollView, Text, TextInput, View,
+  ActivityIndicator, Alert, AppState, Keyboard, Modal, Platform, Pressable, SafeAreaView, ScrollView, Text, View,
 } from 'react-native';
 import {
   generationLabel, attachmentsOf, branchPoints, branchSiblings, chatBranch, chatContext, DaemonError, latestBranchTip, messageText, reasoningOf,
@@ -28,7 +28,7 @@ import { forgetBlobFile } from './blobFiles.ts';
 import { MediaList } from './Media.tsx';
 import { pickFiles, pickLibraryMedia, type PickedFile } from './photos.ts';
 import { useTheme } from './theme.ts';
-import { Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Queued, Sheet, useStyles } from './ui.tsx';
+import { Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
 
 function ToolCalls({ calls }: { calls: readonly ToolCall[] }) {
   const styles = useStyles();
@@ -918,8 +918,8 @@ export function Chat({
       {offeredTools.length ? <IconButton glyph={enabledTools.length ? '⚙' : '⊘'}
         disabled={!!workspace && !!busy} label={`Tools, ${enabledTools.length} of ${offeredTools.length} on`} onPress={() => setShowTools(true)} /> : null}
       {voiceHost ? <VoiceButton host={voiceHost} mode="dictate" disabled={!idle} insert={insert} /> : null}
-      <TextInput accessibilityLabel="Message" placeholder={workspace ? 'Describe a task' : local ? 'Message a model on this device' : `Message ${hostName}`} placeholderTextColor={palette.muted}
-        style={styles.composeInput} keyboardAppearance={palette.dark ? 'dark' : 'light'} value={draft} onChangeText={setDraft} multiline />
+      <TextInput accessibilityLabel="Message" placeholder={workspace ? 'Describe a task' : local ? 'Message a model on this device' : `Message ${hostName}`}
+        style={styles.composeInput} value={draft} onChangeText={setDraft} multiline />
       {generating ? <Pressable accessibilityRole="button" accessibilityLabel="Stop" hitSlop={6} style={styles.send}
         onPress={stop}><Text style={styles.sendText}>■</Text></Pressable> : null}
       {launch && voiceHost ? <VoiceButton host={voiceHost} mode="voice" insert={insert} /> : !generating || sendable ? <Pressable accessibilityRole="button" accessibilityLabel={busy ? 'Queue message' : 'Send'} hitSlop={6}

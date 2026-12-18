@@ -2,7 +2,8 @@ import { CameraView, useCameraPermissions } from 'expo-camera';
 import { fetch } from 'expo/fetch';
 import * as Device from 'expo-device';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { BackHandler, Platform, ScrollView, Text, TextInput, View } from 'react-native';
+import { BackHandler, Platform, ScrollView, Text, View } from 'react-native';
+import type { TextInput as NativeTextInput } from 'react-native';
 import { parsePairingInvite } from '../../../packages/pairing/src/invite.ts';
 import {
   claimInvite, pairingOrigin, previewInvite, UnreachableError,
@@ -12,7 +13,7 @@ import { checkLocalNetwork } from './localNetwork';
 import { pinCertificate } from './tlsPinning';
 import { useTheme } from './theme.ts';
 import { describeScopes } from './navigation.ts';
-import { Action, Busy, dragDismiss, ErrorText, errorText, useStyles } from './ui.tsx';
+import { Action, Busy, dragDismiss, ErrorText, errorText, TextInput, useStyles } from './ui.tsx';
 
 const androidEmulator = __DEV__ && Platform.OS === 'android';
 const emptyInvite = { origin: '', pairingId: '', code: '' };
@@ -44,7 +45,7 @@ export function Pairing({ onPaired, onCancel, header, footer }: {
   const [review, setReview] = useState<{ input: InviteInput; preview: Preview } | null>(null);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
-  const inputs = useRef<Partial<Record<typeof fields[number]['field'], TextInput | null>>>({});
+  const inputs = useRef<Partial<Record<typeof fields[number]['field'], NativeTextInput | null>>>({});
 
   function cancelReview() {
     setReview(null); setInput(emptyInvite); setInviteText('');
@@ -172,8 +173,7 @@ export function Pairing({ onPaired, onCancel, header, footer }: {
     </> : <>
       <Text style={styles.body}>On your Brazier host, open Manage → Connections and create an invite. Then scan its QR code or paste it here.</Text>
       <Action label="Scan QR code" disabled={!!busy} onPress={() => void scan()} />
-      <TextInput placeholderTextColor={palette.muted} accessibilityLabel="Pairing invite" placeholder="Paste pairing invite" value={inviteText}
-        keyboardAppearance={palette.dark ? 'dark' : 'light'}
+      <TextInput accessibilityLabel="Pairing invite" placeholder="Paste pairing invite" value={inviteText}
         style={[styles.input, styles.invite]} editable={!busy} onChangeText={setInviteText} multiline
         autoCapitalize="none" autoCorrect={false} />
       <Action label="Review invite" disabled={!!busy || !inviteText.trim()} onPress={() => {
@@ -194,11 +194,11 @@ export function Pairing({ onPaired, onCancel, header, footer }: {
         const complete = !!input.origin && !!input.pairingId && !!input.code;
         return <View key={field} style={styles.field}>
           <Text style={styles.label}>{label}</Text>
-          <TextInput ref={(node) => { inputs.current[field] = node; }} placeholderTextColor={palette.muted}
+          <TextInput ref={(node) => { inputs.current[field] = node; }}
             accessibilityLabel={label} placeholder={placeholder} style={styles.input}
             editable={!busy} value={input[field]} onChangeText={(value) => setInput({ ...input, [field]: value })}
             autoCapitalize="none" autoCorrect={false} secureTextEntry={field === 'code'}
-            keyboardType={field === 'origin' ? 'url' : 'default'} keyboardAppearance={palette.dark ? 'dark' : 'light'}
+            keyboardType={field === 'origin' ? 'url' : 'default'}
             returnKeyType={next ? 'next' : 'done'} submitBehavior={next ? 'submit' : 'blurAndSubmit'}
             onSubmitEditing={() => {
               if (next) inputs.current[next]?.focus();

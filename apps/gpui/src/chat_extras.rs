@@ -136,6 +136,15 @@ fn attach_media_part(row: &mut DisplayRow, message_id: &str, part: &Value, call_
     });
 }
 
+pub(crate) fn residency_color(residency: &Value, cx: &App) -> Hsla {
+    match residency["placement"].as_str() {
+        Some("gpu") => cx.theme().success,
+        Some("cpu_offload") => cx.theme().warning,
+        Some("ssd_streaming") => cx.theme().danger,
+        _ => cx.theme().muted_foreground,
+    }
+}
+
 fn residency_detail(residency: &Value, loaded: bool) -> String {
     let parts: Vec<String> = [
         ("gpu_bytes", "GPU"),
@@ -771,7 +780,6 @@ impl Desktop {
         }
         tool_card
     }
-
 }
 
 impl Desktop {
@@ -1320,12 +1328,10 @@ impl Desktop {
         let loaded_id = text(&residency["model_id"]);
         let loaded = !loaded_id.is_empty();
         let detail = residency_detail(residency, loaded);
-        let placement = residency["placement"].as_str().unwrap_or_default();
-        let dot_color = match (loaded, placement) {
-            (true, "gpu") => rgb(0x4ade80).into(),
-            (true, "cpu_offload") => rgb(0xf59e0b).into(),
-            (true, "ssd_streaming") => rgb(0xef4444).into(),
-            _ => cx.theme().muted_foreground,
+        let dot_color = if loaded {
+            residency_color(residency, cx)
+        } else {
+            cx.theme().muted_foreground
         };
         card(cx, 9.)
             .p_3()

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Alert, ScrollView, Text, TextInput, View } from 'react-native';
+import { Alert, ScrollView, Text, View } from 'react-native';
 import type { PairingScope } from '../../../packages/pairing/src/invite.ts';
 import { DaemonError, type DownloadJob, type KiwixLibrary, type KnowledgePack, type KnowledgePackLibrary, type WikipediaArchive, type WikipediaLibrary } from './api.ts';
 import {
@@ -7,8 +7,7 @@ import {
   selectWikipediaArchives,
 } from './knowledge.ts';
 import { formatBytes } from './local/huggingface.ts';
-import { useTheme } from './theme.ts';
-import { Action, barTextScale, Busy, dragDismiss, errorText, IconButton, useStyles } from './ui.tsx';
+import { Action, barTextScale, Busy, dragDismiss, errorText, IconButton, TextInput, useStyles } from './ui.tsx';
 
 export type KnowledgeClient = {
   wikipediaLibrary: (refresh?: boolean) => Promise<WikipediaLibrary>;
@@ -50,7 +49,6 @@ function accessError(cause: unknown, hostName: string): string {
 /** Wikipedia archives kept on a paired host. Downloads need management access; lookup itself runs on the host. */
 export function Knowledge({ client, scopes, hostName, blocked, onClose }: KnowledgeProps) {
   const styles = useStyles();
-  const palette = useTheme();
   const canManage = scopes?.includes('management') === true;
   const [library, setLibrary] = useState<WikipediaLibrary | null>(null);
   const [kiwix, setKiwix] = useState<KiwixLibrary | null>(null);
@@ -141,7 +139,7 @@ export function Knowledge({ client, scopes, hostName, blocked, onClose }: Knowle
         <Text style={styles.listMeta}>Downloads stay on {hostName}. Chat and the agent look articles up by title.</Text>
         <TextInput value={query} onChangeText={setQuery} autoCapitalize="none" autoCorrect={false}
           accessibilityLabel="Search sources and languages" placeholder="Search sources and languages"
-          placeholderTextColor={palette.muted} style={styles.input} />
+          style={styles.input} />
         <Action label={otherLanguages ? 'Show English only' : 'Install other languages'} quiet
           onPress={() => setOtherLanguages((shown) => !shown)} />
         <Action label="Refresh catalog" quiet disabled={busyId != null} onPress={() => void load(true).then(() => setLoadError(''), (cause: unknown) => setLoadError(accessError(cause, hostName)))} />

@@ -3,11 +3,11 @@ import { VoiceButton, type VoiceHost } from './Voice.tsx';
 import type { daemonClient } from './api.ts';
 import { SettingSwitch, SettingDescription, SettingsCard, SettingsSection } from './SettingsUI.tsx';
 import { useEffect, useState } from 'react';
-import { Alert, BackHandler, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { Alert, BackHandler, Pressable, ScrollView, Text, View } from 'react-native';
 import { DEVICE_ID, identityName, type HostIndex, type Preferences } from './hosts.ts';
 import type { SavedHosts } from './storage.ts';
 import { accentChoices, useTheme, type ThemePreference } from './theme.ts';
-import { Action, barTextScale, dragDismiss, ErrorText, IconButton, KeyboardScreen, useStyles } from './ui.tsx';
+import { Action, barTextScale, dragDismiss, ErrorText, IconButton, KeyboardScreen, TextInput, useStyles } from './ui.tsx';
 
 const themes: { value: ThemePreference; label: string }[] = [
   { value: 'system', label: 'System' }, { value: 'dark', label: 'Dark' }, { value: 'light', label: 'Light' },
@@ -137,8 +137,8 @@ export function Settings({
       <SettingsCard>
         <SettingDescription title="Round limit on this device">How many times a model on this phone may call tools in one reply. Empty for no limit. A host has its own setting.</SettingDescription>
         <TextInput accessibilityLabel="Tool round limit" style={styles.input} keyboardType="number-pad" maxLength={3}
-          value={toolRounds ? String(toolRounds) : ''} placeholder="No limit" placeholderTextColor={palette.muted}
-          keyboardAppearance={palette.dark ? 'dark' : 'light'} returnKeyType="done"
+          value={toolRounds ? String(toolRounds) : ''} placeholder="No limit"
+          returnKeyType="done"
           onChangeText={(text) => { const rounds = Number.parseInt(text, 10); onToolRounds(rounds > 0 ? rounds : undefined); }} />
       </SettingsCard>
 
@@ -158,7 +158,7 @@ export function Settings({
         return <SettingsCard key={id} selected={active}>
           {renaming?.id === id ? <>
             <TextInput accessibilityLabel="Host name" autoFocus selectTextOnFocus style={styles.input} value={renaming.name}
-              placeholder="Host name" placeholderTextColor={palette.muted} keyboardAppearance={palette.dark ? 'dark' : 'light'}
+              placeholder="Host name"
               returnKeyType="done" maxLength={60} onChangeText={(name) => setRenaming({ id, name })}
               onSubmitEditing={() => { if (renaming.name.trim()) { onRename(id, renaming.name); setRenaming(null); } }} />
             <View style={styles.row}>

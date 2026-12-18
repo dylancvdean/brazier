@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AppState, Image, Keyboard, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { AppState, Image, Keyboard, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 import { DaemonError, waitingForTurn, type Model } from './api.ts';
 import { allowCompletionNotice, cancelCompletionNotice, noticeWhenDone } from './backgroundWait.ts';
 import { Gallery } from './Gallery.tsx';
@@ -12,7 +12,7 @@ import {
 import { MediaView } from './Media.tsx';
 import { pickPhoto } from './photos.ts';
 import { useTheme } from './theme.ts';
-import { Action, barTextScale, dragDismiss, errorText, IconButton, KeyboardScreen, Sheet, useStyles } from './ui.tsx';
+import { Action, barTextScale, dragDismiss, errorText, IconButton, KeyboardScreen, Sheet, TextInput, useStyles } from './ui.tsx';
 
 const blank = (modality: Modality): GenerateForm => ({
   modality, modelId: '', prompt: '', negative: '', steps: '', seed: '', frames: '',
@@ -327,7 +327,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
     <View style={[styles.flex, { gap: 4 }]}>
       <Text style={styles.label}>{label}</Text>
       <TextInput accessibilityLabel={label} style={styles.input} value={value} onChangeText={onChange}
-        placeholder={placeholder} placeholderTextColor={palette.muted} keyboardType="number-pad" editable={!running} />
+        placeholder={placeholder} keyboardType="number-pad" editable={!running} />
     </View>;
 
   return <KeyboardScreen>
@@ -355,10 +355,10 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
       </Text> : null}
       {models && !choices.length && !unlisted && onOpenModels ? <Action label="Add a model" onPress={onOpenModels} /> : null}
       <TextInput accessibilityLabel="Prompt" style={[styles.input, styles.invite]} multiline value={form.prompt}
-        onChangeText={(prompt) => set({ prompt })} editable={!running} placeholderTextColor={palette.muted}
+        onChangeText={(prompt) => set({ prompt })} editable={!running}
         placeholder={form.modality === 'image' ? 'Describe the image' : 'Describe the video'} />
       <TextInput accessibilityLabel="Negative prompt" style={styles.input} value={form.negative}
-        onChangeText={(negative) => set({ negative })} editable={!running} placeholderTextColor={palette.muted}
+        onChangeText={(negative) => set({ negative })} editable={!running}
         placeholder="Negative prompt (optional)" />
       <Text style={styles.label}>Size</Text>
       <View style={styles.row}>

@@ -1,19 +1,17 @@
 import { Integrations } from './Integrations.tsx';
 import { useEffect, useState } from 'react';
-import { Alert, ScrollView, Text, TextInput, View } from 'react-native';
+import { Alert, ScrollView, Text, View } from 'react-native';
 import type { daemonClient } from './api.ts';
 import { groups, parseSetting, type HostSettings } from './hostFields.ts';
 import { friendlyName } from './hostModels.ts';
 import { modelKindFor } from './modelSettings.ts';
 import { SettingsCard, SettingsSection, SettingSwitch } from './SettingsUI.tsx';
-import { useTheme } from './theme.ts';
-import { Action, Busy, ErrorText, Sheet, errorText, useStyles } from './ui.tsx';
+import { Action, Busy, ErrorText, Sheet, errorText, TextInput, useStyles } from './ui.tsx';
 
 export function HostPreferences({ client, initial, onSaved, onClose }: {
   client: ReturnType<typeof daemonClient>; initial?: string; onSaved?: () => void; onClose?: () => void;
 }) {
   const styles = useStyles();
-  const palette = useTheme();
   const [query, search] = useState('');
   const [title, select] = useState(initial);
   const [reload, refresh] = useState(0);
@@ -80,7 +78,7 @@ export function HostPreferences({ client, initial, onSaved, onClose }: {
       <SettingsSection>Host defaults</SettingsSection>
       <SettingsCard>
         <TextInput style={styles.input} placeholder="Search host settings" accessibilityLabel="Search host settings"
-          placeholderTextColor={palette.muted} value={query} onChangeText={search} />
+          value={query} onChangeText={search} />
         {groups.filter(g => [g.title, ...g.fields.map(f => f[1])].join(' ').toLowerCase().includes(query.trim().toLowerCase()))
           .map(g => <Action key={g.title} label={g.title} quiet onPress={() => change(g.title)} />)}
         {['MCP servers', 'Remote models'].filter(name => name.toLowerCase().includes(query.trim().toLowerCase())).map(name =>
@@ -112,7 +110,7 @@ export function HostPreferences({ client, initial, onSaved, onClose }: {
               </ScrollView>
             </> : <TextInput style={[styles.input, kind === 'prompt' && styles.invite]} accessibilityLabel={label} editable={!busy}
               autoCapitalize="none" autoCorrect={false} multiline={kind === 'prompt'} secureTextEntry={kind === 'secret'}
-              placeholder={kind === 'secret' && values[key] ? 'Saved · leave blank to keep' : 'Default'} placeholderTextColor={palette.muted}
+              placeholder={kind === 'secret' && values[key] ? 'Saved · leave blank to keep' : 'Default'}
               value={String(value ?? '')} onChangeText={set} />}
           </View>;
         }) : null}

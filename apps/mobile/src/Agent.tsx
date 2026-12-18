@@ -3,7 +3,7 @@ import { fetch } from 'expo/fetch';
 import { createBottomFollower } from './bottomFollower.ts';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, Keyboard, Modal, Pressable, SafeAreaView, ScrollView, Text, TextInput, View,
+  ActivityIndicator, Alert, Keyboard, Modal, Pressable, SafeAreaView, ScrollView, Text, View,
 } from 'react-native';
 import { AgentController } from './agent/controller.ts';
 import { agentApi } from './agent/rest.ts';
@@ -16,7 +16,7 @@ import {
 import { daemonClient, DaemonError, type Credential, type Model } from './api.ts';
 import { Markdown } from './Markdown.tsx';
 import { useTheme } from './theme.ts';
-import { Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Queued, Sheet, useStyles } from './ui.tsx';
+import { Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
 import { runStatusLabel } from './errors.ts';
 
 type Draft = { model: string; workspace: string; mode: AgentPermissionMode; tools: string[] | null };
@@ -476,8 +476,8 @@ export function Agent({ voiceHost, credential, hostName, onUnauthorized, onOpenC
     {status ? <Busy inline label={status} /> : null}
     <View style={styles.composer}>
       {voiceHost ? <VoiceButton host={voiceHost} mode="dictate" insert={words => setText(old => [old, words].filter(Boolean).join(' '))} /> : null}
-      <TextInput accessibilityLabel="Task" placeholder={`Give ${hostName} a task`} placeholderTextColor={palette.muted}
-        style={styles.composeInput} keyboardAppearance={palette.dark ? 'dark' : 'light'} value={text} onChangeText={setText} multiline />
+      <TextInput accessibilityLabel="Task" placeholder={`Give ${hostName} a task`}
+        style={styles.composeInput} value={text} onChangeText={setText} multiline />
       {view.running ? <Pressable accessibilityRole="button" accessibilityLabel="Stop" hitSlop={6} style={styles.send} onPress={() => void stop()}>
         <Text style={styles.sendText}>■</Text></Pressable> : null}
       {!view.running || text.trim() ? <Pressable accessibilityRole="button" accessibilityLabel={locked ? 'Queue task' : 'Send'} hitSlop={6}
@@ -503,7 +503,7 @@ export function Agent({ voiceHost, credential, hostName, onUnauthorized, onOpenC
         <Text style={styles.listMeta}>
           The agent reads, writes and runs commands inside this folder on {hostName}. A paired device can only use a
           folder that was already opened in Agent mode on the host.</Text>
-        <TextInput accessibilityLabel="Folder path" placeholder="/Users/you/project" placeholderTextColor={palette.muted}
+        <TextInput accessibilityLabel="Folder path" placeholder="/Users/you/project"
           autoCapitalize="none" autoCorrect={false} style={[styles.input, styles.mono, { fontSize: 14 }]}
           value={folder} onChangeText={setFolder} onSubmitEditing={() => void chooseWorkspace(folder)} />
         {error ? <Text selectable accessibilityRole="alert" style={styles.error}>{error}</Text> : null}

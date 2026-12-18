@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { Alert, Text, TextInput, View } from 'react-native';
+import { Alert, Text, View } from 'react-native';
 import type { daemonClient, Integration } from './api.ts';
-import { Action, Busy, ErrorText, errorText, useStyles } from './ui.tsx';
+import { Action, Busy, ErrorText, errorText, TextInput, useStyles } from './ui.tsx';
 import { SettingSwitch } from './SettingsUI.tsx';
 
 export function Integrations({ name, client, onSaved }: {

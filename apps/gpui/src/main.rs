@@ -6675,7 +6675,7 @@ impl Render for Desktop {
                         .absolute()
                         .inset_0()
                         .occlude()
-                        .bg(black().opacity(0.35))
+                        .bg(cx.theme().overlay)
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.sidebar_visible = false;
                             v.persist_sidebar_preferences();

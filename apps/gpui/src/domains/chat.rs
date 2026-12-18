@@ -1523,13 +1523,11 @@ impl Desktop {
             || self.streaming || self.model_operation.is_some()
             || matches!(self.page, Page::Agent(_)) && !self.can_change_agent_model();
         let residency_dot = (!empty && !loading).then(|| {
-            let placement = self.residency["placement"].as_str().unwrap_or_default();
-            let color: Hsla = match placement {
-                "cpu_offload" => rgb(0xf59e0b).into(),
-                "ssd_streaming" => rgb(0xef4444).into(),
-                _ => rgb(0x4ade80).into(),
-            };
-            div().size(px(7.)).rounded_full().flex_shrink_0().bg(color)
+            div()
+                .size(px(size::STATUS_DOT))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(crate::chat_extras::residency_color(&self.residency, cx))
         });
         let mut button = crate::ember::button("picker")
             .secondary()

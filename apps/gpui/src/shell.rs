@@ -2322,7 +2322,7 @@ impl Desktop {
                             self.picker,
                             Some(Picker::Commands | Picker::Connections | Picker::Welcome,)
                         ),
-                        |d| d.bg(black().opacity(0.38)),
+                        |d| d.bg(cx.theme().overlay),
                     )
                     .on_click(cx.listener(|v, _, w, cx| v.dismiss_picker(w, cx))),
             );
@@ -3631,11 +3631,10 @@ impl Desktop {
                     );
                 // Overlay the hover actions so hidden buttons do not reserve
                 // width and truncate every title early.
-                let dark = cx.theme().is_dark();
                 let shade: Hsla = if active {
                     cx.theme().accent
                 } else {
-                    rgb(if dark { 0x19191c } else { 0xededf0 }).into()
+                    cx.theme().list_hover
                 };
                 row_item = row_item.relative().child(
                     div()
@@ -3756,7 +3755,7 @@ impl Desktop {
                     }),
             ));
         }
-        let container = column()
+        column()
             .flex_1()
             .min_h_0()
             .child(
@@ -3842,8 +3841,7 @@ impl Desktop {
                             .on_click(cx.listener(|v, _, _, cx| v.pick_file(true, cx))),
                     ),
             )
-            .child(list);
-        container
+            .child(list)
     }
 
     fn management(&self, cx: &Context<Self>) -> Stateful<Div> {

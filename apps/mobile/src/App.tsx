@@ -4,7 +4,7 @@ import { fetch } from 'expo/fetch';
 import { Agent, AgentUnavailable } from './Agent.tsx';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { withReconnect } from './reconnect.ts';
-import { Alert, AppState, BackHandler, Pressable, ScrollView, Share, Text, useColorScheme, View } from 'react-native';
+import { Alert, Appearance, AppState, BackHandler, Pressable, ScrollView, Share, Text, useColorScheme, View } from 'react-native';
 import { daemonClient, DaemonError, UnreachableError, type AutomationsOverview, type Credential, type Host } from './api.ts';
 import {
   cancelAllCompletionNotices, consumePendingNotificationTap, onNotificationTap,
@@ -44,6 +44,9 @@ export function App() {
   const system = useColorScheme();
   const [preferences, setPreferences] = useState<Preferences>(defaultPreferences);
   useEffect(() => { void loadPreferences().then(setPreferences); }, []);
+  useEffect(() => {
+    Appearance.setColorScheme(preferences.theme === 'system' ? null : preferences.theme);
+  }, [preferences.theme]);
   useEffect(() => { setToolRoundLimit(preferences.toolRounds ?? null); }, [preferences.toolRounds]);
   useEffect(() => {
     setCompletionNotificationsEnabled(preferences.completionNotificationsEnabled !== false);

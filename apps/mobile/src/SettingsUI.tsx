@@ -22,5 +22,10 @@ export function SettingDescription({ title, children }: { title: ReactNode; chil
 
 export function SettingSwitch(props: SwitchProps) {
   const palette = useTheme();
-  return <Switch {...props} trackColor={{ false: palette.line, true: palette.accent }} />;
+  return <Switch
+    trackColor={{ false: palette.muted, true: palette.accent }}
+    thumbColor={props.value ? palette.onAccent : palette.bg}
+    ios_backgroundColor={palette.muted}
+    {...props}
+  />;
 }

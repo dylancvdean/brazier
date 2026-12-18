@@ -1219,13 +1219,13 @@ impl Desktop {
                     .gap_2()
                     .min_w_0()
                     .flex_1()
-                    .child(div().size(px(9.)).flex_shrink_0().rounded_full().bg(rgb(
+                    .child(div().size(px(9.)).flex_shrink_0().rounded_full().bg(
                         if status == "active" {
-                            0x22c55e
+                            cx.theme().success
                         } else {
-                            0xf59e0b
+                            cx.theme().warning
                         },
-                    )))
+                    ))
                     .child(
                         div()
                             .text_size(px(15.))

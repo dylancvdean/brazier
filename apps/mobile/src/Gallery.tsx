@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Alert, Modal, Pressable, ScrollView, Text, TextInput, useWindowDimensions, View } from 'react-native';
+import { Alert, Modal, Pressable, ScrollView, Text, useWindowDimensions, View } from 'react-native';
 import { historyDays, searchHistory, whenLabel, type HistoryFilter } from './history.ts';
 import { entryDetails, type HistoryEntry } from './media.ts';
 import { MediaThumb, MediaView, type MediaSource } from './Media.tsx';
 import { useTheme } from './theme.ts';
-import { Action, barTextScale, errorText, IconButton, Screen, useStyles } from './ui.tsx';
+import { Action, barTextScale, errorText, IconButton, Screen, TextInput, useStyles } from './ui.tsx';
 
 const page = 24;
 const columns = 3;
@@ -72,7 +72,7 @@ export function Gallery({ source, history, label, emptyText, reuseDisabled, onRe
   return <View style={{ gap: 10 }}>
     <TextInput accessibilityLabel="Search history" style={styles.input} value={query} onChangeText={setQuery}
       onFocus={() => onSearchFocus?.(true)} onBlur={() => onSearchFocus?.(false)}
-      placeholder="Search prompts and models" placeholderTextColor={palette.muted} autoCapitalize="none"
+      placeholder="Search prompts and models" autoCapitalize="none"
       autoCorrect={false} clearButtonMode="while-editing" returnKeyType="search" />
     {mixed ? <View style={styles.row}>
       {filters.map(([value, name]) => <Pressable key={value} accessibilityRole="button"
