@@ -1938,42 +1938,54 @@ impl Desktop {
 
     fn new_agent(&self, cx: &Context<Self>) -> Div {
         let settings = &self.fields.agent_settings;
-        let mode = control(
-            "runtime",
-            if settings.powerful {
-                "Powerful"
-            } else {
-                "Default"
-            },
-            false,
-            cx,
-        )
-        .tooltip("Toggle powerful runtime")
-        .disabled(self.busy || self.agent_options_pending())
-        .toggled(settings.powerful)
-        .on_click(cx.listener(|v, _, _, cx| {
-            let s = &mut v.fields.agent_settings;
-            s.powerful = !s.powerful;
-            s.enabled_tools = None;
-            v.agent_editor = Editor::default();
-            cx.notify()
-        }));
+        let options_locked = self.busy || self.agent_options_pending();
+        let mut mode = crate::ember::group(cx);
+        for (powerful, label) in [(false, "Default"), (true, "Powerful")] {
+            mode = mode.child(
+                crate::ember::segment(("runtime", powerful as usize), label, settings.powerful == powerful, cx)
+                    .tooltip(if powerful { "Powerful runtime" } else { "Default runtime" })
+                    .disabled(options_locked)
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        let s = &mut v.fields.agent_settings;
+                        if s.powerful != powerful {
+                            s.powerful = powerful;
+                            s.enabled_tools = None;
+                            v.agent_editor = Editor::default();
+                        }
+                        cx.notify()
+                    })),
+            );
+        }
         let perm_row = self.permission_selector(settings.permission_mode, cx);
-        let tree = control("worktree", match settings.worktree {
-            None => "Worktree · Auto",
-            Some(true) => "Worktree · Isolated",
-            Some(false) => "Worktree · Source",
-        }, settings.worktree == Some(true), cx)
-            .tooltip("Auto uses the folder’s last choice or isolates Git folders by default. Click to cycle automatic, isolated, and source checkout.")
-            .on_click(cx.listener(|v, _, _, cx| {
-                let s = &mut v.fields.agent_settings;
-                s.worktree = match s.worktree {
-                    None => Some(true),
-                    Some(true) => Some(false),
-                    Some(false) => None,
-                };
-                cx.notify()
-            }));
+        let mut tree = crate::ember::group(cx);
+        for (i, (value, label)) in [(None, "Auto"), (Some(true), "Isolated"), (Some(false), "Source")]
+            .into_iter()
+            .enumerate()
+        {
+            tree = tree.child(
+                crate::ember::segment(("worktree", i), label, settings.worktree == value, cx)
+                    .tooltip("Auto uses the folder’s last choice or isolates Git folders by default. Isolated works in a separate Git worktree; Source edits the folder directly.")
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.fields.agent_settings.worktree = value;
+                        cx.notify()
+                    })),
+            );
+        }
+        let option_row = |label: &'static str, control: AnyElement| {
+            row()
+                .w_full()
+                .gap(px(space::MD))
+                .items_center()
+                .child(
+                    div()
+                        .w(px(92.))
+                        .flex_shrink_0()
+                        .text_size(px(type_scale::LABEL))
+                        .text_color(cx.theme().secondary_foreground)
+                        .child(label),
+                )
+                .child(row().flex_1().min_w_0().gap(px(space::SM)).flex_wrap().child(control))
+        };
         let local_host = self.hosts.current.is_none();
         let browse = control("browse-folder", "Browse…", false, cx).on_click(cx.listener(
             |_v, _, window, cx| {
@@ -2012,42 +2024,45 @@ impl Desktop {
                 .child(caption(self.host_name(), cx)))
             .when(unsandboxed, |d| {
                 d.child(
-                    row()
-                        .gap_2()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(8.))
-                        .bg(cx.theme().warning.opacity(0.10))
-                        .border_1()
-                        .border_color(cx.theme().warning.opacity(0.32))
-                        .child(Icon::new(Glyph::TriangleAlert).small().text_color(cx.theme().warning))
-                        .child(caption(
-                            "No OS sandbox is available on this host. Commands for new tasks can run unsandboxed with your privileges and will ask first.",
-                            cx,
-                        )),
+                    crate::ember::notice_kind(
+                        "No OS sandbox is available on this host. Commands for new tasks can run unsandboxed with your privileges and will ask first.",
+                        crate::ember::NoticeKind::Warning,
+                        cx,
+                    )
+                    .mx_0(),
                 )
             })
-            .child(
+            .child(option_row(
+                "Folder",
                 row()
+                    .w_full()
                     .gap(px(space::SM))
-                    .flex_wrap()
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(crate::ember::field(&self.fields.folder, cx).small()),
+                            .child(crate::ember::field(&self.fields.folder, cx)),
                     )
                     .when(local_host, |r| r.child(browse))
-            )
-            .child(
-                row().gap(px(space::SM)).flex_wrap()
-                    .child(tree)
-                    .child(mode)
-                    .child(control("new-agent-prompt", "System prompt", false, cx)
-                        .disabled(self.busy || self.agent_options_pending())
-                        .on_click(cx.listener(|v, _, window, cx| v.open_agent_prompt(window, cx))))
-            )
-            .child(perm_row)
+                    .into_any_element(),
+            ))
+            .child(option_row("Checkout", tree.into_any_element()))
+            .child(option_row("Runtime", mode.into_any_element()))
+            .child(option_row(
+                "Permissions",
+                row()
+                    .gap(px(space::SM))
+                    .flex_wrap()
+                    .child(perm_row)
+                    .child(
+                        control("new-agent-prompt", "System prompt", false, cx)
+                            .ghost()
+                            .icon(Glyph::Pencil)
+                            .disabled(options_locked)
+                            .on_click(cx.listener(|v, _, window, cx| v.open_agent_prompt(window, cx))),
+                    )
+                    .into_any_element(),
+            ))
             .child(caption(
                 editor::permission_help(settings.permission_mode),
                 cx,
@@ -2092,7 +2107,8 @@ impl Desktop {
             || self.model.is_empty()
             || (self.fields.agent.read(cx).value().trim().is_empty()
                 && self.agent_images.is_empty());
-        let run = control("run-agent", "Run", true, cx)
+        let run = control("run-agent", "Run", false, cx)
+            .primary()
             .icon(Glyph::ArrowUp)
             .disabled(disabled)
             .when(disabled, |b| {

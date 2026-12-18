@@ -230,6 +230,13 @@ impl Desktop {
                     model_disk_bytes(a).cmp(&model_disk_bytes(b))
                 }),
             }
+            // Group by model type; the stable sort keeps the chosen order within each group.
+            filtered.sort_by_key(|(_, m)| library_category(m).0);
+            let mut category_counts = std::collections::HashMap::new();
+            for (_, m) in &filtered {
+                *category_counts.entry(library_category(m).0).or_insert(0_usize) += 1;
+            }
+            let mut last_category: Option<u8> = None;
             let filtered_bytes = library_disk_bytes(
                 &filtered.iter().map(|(_, model)| (*model).clone()).collect::<Vec<_>>(),
             );
@@ -369,6 +376,28 @@ impl Desktop {
                 ));
             }
             for (i, m) in filtered {
+                let (category, category_title, category_glyph) = library_category(m);
+                if last_category != Some(category) {
+                    last_category = Some(category);
+                    library = library.child(
+                        row()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .pt(px(space::SM))
+                            .child(
+                                Icon::new(category_glyph)
+                                    .small()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(crate::ember::section_label(category_title.to_uppercase(), cx))
+                            .child(crate::ember::section_label(
+                                category_counts.get(&category).copied().unwrap_or_default().to_string(),
+                                cx,
+                            ))
+                            .child(div().flex_1().h(px(1.)).bg(cx.theme().border)),
+                    );
+                }
                 let id = text(&m["id"]);
                 let active = id == self.model;
                 let is_loaded = !loaded_id.is_empty() && loaded_id == id;
@@ -444,13 +473,6 @@ impl Desktop {
                                     cx,
                                 ))
                             })
-                            .when(!engine_label.is_empty(), |r| {
-                                r.child(crate::ember::badge(
-                                    engine_label,
-                                    crate::ember::Tone::Neutral,
-                                    cx,
-                                ))
-                            })
                             .when(configured_count(&self.panel, &id) > 0, |r| {
                                 r.child(crate::ember::badge(
                                     format!("Configured · {}", configured_count(&self.panel, &id)),
@@ -461,13 +483,13 @@ impl Desktop {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_color(if size_bytes > 0 {
-                                        cx.theme().secondary_foreground
-                                    } else {
-                                        cx.theme().muted_foreground
-                                    })
+                                    .text_color(cx.theme().muted_foreground)
                                     .text_size(px(11.))
-                                    .child(size_label),
+                                    .child(if engine_label.is_empty() {
+                                        size_label
+                                    } else {
+                                        format!("{engine_label} · {size_label}")
+                                    }),
                             )
                             .when(external, |r| {
                                 r.child(crate::ember::badge(
@@ -476,9 +498,7 @@ impl Desktop {
                                     cx,
                                 ))
                             })
-                            .children(model_capability_badges(m).into_iter().map(|(label, tone)| {
-                                crate::ember::badge(label, tone, cx)
-                            })),
+                            .child(capability_icons(&m["capabilities"], true, cx)),
                     );
                 let mut line = row()
                     .w_full()
@@ -488,7 +508,7 @@ impl Desktop {
                         Icon::new(if active {
                             Glyph::CircleCheck
                         } else {
-                            Glyph::Box
+                            category_glyph
                         })
                         .small()
                         .text_color(if active {
@@ -539,8 +559,8 @@ impl Desktop {
                     }
                     content
                 };
-                let identity = line;
-                let mut line = row().w_full().min_w_0().gap_1().flex_wrap().pl(px(24.));
+                let identity_line = line;
+                let mut line = row().w_full().min_w_0().gap_2().items_center().pl(px(24.));
                 let deleting = self.manage.deleting_model.as_deref() == Some(id.as_str());
                 let del_id = id.clone();
                 let copy_id = id.clone();
@@ -615,7 +635,17 @@ impl Desktop {
                         )
                         .ghost()
                         .icon(Glyph::Settings),
-                    )
+                    );
+                let del_btn = (m["read_only"] != true).then_some(del_btn);
+                let (del_icon, del_confirm) = if deleting {
+                    (None, del_btn)
+                } else {
+                    (del_btn, None)
+                };
+                let utility = row()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(space::HAIR))
                     .child({
                         let copy_key = copy_key.clone();
                         icon_button(
@@ -635,7 +665,8 @@ impl Desktop {
                         }))
                     })
                     .when_some(reveal, |line, button| line.child(button))
-                    .when(m["read_only"] != true, |line| line.child(del_btn));
+                    .when_some(del_icon, |line, button| line.child(button));
+                let identity = identity_line.items_start().child(utility);
                 let hover = format!("model-row-hover-{i}");
                 library = library.child(
                     column()
@@ -649,14 +680,19 @@ impl Desktop {
                         .rounded(px(radius::GROUP))
                         .border_1()
                         .border_color(if active {
-                            cx.theme().primary.opacity(0.35)
+                            cx.theme().primary.opacity(0.45)
                         } else {
-                            cx.theme().transparent
+                            cx.theme().border
                         })
-                        .when(active, |d| d.bg(cx.theme().primary.opacity(0.05)))
+                        .bg(if active {
+                            cx.theme().primary.opacity(0.06)
+                        } else {
+                            cx.theme().secondary.opacity(0.35)
+                        })
                         .hover(|s| s.bg(cx.theme().muted.opacity(0.6)))
                         .child(identity)
-                        .child(actions),
+                        .child(actions)
+                        .when_some(del_confirm, |d, confirm| d.child(confirm.pl(px(24.)))),
                 );
             }
             panel = panel
@@ -1717,7 +1753,7 @@ impl Desktop {
                         A::Recommended(key, recommended_entry),
                         cx,
                     )
-                    .primary()
+                    .map(|b| crate::ember::accent_tint(b, cx))
                     .disabled(
                         installed_entry
                             || setup_active
@@ -4208,7 +4244,32 @@ fn parts_len(entry: &Value) -> usize {
     entries(&entry["parts"]).len()
 }
 
+/// Groups installed models by what they do: (sort order, title, glyph).
+fn library_category(model: &Value) -> (u8, &'static str, Glyph) {
+    let id = text(&model["id"]);
+    let engine = model["engine"].as_str().unwrap_or_default();
+    if id.starts_with("sdcpp-video:") {
+        (2, "Video generation", Glyph::Video)
+    } else if id.starts_with("sdcpp-") || engine == "stable-diffusion.cpp" {
+        (1, "Image generation", Glyph::Image)
+    } else if engine == "whisper.cpp" || engine == "streaming-asr" || id.starts_with("whisper") {
+        (3, "Speech recognition", Glyph::Mic)
+    } else if engine == "vllm-omni" || engine == "fish-mlx" {
+        (4, "Voice", Glyph::AudioWaveform)
+    } else if crate::panels::chat_model(model) {
+        (0, "Language models", Glyph::MessagesSquare)
+    } else {
+        (5, "Other", Glyph::Box)
+    }
+}
+
 pub(crate) fn hub_capability_icons(caps: &Value, cx: &Context<Desktop>) -> Div {
+    capability_icons(caps, false, cx)
+}
+
+/// Capability glyphs shared by the hub, model picker and library. With
+/// `only_active`, unsupported capabilities are omitted instead of dimmed.
+pub(crate) fn capability_icons(caps: &Value, only_active: bool, cx: &Context<Desktop>) -> Div {
     let accepts = |kind: &str| {
         entries(&caps["input_modalities"])
             .iter()
@@ -4232,12 +4293,18 @@ pub(crate) fn hub_capability_icons(caps: &Value, cx: &Context<Desktop>) -> Div {
         ),
         (
             Glyph::Mic,
-            accepts("audio") || caps["audio"] == true || outputs("audio"),
+            accepts("audio")
+                || caps["audio"] == true
+                || !caps["audio_input"].is_null()
+                || outputs("audio"),
             "audio",
         ),
         (
             Glyph::Brain,
-            caps["reasoning"] == true,
+            caps["reasoning"] == true
+                || entries(&caps["reasoning_modes"])
+                    .iter()
+                    .any(|mode| mode == "on" || mode == "budget"),
             "reasoning",
         ),
         (
@@ -4249,6 +4316,9 @@ pub(crate) fn hub_capability_icons(caps: &Value, cx: &Context<Desktop>) -> Div {
     let mut row = row().gap_1().items_center();
     for (glyph, on, label) in flags {
         let _ = label;
+        if only_active && !on {
+            continue;
+        }
         row = row.child(
             div()
                 .flex()
@@ -4413,68 +4483,6 @@ fn configured_count(panel: &Value, id: &str) -> usize {
         .unwrap_or_default()
 }
 
-fn model_capability_badges(model: &Value) -> Vec<(String, crate::ember::Tone)> {
-    use crate::ember::Tone;
-    let caps = &model["capabilities"];
-    let accepts = |kind: &str| {
-        entries(&caps["input_modalities"])
-            .iter()
-            .any(|mode| mode == kind)
-    };
-    let outputs = |kind: &str| {
-        entries(&caps["output_modalities"])
-            .iter()
-            .any(|mode| mode == kind)
-    };
-    let mut badges: Vec<(String, Tone)> = Vec::new();
-    if accepts("image") || caps["vision"] == true {
-        badges.push(("Vision".to_owned(), Tone::Info));
-    }
-    if accepts("video") {
-        badges.push(("Video input".to_owned(), Tone::Info));
-    }
-    let native_audio = caps["audio_input"] == "native";
-    if accepts("audio") || native_audio || !caps["audio_input"].is_null() {
-        let label = if native_audio {
-            "Audio input · native".to_owned()
-        } else {
-            "Audio input".to_owned()
-        };
-        badges.push((label, Tone::Info));
-    }
-    if caps["tools"] == true {
-        badges.push(("Tools".to_owned(), Tone::Accent));
-    }
-    let reasoning = caps["reasoning"] == true
-        || entries(&caps["reasoning_modes"])
-            .iter()
-            .any(|mode| mode == "on" || mode == "budget");
-    if reasoning {
-        badges.push(("Reasoning".to_owned(), Tone::Accent));
-    }
-    if caps["computer_use"] == true {
-        badges.push(("Computer use".to_owned(), Tone::Accent));
-    }
-    if outputs("image") {
-        badges.push(("Image output".to_owned(), Tone::Success));
-    }
-    if outputs("video") {
-        badges.push(("Video output".to_owned(), Tone::Success));
-    }
-    if outputs("audio") {
-        badges.push(("Audio output".to_owned(), Tone::Success));
-    }
-    if caps["streaming"] == true && badges.is_empty() {
-        badges.push(("Streaming".to_owned(), Tone::Neutral));
-    }
-    let id = text(&model["id"]);
-    if (id.starts_with("whisper") || id.contains("streaming-asr"))
-        && !badges.iter().any(|(label, _)| label == "ASR")
-    {
-        badges.push(("ASR".to_owned(), Tone::Info));
-    }
-    badges
-}
 
 
 #[cfg(test)]

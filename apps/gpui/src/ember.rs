@@ -166,9 +166,10 @@ pub fn sync(window: &mut Window, cx: &mut App) {
         theme.accent_foreground = theme.foreground;
         theme.ring = theme.primary.opacity(0.8);
         theme.caret = theme.primary;
-        theme.button = color(0x17171a, 0xefeff1);
-        theme.button_hover = color(0x222226, 0xe4e4e8);
-        theme.button_active = color(0x2b2b30, 0xd9d9de);
+        // Quiet surfaces with a hairline border, matching the composer and sidebar host row.
+        theme.button = color(0x0f0f11, 0xffffff);
+        theme.button_hover = color(0x19191c, 0xf1f1f3);
+        theme.button_active = color(0x222226, 0xe6e6e9);
         theme.button_foreground = theme.secondary_foreground;
         theme.button_primary = theme.primary;
         theme.button_primary_hover = theme.primary_hover;
@@ -178,10 +179,12 @@ pub fn sync(window: &mut Window, cx: &mut App) {
         theme.button_secondary_foreground = theme.button_foreground;
         theme.button_secondary_hover = theme.button_hover;
         theme.button_secondary_active = theme.button_active;
-        theme.button_danger = color(0xf28480, 0xa62934);
-        theme.button_danger_foreground = color(0x280908, 0xffffff);
-        theme.button_danger_hover = theme.button_danger.opacity(0.9);
-        theme.button_danger_active = theme.button_danger.opacity(0.8);
+        // Destructive actions use a red tint (like the accent tint) rather than a solid block.
+        let danger: Hsla = color(0xf28480, 0xa62934);
+        theme.button_danger = danger.opacity(0.14);
+        theme.button_danger_foreground = danger;
+        theme.button_danger_hover = danger.opacity(0.24);
+        theme.button_danger_active = danger.opacity(0.32);
         theme.success = color(0x62c879, 0x1f7a3d);
         theme.success_foreground = color(0x092414, 0xffffff);
         theme.warning = color(0xd7b25c, 0x966400);
@@ -206,7 +209,7 @@ pub fn sync(window: &mut Window, cx: &mut App) {
         theme.tokens.switch = color(0x424248, 0xbcbcc4).into();
         theme.tokens.switch_thumb = color(0xededef, 0xffffff).into();
         theme.tokens.slider_bar = theme.primary.into();
-        theme.tokens.slider_thumb = theme.primary.into();
+        theme.tokens.slider_thumb = theme.tokens.switch_thumb.clone();
         theme.tokens.button = theme.button.into();
         theme.tokens.button_hover = theme.button_hover.into();
         theme.tokens.button_active = theme.button_active.into();
@@ -268,8 +271,9 @@ pub fn slider(state: &Entity<SliderState>) -> Slider {
 }
 
 pub fn button(id: impl Into<ElementId>) -> Button {
+    // The default variant draws a hairline `input` border over the quiet
+    // `button` surface, like the chat composer; ghost/primary/danger override it.
     Button::new(id)
-        .secondary()
         .h(px(CONTROL_HEIGHT))
         .px(px(space::MD))
         .rounded(px(radius::CONTROL))
@@ -678,8 +682,15 @@ pub fn list_button_content(
         .px(px(10.))
         .toggled(active)
         .accessibility_label(title.clone())
+        // Keep the selected fill on hover so the active row doesn't flash to neutral.
         .when(active, |b| {
-            b.bg(cx.theme().accent).text_color(cx.theme().primary)
+            b.custom(
+                ButtonCustomVariant::new(cx)
+                    .color(cx.theme().accent)
+                    .foreground(cx.theme().primary)
+                    .hover(cx.theme().accent)
+                    .active(cx.theme().accent),
+            )
         })
         .child(
             div()
@@ -880,7 +891,7 @@ pub fn control(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     active: bool,
-    _cx: &App,
+    cx: &App,
 ) -> Button {
     let button = button(id)
         .small()
@@ -891,7 +902,19 @@ pub fn control(
         .min_w_0()
         .max_w_full()
         .cursor_pointer();
-    if active { button.primary() } else { button }
+    if active { accent_tint(button, cx) } else { button }
+}
+
+/// Sidebar-style selection: soft accent fill with accent text, no solid block.
+pub fn accent_tint(button: Button, cx: &App) -> Button {
+    let theme = cx.theme();
+    button.custom(
+        ButtonCustomVariant::new(cx)
+            .color(theme.accent)
+            .foreground(theme.primary)
+            .hover(theme.primary.opacity(0.22))
+            .active(theme.primary.opacity(0.3)),
+    )
 }
 
 pub fn choice_button(
@@ -911,11 +934,10 @@ pub fn choice_button(
         })
         .custom(if selected {
             ButtonCustomVariant::new(cx)
-                .color(accent.opacity(0.9))
+                .color(theme.accent)
                 .foreground(accent)
-                .hover(accent.opacity(0.24))
+                .hover(accent.opacity(0.22))
                 .active(accent.opacity(0.3))
-                .shadow(true)
         } else {
             ButtonCustomVariant::new(cx)
                 .color(theme.transparent)

@@ -342,8 +342,7 @@ impl Desktop {
             .unwrap_or(("", "Permissions"));
         let skip = self.can_skip_agent_permissions();
         let sandbox = self.panel["sandbox"]["sandboxed_execution"] == true;
-        row().child(control("permission-selector", current.1, false, cx)
-            .icon(Glyph::ChevronDown)
+        row().child(crate::ember::select("permission-selector", current.1, Some(Glyph::ShieldAlert), cx)
             .tooltip(permission_help(current.0))
             .disabled(!self.can_change_agent_model())
             .dropdown_menu(move |mut menu, _, _| {

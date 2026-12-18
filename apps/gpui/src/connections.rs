@@ -746,7 +746,7 @@ impl Desktop {
                                     self.copy_feedback_is_copied("copy-invite"),
                                     cx,
                                 )
-                                .primary(),
+                                .map(|b| crate::ember::accent_tint(b, cx)),
                             )
                             .child("Open Connections → Pair on the other device. Keep this invitation private.")));
             }

@@ -1120,7 +1120,7 @@ impl Desktop {
                                     ),
                                     cx,
                                 )
-                                .primary()
+                                .map(|b| crate::ember::accent_tint(b, cx))
                                 .disabled(
                                     self.busy
                                         || self.panel["access"]["persistent_agent_allowed"]

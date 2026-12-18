@@ -2285,55 +2285,87 @@ impl Desktop {
         let pref = &self.panel["preferences"];
         let enabled = pref["enabled"] != false;
         if let Some(enabled_value) = pref["enabled"].as_bool() {
-            body = body.child(task(
-                "memory-enabled",
-                if enabled_value {
-                    "Disable memory"
-                } else {
-                    "Enable memory"
-                },
-                A::MemoryPreference(serde_json::json!({"enabled":!enabled_value})),
-                cx,
-            ));
+            body = body.child(
+                row()
+                    .w_full()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().font_weight(FontWeight::MEDIUM).child("Memory"))
+                            .child(caption("Let chats save and recall facts on this host.", cx)),
+                    )
+                    .child(
+                        crate::ember::toggle("memory-enabled")
+                            .checked(enabled_value)
+                            .disabled(self.busy)
+                            .on_change(cx.listener(|v, on: &bool, _, cx| {
+                                v.start(Job::Work(A::MemoryPreference(
+                                    serde_json::json!({"enabled": *on}),
+                                )));
+                                cx.notify();
+                            })),
+                    ),
+            );
         }
         if pref.is_object() {
             if enabled {
-                let mut dreaming = row()
-                    .gap_1()
-                    .flex_wrap()
-                    .child(format!("Memory dreaming · {}", text(&pref["dreaming"])));
-                for mode in ["off", "ask", "auto"] {
-                    dreaming = dreaming.child(task(
-                        mode,
-                        mode,
-                        A::MemoryPreference(serde_json::json!({"dreaming":mode})),
-                        cx,
-                    ));
+                let current = text(&pref["dreaming"]);
+                let mut modes = crate::ember::group(cx);
+                for (mode, label) in [("off", "Off"), ("ask", "Ask"), ("auto", "Auto")] {
+                    modes = modes.child(
+                        crate::ember::segment(mode, label, current == mode, cx)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.start(Job::Work(A::MemoryPreference(
+                                    serde_json::json!({"dreaming": mode}),
+                                )));
+                                cx.notify();
+                            })),
+                    );
                 }
+                let dreaming = row()
+                    .w_full()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().font_weight(FontWeight::MEDIUM).child("Dreaming"))
+                            .child(caption("Review recent chats in the background to distill memories.", cx)),
+                    )
+                    .child(modes);
                 body = body
                     .child(dreaming)
                     .child(
                         row()
                             .gap_2()
                             .flex_wrap()
-                            .child(caption(
-                                "Memory settings belong here. Dreaming schedule and review live in Automations.",
-                                cx,
-                            ))
-                            .child(task(
-                                "memory-dreaming",
-                                "Open Dreaming in Automations",
-                                A::Visit(Page::Preferences(
-                                    crate::settings::Section::Automations,
-                                )),
-                                cx,
-                            ))
-                            .child(task(
-                                "memory-chat-settings",
-                                "Chat memory settings",
-                                A::Visit(Page::Preferences(crate::settings::Section::Chat)),
-                                cx,
-                            )),
+                            .child(
+                                task(
+                                    "memory-dreaming",
+                                    "Dreaming schedule",
+                                    A::Visit(Page::Preferences(
+                                        crate::settings::Section::Automations,
+                                    )),
+                                    cx,
+                                )
+                                .ghost()
+                                .icon(Glyph::ChevronRight),
+                            )
+                            .child(
+                                task(
+                                    "memory-chat-settings",
+                                    "Chat memory settings",
+                                    A::Visit(Page::Preferences(crate::settings::Section::Chat)),
+                                    cx,
+                                )
+                                .ghost()
+                                .icon(Glyph::ChevronRight),
+                            ),
                     );
             } else {
                 body = body
@@ -2422,13 +2454,13 @@ impl Desktop {
                                     ),
                                 )
                                 .child(
-                                    div().max_w(px(140.)).child(
+                                    div().w(px(130.)).flex_shrink_0().child(
                                         crate::ember::field(&self.fields.memory_kind, cx)
                                             .aria_label("Memory kind filter"),
                                     ),
                                 )
                                 .child(
-                                    div().max_w(px(140.)).child(
+                                    div().w(px(130.)).flex_shrink_0().child(
                                         crate::ember::field(&self.fields.memory_source, cx)
                                             .aria_label("Memory source filter"),
                                     ),
@@ -2534,7 +2566,8 @@ impl Desktop {
             let key = text(&m["id"]);
             let val = text(&m["text"]);
             let del_key = key.clone();
-            let delete = if self.fields.deleting_memory.as_ref() == Some(&key) {
+            let confirming = self.fields.deleting_memory.as_ref() == Some(&key);
+            let delete = if confirming {
                 task(
                     ("delete-mem", i),
                     "Confirm delete",
@@ -2542,14 +2575,18 @@ impl Desktop {
                     cx,
                 )
             } else {
-                control(("delete-mem", i), "Delete", false, cx).danger().on_click(cx.listener(
-                    move |v, _, _, cx| {
+                icon_button(("delete-mem", i), Glyph::Trash, "Delete memory")
+                    .text_color(cx.theme().muted_foreground)
+                    .on_click(cx.listener(move |v, _, _, cx| {
                         v.fields.deleting_memory = Some(del_key.clone());
                         cx.notify()
-                    },
-                ))
+                    }))
             };
-            let edit = control(("edit-mem", i), "Edit", false, cx).on_click(cx.listener(
+            let (delete_icon, delete_confirm) =
+                if confirming { (None, Some(delete)) } else { (Some(delete), None) };
+            let edit = icon_button(("edit-mem", i), Glyph::Pencil, "Edit memory")
+                .text_color(cx.theme().muted_foreground)
+                .on_click(cx.listener(
                 move |v, _, w, cx| {
                     v.fields.editing_memory = Some(key.clone());
                     v.fields
@@ -2617,22 +2654,48 @@ impl Desktop {
                     .flex_col()
                     .flex_shrink_0()
                     .gap_2()
-                    .child(content)
                     .child(
                         row()
                             .w_full()
-                            .flex_wrap()
-                            .justify_end()
+                            .items_start()
                             .gap_2()
-                            .child(edit)
-                            .child(delete)
-                            .child(task(
-                                ("pin", i),
-                                if pinned { "Unpin" } else { "Pin" },
-                                A::Pin(text(&m["id"]), !pinned),
-                                cx,
-                            )),
-                    ),
+                            .child(content.flex_1())
+                            .child(
+                                row()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(space::HAIR))
+                                    .child({
+                                        let id = text(&m["id"]);
+                                        icon_button(
+                                            ("pin", i),
+                                            Glyph::Star,
+                                            if pinned { "Unpin" } else { "Pin" },
+                                        )
+                                        .text_color(if pinned {
+                                            cx.theme().primary
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        })
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            v.start(Job::Work(A::Pin(id.clone(), !pinned)));
+                                            cx.notify();
+                                        }))
+                                    })
+                                    .child(edit)
+                                    .when_some(delete_icon, |r, b| r.child(b)),
+                            ),
+                    )
+                    .when_some(delete_confirm, |d, b| {
+                        d.child(
+                            row()
+                                .w_full()
+                                .justify_end()
+                                .gap_2()
+                                .child(caption("Delete this memory?", cx))
+                                .child(b.danger()),
+                        )
+                    }),
             );
         }
         let has_more = self.memory_has_more || self.panel["has_more"] == true;

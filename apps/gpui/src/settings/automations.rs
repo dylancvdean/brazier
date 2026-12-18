@@ -2006,7 +2006,7 @@ impl Desktop {
                                     cx,
                                 )
                                 .disabled(self.busy)
-                                .primary(),
+                                .map(|b| crate::ember::accent_tint(b, cx)),
                             )
                             .child(
                                 action("decline-dream", "Not now", run("dream/decline"), cx)
