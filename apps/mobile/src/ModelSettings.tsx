@@ -1,5 +1,6 @@
+import { SettingSwitch, SettingDescription, SettingsCard } from './SettingsUI.tsx';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, BackHandler, Platform, Pressable, ScrollView, Switch, Text, TextInput, View } from 'react-native';
+import { Alert, BackHandler, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { type daemonClient, DaemonError, UnreachableError } from './api.ts';
 import { engineLabel, modelEngine, modelName, type ChatTemplate, type DraftOptions, type HostModel } from './hostModels.ts';
 import {
@@ -132,7 +133,7 @@ export function ModelSettings({ client, model, kind, profile, defaults, models, 
   const choiceRow = (field: Field, shown: string, choices: Choice[], current: string, onPick: (value: string) => void) =>
     <View key={field.key} style={styles.field}>
       {label(field)}
-      <Pressable accessibilityRole="button" accessibilityLabel={`${field.label}: ${shown}`} style={[styles.input, styles.row, { justifyContent: 'space-between' }]}
+      <Pressable accessibilityRole="button" accessibilityLabel={`${field.label}: ${shown}`} style={[styles.input, styles.row, styles.distributed]}
         onPress={() => setPicker({ title: field.label, current, choices, onPick })}>
         <Text numberOfLines={1} style={[styles.body, styles.flex, current === '' && { color: palette.muted }]}>{shown}</Text>
         <Text style={styles.listMeta}>▾</Text>
@@ -256,10 +257,10 @@ export function ModelSettings({ client, model, kind, profile, defaults, models, 
     const weightField: NumberField = { type: 'number', key: weight, label: lora ? 'Scale' : 'Strength', decimal: true,
       ...(lora ? { min: -4, max: 4 } : { min: 0, max: 2 }) };
     return <View key={field.key} style={styles.field}>
-      {bound.map((binding, index) => <View key={binding.adapter_id} style={[styles.card, { backgroundColor: palette.raised }]}>
-        <View style={[styles.row, { justifyContent: 'space-between' }]}>
+      {bound.map((binding, index) => <SettingsCard key={binding.adapter_id} raised>
+        <View style={[styles.row, styles.distributed]}>
           <Text style={[styles.body, styles.flex]}>{adapters?.find((adapter) => adapter.id === binding.adapter_id)?.name ?? binding.adapter_id}</Text>
-          <Switch accessibilityLabel={`Use ${binding.adapter_id}`} value={binding.enabled !== false}
+          <SettingSwitch accessibilityLabel={`Use ${binding.adapter_id}`} value={binding.enabled !== false}
             onValueChange={(enabled) => change(index, { enabled })} />
         </View>
         <Text style={styles.label}>{weightField.label}</Text>
@@ -269,16 +270,16 @@ export function ModelSettings({ client, model, kind, profile, defaults, models, 
           <Text style={styles.label}>Control image</Text>
           <TextInput {...input} accessibilityLabel="Control image" style={styles.input} placeholder={`Path to an image on ${hostName}`}
             value={binding.image_path ?? ''} onChangeText={(next) => change(index, { image_path: next || null })} />
-          <View style={[styles.row, { justifyContent: 'space-between' }]}>
+          <View style={[styles.row, styles.distributed]}>
             <Text style={[styles.listMeta, styles.flex]}>Run on the CPU, keeping VRAM for the main model</Text>
-            <Switch accessibilityLabel="Run on the CPU" value={!!binding.cpu} onValueChange={(cpu) => change(index, { cpu })} />
+            <SettingSwitch accessibilityLabel="Run on the CPU" value={!!binding.cpu} onValueChange={(cpu) => change(index, { cpu })} />
           </View>
         </>}
         <Action label="Remove" quiet danger onPress={() => {
           setBad((current) => ({ ...current, [`${field.key}.${binding.adapter_id}`]: false }));
           set(field.key, bound.filter((_, at) => at !== index));
         }} />
-      </View>)}
+      </SettingsCard>)}
       {adapters === null ? <Busy inline label={`Loading adapters on ${hostName}…`} />
         : !compatible.length && !bound.length ? <Text style={styles.listMeta}>
           No {lora ? 'LoRA' : 'ControlNet'} for this model is installed on {hostName}. Add one from the desktop app, then choose it here.</Text>
@@ -304,13 +305,13 @@ export function ModelSettings({ client, model, kind, profile, defaults, models, 
       {groups.map((group) => {
         const shown = isOpen(group);
         const count = groupCount(group, draft);
-        return <View key={group.title} style={styles.card}>
-          <Pressable accessibilityRole="button" accessibilityState={{ expanded: shown }} style={[styles.row, { justifyContent: 'space-between', minHeight: 36 }]}
+        return <SettingsCard key={group.title}>
+          <Pressable accessibilityRole="button" accessibilityState={{ expanded: shown }} style={[styles.row, styles.settingsHeader]}
             onPress={() => setOpen((current) => ({ ...current, [group.title]: !shown }))}>
             <View style={styles.flex}>
-              <Text style={[styles.body, { fontWeight: '600' }]}>{group.title}</Text>
-              {group.summary || count ? <Text style={styles.listMeta}>
-                {[group.summary, count ? `${count} set` : ''].filter(Boolean).join(' · ')}</Text> : null}
+              <SettingDescription title={group.title}>
+                {[group.summary, count ? `${count} set` : ''].filter(Boolean).join(' · ')}
+              </SettingDescription>
             </View>
             <Text style={styles.iconText}>{shown ? '▾' : '▸'}</Text>
           </Pressable>
@@ -318,13 +319,13 @@ export function ModelSettings({ client, model, kind, profile, defaults, models, 
             {group.fields.map(renderField)}
             {group.note ? <Text style={styles.listMeta}>{group.note}</Text> : null}
           </> : null}
-        </View>;
+        </SettingsCard>;
       })}
     </ScrollView>
-    <View style={{ paddingHorizontal: 18, paddingVertical: 10, gap: 8, borderTopWidth: 1, borderColor: palette.line }}>
+    <View style={styles.settingsFooter}>
       {error ? <ErrorText message={error} /> : null}
       {invalid ? <Text accessibilityRole="alert" style={styles.listMeta}>Fix the fields marked above before saving.</Text> : null}
-      <View style={[styles.row, { justifyContent: 'space-between' }]}>
+      <View style={[styles.row, styles.distributed]}>
         <Action label="Reset to defaults" quiet danger disabled={saving || profileIsEmpty(saved)} onPress={reset} />
         <Action label={saving ? 'Saving…' : dirty ? 'Save' : 'Saved'} disabled={!dirty || saving || invalid} onPress={() => void save()} />
       </View>

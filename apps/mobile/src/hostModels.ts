@@ -43,7 +43,14 @@ export type BundleRecommendation = {
   summary?: string | null; unresolved?: string; gated?: boolean; gated_repos?: string[];
 };
 export type RecommendationCategory = 'text' | 'agent' | 'image' | 'video' | 'computer_use';
+export type VoiceStack = {
+  label: string; summary?: string;
+  license?: { id: string; version: string; name: string; summary: string; urls?: string[]; requires_acceptance: boolean; accepted: boolean };
+  models?: { kind: 'fish-mlx' | 'vllm-omni' | 'streaming-asr'; label: string; summary: string; repo_id: string }[];
+  alternatives?: VoiceStack[];
+};
 export type Recommendations = {
+  voice?: VoiceStack;
   memory_bytes: number | null; memory_source?: 'vram' | 'system'; tier_gb: number | null; reason?: string;
   categories: {
     text?: RepoRecommendation; agent?: RepoRecommendation; image?: BundleRecommendation; video?: BundleRecommendation;
@@ -91,15 +98,22 @@ export const DISCOVER_ENGINES = [
   { id: 'llama.cpp', label: 'GGUF', blurb: 'GGUF chat models for llama.cpp' },
   { id: 'mlx-lm', label: 'MLX · text', blurb: 'MLX chat models for Apple silicon' },
   { id: 'mlx-vlm', label: 'MLX · vision', blurb: 'MLX vision models for Apple silicon' },
+  { id: 'vllm-omni', label: 'Voice · vLLM-Omni', blurb: 'Full-duplex voice checkpoints' },
+  { id: 'fish-mlx', label: 'Voice · Fish MLX', blurb: 'Experimental voice on Apple silicon' },
+  { id: 'streaming-asr', label: 'Streaming ASR', blurb: 'Streaming speech recognition' },
   { id: 'whisper.cpp', label: 'Speech to text', blurb: 'Whisper speech-to-text weights for whisper.cpp' },
   { id: 'stable-diffusion.cpp', label: 'Images and video', blurb: 'Image and video models for stable-diffusion.cpp' },
 ] as const;
 export type DiscoverEngine = typeof DISCOVER_ENGINES[number]['id'];
 
 /** MLX runs on Apple silicon only, so other hosts are not offered it. */
-export function discoverEngines(hardware: HostHardware | null) {
+export function discoverEngines(hardware: HostHardware | null, voice = false) {
   const apple = hardware?.os === 'macos' && hardware.architecture === 'aarch64';
-  return DISCOVER_ENGINES.filter(({ id }) => apple || !id.startsWith('mlx'));
+  return DISCOVER_ENGINES.filter(({ id }) => {
+    if (id === 'fish-mlx') return voice && apple;
+    if (id === 'vllm-omni' || id === 'streaming-asr') return voice;
+    return apple || !id.startsWith('mlx');
+  });
 }
 
 export const defaultDiscoverEngine = (hardware: HostHardware | null): DiscoverEngine =>
@@ -356,4 +370,38 @@ export function managementNotice(hostName: string): string {
   return `This phone is paired with ${hostName} without host management, so it can use the models there but not download, ` +
     'remove or configure them. In the desktop app on the host, open Manage → Connections, create a pairing with the ' +
     'management scope ticked, then pair this phone again.';
+}
+
+export function friendlyName(id: string, label?: string) {
+  const file = modelName({ id }).name.replace(/\.gguf$/i, '');
+  const quant = file.match(/(?:^|[. _-])((?:I?Q\d[A-Z0-9_]*|BF16|F16|F32|\d+bit))$/i)?.[1];
+  const name = label && label !== id ? label : file;
+  return quant && !name.toLowerCase().includes(quant.toLowerCase()) ? name + ' · ' + quant : name;
+}
+
+/** Only group files explicitly queued together. Preserve per-file recovery controls. */
+export function downloadGroups(jobs: DownloadJob[]) {
+  const groups = new Map<string, DownloadJob[]>();
+  for (const job of jobs) {
+    const key = job.download_group ? 'group:' + job.download_group : 'job:' + job.id;
+    const list = groups.get(key) ?? [];
+    list.push(job);
+    groups.set(key, list);
+  }
+  return [...groups.values()];
+}
+
+export function transferLabel(jobs: DownloadJob[]) {
+  const total = jobs.reduce((sum, job) => sum + (job.total_bytes ?? 0), 0);
+  const bytes = jobs.reduce((sum, job) => sum + (job.bytes_downloaded || 0), 0);
+  const progress = total && jobs.every(j => j.total_bytes) ? ' · ' + Math.min(100, Math.floor(bytes * 100 / total)) + '%' : '';
+  return jobTitle(jobs[0]) + (jobs.length > 1 ? ' · ' + jobs.length + ' files' : '') + progress;
+}
+
+// This ID correlates independent queue requests. It grants no access.
+export function downloadGroupId() {
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, ch => {
+    const n = Math.floor(Math.random() * 16);
+    return (ch === 'x' ? n : (n & 3) | 8).toString(16);
+  });
 }

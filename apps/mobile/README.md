@@ -16,6 +16,40 @@ device), the host's recommendations, Hugging Face search and the download
 queue. This needs an invite with host management; a phone paired without it
 sees the library and is told how to pair again.
 
+## Voice on a paired host
+
+In **Settings → Host defaults → Advanced**, enable realtime voice and save.
+**Voice & transcription** edits the same switch and the host's default model,
+persona and transcription models. These changes apply to all clients. A
+management invite is needed to edit defaults. An inference-only invite can
+use voice once the host is ready.
+
+Use **Settings → Hosts → Models → Recommended** to review the voice model
+terms and queue downloads. Install and activate the matching Fish MLX or
+vLLM-Omni engine on the host using desktop. Live voice runs on the paired
+host. The phone handles the microphone, playback and echo cancellation.
+
+- In a new, empty Chat, tap the waveform in the send position to start a
+  call with host defaults. Typing or attaching a file brings Send back.
+- Open **Voice** in the drawer to pick a different model or persona for
+  this call. Tool access starts off. Enabling it lets the host run its
+  voice tools without asking again for each call.
+- Voice starts a separate session. It cannot read the current chat.
+  Backgrounding the app ends the session. If the server requests renewal,
+  earlier turns stay visible but the model starts with fresh context.
+- To dictate into a chat or agent task, tap the microphone, then **Insert
+  transcript**. The phone sends a WAV recording of up to 60 seconds to the
+  host and appends the text to the draft for review. This needs an available
+  transcription engine and works with realtime voice turned off.
+
+Accent, automatic chat title policy and workspace shortcuts are device
+preferences. Generated titles are opt-in and use a separate request to
+the selected model after the first reply. Incognito chats are excluded.
+
+Voice uses native modules. Rebuild after pulling native changes. The
+checked-in iOS bridge mirrors plugins/voice/BrazierVoice.m. Android
+prebuild registers the Kotlin bridge through plugins/with-voice.cjs.
+
 ## Set up the workspace
 
 From the repository root, use Node 24 and the pnpm version pinned in

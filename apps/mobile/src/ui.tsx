@@ -42,6 +42,12 @@ const makeStyles = (p: Palette) => StyleSheet.create({
   section: { fontSize: 12, fontWeight: '700', color: p.muted, textTransform: 'uppercase', letterSpacing: 0.6, marginTop: 10 },
   error: { padding: 10, color: p.danger, backgroundColor: p.dangerSoft, borderRadius: 8, overflow: 'hidden' },
   row: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+  distributed: { justifyContent: 'space-between' },
+  settingsHeader: { justifyContent: 'space-between', minHeight: 44 },
+  settingsTitle: { fontWeight: '600' },
+  settingsFooter: { paddingHorizontal: 18, paddingVertical: 10, gap: 8, borderTopWidth: 1, borderColor: p.line },
+  raisedCard: { backgroundColor: p.raised },
+  selectedCard: { borderColor: p.accent },
   button: {
     borderRadius: 10, backgroundColor: p.accent, paddingHorizontal: 14, paddingVertical: 11, minHeight: 44,
     alignItems: 'center', justifyContent: 'center',
@@ -78,12 +84,12 @@ const makeStyles = (p: Palette) => StyleSheet.create({
   status: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 16, paddingBottom: 2 },
   statusText: { flexShrink: 1, fontSize: 12, color: p.muted },
   busy: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10, paddingVertical: 6 },
-  backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', flexDirection: 'row' },
+  backdrop: { flex: 1, backgroundColor: p.overlay, flexDirection: 'row' },
   drawer: {
     width: '82%', maxWidth: 340, backgroundColor: p.panel, borderRightWidth: 1, borderColor: p.line,
     paddingTop: androidTop, paddingBottom: androidBottom,
   },
-  sheetBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'flex-end' },
+  sheetBackdrop: { flex: 1, backgroundColor: p.overlay, justifyContent: 'flex-end' },
   sheet: {
     maxHeight: '80%', width: '100%', maxWidth: 640, alignSelf: 'center', backgroundColor: p.panel, borderTopLeftRadius: 18, borderTopRightRadius: 18,
     borderWidth: 1, borderColor: p.line, paddingBottom: 18 + androidBottom,
@@ -100,7 +106,7 @@ const makeStyles = (p: Palette) => StyleSheet.create({
   segmentText: { fontSize: 14, fontWeight: '600', color: p.soft },
   segmentTextOn: { color: p.accent },
   mono: { color: p.soft, fontSize: 12, fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace' },
-  card: { borderRadius: 12, borderWidth: 1, borderColor: p.line, backgroundColor: p.panel, padding: 12, gap: 8 },
+  card: { borderRadius: 9, borderWidth: 1, borderColor: p.line, backgroundColor: p.panel, padding: 12, gap: 8 },
   track: { height: 6, borderRadius: 3, backgroundColor: p.line, overflow: 'hidden' },
   trackFill: { height: '100%', backgroundColor: p.accent },
 });

@@ -1,3 +1,7 @@
+import { friendlyName } from './hostModels.ts';
+import { offerVoice } from './voice.ts';
+import { HostPreferences } from './HostPreferences.tsx';
+import { Waveform, VoiceSheet, VoiceButton, type VoiceHost } from './Voice.tsx';
 import { withReconnect } from './reconnect.ts';
 import { createBottomFollower } from './bottomFollower.ts';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -5,7 +9,7 @@ import {
   ActivityIndicator, Alert, AppState, Keyboard, Modal, Platform, Pressable, SafeAreaView, ScrollView, Text, TextInput, View,
 } from 'react-native';
 import {
-  attachmentsOf, branchPoints, branchSiblings, chatBranch, chatContext, DaemonError, latestBranchTip, messageText, reasoningOf,
+  generationLabel, attachmentsOf, branchPoints, branchSiblings, chatBranch, chatContext, DaemonError, latestBranchTip, messageText, reasoningOf,
   regenerationPoint, toolCallsOf, turnPath, userContent, viewedBranch, waitingForTurn,
   type Attachment, type AttachmentSupport, type Conversation, type Credential, type Message, type Model, type Tool, type ToolCall,
   type TranscriptMessage,
@@ -93,9 +97,12 @@ function BranchSwitch({ messages, id, disabled, onSelect }: {
  * run on the phone. A device agent has an isolated workspace for each task.
  */
 export function Chat({
-  backend: api, workspace, credential, hostName, modelsRevision = 0, disabledTools, onDisabledTools, onUnauthorized, onOpenSettings,
+  hiddenModes = [], titles, voiceHost, backend: api, workspace, credential, hostName, modelsRevision = 0, disabledTools, onDisabledTools, onUnauthorized, onOpenSettings,
   onOpenGenerate, onOpenAgent, onOpenZots, zotUnreadCount = 0, requestedConversation = null, onOpenModels, location,
 }: {
+  hiddenModes?: string[];
+  titles?: 'always' | 'fast' | 'never';
+  voiceHost?: VoiceHost;
   backend: ChatBackend; workspace?: AgentWorkspace; credential: Credential | null; hostName: string; modelsRevision?: number;
   disabledTools: readonly string[];
   onDisabledTools: (names: string[]) => void; onUnauthorized: (error: unknown) => void; onOpenSettings: () => void;
@@ -114,10 +121,24 @@ export function Chat({
   };
   const [models, setModels] = useState<Model[]>([]);
   const [model, setModel] = useState('');
+  const [selected, setSelected] = useState<Conversation | null>(null);
+  const [hostDefault, setDefault] = useState('');
+  const management = voiceHost?.manage ? voiceHost.client : undefined;
+  useEffect(() => {
+    if (!management) return;
+    let active = true;
+    void management.runtimeSettings().then(settings => {
+      if (active) setDefault(typeof settings.default_chat_model === 'string' ? settings.default_chat_model : '');
+    }, () => {});
+    return () => { active = false; };
+  }, [management, modelsRevision]);
+  useEffect(() => {
+    if (hostDefault && !selected && models.some(item => item.id === hostDefault)) setModel(current => current || hostDefault);
+  }, [hostDefault, models, selected]);
   const [showModels, setShowModels] = useState(false);
   const [conversations, setConversations] = useState<Conversation[]>([]);
-  const [selected, setSelected] = useState<Conversation | null>(null);
   // The branch on screen, and every message known of the conversation: the other branches are found in it.
+  const [stats, setStats] = useState<{ user: string; label: string }>();
   const [messages, setMessages] = useState<Message[]>([]);
   const [tree, setTree] = useState<Message[]>([]);
   const shown = useRef<Message[]>([]);
@@ -631,6 +652,7 @@ export function Chat({
       const { user, history } = turnStart ?? await api.appendUserMessage(chat.id, base, content);
       stored = true;
       setEditing(null);
+      setStats(undefined);
       show(history);
       known = history.length;
       if (turn.signal.aborted) return;
@@ -652,7 +674,12 @@ export function Chat({
       if (turn.signal.aborted) return;
       // Sent with this turn only: memories are the host's to keep, not part of the conversation.
       const context = [...(remembered ? [{ role: 'system', content: remembered }] : []), ...chatContext(history)];
+      let fast = false;
       const answer = await api.chat(model, context, turn.signal, {
+        onGeneration: info => {
+          fast = !!info.decode_duration_ms && (info.completion_tokens ?? 0) * 1000 >= 20 * info.decode_duration_ms;
+          setStats({ user: user.id, label: generationLabel(info) });
+        },
         onToken: (token) => { setStatus(''); setStreamed((text) => text + token); },
         onReasoning: (text) => { thought += text; setStatus(''); setThinking(thought); },
         onToolCall: (call) => { calls.push(call); setRunning([...calls]); setStatus(''); },
@@ -670,6 +697,15 @@ export function Chat({
           } else transcript.push(message);
         },
       }, enabledTools.map(({ name }) => name), workspace ? { conversation: chat.id, parent: user.id } : saving);
+      if (!selected && !local && chat.id !== INCOGNITO.id && asked && answer.trim() && !turn.signal.aborted &&
+          (titles === 'always' || (titles === 'fast' && fast))) {
+        void api.suggestTitle?.(chat, model, asked, answer).then(updated => {
+          if (!updated || !mounted.current) return;
+          const replace = (entry: Conversation) => entry.id === chat.id && entry.title === chat.title ? updated : entry;
+          setConversations(prev => prev.map(replace));
+          setSelected(prev => prev && replace(prev));
+        }).catch(() => undefined);
+      }
       if (hostSaved) {
         answered = true;
         show([...history, ...hostSaved as Message[]]);
@@ -735,7 +771,7 @@ export function Chat({
   // A reply that never arrived (the app was closed, the turn failed or was stopped) leaves the conversation ending
   // in the user's message. Answering it again must not send that message twice.
   const unanswered = !!selected && !busy && !checking && !editing && !queued.length && messages.at(-1)?.role === 'user';
-  const modelName = (id: string) => models.find((entry) => entry.id === id)?.name ?? id;
+  const modelName = (id: string) => friendlyName(id, models.find(entry => entry.id === id)?.name);
   const blank = !messages.some(({ role }) => role === 'user' || role === 'assistant');
   const redo = useMemo(() => model && selected && !editing ? regenerationPoint(messages) : null, [model, selected, editing, messages]);
   const points = useMemo(() => branchPoints(messages), [messages]);
@@ -743,6 +779,11 @@ export function Chat({
   // Not while a message is being edited: its replacement belongs where the edit began.
   const branchSwitch = (id: string) => <BranchSwitch messages={tree} id={id} disabled={!idle || !!editing}
     onSelect={(to) => show(chatBranch(tree, latestBranchTip(tree, to)))} />;
+  const [voiceSetup, setVoiceSetup] = useState(false);
+  const [chatSettings, setChatSettings] = useState(false);
+  const insert = (words: string) => setDraft(old => [old, words].filter(Boolean).join(' '));
+  const launch = !hiddenModes.includes('Voice') && offerVoice(voiceHost?.features, !messages.length && !tree.length, draft,
+    !idle || !!editing || !!attaching || !!attachments.length || !!streamed || !!thinking || incognito);
   const sendable = !!draft.trim() || attachments.length > 0;
   const savedCalls = useMemo(() => toolCallsOf(messages), [messages]);
   const savedMedia = useMemo(() => mediaByMessage(messages), [messages]);
@@ -855,6 +896,7 @@ export function Chat({
         <Text style={styles.listMeta}>This message has no reply.</Text>
         <Action label="Retry" quiet disabled={!model} onPress={() => void send(null)} />
       </View> : null}
+      {stats?.label && messages.some(m => m.id === stats.user) ? <Text style={styles.listMeta}>{stats.label}</Text> : null}
       <Queued messages={queued.map(outgoingLabel)} onRemove={(index) => setQueue(queued.filter((_, at) => at !== index))} />
     </ScrollView>}
     {busy ? <Busy inline label={generating && status ? status : busy} /> : attaching ? <Busy inline label={attaching} /> : null}
@@ -875,15 +917,23 @@ export function Chat({
       {api.uploadAttachment || local ? <IconButton glyph="📎" label="Attach files" disabled={!!attaching} onPress={() => setShowAttach(true)} /> : null}
       {offeredTools.length ? <IconButton glyph={enabledTools.length ? '⚙' : '⊘'}
         disabled={!!workspace && !!busy} label={`Tools, ${enabledTools.length} of ${offeredTools.length} on`} onPress={() => setShowTools(true)} /> : null}
+      {voiceHost ? <VoiceButton host={voiceHost} mode="dictate" disabled={!idle} insert={insert} /> : null}
       <TextInput accessibilityLabel="Message" placeholder={workspace ? 'Describe a task' : local ? 'Message a model on this device' : `Message ${hostName}`} placeholderTextColor={palette.muted}
         style={styles.composeInput} keyboardAppearance={palette.dark ? 'dark' : 'light'} value={draft} onChangeText={setDraft} multiline />
       {generating ? <Pressable accessibilityRole="button" accessibilityLabel="Stop" hitSlop={6} style={styles.send}
         onPress={stop}><Text style={styles.sendText}>■</Text></Pressable> : null}
-      {!generating || sendable ? <Pressable accessibilityRole="button" accessibilityLabel={busy ? 'Queue message' : 'Send'} hitSlop={6}
+      {launch && voiceHost ? <VoiceButton host={voiceHost} mode="voice" insert={insert} /> : !generating || sendable ? <Pressable accessibilityRole="button" accessibilityLabel={busy ? 'Queue message' : 'Send'} hitSlop={6}
         disabled={!sendable || !!attaching || (!model && !busy)} style={[styles.send, (!sendable || !!attaching || (!model && !busy)) && styles.disabled]}
         onPress={submit}><Text style={styles.sendText}>↑</Text></Pressable> : null}
     </View>
 
+    {voiceHost && voiceSetup ? <VoiceSheet host={voiceHost} mode="setup" close={() => setVoiceSetup(false)} insert={insert} /> : null}
+    {chatSettings && voiceHost?.manage ? <HostPreferences client={voiceHost.client} initial="Chat"
+        onClose={() => setChatSettings(false)} onSaved={() => void voiceHost.client.runtimeSettings().then(settings => {
+          const id = settings.default_chat_model;
+          if (typeof id === 'string' && models.some(m => m.id === id) && !selected) setModel(id);
+          setDefault(typeof id === 'string' ? id : '');
+        }, () => {})} /> : null}
     <Sheet title="Chat models" visible={showModels} onClose={() => setShowModels(false)} onDismiss={dismissed}>
       <ScrollView>
         {models.length === 0 ? <Text style={[styles.emptyText, { padding: 18 }]}>
@@ -975,10 +1025,10 @@ export function Chat({
           {local ? <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(onOpenModels!)}>
             <Text style={styles.iconText}>▤</Text><Text style={styles.listText}>Models</Text>
           </Pressable> : null}
-          <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(onOpenGenerate)}>
+          {!hiddenModes.includes('Generate') ? <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(onOpenGenerate)}>
             <Text style={styles.iconText}>✦</Text><Text style={styles.listText}>Generate</Text>
-          </Pressable>
-          {onOpenZots ? <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(onOpenZots)}>
+          </Pressable> : null}
+          {onOpenZots && !hiddenModes.includes('Zots') ? <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(onOpenZots)}>
             <Text style={styles.iconText}>◎</Text>
             <Text style={styles.listText}>Zots</Text>
             {zotUnreadCount > 0 ? <View style={{
@@ -988,9 +1038,16 @@ export function Chat({
               <Text style={{ color: palette.onAccent, fontSize: 11, fontWeight: '700' }}>{zotUnreadCount}</Text>
             </View> : null}
           </Pressable> : null}
-          <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(onOpenAgent)}>
+          {voiceHost?.features.voice_enabled && !hiddenModes.includes('Voice') ? <Pressable accessibilityRole="button" style={styles.listItem}
+            disabled={!idle} onPress={() => leave(() => setVoiceSetup(true))}>
+            <Waveform /><Text style={styles.listText}>Voice</Text>
+          </Pressable> : null}
+          {voiceHost?.manage ? <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(() => setChatSettings(true))}>
+            <Text style={styles.iconText}>☷</Text><Text style={styles.listText}>Chat settings</Text>
+          </Pressable> : null}
+          {workspace || !hiddenModes.includes('Agent') ? <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(onOpenAgent)}>
             <Text style={styles.iconText}>🛠</Text><Text style={styles.listText}>{workspace ? 'Chat' : 'Agent'}</Text>
-          </Pressable>
+          </Pressable> : null}
           <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(onOpenSettings)}>
             <Text style={styles.iconText}>⚙</Text><Text style={styles.listText}>Settings</Text>
           </Pressable>

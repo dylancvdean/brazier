@@ -728,7 +728,7 @@ impl Desktop {
         let id = SharedString::from(key.clone());
         if self.settings.confirm.as_ref() == Some(&key) {
             row()
-                .gap_2()
+                .gap(px(space::SM))
                 .child(
                     control("cancel-action", "Cancel", false, cx).on_click(cx.listener(
                         |v, _, _, cx| {
@@ -1301,7 +1301,7 @@ impl Desktop {
                     .child(
                         row()
                             .justify_between()
-                            .gap_2()
+                            .gap(px(space::SM))
                             .flex_wrap()
                             .child(card_heading(record.title(create)))
                             .child(
@@ -1406,7 +1406,7 @@ impl Desktop {
         if !resource_parts.is_empty() {
             body = body.child(
                 row()
-                    .gap_2()
+                    .gap(px(space::SM))
                     .flex_wrap()
                     .px_3()
                     .py_2()
@@ -1442,7 +1442,7 @@ impl Desktop {
                 let status_tone = crate::ember::Tone::from_status(status);
                 body = body.child(
                     row()
-                        .gap_2()
+                        .gap(px(space::SM))
                         .child(caption("Status", cx))
                         .child(crate::ember::badge(status, status_tone, cx)),
                 );
@@ -1456,7 +1456,7 @@ impl Desktop {
                     let offset = data["system_utc_offset_minutes"]
                         .as_i64()
                         .unwrap_or(fallback_offset);
-                    row().gap_2().child(
+                    row().gap(px(space::SM)).child(
                         action(
                             "enable-automations",
                             "Enable Automations",
@@ -1477,7 +1477,7 @@ impl Desktop {
                     )
                 } else {
                     row()
-                        .gap_2()
+                        .gap(px(space::SM))
                         .child(
                             action(
                                 "pause-automations",
@@ -1536,7 +1536,7 @@ impl Desktop {
                         let plus_change = make_max_change(1, max_path.clone(), max_policy.clone());
                         let mut access_row = column().gap(px(space::XS)).child(
                             row()
-                                .gap_2()
+                                .gap(px(space::SM))
                                 .flex_wrap()
                                 .child(
                                     div()
@@ -1691,7 +1691,7 @@ impl Desktop {
                         _ => ("Pause", "pause"),
                     };
                     let mut bar = row()
-                        .gap_2()
+                        .gap(px(space::SM))
                         .flex_wrap()
                         .child(self.automation_editor(
                             ("edit-zot", i),
@@ -1739,7 +1739,7 @@ impl Desktop {
                         body = body
                             .child(
                                 row()
-                                    .gap_2()
+                                    .gap(px(space::SM))
                                     .child(
                                         div()
                                             .font_weight(FontWeight::MEDIUM)
@@ -1842,7 +1842,7 @@ impl Desktop {
                         .gap(px(space::SM))
                         .child(
                             row()
-                                .gap_2()
+                                .gap(px(space::SM))
                                 .flex_wrap()
                                 .child(
                                     div()
@@ -1961,7 +1961,7 @@ impl Desktop {
                 if pending.is_object() {
                     let sources = pending["source_count"].as_u64().unwrap_or_default();
                     let mut callout = column()
-                        .gap_2()
+                        .gap(px(space::SM))
                         .p_3()
                         .rounded(px(radius::GROUP))
                         .bg(cx.theme().warning.opacity(0.10))
@@ -1969,7 +1969,7 @@ impl Desktop {
                         .border_color(cx.theme().warning.opacity(0.32))
                         .child(
                             row()
-                                .gap_2()
+                                .gap(px(space::SM))
                                 .child(
                                     Icon::new(Glyph::TriangleAlert)
                                         .small()
@@ -1997,7 +1997,7 @@ impl Desktop {
                     }
                     body = body.child(callout).child(
                         row()
-                            .gap_2()
+                            .gap(px(space::SM))
                             .child(
                                 action(
                                     "approve-dream",
@@ -2060,7 +2060,7 @@ impl Desktop {
                         .map(crate::ember::model_name);
                     body = body.child(
                         row()
-                            .gap_2()
+                            .gap(px(space::SM))
                             .flex_wrap()
                             .pt_2()
                             .border_t_1()
@@ -2098,7 +2098,7 @@ impl Desktop {
                     for change in changes {
                         body = body.child(
                             row()
-                                .gap_2()
+                                .gap(px(space::SM))
                                 .flex_wrap()
                                 .child(crate::ember::badge(
                                     text(&change["action"]),
@@ -2138,12 +2138,12 @@ impl Desktop {
                 body = body.child(
                     row()
                         .justify_between()
-                        .gap_2()
+                        .gap(px(space::SM))
                         .flex_wrap()
                         .child(card_heading("Recent Activity"))
                         .child(
                             row()
-                                .gap_2()
+                                .gap(px(space::SM))
                                 .flex_wrap()
                                 .child(caption(
                                     format!("{} of {total} entries", activity.len()),
@@ -2192,7 +2192,7 @@ impl Desktop {
                     };
                     body = body.child(
                         row()
-                            .gap_2()
+                            .gap(px(space::SM))
                             .flex_wrap()
                             .pt_2()
                             .border_t_1()
@@ -2232,7 +2232,7 @@ impl Desktop {
                                 .child(
                                     row()
                                         .justify_between()
-                                        .gap_2()
+                                        .gap(px(space::SM))
                                         .child(caption("Result", cx))
                                         .child(crate::ember::copy_button(
                                             ("copy-automation-activity", i),
@@ -2254,7 +2254,7 @@ impl Desktop {
                                                 format!("<pre>{escaped}</pre>"),
                                             )
                                             .selectable(true)
-                                            .text_size(px(12.)),
+                                            .text_size(px(type_scale::LABEL)),
                                         ),
                                 ),
                         );
@@ -2274,7 +2274,7 @@ impl Desktop {
                 if activity.len() < total as usize || self.automation_activity_loading {
                     body = body.child(
                         row()
-                            .gap_2()
+                            .gap(px(space::SM))
                             .pt_2()
                             .when(self.automation_activity_loading, |r| {
                                 r.child(crate::ember::spinner(cx))
@@ -2323,7 +2323,7 @@ impl Desktop {
         };
         let complete_patch = json!({"status":"completed"});
         row()
-            .gap_2()
+            .gap(px(space::SM))
             .flex_wrap()
             .child(self.automation_editor(("edit-run", i), "Edit…", record, item.clone(), cx))
             .when(!job, |bar| {

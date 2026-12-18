@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    // pnpm isolates Expo's declarations from the app's React types. Keep the
+    // type-only mapping out of Metro's runtime module resolution.
+    "paths": { "react": ["./node_modules/@types/react/index.d.ts"] }
+  }
+}

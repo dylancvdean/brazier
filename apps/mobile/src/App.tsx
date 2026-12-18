@@ -1,3 +1,5 @@
+import { downloadGroups, isModelJob, jobIsOpen, transferLabel } from './hostModels.ts';
+import type { AudioFeatures } from './voice.ts';
 import { fetch } from 'expo/fetch';
 import { Agent, AgentUnavailable } from './Agent.tsx';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -57,7 +59,7 @@ export function App() {
         ]);
     }).catch(() => undefined);
   }, []);
-  const palette = useMemo(() => resolvePalette(preferences.theme, system), [preferences.theme, system]);
+  const palette = useMemo(() => resolvePalette(preferences.theme, system, preferences.accent), [preferences.theme, system, preferences.accent]);
 
   return <ThemeContext.Provider value={palette}>
     <Screen>
@@ -113,6 +115,36 @@ function Shell({ preferences, onPreferences }: {
   }, [onDevice, starting]);
 
   const hostReady = !!(credential && hostBackend && verified?.credential === credential);
+
+  const [audio, setAudio] = useState<{ client: typeof hostBackend; features: AudioFeatures }>();
+  useEffect(() => {
+    if (!hostReady || !hostBackend || !verified?.host.scopes.includes('inference')) return;
+    let active = true;
+    void hostBackend.audioFeatures().then(features => {
+      if (active) setAudio({ client: hostBackend, features });
+    }, () => { if (active) setAudio(undefined); });
+    return () => { active = false; };
+  }, [hostReady, hostBackend, verified, modelsRevision]);
+
+  const [downloads, setDownloads] = useState('');
+  useEffect(() => {
+    setDownloads('');
+    if (!hostReady || !verified?.host.scopes.includes('management') || !hostBackend || view !== 'chat') return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    async function check() {
+      let next = '';
+      if (AppState.currentState === 'active') {
+        const groups = downloadGroups((await hostBackend!.downloadJobs().catch(() => [])).filter(j => isModelJob(j) && jobIsOpen(j)));
+        if (groups.length) next = transferLabel(groups[0]) + (groups.length > 1 ? ' + ' + (groups.length - 1) : '');
+      }
+      if (!active) return;
+      setDownloads(next);
+      timer = setTimeout(check, next ? 4000 : 30000);
+    }
+    void check();
+    return () => { active = false; clearTimeout(timer); };
+  }, [view, hostReady, verified, hostBackend]);
 
   // Reset per-host Zots state only when switching hosts, not when foreground re-verification refreshes `verified`.
   useEffect(() => {
@@ -359,7 +391,13 @@ function Shell({ preferences, onPreferences }: {
   const host = credential && verified?.credential === credential ? verified.host : null;
   const name = credential ? hostLabel(saved.index, hostId(credential), credential.origin) : 'This device';
 
-  const settings = <Settings saved={saved} theme={preferences.theme} error={storageError}
+  const voiceHost = host && hostBackend && credential && host.scopes.includes('inference')
+    ? { client: hostBackend, asr: preferences.asr, origin: credential.origin, features: audio?.client === hostBackend ? audio.features : {}, manage: host.scopes.includes('management'), name }
+    : undefined;
+  const settings = <Settings onAsr={asr => onPreferences({ asr })} hiddenModes={preferences.hiddenModes} onHiddenModes={hiddenModes => onPreferences({ hiddenModes })}
+      titles={preferences.titles} onTitles={titles => onPreferences({ titles })} key={activeId} saved={saved} voiceHost={voiceHost}
+      client={host?.scopes.includes('management') && hostBackend ? hostBackend : undefined}
+      onDefaults={() => setModelsRevision(n => n + 1)} accent={preferences.accent} onAccent={accent => onPreferences({ accent })} theme={preferences.theme} error={storageError}
       onTheme={(theme) => onPreferences({ theme })}
       toolRounds={preferences.toolRounds} onToolRounds={(toolRounds) => onPreferences({ toolRounds })}
       completionNotifications={preferences.completionNotificationsEnabled !== false}
@@ -423,7 +461,7 @@ function Shell({ preferences, onPreferences }: {
           onUnauthorized={() => undefined} onClose={() => setView('chat')} onOpenModels={() => setView('models')} />
       </View> : null}
       {agent === 'unopened' ? null : <View style={showMain && agentShown ? styles.flex : { display: 'none' }}>
-        <Chat key="device-agent" backend={agentBackend} workspace={agentBackend.workspace} credential={null}
+        <Chat hiddenModes={preferences.hiddenModes} key="device-agent" backend={agentBackend} workspace={agentBackend.workspace} credential={null}
           hostName="This device · Agent" modelsRevision={modelsRevision} disabledTools={disabledAgentTools}
           onDisabledTools={setDisabledAgentTools} onUnauthorized={() => undefined}
           onOpenSettings={() => setView('settings')} onOpenModels={() => setView('models')}
@@ -431,7 +469,7 @@ function Shell({ preferences, onPreferences }: {
           onOpenAgent={() => setAgent('hidden')} />
       </View>}
       <View style={showMain && !agentShown ? styles.flex : { display: 'none' }}>
-        <Chat key={DEVICE_ID} backend={deviceBackend} credential={null} hostName="This device" modelsRevision={modelsRevision}
+        <Chat hiddenModes={preferences.hiddenModes} key={DEVICE_ID} backend={deviceBackend} credential={null} hostName="This device" modelsRevision={modelsRevision}
           disabledTools={preferences.disabledLocalTools}
           onDisabledTools={(disabledLocalTools) => onPreferences({ disabledLocalTools })} onUnauthorized={() => undefined}
           requestedConversation={requestedChat}
@@ -487,6 +525,9 @@ function Shell({ preferences, onPreferences }: {
   const main = overlay || showGenerate || showZots ? null : agent === 'shown' ? 'agent' : 'chat';
   return <>
     {completionBanner}
+    {downloads && main === 'chat' ? <Pressable style={styles.topBar} accessibilityRole="button" onPress={() => setView('hostModels')}>
+      <Text numberOfLines={1} style={styles.listText}>↓ {downloads}</Text>
+    </Pressable> : null}
     {offline ? <Pressable accessibilityRole="button" accessibilityLabel={`Can’t reach ${name}. Retry now`}
       style={{ paddingHorizontal: 12, paddingVertical: 6 }} onPress={() => setRevision((value) => value + 1)}>
       <Text accessibilityLiveRegion="polite" style={styles.listMeta}>Can’t reach {name}. Reconnecting… Tap to retry now.</Text>
@@ -507,7 +548,7 @@ function Shell({ preferences, onPreferences }: {
         onUnauthorized={reportAccess} onClose={() => setView('chat')} />
     </View> : null}
     <View style={main === 'chat' ? styles.flex : { display: 'none' }}>
-      <Chat key={hostId(credential) + userKey(identity)} backend={hostBackend} credential={credential} hostName={name} modelsRevision={modelsRevision}
+      <Chat hiddenModes={preferences.hiddenModes} titles={preferences.titles} voiceHost={main === 'chat' ? voiceHost : undefined} key={hostId(credential) + userKey(identity)} backend={hostBackend} credential={credential} hostName={name} modelsRevision={modelsRevision}
         disabledTools={preferences.disabledTools} onDisabledTools={(disabledTools) => onPreferences({ disabledTools })}
         onUnauthorized={reportAccess} onOpenSettings={() => setView('settings')} onOpenAgent={() => setAgent('shown')}
         onOpenZots={zotsEnabled ? () => { setZotsOpened(true); setView('zots'); } : undefined}
@@ -517,7 +558,7 @@ function Shell({ preferences, onPreferences }: {
     </View>
     {agent === 'unopened' ? null : <View style={main === 'agent' ? styles.flex : { display: 'none' }}>
       {host.scopes.includes('agent')
-        ? <Agent key={hostId(credential) + userKey(identity)} credential={credential} hostName={name} onUnauthorized={reportAccess}
+        ? <Agent voiceHost={main === 'agent' ? voiceHost : undefined} key={hostId(credential) + userKey(identity)} credential={credential} hostName={name} onUnauthorized={reportAccess}
           onOpenChat={() => setAgent('hidden')} onOpenSettings={() => setView('settings')} />
         : <AgentUnavailable hostName={name} userName={host.user?.role === 'member' && !host.user.agent_allowed ? host.user.name : undefined}
           onRetry={() => setRevision((value) => value + 1)} onBack={() => setAgent('hidden')} />}

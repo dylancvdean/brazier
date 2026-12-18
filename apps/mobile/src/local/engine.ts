@@ -23,6 +23,7 @@ export type ChatEngine = {
 export type ChatBackend = ChatEngine & {
   /** Newest first. With a query: those whose title or messages contain it. */
   conversations(query?: string): Promise<Conversation[]>;
+  suggestTitle?(chat: Conversation, model: string, prompt: string, answer: string): Promise<Conversation | undefined>;
   renameConversation(id: string, title: string): Promise<Conversation>;
   deleteConversation(id: string): Promise<void>;
   createConversation(title: string): Promise<Conversation>;

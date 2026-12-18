@@ -1,8 +1,12 @@
+import { HostPreferences } from './HostPreferences.tsx';
+import { VoiceButton, type VoiceHost } from './Voice.tsx';
+import type { daemonClient } from './api.ts';
+import { SettingSwitch, SettingDescription, SettingsCard, SettingsSection } from './SettingsUI.tsx';
 import { useEffect, useState } from 'react';
-import { Alert, BackHandler, Pressable, ScrollView, Switch, Text, TextInput, View } from 'react-native';
-import { DEVICE_ID, identityName, type HostIndex } from './hosts.ts';
+import { Alert, BackHandler, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { DEVICE_ID, identityName, type HostIndex, type Preferences } from './hosts.ts';
 import type { SavedHosts } from './storage.ts';
-import { useTheme, type ThemePreference } from './theme.ts';
+import { accentChoices, useTheme, type ThemePreference } from './theme.ts';
 import { Action, barTextScale, dragDismiss, ErrorText, IconButton, KeyboardScreen, useStyles } from './ui.tsx';
 
 const themes: { value: ThemePreference; label: string }[] = [
@@ -13,7 +17,17 @@ export function hostLabel(index: HostIndex, id: string, origin: string): string 
   return index.hosts.find((host) => host.id === id)?.name || new URL(origin).host;
 }
 
-export function Settings({ saved, theme, toolRounds, completionNotifications = true, error, onTheme, onToolRounds, onCompletionNotifications, onSelect, onRename, onRemove, onAdd, onModels, onHostModels, onKnowledge, onMemory, onUsers, onLicenses, onClose }: {
+export function Settings({
+  onAsr, hiddenModes = [], onHiddenModes, titles, onTitles, voiceHost, client, onDefaults, accent,
+  onAccent, saved, theme, toolRounds, completionNotifications = true, error, onTheme, onToolRounds,
+  onCompletionNotifications, onSelect, onRename, onRemove, onAdd, onModels, onHostModels, onKnowledge,
+  onMemory, onUsers, onLicenses, onClose,
+}: {
+  onAsr: (value: Preferences['asr']) => void;
+  hiddenModes?: string[]; onHiddenModes: (next: string[]) => void;
+  titles?: Preferences['titles']; onTitles: (value: Preferences['titles']) => void;
+  voiceHost?: VoiceHost; client?: ReturnType<typeof daemonClient>; onDefaults: () => void;
+  accent?: string; onAccent: (id: string) => void;
   saved: SavedHosts; theme: ThemePreference; error: string;
   /** Set on the owner's phone when it may manage the host in use. */
   onUsers?: () => void;
@@ -46,7 +60,7 @@ export function Settings({ saved, theme, toolRounds, completionNotifications = t
     </View>
     <ScrollView contentContainerStyle={styles.panel} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
       {error ? <ErrorText message={error} /> : null}
-      <Text accessibilityRole="header" style={styles.section}>Appearance</Text>
+      <SettingsSection>Appearance</SettingsSection>
       <View accessibilityRole="radiogroup" accessibilityLabel="Appearance" style={styles.segment}>
         {themes.map(({ value, label }) => <Pressable key={value} accessibilityRole="radio"
           accessibilityState={{ checked: theme === value }}
@@ -55,61 +69,93 @@ export function Settings({ saved, theme, toolRounds, completionNotifications = t
         </Pressable>)}
       </View>
 
-      <Text accessibilityRole="header" style={styles.section}>Notifications</Text>
-      <View style={styles.card}>
-        <View style={[styles.row, { justifyContent: 'space-between' }]}>
+      <Text style={styles.label}>Accent color</Text>
+      <View style={styles.row}>
+        {accentChoices.map(choice => <Pressable key={choice.id} accessibilityRole="radio" accessibilityLabel={choice.name}
+          accessibilityState={{ checked: (accent ?? 'ember') === choice.id }} style={styles.iconButton} onPress={() => onAccent(choice.id)}>
+          <Text style={[styles.brand, { color: palette.dark ? choice.dark : choice.light }]}>{(accent ?? 'ember') === choice.id ? '◉' : '●'}</Text>
+        </Pressable>)}
+      </View>
+      {voiceHost ? <>
+        <Text style={styles.label}>Automatic chat titles</Text>
+        <Text style={styles.listMeta}>Ask the selected model for a title after the first reply. Incognito chats are excluded.</Text>
+        <View style={styles.segment}>
+          {(['always', 'fast', 'never'] as const).map(choice => <Pressable key={choice} accessibilityRole="radio"
+            accessibilityState={{ checked: (titles ?? 'never') === choice }} style={[styles.segmentItem, (titles ?? 'never') === choice && styles.segmentOn]}
+            onPress={() => onTitles(choice)}><Text style={styles.segmentText}>
+              {choice === 'fast' ? '≥20 tok/s' : choice === 'always' ? 'Always' : 'Never'}
+            </Text></Pressable>)}
+        </View>
+      </> : null}
+      {voiceHost?.features.audio_interfaces?.batch_asr?.available && voiceHost.features.audio_interfaces.streaming_asr?.available ? <>
+        <Text style={styles.label}>Preferred dictation engine</Text>
+        <View style={styles.row}>
+          <Action label="Batch" quiet={voiceHost.asr === 'streaming'} onPress={() => onAsr('batch')} />
+          <Action label="Streaming" quiet={voiceHost.asr !== 'streaming'} onPress={() => onAsr('streaming')} />
+        </View>
+      </> : null}
+      {voiceHost?.features.voice_enabled ? <VoiceButton mode="setup" host={voiceHost} insert={() => {}} /> : null}
+      {client ? <HostPreferences client={client} onSaved={onDefaults} /> : voiceHost ?
+        <Text style={styles.listMeta}>Changing host defaults requires host management access.</Text> : null}
+      <SettingsSection>Workspace modes</SettingsSection>
+      <SettingsCard>
+        <Text style={styles.listMeta}>Choose shortcuts for this device. Chat is always available.</Text>
+        {['Generate', 'Agent', ...(voiceHost ? ['Zots', 'Voice'] : [])].map(name =>
+          <View key={name} style={styles.row}>
+            <Text style={[styles.body, styles.flex]}>{name}</Text>
+            <SettingSwitch accessibilityLabel={'Show ' + name} value={!hiddenModes.includes(name)}
+              onValueChange={on => onHiddenModes(on ? hiddenModes.filter(mode => mode !== name) : [...hiddenModes, name])} />
+          </View>)}
+      </SettingsCard>
+      <SettingsSection>Notifications</SettingsSection>
+      <SettingsCard>
+        <View style={[styles.row, styles.distributed]}>
           <View style={styles.flex}>
-            <Text style={styles.body}>Completion alerts</Text>
-            <Text style={styles.listMeta}>Notify when a chat reply, generation, or Zot turn finishes in the background.</Text>
+            <SettingDescription title="Completion alerts">Notify when a chat reply, generation, or Zot turn finishes in the background.</SettingDescription>
           </View>
-          <Switch
+          <SettingSwitch
             accessibilityLabel="Completion alerts"
             value={completionNotifications}
             onValueChange={(next) => onCompletionNotifications?.(next)}
-            trackColor={{ false: palette.line, true: palette.accent }}
           />
         </View>
-      </View>
+      </SettingsCard>
 
-      <Text accessibilityRole="header" style={styles.section}>Knowledge bases</Text>
-      <View style={styles.card}>
-        <Text style={styles.body}>Wikipedia</Text>
-        <Text style={styles.listMeta}>Text-only archives for offline lookup in chat and the agent.</Text>
+      <SettingsSection>Knowledge bases</SettingsSection>
+      <SettingsCard>
+        <SettingDescription title="Wikipedia">Text-only archives for offline lookup in chat and the agent.</SettingDescription>
         <Action label="Manage archives" quiet onPress={onKnowledge} />
-      </View>
+      </SettingsCard>
 
-      <Text accessibilityRole="header" style={styles.section}>Memory</Text>
-      <View style={styles.card}>
-        <Text style={styles.body}>What your host remembers</Text>
-        <Text style={styles.listMeta}>Facts saved from past conversations, used in chats with a paired host.</Text>
+      <SettingsSection>Memory</SettingsSection>
+      <SettingsCard>
+        <SettingDescription title="What your host remembers">Facts saved from past conversations, used in chats with a paired host.</SettingDescription>
         <Action label="View memories" quiet onPress={onMemory} />
-      </View>
+      </SettingsCard>
 
-      <Text accessibilityRole="header" style={styles.section}>Tool rounds</Text>
-      <View style={styles.card}>
-        <Text style={styles.body}>Round limit on this device</Text>
-        <Text style={styles.listMeta}>How many times a model on this phone may call tools in one reply. Empty for no limit. A host has its own setting.</Text>
+      <SettingsSection>Tool rounds</SettingsSection>
+      <SettingsCard>
+        <SettingDescription title="Round limit on this device">How many times a model on this phone may call tools in one reply. Empty for no limit. A host has its own setting.</SettingDescription>
         <TextInput accessibilityLabel="Tool round limit" style={styles.input} keyboardType="number-pad" maxLength={3}
           value={toolRounds ? String(toolRounds) : ''} placeholder="No limit" placeholderTextColor={palette.muted}
           keyboardAppearance={palette.dark ? 'dark' : 'light'} returnKeyType="done"
           onChangeText={(text) => { const rounds = Number.parseInt(text, 10); onToolRounds(rounds > 0 ? rounds : undefined); }} />
-      </View>
+      </SettingsCard>
 
-      <Text accessibilityRole="header" style={styles.section}>Hosts</Text>
-      <View style={[styles.card, saved.index.active === DEVICE_ID && { borderColor: palette.accent }]}>
-        <Text style={styles.body}>This device{saved.index.active === DEVICE_ID ? '  ·  In use' : ''}</Text>
-        <Text style={styles.listMeta}>Models run on this phone, with no host needed.</Text>
+      <SettingsSection>Hosts</SettingsSection>
+      <SettingsCard selected={saved.index.active === DEVICE_ID}>
+        <SettingDescription title={<>This device{saved.index.active === DEVICE_ID ? '  ·  In use' : ''}</>}>Models run on this phone, with no host needed.</SettingDescription>
         <View style={styles.row}>
           {saved.index.active !== DEVICE_ID ? <Action label="Use this device" onPress={() => onSelect(DEVICE_ID)} /> : null}
           <Action label="Models" quiet onPress={onModels} />
         </View>
-      </View>
+      </SettingsCard>
       {saved.index.hosts.map(({ id, user, renamed }) => {
         const credential = saved.credentials[id];
         if (!credential) return null;
         const active = saved.index.active === id;
         const label = hostLabel(saved.index, id, credential.origin);
-        return <View key={id} style={[styles.card, active && { borderColor: palette.accent }]}>
+        return <SettingsCard key={id} selected={active}>
           {renaming?.id === id ? <>
             <TextInput accessibilityLabel="Host name" autoFocus selectTextOnFocus style={styles.input} value={renaming.name}
               placeholder="Host name" placeholderTextColor={palette.muted} keyboardAppearance={palette.dark ? 'dark' : 'light'}
@@ -138,11 +184,11 @@ export function Settings({ saved, theme, toolRounds, completionNotifications = t
               )} />
             </View>
           </>}
-        </View>;
+        </SettingsCard>;
       })}
       <Action label={saved.index.hosts.length ? 'Pair another host' : 'Pair a host'} quiet onPress={onAdd} />
 
-      <Text accessibilityRole="header" style={styles.section}>About</Text>
+      <SettingsSection>About</SettingsSection>
       <Action label="Open-source licences" quiet onPress={onLicenses} />
     </ScrollView>
   </KeyboardScreen>;

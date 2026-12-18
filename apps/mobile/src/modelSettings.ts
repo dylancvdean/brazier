@@ -15,7 +15,7 @@ export type Adapter = { id: string; kind: 'lora' | 'controlnet'; name: string; e
 /** The host's global settings and hardware facts that say what an unset field resolves to. */
 export type HostDefaults = {
   settings: {
-    target?: string; context_size?: number; batch_size?: number; temperature?: number; top_p?: number;
+    voice_enabled?: boolean; target?: string; context_size?: number; batch_size?: number; temperature?: number; top_p?: number;
     flash_attention?: boolean; kv_cache_type_k?: string; kv_cache_type_v?: string; max_tokens?: number | null;
   } | null;
   hardware: { amd_apu?: boolean; intel_igpu?: boolean; recommended_target?: string } | null;

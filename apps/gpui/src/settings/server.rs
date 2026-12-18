@@ -230,7 +230,7 @@ impl Desktop {
                     .map(|model| text(&model["id"]))
                     .unwrap_or_default();
                 let port = port.unwrap_or(7614);
-                card.child(row().gap_2().flex_wrap().child(url.clone())
+                card.child(row().gap(px(space::SM)).flex_wrap().child(url.clone())
                     .when(enabled, |bar| {
                         bar.child(copy("copy-url", "Copy URL", url, url_copied, cx))
                             .child(crate::ember::copy_button(
@@ -287,18 +287,18 @@ impl Desktop {
                 .child(
                     div()
                         .w_full()
-                        .rounded(px(7.))
+                        .rounded(px(radius::CONTROL))
                         .bg(cx.theme().background)
                         .border_1()
                         .border_color(cx.theme().border)
                         .p_2()
                         .font_family("monospace")
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::CAPTION))
                         .child(key.clone()),
                 )
                 .child(
                     row()
-                        .gap_2()
+                        .gap(px(space::SM))
                         .child(copy(
                             "copy-key",
                             "Copy New API Key",
@@ -433,7 +433,7 @@ impl Desktop {
         let mut body = settings_card(cx).child(
             row()
                 .justify_between()
-                .gap_2()
+                .gap(px(space::SM))
                 .child(card_heading("API keys"))
                 .child(caption(
                     format!(
@@ -473,7 +473,7 @@ impl Desktop {
                 .pt_2()
                 .border_t_1()
                 .border_color(cx.theme().border)
-                .gap_2()
+                .gap(px(space::SM))
                 .justify_between()
                 .child(
                     column()

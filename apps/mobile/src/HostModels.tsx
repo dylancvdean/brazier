@@ -3,7 +3,7 @@ import { Alert, AppState, Linking, Pressable, ScrollView, Text, TextInput, View 
 import type { PairingScope } from '../../../packages/pairing/src/invite.ts';
 import { type daemonClient, DaemonError, UnreachableError, type DownloadJob } from './api.ts';
 import {
-  bundleBytes, capabilityTags, CATEGORY_BLURBS, CATEGORY_LABELS, defaultDiscoverEngine, deleteWarning, discoverEngines,
+  downloadGroupId, downloadGroups, transferLabel, bundleBytes, capabilityTags, CATEGORY_BLURBS, CATEGORY_LABELS, defaultDiscoverEngine, deleteWarning, discoverEngines,
   engineLabel, fit, FIT_LABELS, groupQuants, heldJobs, isExternalModel, isModelJob, isRemoteModel, jobIsOpen, jobPercent, jobStatus,
   jobTitle, LIBRARY_SORTS, libraryDiskBytes, managementNotice, modelEngine, modelName, repoCards, resolveBundle,
   selectLibrary, setupIsOpen, setupRequest, variantChoices, variantInstalled, type Bundle, type BundleRecommendation, type DiscoverEngine,
@@ -43,6 +43,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
   const [models, setModels] = useState<HostModel[] | null>(null);
   const [settings, setSettings] = useState<SavedSettings | null>(null);
   const [defaults, setDefaults] = useState<(HostDefaults & { hardware: HostHardware }) | null>(null);
+  const [expandedGroup, expandGroup] = useState('');
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
   // Downloads that an unfinished recommended install still reads its progress from.
   const [held, setHeld] = useState<Set<string>>(new Set());
@@ -313,7 +314,15 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
   const queue = jobs.length ? <View style={styles.card}>
     <Text accessibilityRole="header" style={[styles.body, { fontWeight: '600' }]}>
       Download queue{openJobs.length ? ` · ${openJobs.length} in progress` : ''}</Text>
-    {[...openJobs, ...settledJobs].map(jobCard)}
+    {downloadGroups([...openJobs, ...settledJobs]).map(group => {
+      if (group.length === 1) return jobCard(group[0]);
+      const id = group[0].download_group!;
+      return <View style={styles.field} key={id}>
+        <Action quiet label={transferLabel(group) + (group.some(j => j.status === 'failed') ? ' · Failed' : '')}
+          onPress={() => expandGroup(expandedGroup === id ? '' : id)} />
+        {expandedGroup === id ? group.map(jobCard) : null}
+      </View>;
+    })}
     {settledJobs.length > 1 && !held.size ? <Action label="Clear finished" quiet disabled={busy !== null}
       onPress={() => void run('clear', async () => { await client!.clearFinishedDownloads(); await refreshJobs(); })} /> : null}
   </View> : null;
@@ -435,7 +444,35 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
       const entry = recommendations.categories[category];
       return entry ? bundleRecommendation(category, entry) : null;
     })}
-    <Text style={styles.listMeta}>Voice and speech-to-text models are set up from the desktop app.</Text>
+    {recommendations.voice ? [recommendations.voice, ...recommendations.voice.alternatives ?? []].map((stack, index) => {
+      const license = stack.license;
+      const needsConsent = license?.requires_acceptance && !license.accepted;
+      return <View key={index} style={styles.card}>
+        <Text style={styles.body}>{stack.label || 'Voice'}</Text>
+        <Text style={styles.listMeta}>{stack.summary}</Text>
+        {license && needsConsent ? <>
+          <Text style={styles.label}>{license.name}</Text>
+          <Text selectable style={styles.listMeta}>{license.summary}</Text>
+          {license.urls?.filter(url => url.startsWith('https://')).map(url => <Action key={url} quiet label={url}
+            onPress={() => void Linking.openURL(url).catch(cause => setError(describe(cause)))} />)}
+          <Action label="Accept license terms" disabled={!!busy} onPress={() => Alert.alert('Accept ' + license.name + '?',
+            'This records acceptance on ' + hostName + '.', [{ text: 'Cancel', style: 'cancel' }, { text: 'Accept',
+              onPress: () => void run('license', async () => {
+                await client!.acceptFish(license.id, license.version);
+                setRecommendations(await client!.recommendations());
+              }) }])} />
+        </> : null}
+        {stack.models?.filter(m => ['fish-mlx', 'streaming-asr', 'vllm-omni'].includes(m.kind)).map(m =>
+          <View key={m.repo_id} style={styles.field}>
+            <Text style={styles.listMeta}>{m.summary}</Text>
+            <Action label={'Download ' + m.label} disabled={!!busy || (needsConsent && m.kind !== 'streaming-asr')}
+              onPress={() => void run(m.repo_id, async () => {
+                await client!.queueSpeech(m.repo_id, m.kind);
+                await refreshJobs();
+              }, queued(m.label))} />
+          </View>)}
+      </View>;
+    }) : null}
     {tokenCard}
   </>;
 
@@ -487,8 +524,9 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
       <Action label={busy === id ? 'Queuing…' : installed ? 'Download again' : quant.projector ? 'Add capability' : 'Download'}
         quiet={installed} disabled={busy !== null}
         onPress={() => download(repo.id, trust, id, quant.name, async () => {
+          const group = quant.files.length > 1 ? downloadGroupId() : undefined;
           for (const file of quant.files) {
-            await client!.queueModelDownload(repo.id, file.path, engine === 'whisper.cpp' ? 'whisper.cpp' : 'llama.cpp');
+            await client!.queueModelDownload(repo.id, file.path, engine === 'whisper.cpp' ? 'whisper.cpp' : 'llama.cpp', group);
           }
         })} />
     </View>;
@@ -511,10 +549,11 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
           ? groupQuants(state.files.data).map((quant) => quantRow(repo, state.trust, quant, state.files!.preferred_filename))
           : <Text style={styles.listMeta}>No {engine === 'whisper.cpp' ? 'Whisper' : 'GGUF'} files found in this repo.</Text>)
           : <>
-            <Text style={styles.body}>Full MLX snapshot</Text>
+            <Text style={styles.body}>Full model snapshot</Text>
             <Action label={busy === `get:${repo.id}` ? 'Queuing…' : 'Download'} disabled={busy !== null}
               onPress={() => download(repo.id, state.trust, `get:${repo.id}`, repo.id,
-                () => client!.queueSnapshot(repo.id, engine === 'mlx-vlm' ? 'mlx-vlm' : 'mlx-lm'))} />
+                () => engine === 'fish-mlx' || engine === 'vllm-omni' || engine === 'streaming-asr'
+                  ? client!.queueSpeech(repo.id, engine) : client!.queueSnapshot(repo.id, engine === 'mlx-vlm' ? 'mlx-vlm' : 'mlx-lm'))} />
           </>}
       </>}
     </View>;
@@ -546,7 +585,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
     </View>;
   }
 
-  const engines = discoverEngines(hardware);
+  const engines = discoverEngines(hardware, defaults?.settings?.voice_enabled);
   const shownBundles = (bundles ?? []).filter((bundle) => allBundles || bundle.featured || bundle.installed);
   const results = found?.key === searchKey ? found.results : null;
   const discover = <>

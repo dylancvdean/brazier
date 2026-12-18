@@ -25,6 +25,7 @@ pub mod type_scale {
 
 pub mod space {
     pub const HAIR: f32 = 2.;
+    pub const COMPACT: f32 = 6.;
     pub const XS: f32 = 4.;
     pub const SM: f32 = 8.;
     pub const MD: f32 = 12.;
@@ -38,6 +39,7 @@ pub mod radius {
 }
 
 pub mod size {
+    pub const COMPACT_HEIGHT: f32 = 25.;
     pub const CONTROL_HEIGHT: f32 = 28.;
     pub const ROW: f32 = 30.;
     pub const TOOLBAR: f32 = 48.;
@@ -93,31 +95,73 @@ pub fn backdrop(cx: &App) -> AnyElement {
     )
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Palette<'a> {
+    overlay: &'a str,
+    bg: &'a str,
+    panel: &'a str,
+    raised: &'a str,
+    line: &'a str,
+    muted: &'a str,
+    soft: &'a str,
+    text: &'a str,
+    pub accent: &'a str,
+    pub accent_soft: &'a str,
+    pub on_accent: &'a str,
+    danger: &'a str,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct Palettes<'a> {
+    #[serde(borrow)]
+    pub dark: Palette<'a>,
+    #[serde(borrow)]
+    pub light: Palette<'a>,
+}
+
+pub(crate) static PALETTES: std::sync::LazyLock<Palettes<'static>> =
+    std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../../packages/theme/palette.json"))
+            .expect("shared theme")
+    });
+
+pub(crate) fn hex(value: &str) -> u32 {
+    u32::from_str_radix(value.strip_prefix('#').expect("CSS color"), 16).expect("hex color")
+}
+
 pub fn sync(window: &mut Window, cx: &mut App) {
     Theme::sync_system_appearance(Some(window), cx);
     let (accent, light, ink, fill) =
         settings::appearance::colors(&settings::appearance::load()["accent"]);
     Theme::update(cx, |theme| {
         let dark = theme.is_dark();
+        let p = if dark {
+            &PALETTES.dark
+        } else {
+            &PALETTES.light
+        };
         let color = |night, day| rgb(if dark { night } else { day }).into();
-        theme.background = color(0x000000, 0xffffff);
+        theme.background = rgb(hex(p.bg)).into();
         theme.sidebar = color(0x060606, 0xf6f6f7);
-        theme.group_box = color(0x0b0b0c, 0xfafafb);
-        theme.muted = color(0x131315, 0xededf0);
+        theme.group_box = rgb(hex(p.panel)).into();
+        theme.muted = rgb(hex(p.raised)).into();
         theme.secondary = color(0x19191c, 0xe6e6e9);
-        theme.border = color(0x1e1e20, 0xdfdfe3);
+        theme.border = rgb(hex(p.line)).into();
         theme.input = color(0x2a2a2e, 0xd4d4d8);
-        theme.foreground = color(0xededef, 0x17171a);
-        theme.secondary_foreground = color(0xc8c8cd, 0x36363c);
-        theme.muted_foreground = color(0x7c7c82, 0x68686e);
+        theme.foreground = rgb(hex(p.text)).into();
+        theme.secondary_foreground = rgb(hex(p.soft)).into();
+        theme.muted_foreground = rgb(hex(p.muted)).into();
         theme.primary = color(accent, light);
-        theme.primary_foreground = color(ink, 0xffffff);
+        theme.primary_foreground = color(ink, hex(PALETTES.light.on_accent));
         theme.primary_hover = theme.primary.opacity(0.9);
         theme.primary_active = theme.primary.opacity(0.8);
         theme.accent = if dark {
             rgb(fill).into()
         } else {
-            theme.primary.opacity(0.12)
+            // Apply the shared light tint opacity to the selected accent.
+            let alpha = hex(p.accent_soft) & 0xff;
+            theme.primary.opacity(alpha as f32 / 255.)
         };
         theme.accent_foreground = theme.foreground;
         theme.ring = theme.primary.opacity(0.8);
@@ -142,13 +186,13 @@ pub fn sync(window: &mut Window, cx: &mut App) {
         theme.success_foreground = color(0x092414, 0xffffff);
         theme.warning = color(0xd7b25c, 0x966400);
         theme.warning_foreground = color(0x261b05, 0xffffff);
-        theme.danger = color(0xd56068, 0xa62934);
+        theme.danger = rgb(hex(p.danger)).into();
         theme.danger_foreground = color(0x280908, 0xffffff);
         theme.info = color(0x60a5fa, 0x1d64c4);
         theme.info_foreground = color(0x081a33, 0xffffff);
         theme.link = theme.primary;
         theme.link_hover = theme.primary_hover;
-        theme.overlay = color(0x000000, 0x000000).opacity(if dark { 0.58 } else { 0.32 });
+        theme.overlay = gpui_kit::rgba(hex(p.overlay)).into();
         theme.group_box_foreground = theme.foreground;
         theme.popover = color(0x080809, 0xffffff);
         theme.popover_foreground = theme.foreground;

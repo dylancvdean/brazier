@@ -9,64 +9,37 @@ struct Accent {
     fill: u32,
 }
 
-const ACCENTS: &[Accent] = &[
-    Accent {
+static ACCENTS: std::sync::LazyLock<Vec<Accent>> = std::sync::LazyLock::new(|| {
+    #[derive(serde::Deserialize)]
+    struct Swatch<'a> {
+        id: &'a str,
+        name: &'a str,
+        dark: &'a str,
+        light: &'a str,
+        ink: &'a str,
+        fill: &'a str,
+    }
+    let swatches: Vec<Swatch<'static>> =
+        serde_json::from_str(include_str!("../../../../packages/theme/accents.json"))
+            .expect("shared accents");
+    let mut accents = vec![Accent {
         id: "ember",
         name: "Ember",
-        dark: 0xff8a3d,
-        light: 0xb44300,
-        ink: 0x1a0e04,
-        fill: 0x2a1608,
-    },
-    Accent {
-        id: "blue",
-        name: "Blue",
-        dark: 0x6aa9ff,
-        light: 0x1859ab,
-        ink: 0x081522,
-        fill: 0x10253d,
-    },
-    Accent {
-        id: "green",
-        name: "Green",
-        dark: 0x63d68b,
-        light: 0x14723d,
-        ink: 0x07190f,
-        fill: 0x102a1b,
-    },
-    Accent {
-        id: "violet",
-        name: "Violet",
-        dark: 0xb59aff,
-        light: 0x6743af,
-        ink: 0x120c20,
-        fill: 0x211738,
-    },
-    Accent {
-        id: "rose",
-        name: "Rose",
-        dark: 0xff7fae,
-        light: 0xb4275c,
-        ink: 0x200a12,
-        fill: 0x331322,
-    },
-    Accent {
-        id: "gold",
-        name: "Gold",
-        dark: 0xe8bc58,
-        light: 0x805e09,
-        ink: 0x1b1506,
-        fill: 0x2b220d,
-    },
-    Accent {
-        id: "monochrome",
-        name: "Black / White",
-        dark: 0xffffff,
-        light: 0x000000,
-        ink: 0,
-        fill: 0x222222,
-    },
-];
+        dark: ember::hex(ember::PALETTES.dark.accent),
+        light: ember::hex(ember::PALETTES.light.accent),
+        ink: ember::hex(ember::PALETTES.dark.on_accent),
+        fill: ember::hex(ember::PALETTES.dark.accent_soft),
+    }];
+    accents.extend(swatches.into_iter().map(|a| Accent {
+        id: a.id,
+        name: a.name,
+        dark: ember::hex(a.dark),
+        light: ember::hex(a.light),
+        ink: ember::hex(a.ink),
+        fill: ember::hex(a.fill),
+    }));
+    accents
+});
 
 fn path() -> std::path::PathBuf {
     brazier_protocol::desktop::default_data_dir().join("gpui-appearance.json")
@@ -131,8 +104,8 @@ impl Desktop {
     ) -> Stateful<Div> {
         let accent = self.appearance["accent"].as_str().unwrap_or("ember");
         let titles = self.appearance["titles"].as_str().unwrap_or("always");
-        let mut swatches = row().gap_2().flex_wrap();
-        for a in ACCENTS {
+        let mut swatches = row().gap(px(space::SM)).flex_wrap();
+        for a in ACCENTS.iter() {
             let selected = accent == a.id;
             let swatch_color = if cx.theme().is_dark() {
                 a.dark
@@ -162,12 +135,12 @@ impl Desktop {
                 });
             swatches = swatches.child(
                 self.local_option("accent", a.id, a.name, selected, cx)
-                    .h(px(28.))
+                    .h(px(size::CONTROL_HEIGHT))
                     .when(selected, |b| b.bg(cx.theme().accent))
                     .child(swatch),
             );
         }
-        let mut modes = row().gap_2().flex_wrap();
+        let mut modes = row().gap(px(space::SM)).flex_wrap();
         for (id, label) in [
             ("always", "Always"),
             ("fast", "When faster than 20 tok/s"),
@@ -190,12 +163,7 @@ impl Desktop {
                 settings_card(cx)
                     .child(card_heading("Automatic chat titles").mt_0())
                     .child(modes)
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(cx.theme().secondary_foreground)
-                            .child(help),
-                    ),
+                    .child(caption(help, cx)),
             )
             .child(card_heading("Desktop updates").mt_0());
         self.updater.panel(body, cx)

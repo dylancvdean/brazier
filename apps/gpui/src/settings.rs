@@ -438,9 +438,9 @@ impl Form {
 // Keep actions and segmented choices at the same scale throughout Preferences.
 fn compact_button(button: Button) -> Button {
     button
-        .h(px(25.))
+        .h(px(size::COMPACT_HEIGHT))
         .px(px(space::SM))
-        .text_size(px(12.))
+        .text_size(px(type_scale::LABEL))
         .rounded(px(radius::CONTROL))
 }
 
@@ -512,7 +512,9 @@ fn divided(item: Div, first: &mut bool, cx: &App) -> Div {
     let item = if *first {
         item
     } else {
-        item.pt(px(6.)).border_t_1().border_color(cx.theme().border)
+        item.pt(px(space::COMPACT))
+            .border_t_1()
+            .border_color(cx.theme().border)
     };
     *first = false;
     item
@@ -526,13 +528,21 @@ pub(crate) fn card_heading(label: impl Into<SharedString>) -> Div {
         .child(label.into())
 }
 
+fn settings_inset(cx: &App) -> Div {
+    column()
+        .gap(px(space::XS))
+        .p(px(space::MD))
+        .rounded(px(radius::GROUP))
+        .bg(cx.theme().muted.opacity(0.45))
+}
+
 pub(crate) fn settings_card(cx: &App) -> Div {
     card(cx, radius::GROUP)
         .flex()
         .flex_col()
         .gap(px(space::SM))
         .px(px(space::MD))
-        .py(px(10.))
+        .py(px(space::MD))
         .flex_shrink_0()
 }
 
@@ -585,7 +595,7 @@ impl Desktop {
     fn model_setting(&self, key: &'static str, label: &'static str, cx: &Context<Self>) -> Div {
         let active = self.settings.expanded == Some(key);
         let id = text(&self.settings.draft[key]);
-        let mut content = column().gap_2().child(setting_row(
+        let mut content = column().gap(px(space::SM)).child(setting_row(
             label,
             schema::help(key),
             compact_button(crate::ember::select(
@@ -672,7 +682,7 @@ impl Desktop {
                 )
             )
         };
-        let mut rows = column().gap(px(6.));
+        let mut rows = column().gap(px(space::COMPACT));
         let mut first = true;
         for run in fields.chunk_by(|a, b| numeric(a) == numeric(b)) {
             if !numeric(&run[0]) {
@@ -698,7 +708,9 @@ impl Desktop {
 
     fn settings_fields(&self, fields: &[Field], cx: &Context<Self>) -> Div {
         let form = &self.settings;
-        let mut content = column().gap(px(6.)).text_size(px(type_scale::BODY));
+        let mut content = column()
+            .gap(px(space::COMPACT))
+            .text_size(px(type_scale::BODY));
         let mut first = true;
         for &field in fields {
             let item: Div = match field {
@@ -793,7 +805,7 @@ impl Desktop {
                     };
                     let input = crate::ember::field(&form.inputs[key], cx)
                         .small()
-                        .h(px(27.))
+                        .h(px(size::CONTROL_HEIGHT))
                         .px(px(space::SM))
                         .aria_label(label)
                         .disabled(
@@ -825,7 +837,7 @@ impl Desktop {
                             .id(format!("settings-error-{key}"))
                             .role(Role::Alert)
                             .aria_label(error.clone())
-                            .text_size(px(12.))
+                            .text_size(px(type_scale::LABEL))
                             .text_color(cx.theme().danger)
                             .child(error);
                         #[cfg(test)]
@@ -1119,7 +1131,7 @@ impl Desktop {
         let mut controls = row()
             .w_full()
             .justify_end()
-            .gap_2()
+            .gap(px(space::SM))
             .flex_wrap()
             .child(
                 control("keep-settings", "Cancel", false, cx)
@@ -1170,7 +1182,7 @@ impl Desktop {
         if let Err(error) = &change {
             controls = controls.child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(px(type_scale::LABEL))
                     .text_color(cx.theme().danger)
                     .child(format!("{error:#}")),
             );
@@ -1187,7 +1199,7 @@ impl Desktop {
             .items_center()
             .justify_center()
             .occlude()
-            .bg(gpui_kit::rgb(0x000000).opacity(0.42))
+            .bg(cx.theme().overlay)
             .child(
                 card(cx, radius::CARD)
                     .id("settings-leave-dialog")
@@ -1214,7 +1226,7 @@ impl Desktop {
             .bg(cx.theme().group_box)
             .w_full()
             .justify_end()
-            .gap_2()
+            .gap(px(space::SM))
             .px_4()
             .py_2()
             .flex_shrink_0()
@@ -1256,7 +1268,7 @@ impl Desktop {
         change: Result<Option<Change>>,
         cx: &Context<Self>,
     ) -> Div {
-        let mut bar = row().w_full().gap_2().flex_wrap();
+        let mut bar = row().w_full().gap(px(space::SM)).flex_wrap();
         let disabled = self.busy || matches!(change, Ok(None));
         let editing = self.settings.editing.is_some() || self.settings.record.is_some();
         let tab = self.settings.tab;
@@ -1267,7 +1279,7 @@ impl Desktop {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(12.))
+                    .text_size(px(type_scale::LABEL))
                     .text_color(cx.theme().danger)
                     .child(e.to_string()),
             );
@@ -1370,7 +1382,7 @@ impl Desktop {
                         ))
                         .child(
                             row()
-                                .gap_2()
+                                .gap(px(space::SM))
                                 .flex_wrap()
                                 .child(task(
                                     "voice-open",
@@ -1426,7 +1438,7 @@ impl Desktop {
                 body.child(card).child(
                     row()
                         .flex_wrap()
-                        .gap_2()
+                        .gap(px(space::SM))
                         .child(task(
                             "chat-options",
                             "Chat defaults and history",
@@ -1458,7 +1470,7 @@ impl Desktop {
                 let chat_target = chat.target.clone();
                 let agent_on = self.computer.agent_without_asking;
                 let availability = row()
-                    .gap_2()
+                    .gap(px(space::SM))
                     .flex_wrap()
                     .child(caption("In chat", cx))
                     .child(
@@ -1671,11 +1683,7 @@ impl Desktop {
             let summary = text(&recommended["summary"]);
             let quant = text(&recommended["quant"]);
             let bytes = recommended["bytes"].as_u64().unwrap_or(0);
-            let mut recommendation = column()
-                .gap(px(space::XS))
-                .p(px(space::MD))
-                .rounded(px(radius::GROUP))
-                .bg(cx.theme().muted.opacity(0.45))
+            let mut recommendation = settings_inset(cx)
                 .child(crate::ember::section_label("Recommended for this host", cx))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(label.clone()));
             if !summary.is_empty() {
@@ -1767,18 +1775,12 @@ impl Desktop {
                 } else {
                     crate::ember::Tone::Info
                 };
-                let mut item = column()
-                    .gap(px(space::XS))
-                    .p(px(space::MD))
-                    .rounded(px(radius::GROUP))
-                    .bg(cx.theme().muted.opacity(0.45))
+                let mut item = settings_inset(cx)
                     .child(
                         row()
                             .flex_wrap()
                             .gap(px(space::SM))
                             .justify_between()
-                            .gap_2()
-                            .flex_wrap()
                             .child(div().font_weight(FontWeight::SEMIBOLD).child(
                                 if title.is_empty() {
                                     "Computer Use setup".to_owned()
@@ -1791,7 +1793,7 @@ impl Desktop {
                     .child(
                         div()
                             .w_full()
-                            .h(px(6.))
+                            .h(px(space::COMPACT))
                             .rounded_full()
                             .bg(cx.theme().border)
                             .child(
@@ -1844,8 +1846,6 @@ impl Desktop {
                         .flex_wrap()
                         .gap(px(space::SM))
                         .justify_between()
-                        .gap_2()
-                        .flex_wrap()
                         .child(caption(label, cx))
                         .child(crate::ember::badge(
                             status.clone(),
@@ -2051,9 +2051,8 @@ impl Desktop {
                 ))
             })
             .child(
-                row().flex_wrap().gap(px(space::SM))
-                    .flex_wrap()
-                    .gap_2()
+                row().flex_wrap()
+                    .gap(px(space::SM))
                     .child(crate::ember::badge(
                         format!("Screen capture · {screen}"),
                         tone(&screen),

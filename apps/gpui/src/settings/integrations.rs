@@ -601,7 +601,7 @@ impl Desktop {
                 }
             }
             let buttons = row()
-                .gap_2()
+                .gap(px(space::SM))
                 .flex_wrap()
                 .child(self.edit_integration(
                     ("edit-server", i),

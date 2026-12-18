@@ -35,7 +35,8 @@
     "plugins": [
       ["expo-camera", {
         "cameraPermission": "Allow Brazier to scan a pairing invite.",
-        "recordAudioAndroid": false,
+        "microphonePermission": "Use the microphone for voice conversations and dictation on your paired host.",
+        "recordAudioAndroid": true,
         "barcodeScannerEnabled": true
       }],
       "expo-secure-store",
@@ -47,6 +48,7 @@
       ["llama.rn", { "enableEntitlements": false, "forceCxx20": false }],
       "./plugins/with-ios-scenes.cjs",
       "./plugins/with-tls-pinning.cjs",
+      "./plugins/with-voice.cjs",
       "./plugins/with-background-wait.cjs",
       "./plugins/with-local-network.cjs",
       "./plugins/with-on-device.cjs"

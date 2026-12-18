@@ -8,6 +8,10 @@ export type HostEntry = { id: string; name: string; renamed?: true; user?: HostI
 export type HostIndex = { active: string | null; hosts: HostEntry[] };
 /** Tools are on unless listed in `disabledTools`, so tools a host adds later start enabled. */
 export type Preferences = {
+  hiddenModes?: string[];
+  asr?: 'batch' | 'streaming';
+  titles?: 'always' | 'fast' | 'never';
+  accent?: string;
   theme: ThemePreference; disabledTools: string[];
   /** The same for the tools that run on this device, kept apart because they share the hosts' tool names. */
   disabledLocalTools: string[];
@@ -148,6 +152,10 @@ export function parsePreferences(raw: string | null): Preferences {
       ...(typeof rounds === 'number' && Number.isInteger(rounds) && rounds > 0 ? { toolRounds: rounds } : {}),
       ...(typeof value.completionNotificationsEnabled === 'boolean'
         ? { completionNotificationsEnabled: value.completionNotificationsEnabled } : {}),
+      ...(Array.isArray(value.hiddenModes) ? { hiddenModes: names(value.hiddenModes) } : {}),
+      ...(value.asr === 'batch' || value.asr === 'streaming' ? { asr: value.asr } : {}),
+      ...(value.titles === 'always' || value.titles === 'fast' || value.titles === 'never' ? { titles: value.titles } : {}),
+      ...(typeof value.accent === 'string' ? { accent: value.accent } : {}),
       disabledLocalTools: names(value.disabledLocalTools),
       theme: value.theme === 'dark' || value.theme === 'light' ? value.theme : 'system',
       disabledTools: Array.isArray(value.disabledTools)

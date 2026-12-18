@@ -1,3 +1,4 @@
+import { VoiceButton, type VoiceHost } from './Voice.tsx';
 import { fetch } from 'expo/fetch';
 import { createBottomFollower } from './bottomFollower.ts';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -119,7 +120,8 @@ function ApprovalCard({ approval, busy, onDecide }: {
 
 const refused = (cause: unknown) => cause instanceof DaemonError && (cause.status === 401 || cause.status === 403);
 
-export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpenSettings }: {
+export function Agent({ voiceHost, credential, hostName, onUnauthorized, onOpenChat, onOpenSettings }: {
+  voiceHost?: VoiceHost;
   credential: Credential; hostName: string; onUnauthorized: (error: unknown) => void;
   onOpenChat: () => void; onOpenSettings: () => void;
 }) {
@@ -473,6 +475,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
     </ScrollView>}
     {status ? <Busy inline label={status} /> : null}
     <View style={styles.composer}>
+      {voiceHost ? <VoiceButton host={voiceHost} mode="dictate" insert={words => setText(old => [old, words].filter(Boolean).join(' '))} /> : null}
       <TextInput accessibilityLabel="Task" placeholder={`Give ${hostName} a task`} placeholderTextColor={palette.muted}
         style={styles.composeInput} keyboardAppearance={palette.dark ? 'dark' : 'light'} value={text} onChangeText={setText} multiline />
       {view.running ? <Pressable accessibilityRole="button" accessibilityLabel="Stop" hitSlop={6} style={styles.send} onPress={() => void stop()}>

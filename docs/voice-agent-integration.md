@@ -32,6 +32,32 @@ queue rows fail cleanly.
 | Dictation / transcription | `crates/brazier-runtime/src/{whisper,whisperkit,streaming_asr}.rs`, `apps/gpui/src/domains/voice/requests.rs` | Separate batch WAV transcription and dictation paths over `POST /v1/audio/transcriptions`; independent of live voice. |
 | Voice UI | `apps/gpui/src/domains/voice.rs` | Model/runtime/persona setup, transcript, native tool activity, levels, VAD diagnostics, and qualification report. |
 
+## Mobile
+
+The mobile client uses the same paired-host endpoints. The protocol
+checks and launch rules live in `apps/mobile/src/voice.ts`, with the call UI
+and lifecycle in `Voice.tsx` and PCM framing in `pcm.ts`. The native bridges
+in `apps/mobile/plugins/voice` use the existing paired certificate policy.
+The stream ticket travels in the WebSocket subprotocol, never in the URL.
+The client only deletes the session it created. A different active session
+must end before a phone can take its place.
+
+### Device checks
+
+1. Pair one management device and an inference-only device. Change Advanced
+   on the first. Reopen the second and check that it can start a call without
+   editing defaults. Verify that a chat with messages, a draft, an attachment
+   or a pending turn keeps its normal composer.
+2. Deny microphone permission and verify that no session starts. Grant it,
+   start a call and check two-way audio, transcript, mute, interruption,
+   speaker echo and Bluetooth routing. Verify that tools require opt-in.
+3. Background the app, switch hosts, and disconnect during startup and
+   playback. Verify the OS microphone indicator clears and the initiating
+   host releases the session when reachable.
+4. With live voice disabled, dictate into existing Chat and Agent drafts.
+   Check cancellation, no speech, and an unavailable transcription engine.
+   Verify that no draft is submitted automatically.
+
 ## Session flow
 
 1. `POST /api/v1/voice/sessions` requires `openai-realtime-duplex` in

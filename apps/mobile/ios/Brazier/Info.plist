@@ -73,7 +73,7 @@
     <key>NSLocalNetworkUsageDescription</key>
     <string>Connect to your own Brazier host on your local network.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Allow $(PRODUCT_NAME) to access your microphone</string>
+    <string>Use the microphone for voice conversations and dictation on your paired host.</string>
     <key>NSPhotoLibraryAddUsageDescription</key>
     <string>Save images and videos you generate to your photo library.</string>
     <key>RCTNewArchEnabled</key>

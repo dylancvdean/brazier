@@ -1,3 +1,5 @@
+import { mergeSettings, type HostSettings } from './hostFields.ts';
+import { sessionPath, sessions, type AudioFeatures, type VoiceSession } from './voice.ts';
 import { inlineText, type TextAttachment } from './local/documents.ts';
 import { isCertificateSha256, normalizeShareableOrigin, PAIRING_SCOPES, type PairingScope } from '../../../packages/pairing/src/invite.ts';
 import type {
@@ -71,6 +73,7 @@ export type KnowledgePackLibrary = {
 };
 export type WikipediaLibrary = { archives: WikipediaArchive[]; fetched_at: string; catalog_error: string | null };
 export type DownloadJob = {
+  download_group?: string;
   id: string; kind: string; repo_id: string; filename: string; status: string; bytes_downloaded: number;
   total_bytes: number | null; error: string | null; label: string | null;
 };
@@ -117,7 +120,14 @@ export type TranscriptMessage = {
   role: string; content: unknown; tool_calls?: unknown[] | null; tool_call_id?: string | null;
   reasoning_content?: string | null;
 };
+export type GenerationStats = { prompt_tokens?: number; cached_tokens?: number; completion_tokens?: number; decode_duration_ms?: number };
+export function generationLabel(stats: GenerationStats) {
+  const { prompt_tokens: prompt, cached_tokens: cached, completion_tokens: generated, decode_duration_ms: ms } = stats;
+  return [prompt != null && prompt + ' prompt', cached != null && cached + ' cached',
+    generated != null && generated + ' generated', ms && generated ? (1000 * generated / ms).toFixed(1) + ' tok/s' : ''].filter(Boolean).join(' · ');
+}
 export type ChatEvents = {
+  onGeneration?: (stats: GenerationStats) => void;
   onToken: (token: string) => void;
   /** Reasoning the model writes before its answer; never part of the returned reply. */
   onReasoning?: (text: string) => void;
@@ -421,6 +431,12 @@ function repoPath(repoId: string): string {
   return `${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
 }
 
+export type IntegrationPath = '/api/v1/mcp/servers' | '/api/v1/remote/connections';
+export type Integration = {
+  id: string; enabled: boolean; name?: string; command?: string; args?: string[]; tools?: unknown[];
+  label?: string; base_url?: string; llama_cpp_compatible?: boolean; has_api_key?: boolean; api_key?: string;
+};
+export type SettingsPath = '/api/v1/runtime/settings' | '/api/v1/preferences/agent' | '/api/v1/preferences/computer';
 export function daemonClient(fetch: Request, credential: Credential) {
   const json = async <T>(path: string, init: MobileRequestInit = {}): Promise<T> => {
     return (await request(fetch, credential.origin, path, init, credential.apiKey)).json() as Promise<T>;
@@ -441,6 +457,41 @@ export function daemonClient(fetch: Request, credential: Credential) {
     }
   };
   return {
+    async integrations(path: IntegrationPath) {
+      return (await json<{ data: Integration[] }>(path)).data;
+    },
+    async changeIntegration(path: IntegrationPath, old: Integration | undefined, next?: Integration) {
+      const id = old?.id ?? next?.id;
+      if (!id || !/^[a-zA-Z0-9_-]+$/.test(id) || (next && next.id !== id)) throw Error('Use a stable ID with letters, digits, underscores or hyphens.');
+      if (path === '/api/v1/remote/connections' && id !== id.toLowerCase()) throw Error('Use lowercase letters in provider IDs.');
+      const current = (await this.integrations(path)).find(entry => entry.id === id);
+      if (JSON.stringify(current) !== JSON.stringify(old)) throw Error('This ID is in use or changed on the host. Reload and try again.');
+      const mcp = path === '/api/v1/mcp/servers';
+      if (!next && !old) throw Error('Select a server.');
+      if (!mcp && old?.has_api_key && next && old.base_url !== next.base_url && next.api_key === undefined)
+        throw Error('Enter a new key or clear the old one before changing the URL.');
+      await request(fetch, credential.origin, path + ((!next || (old && mcp)) ? '/' + id : ''), {
+        method: !next ? 'DELETE' : mcp && !old ? 'POST' : 'PUT', body: JSON.stringify(next),
+      }, credential.apiKey);
+    },
+    async audioFeatures(): Promise<AudioFeatures> {
+      return (await json<{ features?: AudioFeatures }>('/api/v1/capabilities')).features ?? {};
+    },
+    runtimeSettings: (path: SettingsPath = '/api/v1/runtime/settings') => json<HostSettings>(path),
+    async saveDefaults(initial: HostSettings, edits: HostSettings, path: SettingsPath = '/api/v1/runtime/settings') {
+      const latest = await json<HostSettings>(path);
+      return json<HostSettings>(path, { method: 'PUT', body: JSON.stringify(mergeSettings(initial, edits, latest)) });
+    },
+    transcribe: (wav: string, engine?: string) => json<{ text: string }>('/v1/audio/transcriptions',
+      post({ file_base64: wav, mime_type: 'audio/wav', stream: false, engine })),
+    startVoice: (model?: string, persona?: string) => json<VoiceSession>(sessions,
+      post({ supported_protocols: ['openai-realtime-duplex'], model_id: model || undefined, persona_text: persona?.trim() || undefined })),
+    stopVoice: (id: string) => request(fetch, credential.origin, sessionPath(id), { method: 'DELETE' }, credential.apiKey),
+    voiceTool: (id: string, call: { call_id: string; name: string; arguments: unknown }) =>
+      json<{ ok: boolean; output: string }>(sessionPath(id) + '/tools/execute', post(call)),
+    acceptFish: (license_id: string, version: string) => json('/api/v1/voice/license-consent', post({ license_id, version })),
+    queueSpeech: (repo_id: string, engine: 'fish-mlx' | 'vllm-omni' | 'streaming-asr') =>
+      json('/api/v1/models/download/queue/snapshot/' + encodeURIComponent(engine), post({ repo_id, engine, revision: 'main' })),
     async verify(): Promise<Host> {
       await verifyPublicIdentity(fetch, credential.origin, credential.instanceId);
       const info = await json<{
@@ -513,6 +564,20 @@ export function daemonClient(fetch: Request, credential: Credential) {
     },
     createConversation: (title: string) => json<Conversation>(
       '/api/v1/conversations', post({ title: Array.from(title).slice(0, 72).join('') })),
+    async suggestTitle(chat: Conversation, model: string, prompt: string, answer: string) {
+      const clip = (s: string) => Array.from(s).slice(0, 600).join('');
+      const result = await json<{ choices?: { message?: { content?: string } }[] }>('/v1/chat/completions', post({
+        model, tool_choice: 'none', enable_reasoning: false, max_tokens: 32, stream: false,
+        messages: [
+          { role: 'system', content: 'Write a title of 3 to 6 words. Return only the title without quotes, labels or punctuation.' },
+          { role: 'user', content: 'User: ' + clip(prompt) + '\nAssistant: ' + clip(answer) },
+        ],
+      }));
+      const title = result.choices?.[0]?.message?.content?.trim().split('\n')[0].replace(/^["' .]+|["' .]+$/g, '').slice(0, 72);
+      if (!title || title.startsWith('<')) return;
+      const latest = await json<Conversation>('/api/v1/conversations/' + encodeURIComponent(chat.id));
+      if (latest.title === chat.title) return this.renameConversation(chat.id, title);
+    },
     async renameConversation(id: string, title: string): Promise<Conversation> {
       const next = conversationTitle(title);
       if (!next) throw new DaemonError('Enter a title.');
@@ -659,8 +724,8 @@ export function daemonClient(fetch: Request, credential: Credential) {
     hubToken: () => json<TokenStatus>('/api/v1/huggingface/token'),
     saveHubToken: (token: string) => json('/api/v1/huggingface/token', { method: 'PUT', body: JSON.stringify({ token }) }),
     clearHubToken: () => json('/api/v1/huggingface/token', { method: 'DELETE' }),
-    queueModelDownload: (repoId: string, filename: string, engine: 'llama.cpp' | 'whisper.cpp') => json<{ job_id: string }>(
-      '/api/v1/models/download/queue', post({ repo_id: repoId, filename, revision: 'main', engine })),
+    queueModelDownload: (repoId: string, filename: string, engine: 'llama.cpp' | 'whisper.cpp', download_group?: string) => json<{ job_id: string }>(
+      '/api/v1/models/download/queue', post({ repo_id: repoId, filename, revision: 'main', engine, download_group })),
     queueSnapshot: (repoId: string, engine: 'mlx-lm' | 'mlx-vlm') => json<{ job_id: string }>(
       '/api/v1/models/download/queue/snapshot/mlx', post({ repo_id: repoId, engine })),
     dismissDownload: (jobId: string) => json('/api/v1/models/download/dismiss', post({ job_id: jobId })),
@@ -969,7 +1034,7 @@ async function readWithin(reader: ReadableStreamDefaultReader<Uint8Array>, stall
 export async function consumeChatStream(
   body: ReadableStream<Uint8Array>, signal: AbortSignal, events: ChatEvents | ChatEvents['onToken'], stallMs?: number,
 ): Promise<string> {
-  const { onToken, onReasoning, onToolCall, onTranscript, onStatus, onSaved } = typeof events === 'function' ? { onToken: events } as ChatEvents : events;
+  const { onToken, onReasoning, onToolCall, onTranscript, onStatus, onSaved, onGeneration } = typeof events === 'function' ? { onToken: events } as ChatEvents : events;
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let result = '';
@@ -1002,6 +1067,7 @@ export async function consumeChatStream(
           error?: { message?: string } | string;
           choices?: { delta?: { content?: string; reasoning_content?: string; tool_calls?: { function?: { name?: string } }[] }; finish_reason?: string | null }[];
           brazier?: {
+            generation?: GenerationStats;
             tool_call?: ToolCall; transcript_message?: TranscriptMessage;
             saved_messages?: Message[];
             load?: { message?: string; phase?: string }; prefill?: { total?: number; cached?: number; processed?: number };
@@ -1015,6 +1081,7 @@ export async function consumeChatStream(
         }
         // Each notice is also a sign of life: a turn waiting behind another user's is not a silent stream.
         if (payload.brazier?.load?.message) onStatus?.(payload.brazier.load.message, payload.brazier.load.phase === 'queued');
+        if (payload.brazier?.generation) onGeneration?.(payload.brazier.generation);
         const prefill = payload.brazier?.prefill;
         if (prefill?.total) {
           onStatus?.(`Reading the conversation… ${Math.min(100,

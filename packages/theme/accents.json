@@ -1,0 +1,8 @@
+[
+  {"id":"blue","name":"Blue","dark":"#6aa9ff","light":"#1859ab","ink":"#081522","fill":"#10253d"},
+  {"id":"green","name":"Green","dark":"#63d68b","light":"#14723d","ink":"#07190f","fill":"#102a1b"},
+  {"id":"violet","name":"Violet","dark":"#b59aff","light":"#6743af","ink":"#120c20","fill":"#211738"},
+  {"id":"rose","name":"Rose","dark":"#ff7fae","light":"#b4275c","ink":"#200a12","fill":"#331322"},
+  {"id":"gold","name":"Gold","dark":"#e8bc58","light":"#805e09","ink":"#1b1506","fill":"#2b220d"},
+  {"id":"monochrome","name":"Black / White","dark":"#ffffff","light":"#000000","ink":"#000000","fill":"#222222"}
+]
