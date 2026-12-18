@@ -2042,6 +2042,7 @@ impl Desktop {
         self.options.private = private;
         self.options.reasoning = None;
         self.options.reasoning_budget = None;
+        self.options.reasoning_effort = None;
         self.options.clear_attachments();
         self.draft.update(cx, |s, cx| {
             s.set_value("", window, cx);

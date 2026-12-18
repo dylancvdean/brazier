@@ -12671,6 +12671,7 @@ async fn responses(
         seed: request.seed,
         enable_reasoning: request.enable_reasoning,
         reasoning_budget_tokens: request.reasoning_budget_tokens,
+        reasoning_effort: request.reasoning_effort,
         tool_choice: request.tool_choice,
         builtin_tools: request.builtin_tools,
         builtin_tool_names: None,

@@ -847,6 +847,7 @@ fn simple_request(
         seed: None,
         enable_reasoning,
         reasoning_budget_tokens: None,
+        reasoning_effort: None,
         tool_choice: Some(Value::String(
             if use_tools { "auto" } else { "none" }.to_owned(),
         )),
@@ -2545,6 +2546,7 @@ pub async fn send_zot_chat_message(
             seed: None,
             enable_reasoning: None,
             reasoning_budget_tokens: None,
+            reasoning_effort: None,
             tool_choice: None,
             builtin_tools: use_builtin.then_some(true),
             builtin_tool_names: use_builtin.then(|| agent.allowed_tools.clone()),

@@ -201,7 +201,7 @@ pub struct ModelCapabilities {
     /// Model-native context window when known from config/metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_context_length: Option<u32>,
-    /// Supported reasoning controls: `off`, `on`, and optionally `budget`.
+    /// Supported controls are `off`, `on`, optional `budget`, or native `effort:<value>` entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning_modes: Vec<String>,
     /// Uses OpenAI Harmony wire format (gpt-oss family).
@@ -288,6 +288,8 @@ pub struct ChatCompletionRequest {
     pub enable_reasoning: Option<bool>,
     #[serde(default)]
     pub reasoning_budget_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     /// How the model should use tools (`auto`, `none`, or a specific function).
     #[serde(default)]
     pub tool_choice: Option<Value>,
@@ -377,6 +379,8 @@ pub struct ResponsesRequest {
     pub enable_reasoning: Option<bool>,
     #[serde(default)]
     pub reasoning_budget_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub tool_choice: Option<Value>,
     #[serde(default)]

@@ -708,6 +708,11 @@ pub fn translate_chat_request(
         "top_p": top_p,
         "chat_template_kwargs": { "enable_thinking": reasoning }
     });
+    if let Some(effort) = request.reasoning_effort.as_deref() {
+        body["chat_template_kwargs"]["reasoning_effort"] = serde_json::json!(effort);
+        body["chat_template_kwargs"]["enable_thinking"] =
+            serde_json::json!(!matches!(effort, "none" | "off"));
+    }
     // Recent llama.cpp builds can stream real prompt-evaluation progress before
     // the first generated token. Keep the extension local to llama.cpp:
     // MLX and remote OpenAI-compatible servers may reject unknown fields.
@@ -3414,6 +3419,7 @@ mod tests {
             seed: None,
             enable_reasoning: None,
             reasoning_budget_tokens: None,
+            reasoning_effort: None,
             tool_choice: None,
             builtin_tools: None,
             builtin_tool_names: None,
@@ -3466,6 +3472,7 @@ mod tests {
             seed: None,
             enable_reasoning: None,
             reasoning_budget_tokens: None,
+            reasoning_effort: None,
             tool_choice: None,
             builtin_tools: None,
             builtin_tool_names: None,
@@ -3474,6 +3481,21 @@ mod tests {
             brazier_memory: None,
             skip_profile_system_prompt: false,
             prompt_cache_user: None,
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_reaches_template() {
+        let settings = RuntimeSettings::default();
+        let ctx = ChatContext::local(&settings, "local", true);
+        let mut request = plain_request();
+        for effort in ["off", "none", "low", "xhigh", "max"] {
+            request.reasoning_effort = Some(effort.into());
+            let body = translate_chat_request(&request, ctx);
+            let kwargs = &body["chat_template_kwargs"];
+            assert_eq!(kwargs["reasoning_effort"], effort);
+            assert_eq!(kwargs["enable_thinking"], !matches!(effort, "off" | "none"));
+            assert!(body.get("thinking_budget_tokens").is_none());
         }
     }
 
@@ -3854,6 +3876,7 @@ mod tests {
             seed: None,
             enable_reasoning: None,
             reasoning_budget_tokens: None,
+            reasoning_effort: None,
             tool_choice: None,
             builtin_tools: None,
             builtin_tool_names: None,
@@ -4574,6 +4597,7 @@ llama_kv_cache_init:   ROCm_Host KV buffer size = 2048.00 MiB
             seed: None,
             enable_reasoning: None,
             reasoning_budget_tokens: None,
+            reasoning_effort: None,
             tool_choice: None,
             builtin_tools: None,
             builtin_tool_names: None,
@@ -4639,6 +4663,7 @@ llama_kv_cache_init:   ROCm_Host KV buffer size = 2048.00 MiB
             seed: None,
             enable_reasoning: None,
             reasoning_budget_tokens: None,
+            reasoning_effort: None,
             tool_choice: None,
             builtin_tools: None,
             builtin_tool_names: None,

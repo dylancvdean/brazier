@@ -104,7 +104,11 @@ impl Desktop {
         if !budget {
             options.reasoning_budget = None;
         }
-        if !thinking {
+        let levels = self.effort_levels();
+        options.reasoning_effort = options
+            .reasoning_effort
+            .filter(|e| levels.contains(&e.as_str()));
+        if !thinking || !levels.is_empty() {
             options.reasoning = None;
         }
         options.temperature = None;
@@ -1070,6 +1074,15 @@ impl Desktop {
             .is_none_or(|model| model["capabilities"]["tools"] != false)
     }
 
+    fn effort_levels(&self) -> Vec<&str> {
+        self.models.iter()
+            .find(|m| m["id"] == self.model)
+            .and_then(|m| m["capabilities"]["reasoning_modes"].as_array())
+            .into_iter().flatten()
+            .filter_map(|mode| mode.as_str()?.strip_prefix("effort:"))
+            .collect()
+    }
+
     fn thinking_support(&self) -> (bool, bool) {
         self.models
             .iter()
@@ -1189,48 +1202,60 @@ impl Desktop {
             )
             .when(self.thinking_support().0, |bar| {
                 let budget = self.thinking_support().1;
-                let current = (
-                    self.options.reasoning,
-                    self.options.reasoning_budget.filter(|_| budget),
-                );
-                let mut choices = vec![
-                    ((None, None), "Default", "Model default"),
-                    ((Some(false), None), "Off", "Off"),
-                    ((Some(true), None), "On", "On"),
-                ];
+                let levels = self.effort_levels();
+                let current = if levels.is_empty() {
+                    (self.options.reasoning, self.options.reasoning_budget.filter(|_| budget), None)
+                } else {
+                    (None, None, self.options.reasoning_effort.clone())
+                };
+                let mut choices = vec![((None, None, None), "Default".to_owned(), "Model default".to_owned())];
+                if levels.is_empty() {
+                    choices.extend([
+                        ((Some(false), None, None), "Off".to_owned(), "Off".to_owned()),
+                        ((Some(true), None, None), "On".to_owned(), "On".to_owned()),
+                    ]);
+                } else {
+                    choices.extend(levels.into_iter().map(|key| {
+                        let mut label = key.to_owned();
+                        if let Some(first) = label.get_mut(..1) {
+                            first.make_ascii_uppercase();
+                        }
+                        ((None, None, Some(key.to_owned())), label.clone(), label)
+                    }));
+                }
                 if budget {
                     choices.extend([
-                        ((Some(true), Some(1024)), "Low", "Low · 1,024 tokens"),
-                        ((Some(true), Some(4096)), "Medium", "Medium · 4,096 tokens"),
-                        ((Some(true), Some(8192)), "High", "High · 8,192 tokens"),
+                        ((Some(true), Some(1024), None), "Low".to_owned(), "Low · 1,024 tokens".to_owned()),
+                        ((Some(true), Some(4096), None), "Medium".to_owned(), "Medium · 4,096 tokens".to_owned()),
+                        ((Some(true), Some(8192), None), "High".to_owned(), "High · 8,192 tokens".to_owned()),
                     ]);
                 }
                 let label = choices
                     .iter()
                     .find(|c| c.0 == current)
-                    .map_or("Default", |c| c.1);
+                    .map_or_else(|| "Default".to_owned(), |c| c.1.clone());
                 bar.child(
                     crate::ember::button("thinking")
                         .ghost()
                         .child(Icon::new(Glyph::Brain).small())
-                        .child(if current.0.is_none() {
-                            "Thinking"
+                        .child(if current.0.is_none() && current.2.is_none() {
+                            "Thinking".to_owned()
                         } else {
-                            label
+                            label.clone()
                         })
                         .tooltip(format!("Thinking · {label}"))
-                        .toggled(current.0 == Some(true))
+                        .toggled(current.0 == Some(true) || current.2.as_deref().is_some_and(|e| !matches!(e, "off" | "none")))
                         .disabled(self.busy)
                         .dropdown_menu(move |mut menu, _, _| {
-                            for &(value, _, label) in &choices {
+                            for (value, _, label) in choices.iter().cloned() {
                                 let weak = weak.clone();
                                 menu = menu.item(
                                     PopupMenuItem::new(label)
                                         .checked(current == value)
                                         .on_click(move |_, _, cx| {
                                             let _ = weak.update(cx, |v, cx| {
-                                                (v.options.reasoning, v.options.reasoning_budget) =
-                                                    value;
+                                                (v.options.reasoning, v.options.reasoning_budget, v.options.reasoning_effort) =
+                                                    value.clone();
                                                 cx.notify();
                                             });
                                         }),

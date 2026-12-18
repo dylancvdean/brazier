@@ -1030,7 +1030,7 @@ fn gguf_capabilities(has_projector: bool, model_key: &str, model_path: &Path) ->
     if native_audio && !input_modalities.iter().any(|m| m == "audio") {
         input_modalities.push("audio".into());
     }
-    let (reasoning, reasoning_modes) = infer_reasoning_profile(model_key, None);
+    let (reasoning, reasoning_modes) = gguf_reasoning(model_path);
     let computer_use =
         looks_like_computer_use_model(model_key) && input_modalities.iter().any(|m| m == "image");
     ModelCapabilities {
@@ -1166,40 +1166,104 @@ fn max_context_from_config(value: &serde_json::Value) -> Option<u32> {
     None
 }
 
-fn infer_reasoning_profile(
-    model_key: &str,
-    config: Option<&serde_json::Value>,
-) -> (bool, Vec<String>) {
-    let lower = model_key.to_ascii_lowercase();
-    let model_type = config
-        .and_then(|value| value.get("model_type"))
-        .and_then(|entry| entry.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let thinking_model = [
-        "qwen3",
-        "qwq",
-        "deepseek-r1",
-        "deepseek_r1",
-        "command-r",
-        "command_r",
-        "phi-4-reasoning",
-        "magistral",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle) || model_type.contains(needle));
-    if !thinking_model {
-        return (false, Vec::new());
+fn gguf_reasoning(path: &Path) -> (bool, Vec<String>) {
+    use std::sync::{LazyLock, Mutex};
+    // Walking the tokenizer arrays is expensive. Cache only the inferred modes.
+    type Entry = (std::time::SystemTime, u64, Vec<String>);
+    static CACHE: LazyLock<Mutex<std::collections::HashMap<PathBuf, Entry>>> =
+        LazyLock::new(Default::default);
+    let Ok(meta) = path.metadata() else {
+        return (false, vec![]);
+    };
+    let Ok(modified) = meta.modified() else {
+        return (false, vec![]);
+    };
+    if let Ok(cache) = CACHE.lock()
+        && let Some((stamp, size, modes)) = cache.get(path)
+        && *stamp == modified
+        && *size == meta.len()
+    {
+        return (!modes.is_empty(), modes.clone());
     }
-    let budget_supported = lower.contains("qwen3")
-        || lower.contains("qwq")
-        || model_type.contains("qwen3")
-        || model_type.contains("qwq");
-    if budget_supported {
-        (true, vec!["off".into(), "on".into(), "budget".into()])
-    } else {
-        (true, vec!["off".into(), "on".into()])
+    let Ok(template) = brazier_formats::gguf_meta::read_chat_template(path) else {
+        return (false, vec![]);
+    };
+    let result = infer_reasoning_profile(template.as_deref().unwrap_or_default());
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.insert(path.to_owned(), (modified, meta.len(), result.1.clone()));
     }
+    result
+}
+
+fn mlx_template(dir: &Path) -> Option<String> {
+    if let Ok(source) = std::fs::read_to_string(dir.join("chat_template.jinja")) {
+        return Some(source);
+    }
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("tokenizer_config.json")).ok()?).ok()?;
+    let template = &config["chat_template"];
+    template
+        .as_str()
+        .or_else(|| template["default"].as_str())
+        .or_else(|| {
+            template
+                .as_array()?
+                .iter()
+                .find(|t| t["name"] == "default")?["template"]
+                .as_str()
+        })
+        .map(str::to_owned)
+}
+
+// Inspect Jinja declarations without executing downloaded templates.
+fn infer_reasoning_profile(template: &str) -> (bool, Vec<String>) {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static TAG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)\{#.*?#\}|\{%(.+?)%\}|\{\{(.+?)\}\}").unwrap());
+    static LEVELS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r#"(?s)\breasoning_effort\s+(?:not\s+)?in\s*[\[(]([^\])]+)[\])]\s*(?:else\s+["']([\w-]+)["'])?|\b\w*effort\w*\s*=\s*\{([^}]+)\}|\breasoning_effort\s*==\s*["']([\w-]+)["']"#
+    ).unwrap()
+    });
+    static WORD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"["']([\w-]{1,48})["']\s*(:)?"#).unwrap());
+    let code = TAG
+        .captures_iter(template)
+        .filter_map(|c| c.get(1).or(c.get(2)).map(|m| m.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut modes = Vec::new();
+    if code.contains("reasoning_effort") {
+        let mut add = |level: &str| {
+            let mode = format!("effort:{level}");
+            if modes.len() < 64 && !modes.contains(&mode) {
+                modes.push(mode);
+            }
+        };
+        for c in LEVELS.captures_iter(&code) {
+            if let Some(values) = c.get(1).or(c.get(3)) {
+                for word in WORD.captures_iter(values.as_str()) {
+                    if c.get(3).is_none() || word.get(2).is_some() {
+                        add(&word[1]);
+                    }
+                }
+            }
+            if let Some(level) = c.get(2).or(c.get(4)) {
+                add(level.as_str());
+            }
+        }
+    }
+    if modes.is_empty() || (modes.len() == 1 && code.contains("enable_thinking")) {
+        modes.clear();
+        if code.contains("enable_thinking") || code.contains("thinking_budget_tokens") {
+            modes.extend(["off".into(), "on".into()]);
+            if code.contains("thinking_budget_tokens") {
+                modes.push("budget".into());
+            }
+        }
+    }
+    (!modes.is_empty(), modes)
 }
 
 /// Scan the GGUF store and return OpenAI-style model descriptors.
@@ -1339,7 +1403,8 @@ fn mlx_capabilities(kind: MlxKind, dir: &Path, model_key: &str) -> ModelCapabili
     if native_audio && !input_modalities.iter().any(|value| value == "audio") {
         input_modalities.push("audio".into());
     }
-    let (reasoning, reasoning_modes) = infer_reasoning_profile(model_key, config_value.as_ref());
+    let (reasoning, reasoning_modes) =
+        infer_reasoning_profile(mlx_template(dir).as_deref().unwrap_or_default());
     let computer_use =
         looks_like_computer_use_model(model_key) && input_modalities.iter().any(|m| m == "image");
     ModelCapabilities {
@@ -2904,10 +2969,27 @@ mod tests {
 
     #[test]
     fn infers_thinking_model_reasoning_modes() {
-        let (_, modes) = infer_reasoning_profile("mlx-community/Qwen3-8B", None);
-        assert!(modes.contains(&"budget".into()));
-        let (_, modes) = infer_reasoning_profile("acme/Llama-3", None);
-        assert!(modes.is_empty());
+        for (template, expected) in [
+            (
+                "{% if reasoning_effort not in ('fast','deep') %}",
+                "effort:fast effort:deep",
+            ),
+            (
+                "{% set effort_map = {'a': 2, 'b': 5} %}{{ reasoning_effort }}",
+                "effort:a effort:b",
+            ),
+            (
+                "{{ reasoning_effort if reasoning_effort in ['a','b'] else 'c' }}",
+                "effort:a effort:b effort:c",
+            ),
+            ("{% if enable_thinking %}", "off on"),
+            ("{{ thinking_budget_tokens }}", "off on budget"),
+            ("{# enable_thinking #} reasoning_effort", ""),
+        ] {
+            let (enabled, modes) = infer_reasoning_profile(template);
+            assert_eq!(enabled, !expected.is_empty());
+            assert_eq!(modes.join(" "), expected);
+        }
     }
 
     #[test]

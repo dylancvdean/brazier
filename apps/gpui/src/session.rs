@@ -21,6 +21,7 @@ pub struct Options {
     pub(crate) chat_computer_grants: ChatComputerGrants,
     pub memory: bool,
     pub reasoning: Option<bool>,
+    pub reasoning_effort: Option<String>,
     pub reasoning_budget: Option<u32>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
@@ -50,6 +51,9 @@ impl Options {
             if on && let Some(tokens) = self.reasoning_budget {
                 body["reasoning_budget_tokens"] = json!(tokens);
             }
+        }
+        if let Some(effort) = &self.reasoning_effort {
+            body["reasoning_effort"] = json!(effort);
         }
         if self.private {
             return body;
