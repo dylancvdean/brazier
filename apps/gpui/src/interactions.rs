@@ -4522,6 +4522,31 @@ async fn agent_new_task_model_picker_updates_creation_model(cx: &mut TestAppCont
     .await;
 }
 
+#[gpui_kit::test]
+async fn agent_folder_prefills_source_without_starting_task(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agents;
+            v.agent_sessions = vec![
+                json!({"id":"child","runtime_metadata":{"kind":"subagent"},"workspace_path":"/child"}),
+                json!({"id":"one","workspace_path":"/tmp/tree","runtime_metadata":{"worktree":{"source_path":"/repo/web"}}}),
+                json!({"id":"two","workspace_path":"/repo/web"}),
+                json!({"id":"three","workspace_path":"/other/web"}),
+            ];
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("recent-agent-folders").is_some());
+        assert!(w.try_find(("agent-folder", 2usize)).is_none());
+        w.click(("agent-folder", 0usize), cx);
+        assert_eq!(view.read(cx).fields.folder.read(cx).value(), "/repo/web");
+        w.click(("agent-folder", 1usize), cx);
+        assert_eq!(view.read(cx).fields.folder.read(cx).value(), "/other/web");
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
 #[test]
 fn agent_sidebar_search_matches_metadata() {
     let session = json!({

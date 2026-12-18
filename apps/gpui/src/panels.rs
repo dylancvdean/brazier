@@ -503,27 +503,60 @@ impl Desktop {
                     ),
                 );
             }
-            let mut groups: Vec<(String, Vec<(usize, &Value)>)> = Vec::new();
-            for (index, item) in filtered {
-                let label = agent_group_label(item);
-                if let Some((_, group)) = groups.iter_mut().find(|(name, _)| *name == label) {
-                    group.push((index, item));
-                } else {
-                    groups.push((label, vec![(index, item)]));
-                }
-            }
-            let show_groups =
-                groups.len() > 1 || groups.first().is_some_and(|(label, _)| !label.is_empty());
+            let groups = agent_folder_groups(filtered);
             let weak = cx.weak_entity();
-            for (group_label, group_items) in groups {
-                if show_groups && !group_label.is_empty() {
+            for (index, (folder, group_items)) in groups.iter().enumerate() {
+                if let Some(path) = folder {
+                    let name = folder_name(path);
+                    let duplicate = groups
+                        .iter()
+                        .filter_map(|(p, _)| *p)
+                        .any(|other| other != *path && folder_name(other) == name);
+                    let label = if duplicate { *path } else { name };
+                    let path = path.to_string();
                     list = list.child(
-                        crate::ember::section_label(group_label, cx)
-                            .px(px(8.))
-                            .pt(px(6.)),
+                        crate::ember::button(("agent-folder", index))
+                            .ghost()
+                            .small()
+                            .w_full()
+                            .mt_1()
+                            .tooltip(format!("New task in {path}"))
+                            .disabled(self.busy)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_left()
+                                            .text_size(px(type_scale::LABEL))
+                                            .child(label.to_owned()),
+                                    )
+                                    .child(Icon::new(Glyph::Plus).small()),
+                            )
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                v.agent_rename_id = None;
+                                v.fields.folder.update(cx, |field, cx| {
+                                    field.set_value(path.clone(), window, cx)
+                                });
+                                if v.page != Page::Agents {
+                                    v.start(Job::Work(A::Visit(Page::Agents)));
+                                }
+                                cx.notify();
+                            })),
+                    );
+                } else {
+                    list = list.child(
+                        crate::ember::section_label("No workspace", cx)
+                            .px_2()
+                            .pt_1(),
                     );
                 }
-                for (i, item) in group_items {
+                for &(i, item) in group_items {
                     list = list.child(self.agent_history_row(i, item, &weak, cx));
                 }
             }
@@ -1097,18 +1130,36 @@ pub(crate) fn agent_session_matches(session: &Value, query: &str) -> bool {
     query.split_whitespace().all(|word| haystack.contains(word))
 }
 
-fn agent_group_label(session: &Value) -> String {
-    let path = session["runtime_metadata"]["worktree"]["source_path"]
-        .as_str()
-        .or_else(|| session["workspace_path"].as_str())
-        .filter(|path| !path.trim().is_empty());
-    path.and_then(|path| {
-        std::path::Path::new(path)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(str::to_owned)
-    })
-    .unwrap_or_else(|| "No workspace".into())
+pub(crate) fn agent_folder(session: &Value) -> Option<&str> {
+    [
+        &session["runtime_metadata"]["worktree"]["source_path"],
+        &session["workspace_path"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .find(|path| !path.trim().is_empty())
+}
+
+fn folder_name(path: &str) -> &str {
+    path.rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(path)
+}
+
+type FolderGroup<'a> = (Option<&'a str>, Vec<(usize, &'a Value)>);
+
+fn agent_folder_groups(items: Vec<(usize, &Value)>) -> Vec<FolderGroup<'_>> {
+    let mut groups: Vec<FolderGroup<'_>> = Vec::new();
+    let mut indices = std::collections::HashMap::new();
+    for (index, item) in items {
+        let folder = agent_folder(item);
+        let position = *indices.entry(folder).or_insert_with(|| {
+            groups.push((folder, Vec::new()));
+            groups.len() - 1
+        });
+        groups[position].1.push((index, item));
+    }
+    groups
 }
 
 pub(crate) fn agent_status_label(status: &str) -> String {
@@ -1140,6 +1191,22 @@ pub(crate) fn heading_role(role: String) -> Div {
 mod tests {
     use super::{supports_media, transfer_ops};
     use serde_json::json;
+    #[test]
+    fn agent_groups_keep_source_paths_and_session_order() {
+        let sessions = [
+            json!({"workspace_path":"/one/web"}),
+            json!({"workspace_path":"/two/web","runtime_metadata":{"worktree":{"source_path":""}}}),
+            json!({"workspace_path":"/tmp/checkout","runtime_metadata":{"worktree":{"source_path":"/one/web"}}}),
+            json!({}),
+        ];
+        let groups = super::agent_folder_groups(sessions.iter().enumerate().collect());
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].0, Some("/one/web"));
+        assert_eq!(groups[0].1, [(0, &sessions[0]), (2, &sessions[2])]);
+        assert_eq!(groups[1].0, Some("/two/web"));
+        assert_eq!(groups[2].0, None);
+    }
+
     #[test]
     fn settled_failures_are_dismissible() {
         assert_eq!(

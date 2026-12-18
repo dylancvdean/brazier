@@ -1986,6 +1986,34 @@ impl Desktop {
                 )
                 .child(row().flex_1().min_w_0().gap(px(space::SM)).flex_wrap().child(control))
         };
+        use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+        let mut seen = HashSet::new();
+        let folders: Vec<_> = self.agent_sessions.iter()
+            .filter(|session| session["runtime_metadata"]["kind"] != "subagent")
+            .filter_map(crate::panels::agent_folder)
+            .filter(|path| seen.insert(*path))
+            .map(str::to_owned)
+            .collect();
+        let has_folders = !folders.is_empty();
+        let selected = self.fields.folder.read(cx).value().to_string();
+        let weak = cx.weak_entity();
+        let recent = control("recent-agent-folders", "Recent ▾", false, cx)
+            .tooltip("Choose a folder from an agent session")
+            .dropdown_menu(move |mut menu, _, _| {
+                for path in &folders {
+                    let weak = weak.clone();
+                    let path = path.clone();
+                    menu = menu.item(PopupMenuItem::new(path.clone())
+                        .checked(selected == path)
+                        .on_click(move |_, window, cx| {
+                            let _ = weak.update(cx, |v, cx| {
+                                v.fields.folder.update(cx, |field, cx| field.set_value(path.clone(), window, cx));
+                                cx.notify();
+                            });
+                        }));
+                }
+                menu
+            });
         let local_host = self.hosts.current.is_none();
         let browse = control("browse-folder", "Browse…", false, cx).on_click(cx.listener(
             |_v, _, window, cx| {
@@ -2043,6 +2071,7 @@ impl Desktop {
                             .min_w_0()
                             .child(crate::ember::field(&self.fields.folder, cx)),
                     )
+                    .when(has_folders, |r| r.child(recent))
                     .when(local_host, |r| r.child(browse))
                     .into_any_element(),
             ))
