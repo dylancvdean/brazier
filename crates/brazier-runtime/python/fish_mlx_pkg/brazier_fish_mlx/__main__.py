@@ -21,7 +21,8 @@ import struct
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any
+from functools import partial
+from typing import Any, Callable
 
 # Pinned SHA-256 digests for the helper scripts bundled in
 # `pratikgx/realtime1-mini-thinker-mlx-4bit`. Refusing unverified Python files
@@ -397,11 +398,19 @@ class FishMlxEngine:
 
 
 async def _serve(
-    engine: FishMlxEngine, host: str, port: int
+    load_engine: Callable[[], FishMlxEngine], host: str, port: int
+) -> None:
+    # MLX streams are thread-local. S2-Pro retains a stream created during
+    # loading, so construct the models on the same worker that runs every turn.
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        engine = await asyncio.get_running_loop().run_in_executor(executor, load_engine)
+        await _serve_loaded(engine, executor, host, port)
+
+
+async def _serve_loaded(
+    engine: FishMlxEngine, executor: ThreadPoolExecutor, host: str, port: int
 ) -> None:
     from aiohttp import WSMsgType, web
-
-    executor = ThreadPoolExecutor(max_workers=1)
 
     async def health(_request: web.Request) -> web.Response:
         return web.json_response(
@@ -627,7 +636,6 @@ async def _serve(
         await asyncio.Event().wait()
     finally:
         await runner.cleanup()
-        executor.shutdown(wait=False)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -644,13 +652,14 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--max-tokens", type=int, default=512)
     args = parser.parse_args(argv)
 
-    engine = FishMlxEngine(
+    load_engine = partial(
+        FishMlxEngine,
         model_dir=args.model,
         talker_dir=args.talker,
         enable_thinking=args.think,
         max_tokens=args.max_tokens,
     )
-    asyncio.run(_serve(engine, args.host, args.port))
+    asyncio.run(_serve(load_engine, args.host, args.port))
 
 
 if __name__ == "__main__":

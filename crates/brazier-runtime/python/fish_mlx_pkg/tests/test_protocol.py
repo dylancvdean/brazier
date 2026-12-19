@@ -68,22 +68,30 @@ class FishMlxRealtimeProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def test_text_response_emits_transcript_done_before_response_done(self) -> None:
         import asyncio
         import socket
+        import threading
 
         import aiohttp
+
+        threads = []
 
         class FakeEngine:
             _talker = object()
 
+            def __init__(self):
+                threads.append(threading.get_ident())
+
             def generate(self, _messages, _tools, _audio_turn):
+                threads.append(threading.get_ident())
                 return "Hello from Fish."
 
             def synthesize(self, _text):
+                threads.append(threading.get_ident())
                 return struct.pack("<2h", 512, -512)
 
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        server = asyncio.create_task(_serve(FakeEngine(), "127.0.0.1", port))
+        server = asyncio.create_task(_serve(FakeEngine, "127.0.0.1", port))
         session = aiohttp.ClientSession()
         try:
             for _ in range(10):
@@ -114,9 +122,11 @@ class FishMlxRealtimeProtocolTests(unittest.IsolatedAsyncioTestCase):
                     "response.done",
                 ],
             )
+            self.assertEqual(threads, [threads[0]] * 3)
+            self.assertNotEqual(threads[0], threading.get_ident())
             await ws.close()
-            await session.close()
         finally:
+            await session.close()
             server.cancel()
             try:
                 await server
