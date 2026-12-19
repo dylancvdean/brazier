@@ -555,130 +555,137 @@ fn agent_terminal(kind: &str) -> bool {
 }
 
 pub fn follow_agent_stream(
-    api: std::sync::Arc<Daemon>,
+    client: &QueueClient,
     host: u64,
     session: String,
     run: String,
     events: UnboundedSender<Event>,
 ) -> tokio::task::AbortHandle {
-    tokio::spawn(async move {
-        let mut replay = AgentReplay::default();
-        loop {
-            let path = match crate::workspace::segment(&session).and_then(|s| {
-                crate::workspace::segment(&run)
-                    .map(|r| format!("{}/{s}/runs/{r}/events", crate::workspace::AGENTS))
-            }) {
-                Ok(path) => path,
-                Err(_) => return,
-            };
-            let response = checked(
-                api.request(Method::GET, &path)
-                    .query(&[("after", replay.after.to_string())])
-                    .header("accept", "text/event-stream"),
-            )
-            .await;
-            let Ok(mut response) = response else {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                continue;
-            };
-            let mut buffer = StreamLines::default();
-            let mut data = String::new();
+    let api = client.api.clone();
+    client
+        .runtime
+        .spawn(async move {
+            let mut replay = AgentReplay::default();
+            loop {
+                let path = match crate::workspace::segment(&session).and_then(|s| {
+                    crate::workspace::segment(&run)
+                        .map(|r| format!("{}/{s}/runs/{r}/events", crate::workspace::AGENTS))
+                }) {
+                    Ok(path) => path,
+                    Err(_) => return,
+                };
+                let response = checked(
+                    api.request(Method::GET, &path)
+                        .query(&[("after", replay.after.to_string())])
+                        .header("accept", "text/event-stream"),
+                )
+                .await;
+                let Ok(mut response) = response else {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    continue;
+                };
+                let mut buffer = StreamLines::default();
+                let mut data = String::new();
 
-            while let Some(chunk) = response.chunk().await.ok().flatten() {
-                buffer.push(&chunk);
-                while let Some(line) = buffer.next_line() {
-                    let Some(value) = replay.line(&mut data, &line) else {
-                        continue;
-                    };
-                    let terminal = agent_terminal(&text(&value["type"]));
-                    if events
-                        .unbounded_send(Event::AgentEvent(
-                            host,
-                            session.clone(),
-                            run.clone(),
-                            value,
-                        ))
-                        .is_err()
-                        || terminal
-                    {
-                        return;
-                    }
-                }
-            }
-
-            let status_path = match (
-                crate::workspace::segment(&session),
-                crate::workspace::segment(&run),
-            ) {
-                (Ok(s), Ok(r)) => format!("{}/{s}/runs/{r}", crate::workspace::AGENTS),
-                _ => return,
-            };
-            if let Some(event) = replay.interruption.as_ref()
-                && let Ok(status) = crate::workspace::get(&api, &status_path).await
-                && interrupted_run(&status)
-            {
-                let _ = events.unbounded_send(Event::AgentEvent(host, session, run, event.clone()));
-                return;
-            }
-            // A dropped connection may have lost the final event. Replay from
-            // the last complete sequence even when the host already finished.
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        }
-    })
-    .abort_handle()
-}
-
-pub fn follow_computer_stream(
-    api: std::sync::Arc<Daemon>,
-    host: u64,
-    session: String,
-    events: UnboundedSender<Event>,
-) -> tokio::task::AbortHandle {
-    tokio::spawn(async move {
-        let path = match crate::workspace::segment(&session) {
-            Ok(s) => format!("/api/v1/computer/sessions/{s}/stream"),
-            Err(_) => return,
-        };
-        let mut failures = 0;
-        loop {
-            let response = checked(
-                api.request(Method::GET, &path)
-                    .header("accept", "text/event-stream"),
-            )
-            .await;
-            let Ok(mut response) = response else {
-                failures += 1;
-                if failures > 2 {
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                continue;
-            };
-            failures = 0;
-            let mut buffer = StreamLines::default();
-            while let Some(chunk) = response.chunk().await.ok().flatten() {
-                buffer.push(&chunk);
-                while let Some(line) = buffer.next_line() {
-                    if let Some(data) = line.strip_prefix("data:") {
-                        let data = data.trim();
-                        if !data.is_empty()
-                            && events
-                                .unbounded_send(Event::ComputerFrame(
-                                    host,
-                                    session.clone(),
-                                    data.to_owned(),
-                                ))
-                                .is_err()
+                while let Some(chunk) = response.chunk().await.ok().flatten() {
+                    buffer.push(&chunk);
+                    while let Some(line) = buffer.next_line() {
+                        let Some(value) = replay.line(&mut data, &line) else {
+                            continue;
+                        };
+                        let terminal = agent_terminal(&text(&value["type"]));
+                        if events
+                            .unbounded_send(Event::AgentEvent(
+                                host,
+                                session.clone(),
+                                run.clone(),
+                                value,
+                            ))
+                            .is_err()
+                            || terminal
                         {
                             return;
                         }
                     }
                 }
+
+                let status_path = match (
+                    crate::workspace::segment(&session),
+                    crate::workspace::segment(&run),
+                ) {
+                    (Ok(s), Ok(r)) => format!("{}/{s}/runs/{r}", crate::workspace::AGENTS),
+                    _ => return,
+                };
+                if let Some(event) = replay.interruption.as_ref()
+                    && let Ok(status) = crate::workspace::get(&api, &status_path).await
+                    && interrupted_run(&status)
+                {
+                    let _ =
+                        events.unbounded_send(Event::AgentEvent(host, session, run, event.clone()));
+                    return;
+                }
+                // A dropped connection may have lost the final event. Replay from
+                // the last complete sequence even when the host already finished.
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        }
-    })
-    .abort_handle()
+        })
+        .abort_handle()
+}
+
+pub fn follow_computer_stream(
+    client: &QueueClient,
+    host: u64,
+    session: String,
+    events: UnboundedSender<Event>,
+) -> tokio::task::AbortHandle {
+    let api = client.api.clone();
+    client
+        .runtime
+        .spawn(async move {
+            let path = match crate::workspace::segment(&session) {
+                Ok(s) => format!("/api/v1/computer/sessions/{s}/stream"),
+                Err(_) => return,
+            };
+            let mut failures = 0;
+            loop {
+                let response = checked(
+                    api.request(Method::GET, &path)
+                        .header("accept", "text/event-stream"),
+                )
+                .await;
+                let Ok(mut response) = response else {
+                    failures += 1;
+                    if failures > 2 {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    continue;
+                };
+                failures = 0;
+                let mut buffer = StreamLines::default();
+                while let Some(chunk) = response.chunk().await.ok().flatten() {
+                    buffer.push(&chunk);
+                    while let Some(line) = buffer.next_line() {
+                        if let Some(data) = line.strip_prefix("data:") {
+                            let data = data.trim();
+                            if !data.is_empty()
+                                && events
+                                    .unbounded_send(Event::ComputerFrame(
+                                        host,
+                                        session.clone(),
+                                        data.to_owned(),
+                                    ))
+                                    .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        })
+        .abort_handle()
 }
 
 pub fn active_run(run: &Value) -> bool {
@@ -2728,6 +2735,21 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(sparkle))]
+    #[test]
+    fn event_streams_spawn_on_the_background_runtime() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = QueueClient::fixture(0, runtime.handle().clone());
+        let (events, _) = futures::channel::mpsc::unbounded();
+        let agent = follow_agent_stream(&client, 0, "session".into(), "run".into(), events.clone());
+        let computer = follow_computer_stream(&client, 0, "session".into(), events);
+        agent.abort();
+        computer.abort();
+    }
 
     #[test]
     fn resumed_stream_skips_prior_interruption_and_replayed_sequences() {

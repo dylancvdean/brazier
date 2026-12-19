@@ -2070,7 +2070,7 @@ impl Desktop {
             return;
         }
         self.abort_agent_stream();
-        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+        let Some(client) = self.queue_client.as_ref() else {
             return;
         };
         let host = self.connection_generation;
@@ -2602,7 +2602,7 @@ impl Desktop {
             return;
         }
         self.abort_computer_stream();
-        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+        let Some(client) = self.queue_client.as_ref() else {
             return;
         };
         let host = self.connection_generation;

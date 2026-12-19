@@ -688,7 +688,13 @@ async fn delegated_writers_isolate_dirty_files_and_preserve_conflicts() {
                 call("spawn_subagent",json!({"prompts":["First","Second"]}))
             }else{
                 barrier.wait().await;
-                call("write",json!({"path":"shared.txt","content":child}))
+                // Direct writes are intentionally unavailable on Windows.
+                let command=if cfg!(windows){
+                    format!("<nul set /p \"={child}\" > shared.txt")
+                }else{
+                    format!("printf %s {child} > shared.txt")
+                };
+                call("bash",json!({"command":command}))
             };
             let reason=if delta.get("tool_calls").is_some(){"tool_calls"}else{"stop"};
             let chunk=json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
@@ -717,7 +723,7 @@ async fn delegated_writers_isolate_dirty_files_and_preserve_conflicts() {
         "/api/v1/agent/sessions",
         json!({
             "model":"remote:writers/qwen3","runtime_id":"powerful","workspace_path":repo,
-            "permission_mode":"sandbox-only","enabled_tools":["spawn_subagent","write"]
+            "permission_mode":"sandbox-only","enabled_tools":["spawn_subagent","bash"]
         }),
     )
     .await;
