@@ -126,10 +126,45 @@ pub async fn create_writer(source: &Path) -> anyhow::Result<WorktreeInfo> {
     .await;
     if let Err(error) = setup {
         // Not handed to any child yet.
-        fs::remove_dir_all(&path)?;
+        remove_writer(&path)?;
         return Err(error);
     }
     Ok(info)
+}
+
+fn remove_writer(path: &Path) -> std::io::Result<()> {
+    let result = fs::remove_dir_all(path);
+    #[cfg(windows)]
+    if result
+        .as_ref()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+    {
+        make_writable(path)?;
+        return fs::remove_dir_all(path);
+    }
+    result
+}
+
+// Git marks pack files read-only. Windows does not allow remove_dir_all to
+// delete those files, even though deleting the checkout is otherwise valid.
+#[cfg(windows)]
+fn make_writable(path: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            make_writable(&entry.path())?;
+        }
+        let mut permissions = entry.metadata()?.permissions();
+        if permissions.readonly() {
+            permissions.set_readonly(false);
+            fs::set_permissions(entry.path(), permissions)?;
+        }
+    }
+    Ok(())
 }
 
 async fn delete_empty_branch(info: &WorktreeInfo, start: &str) {
@@ -231,7 +266,7 @@ pub async fn merge_writer(info: &WorktreeInfo) -> anyhow::Result<ApplyWorktreeRe
             && refs == format!("refs/heads/{}", info.branch)
         {
             checked_base(info).await?;
-            fs::remove_dir_all(path).context("writer applied but cleanup failed")?;
+            remove_writer(path).context("writer applied but cleanup failed")?;
         }
         return Ok(applied);
     }
