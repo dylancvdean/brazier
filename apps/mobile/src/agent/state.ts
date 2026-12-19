@@ -34,6 +34,7 @@ export type AgentCapabilities = {
 
 export type TimelineStatus = 'running' | 'reviewing' | 'awaiting-approval' | 'completed' | 'failed' | 'denied';
 export type TimelineEntry = {
+  runId?: string;
   toolCallId: string; tool: string; args: Record<string, unknown>; environment: 'sandbox' | 'host';
   status: TimelineStatus; timestamp: string;
   /** Set while "Approve for me" is checking or has allowed this call. */
@@ -115,9 +116,10 @@ export function argsPreview(tool: string, args: Record<string, unknown>): string
 
 function timelineFromRecords(records: readonly ToolExecutionRecord[]): TimelineEntry[] {
   return records.map((record) => ({
-    toolCallId: record.tool_call_id ?? record.id, tool: record.tool, args: record.arguments ?? {},
+    runId: record.run_id, toolCallId: record.tool_call_id ?? record.id, tool: record.tool, args: record.arguments ?? {},
     environment: record.environment === 'host' ? 'host' : 'sandbox',
-    status: record.status === 'completed' || record.status === 'denied' || record.status === 'awaiting-approval'
+    status: record.status === 'running' || record.status === 'reviewing' || record.status === 'completed' ||
+      record.status === 'denied' || record.status === 'awaiting-approval'
       ? record.status : 'failed',
     sandbox: record.sandbox, output: record.output_preview, error: record.error ?? undefined,
     exitCode: record.exit_code ?? null, changedPaths: record.changed_paths ?? [], truncated: record.truncated,
@@ -185,16 +187,21 @@ export type TranscriptRow =
  * before the user's own message), so a call takes the time of the assistant message that asked for it.
  */
 export function transcriptRows(view: Pick<AgentView, 'messages' | 'timeline'>): TranscriptRow[] {
-  const askedAt = new Map<string, string>();
+  const askedAt = new Map<string, string[]>();
   for (const message of view.messages) {
-    if (message.role === 'assistant') for (const call of message.toolCalls ?? []) askedAt.set(call.id, message.timestamp);
+    if (message.role !== 'assistant') continue;
+    for (const call of message.toolCalls ?? []) {
+      const times = askedAt.get(call.id) ?? [];
+      times.push(message.timestamp);
+      askedAt.set(call.id, times);
+    }
   }
   const rows = [
     ...view.messages.flatMap((message, index) => isVisible(message)
       ? [{ row: { kind: 'message' as const, key: `m${index}`, message }, at: message.timestamp, order: 0, index }] : []),
     ...view.timeline.map((entry, index) => ({
-      row: { kind: 'tool' as const, key: `t${entry.toolCallId}`, entry },
-      at: askedAt.get(entry.toolCallId) ?? entry.timestamp, order: 1, index,
+      row: { kind: 'tool' as const, key: `t${index}-${entry.toolCallId}`, entry },
+      at: askedAt.get(entry.toolCallId)?.shift() ?? entry.timestamp, order: 1, index,
     })),
   ];
   // Messages carry ISO timestamps; stored tool calls carry the host database's `YYYY-MM-DD HH:MM:SS` (UTC).
@@ -203,9 +210,14 @@ export function transcriptRows(view: Pick<AgentView, 'messages' | 'timeline'>): 
   return rows.map(({ row }) => row);
 }
 
-const patch = (view: AgentView, toolCallId: string, change: Partial<TimelineEntry>): AgentView => ({
-  ...view, timeline: view.timeline.map((entry) => entry.toolCallId === toolCallId ? { ...entry, ...change } : entry),
-});
+// Older records without run ids fall back to the most recent matching call.
+const patchRun = (runId: string) => (view: AgentView, toolCallId: string, change: Partial<TimelineEntry>): AgentView => {
+  const index = view.timeline.findLastIndex(entry => entry.toolCallId === toolCallId && (!entry.runId || entry.runId === runId));
+  if (index < 0) return view;
+  const timeline = [...view.timeline];
+  timeline[index] = { ...timeline[index], ...change };
+  return { ...view, timeline };
+};
 
 /** A run that ended at `at`. Text of a reply it was still writing stays, as the run stored it. */
 const stopped = (view: AgentView, at: string): AgentView => ({
@@ -220,7 +232,11 @@ const stopped = (view: AgentView, at: string): AgentView => ({
 
 /** Reduce one agent event into the view. */
 export function applyEvent(view: AgentView, event: AgentEvent): AgentView {
+  const patch = patchRun(event.runId);
   switch (event.type) {
+    case 'run-interrupted':
+      return { ...view, running: false, streaming: '', reasoning: '', progress: '', approvals: [] };
+    case 'run-resumed':
     case 'run-started':
       return { ...view, running: true, summary: null, streaming: '', reasoning: '', progress: '', error: '' };
     case 'model-loading':
@@ -235,17 +251,18 @@ export function applyEvent(view: AgentView, event: AgentEvent): AgentView {
     case 'tool-started': {
       if (event.tool === 'spawn_subagent') return view;
       // The call is announced again once approved; keep the note of a review that approved it.
-      const reviewed = view.timeline.find((entry) => entry.toolCallId === event.toolCallId && entry.status === 'running');
+      const sameCall = (entry: TimelineEntry) => entry.toolCallId === event.toolCallId && entry.runId === event.runId;
+      const reviewed = view.timeline.find(entry => sameCall(entry) && entry.status === 'running');
       return {
-        ...view, timeline: [...view.timeline.filter((entry) => entry.toolCallId !== event.toolCallId), {
-          toolCallId: event.toolCallId, tool: event.tool, args: event.args, environment: event.environment,
+        ...view, timeline: [...view.timeline.filter(entry => !sameCall(entry)), {
+          runId: event.runId, toolCallId: event.toolCallId, tool: event.tool, args: event.args, environment: event.environment,
           status: 'running', sandbox: event.sandbox, timestamp: event.timestamp,
           ...(reviewed?.reviewNote ? { reviewNote: reviewed.reviewNote } : {}),
         }],
       };
     }
     case 'tool-output': {
-      const entry = view.timeline.find((item) => item.toolCallId === event.toolCallId);
+      const entry = view.timeline.findLast(item => item.toolCallId === event.toolCallId && (!item.runId || item.runId === event.runId));
       return entry ? patch(view, event.toolCallId, { output: (entry.output ?? '') + event.chunk }) : view;
     }
     case 'approval-reviewed':
@@ -289,6 +306,11 @@ export function applyEvent(view: AgentView, event: AgentEvent): AgentView {
       // The composer already showed the user's own turn.
       if (event.message.role === 'user') return view;
       const next = event.message.role === 'assistant' ? { ...view, streaming: '', reasoning: '' } : view;
+      // Replay after reopening still consumes the deltas for a saved message.
+      const message = event.message;
+      if (message.role === 'assistant' && view.messages.some(m => m.role === 'assistant' &&
+        m.timestamp === message.timestamp && m.text === message.text && m.reasoning === message.reasoning &&
+        m.error === message.error && JSON.stringify(m.toolCalls) === JSON.stringify(message.toolCalls))) return next;
       return isVisible(event.message) ? { ...next, messages: [...next.messages, event.message] } : next;
     }
     case 'run-completed':

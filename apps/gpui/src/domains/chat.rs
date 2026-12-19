@@ -779,7 +779,7 @@ impl Desktop {
             );
         }
         if self.streaming_here() {
-            let expanded = !self.details.contains("live-trace");
+            let expanded = self.details.contains("live-trace");
             if self.reasoning.is_empty()
                 && self.chat_tools.is_empty()
                 && self.reply.is_empty()
@@ -829,6 +829,20 @@ impl Desktop {
                         self.thinking_timer.active(),
                         cx,
                     ));
+                }
+                if !expanded {
+                    for (index, tool) in self.chat_tools.iter().enumerate() {
+                        for (part_index, part) in tool.media.iter().enumerate() {
+                            if let Some(media) = self.chat_media_part(
+                                part,
+                                &format!("live-tool-{index}"),
+                                part_index,
+                                cx,
+                            ) {
+                                live_content = live_content.child(media);
+                            }
+                        }
+                    }
                 }
                 if self.live_segments.is_empty() {
                     if expanded {

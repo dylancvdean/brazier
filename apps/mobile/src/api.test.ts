@@ -1,3 +1,4 @@
+import { turnReasoning } from './turnReasoning.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { encodePairingInvite, parsePairingInvite } from '../../../packages/pairing/src/invite.ts';
@@ -823,4 +824,16 @@ test('remote model and in-progress chat are recovered from the host', async () =
   }, credential);
   assert.equal(await client.loadedModel(), 'm');
   assert.deepEqual(await client.turnProgress('c 1'), { active: true, preview });
+});
+
+test('reasoning stays expandable once per user turn across many tool rounds', () => {
+  const steps = Array.from({ length: 100 }, (_, i) => [
+    { key: String(i), role: 'assistant', reasoning: 'step ' + i },
+    { key: 't' + i, role: 'tool', reasoning: '' },
+  ]).flat();
+  const groups = turnReasoning([...steps, { key: 'u', role: 'user', reasoning: '' },
+    { key: 'answer', role: 'assistant', reasoning: 'next' }], row => row);
+  assert.deepEqual([...groups.keys()], ['0', 'answer']);
+  assert.equal(groups.get('0'), steps.filter(row => row.reasoning).map(row => row.reasoning).join('\n\n'));
+  assert.equal(groups.get('answer'), 'next');
 });

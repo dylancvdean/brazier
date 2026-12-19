@@ -249,3 +249,33 @@ test('a task the host never stored is sent again instead of continued', () => {
   assert.equal(unsentPrompt([user('one', 1), reply], [user('one', 1), reply]), null);
   assert.equal(unsentPrompt([], []), null);
 });
+
+test('replaying a stored commit consumes streamed text without hiding another reply at the same time', () => {
+  const message = { role: 'assistant' as const, text: 'saved', timestamp: 't' };
+  const replay = applyEvent({ ...emptyView, messages: [message], streaming: 'saved', reasoning: 'thinking' },
+    { ...base(), type: 'message-committed', message });
+  assert.deepEqual(replay.messages, [message]);
+  assert.equal(replay.streaming, '');
+  assert.equal(replay.reasoning, '');
+  const next = applyEvent(replay, { ...base(), type: 'message-committed', message: { ...message, text: 'more' } });
+  assert.equal(next.messages.length, 2);
+});
+
+test('replaying an interrupted run clears partial text before a resume', () => {
+  const replay = reduce([
+    { ...base(), type: 'run-interrupted' },
+    { ...base(), type: 'run-resumed' },
+  ], { ...emptyView, streaming: 'old', reasoning: 'old thought' });
+  assert.equal(replay.running, true);
+  assert.equal(replay.streaming, '');
+  assert.equal(replay.reasoning, '');
+});
+
+test('tool output stays attached to its own run when a later task reuses a call id', () => {
+  const start: AgentEvent = { ...base(), type: 'tool-started', toolCallId: 'c', tool: 't', args: {}, environment: 'sandbox', sandbox };
+  const view = reduce([start, { ...base(), type: 'tool-output', toolCallId: 'c', tool: 't', chunk: 'first' },
+    { ...start, runId: 'next' }, { ...base(), type: 'tool-output', runId: 'next', toolCallId: 'c', tool: 't', chunk: 'second' },
+    { ...base(), type: 'tool-output', toolCallId: 'c', tool: 't', chunk: ' late' }]);
+  assert.deepEqual(view.timeline.map(entry => entry.output), ['first late', 'second']);
+  assert.equal(new Set(transcriptRows(view).map(row => row.key)).size, 2);
+});

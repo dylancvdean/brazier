@@ -161,6 +161,23 @@ export function Queued({ messages, onRemove }: { messages: string[]; onRemove: (
   </Pressable>)}</>;
 }
 
+/** A model's reasoning, folded to one line until it is opened. */
+export function Reasoning({ text, live = false }: { text: string; live?: boolean }) {
+  const styles = useStyles();
+  const [open, setOpen] = useState(false);
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  return <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }}
+    accessibilityLabel={live ? 'Reasoning, in progress' : 'Reasoning'} style={styles.card} onPress={() => setOpen(!open)}>
+    <View style={styles.inline}>
+      <Glyph icon={open ? ChevronDown : ChevronRight} size={14} />
+      <Text style={styles.listMeta}>{live ? 'Reasoning…' : 'Reasoning'}</Text>
+    </View>
+    <Text selectable={open} numberOfLines={open ? undefined : 2} style={[styles.listMeta, { fontStyle: 'italic' }]}>
+      {open ? trimmed : trimmed.replace(/\s+/g, ' ').slice(live ? -160 : 0)}</Text>
+  </Pressable>;
+}
+
 export function ToolBar({ label, count, children }: { label: string; count: number; children: ReactNode }) {
   const [open, setOpen] = useState(false);
   const styles = useStyles();

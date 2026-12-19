@@ -788,6 +788,10 @@ impl Desktop {
                     live = live.child(notice(error, cx))
                 }
             }
+            // The same disclosure owns saved rounds and any live continuation.
+            let mut activity_key = format!("activity:{id}:start");
+            let mut has_activity = false;
+            let mut expanded = self.details.contains(&activity_key);
             let mut placed_outputs = HashSet::new();
             for (mi, msg) in rows.iter().enumerate() {
                 let role = text(&msg["role"]);
@@ -799,8 +803,23 @@ impl Desktop {
                         c
                     }
                 };
-                if content == "null" || content == "undefined" {
-                    continue;
+                let content = if matches!(content.as_str(), "null" | "undefined") {
+                    String::new()
+                } else {
+                    content
+                };
+                if role == "user" {
+                    activity_key = format!("activity:{id}:{}", msg["id"].as_str()
+                        .or_else(|| msg["payload"]["timestamp"].as_str())
+                        .map(str::to_owned).unwrap_or_else(|| mi.to_string()));
+                    expanded = self.details.contains(&activity_key);
+                    has_activity = false;
+                }
+                let calls = agent_calls(&msg["payload"]);
+                let has_calls = !calls.is_empty();
+                if !has_activity && (role == "tool" || has_calls) {
+                    body = body.child(self.activity_toggle(&activity_key, expanded, cx));
+                    has_activity = true;
                 }
                 if role == "system" {
                     body = body.child(
@@ -825,10 +844,13 @@ impl Desktop {
                     let (call_id, tool_name, preview) = tool_result(&msg["payload"], &content);
                     if let Some((index, output)) = next_tool_execution(outputs, call_id, &placed_outputs) {
                         placed_outputs.insert(index);
-                        body = body.child(self.agent_tool_card(index, output, preview, cx));
+                        if expanded {
+                            body = body.child(self.agent_tool_card(index, output, preview, cx));
+                        }
                         continue;
                     }
-                    let preview: String = preview.chars().take(900).collect();
+                    if !expanded { continue; }
+                    let preview = preview.to_owned();
                     body = body.child(
                         card(cx, radius::GROUP)
                             .p(px(space::MD))
@@ -857,7 +879,9 @@ impl Desktop {
                     );
                 } else {
                     let user = role == "user";
-                    let reasoning = {
+                    let reasoning = if has_calls && !expanded {
+                        String::new()
+                    } else {
                         let payload_reasoning = text(&msg["payload"]["reasoning"]);
                         if payload_reasoning.is_empty() {
                             text(&msg["reasoning"])
@@ -865,8 +889,10 @@ impl Desktop {
                             payload_reasoning
                         }
                     };
-                    let has_calls = msg["payload"]["tool_calls"].as_array().is_some_and(|a| !a.is_empty());
-                    if !user && content.trim().is_empty() && reasoning.trim().is_empty() && !has_calls {
+                    let has_calls = expanded && calls.iter().any(|call| {
+                        next_tool_execution(outputs, call["id"].as_str(), &placed_outputs).is_none()
+                    });
+                    if !user && content.trim().is_empty() && reasoning.trim().is_empty() && !has_calls && !msg["payload"]["error"].is_string() {
                         continue;
                     }
                     let mut card_div =
@@ -935,12 +961,13 @@ impl Desktop {
                                 }),
                         );
                     }
-                    if let Some(calls) = msg["payload"]["tool_calls"].as_array() {
+                    if has_calls {
                         for call in calls {
                             if next_tool_execution(outputs, call["id"].as_str(), &placed_outputs).is_some() {
                                 continue;
                             }
-                            let name = text(&call["function"]["name"]);
+                            let function = call.get("function").unwrap_or(call);
+                            let name = text(&function["name"]);
                             let is_sub = name.contains("subagent");
                             card_div = card_div.child(
                                 row()
@@ -958,10 +985,7 @@ impl Desktop {
                                         format!(
                                             "{} {}",
                                             name,
-                                            text(&call["function"]["arguments"])
-                                                .chars()
-                                                .take(120)
-                                                .collect::<String>()
+                                            tool_arguments(&function["arguments"])
                                         ),
                                         cx,
                                     )),
@@ -1001,7 +1025,18 @@ impl Desktop {
                         }),
                 );
             }
+            if !has_activity && (outputs.len() > placed_outputs.len()
+                || !self.agent_live_reasoning.trim().is_empty()
+                || self.agent_live_blocks.iter().any(|block| {
+                    block["kind"] != "text" || block["channel"] == "reasoning"
+                }))
+            {
+                body = body.child(self.activity_toggle(&activity_key, expanded, cx));
+            }
             for (bi, block) in self.agent_live_blocks.iter().enumerate() {
+                if !expanded && (block["kind"] != "text" || block["channel"] == "reasoning") {
+                    continue;
+                }
                 match text(&block["kind"]).as_str() {
                     "text" => {
                         let content = text(&block["content"]);
@@ -1084,7 +1119,7 @@ impl Desktop {
                 && (!self.agent_live_text.trim().is_empty()
                     || !self.agent_live_reasoning.trim().is_empty())
             {
-                if !self.agent_live_reasoning.trim().is_empty() {
+                if expanded && !self.agent_live_reasoning.trim().is_empty() {
                     body = body.child(
                         card(cx, radius::GROUP).p_2().child(caption("Reasoning · live", cx))
                             .child(markdown("agent-live-reasoning-legacy", self.agent_live_reasoning.trim())),
@@ -1095,7 +1130,7 @@ impl Desktop {
                 }
             }
             for (index, output) in outputs.iter().enumerate() {
-                if !placed_outputs.contains(&index) {
+                if expanded && !placed_outputs.contains(&index) {
                     body = body.child(self.agent_tool_card(index, output, "", cx));
                 }
             }
@@ -1105,8 +1140,8 @@ impl Desktop {
             if let Some(summary) = &self.agent_run_summary {
                 body = body.child(self.agent_summary_panel(summary, cx));
             }
-            if let Some(outcome) = self.agent_outcome.as_deref() {
-                let is_error = !matches!(outcome, "Run completed");
+            if let Some(outcome) = self.agent_outcome.as_deref().filter(|_| self.agent_run_summary.is_none()) {
+                let is_error = !outcome.starts_with("Run completed");
                 body = body.child(crate::ember::notice_kind(
                     outcome.to_owned(),
                     if is_error {
@@ -1360,7 +1395,7 @@ impl Desktop {
                     )),
             )
             .child(caption(facts.join(" · "), cx))
-            .when(!summary_text.is_empty(), |d| {
+            .when(!collapsed && !summary_text.is_empty(), |d| {
                 d.child(div().text_size(px(type_scale::BODY)).child(summary_text.clone()))
             });
         if !collapsed {
@@ -1446,6 +1481,22 @@ impl Desktop {
         card_div
     }
 
+    fn activity_toggle(&self, key: &str, expanded: bool, cx: &Context<Self>) -> Button {
+        let key = key.to_owned();
+        control(
+            SharedString::from(key.clone()),
+            if expanded { "Hide activity" } else { "Show activity" },
+            expanded,
+            cx,
+        )
+        .on_click(cx.listener(move |view, _, _, cx| {
+            if !view.details.remove(&key) {
+                view.details.insert(key.clone());
+            }
+            cx.notify();
+        }))
+    }
+
     fn agent_tool_card(&self, index: usize, output: &Value, fallback: &str, cx: &Context<Self>) -> Div {
         let id = text(&output["id"]);
         let expanded = self.agent_editor.expanded_tool.as_ref() == Some(&id);
@@ -1462,8 +1513,8 @@ impl Desktop {
         };
         let preview: String = output["error"].as_str()
             .or_else(|| output["output_preview"].as_str())
-            .unwrap_or(fallback).chars().take(4000).collect();
-        let arguments = text(&output["arguments"]);
+            .unwrap_or(fallback).to_owned();
+        let arguments = tool_arguments(&output["arguments"]);
         let args_preview: String = arguments.chars().take(100).collect();
         let artifact = output["artifact_id"].as_str().map(str::to_owned);
         let truncated = output["truncated"] == true;
@@ -2222,6 +2273,22 @@ impl Desktop {
     }
 }
 
+fn agent_calls(payload: &Value) -> &[Value] {
+    payload["toolCalls"]
+        .as_array()
+        .or_else(|| payload["tool_calls"].as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+fn tool_arguments(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(raw) => raw.clone(),
+        _ => value.to_string(),
+    }
+}
+
 fn tool_result<'a>(payload: &'a Value, content: &'a str) -> (Option<&'a str>, &'a str, &'a str) {
     let id = payload["toolCallId"].as_str().or_else(|| payload["tool_call_id"].as_str());
     let name = payload["tool"].as_str().or_else(|| payload["tool_name"].as_str())
@@ -2247,6 +2314,14 @@ fn next_tool_execution<'a>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[::core::prelude::v1::test]
+    fn saved_host_and_legacy_calls_keep_their_arguments() {
+        let host = json!({"toolCalls":[{"name":"read", "arguments":{"path":"a"}}]});
+        let legacy = json!({"tool_calls":[{"function":{"arguments":"raw"}}]});
+        assert_eq!(tool_arguments(&agent_calls(&host)[0]["arguments"]), r#"{"path":"a"}"#);
+        assert_eq!(tool_arguments(&agent_calls(&legacy)[0]["function"]["arguments"]), "raw");
+    }
 
     #[::core::prelude::v1::test]
     fn timeline_associates_outputs_with_their_tool_call_not_the_tool_name() {

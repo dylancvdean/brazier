@@ -1,3 +1,4 @@
+import { turnReasoning } from './turnReasoning.ts';
 import { ArrowUp, AudioLines, Bot, ChevronDown, ChevronLeft, ChevronRight, CircleOff, CircleX, FileText, Film, Globe, Images, Library, MessagesSquare, Mic, Orbit, PanelLeft, Paperclip, Pencil, RotateCw, Settings2, SlidersHorizontal, Sparkles, Square, SquarePen, Wrench, X, type LucideIcon } from 'lucide-react-native';
 import { friendlyName } from './hostModels.ts';
 import { offerVoice } from './voice.ts';
@@ -29,7 +30,11 @@ import { forgetBlobFile } from './blobFiles.ts';
 import { MediaList } from './Media.tsx';
 import { pickFiles, pickLibraryMedia, type PickedFile } from './photos.ts';
 import { useTheme } from './theme.ts';
-import { DrawerHeader, DrawerLink, SelectionMark, Glyph, Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, ToolBar, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
+import { DrawerHeader, DrawerLink, SelectionMark, Glyph, Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, Reasoning, ToolBar, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
+
+// Only retry reads. Repeating a write after a lost response could submit the same turn twice.
+const retryHostRead = (cause: unknown) => !(cause instanceof DaemonError) ||
+  cause.status === undefined || cause.status === 408 || cause.status === 429 || cause.status >= 500;
 
 // Keep one expandable list for all rounds of a reply.
 function groupCalls(messages: readonly Message[], calls: Map<string, ToolCall[]>) {
@@ -48,41 +53,24 @@ function groupCalls(messages: readonly Message[], calls: Map<string, ToolCall[]>
 
 function ToolCalls({ calls }: { calls: readonly ToolCall[] }) {
   const styles = useStyles();
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpen] = useState<number | null>(null);
   const latest = calls.find(call => call.pending) ?? calls.at(-1);
   if (!latest) return null;
-  return <ToolBar label={latest.name + (latest.pending ? '…' : latest.is_error ? ' failed' : '')} count={calls.length}>{calls.map((call) => <Pressable key={call.call_id} accessibilityRole="button" style={styles.card}
-    onPress={() => setOpen(open === call.call_id ? null : call.call_id)}>
+  return <ToolBar label={latest.name + (latest.pending ? '…' : latest.is_error ? ' failed' : '')} count={calls.length}>{calls.map((call, index) => <Pressable key={index} accessibilityState={{ expanded: open === index }} accessibilityRole="button" style={styles.card}
+    onPress={() => setOpen(open === index ? null : index)}>
     <View style={styles.inline}>
       <Glyph icon={call.is_error ? CircleX : Wrench} size={15} />
       <Text style={call.is_error ? styles.error : styles.listMeta}>{call.name}{call.is_error ? ' failed' : ''}</Text>
     </View>
-    {open === call.call_id ? <>
+    {open === index ? <>
       <Text selectable style={styles.mono}>{call.arguments}</Text>
-      {call.output ? <Text selectable style={styles.mono}>{call.output.slice(0, 4000)}</Text> : null}
+      {call.output ? <Text selectable style={styles.mono}>{call.output}</Text> : null}
     </> : null}
   </Pressable>)}</ToolBar>;
 }
 
 const reasoningMetadata = (reasoning?: string | null) =>
   reasoning?.trim() ? { metadata: { reasoning_content: reasoning.trim() } } : {};
-
-/** A model's reasoning, folded to one line until it is opened. */
-function Reasoning({ text, live = false }: { text: string; live?: boolean }) {
-  const styles = useStyles();
-  const [open, setOpen] = useState(false);
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  return <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }}
-    accessibilityLabel={live ? 'Reasoning, in progress' : 'Reasoning'} style={styles.card} onPress={() => setOpen(!open)}>
-    <View style={styles.inline}>
-      <Glyph icon={open ? ChevronDown : ChevronRight} size={14} />
-      <Text style={styles.listMeta}>{live ? 'Reasoning…' : 'Reasoning'}</Text>
-    </View>
-    <Text selectable={open} numberOfLines={open ? undefined : 2} style={[styles.listMeta, { fontStyle: 'italic' }]}>
-      {open ? trimmed : trimmed.replace(/\s+/g, ' ').slice(live ? -160 : 0)}</Text>
-  </Pressable>;
-}
 
 /** A message waiting to be sent, with the files attached to it. */
 type Outgoing = { text: string; attachments: Attachment[] };
@@ -218,6 +206,7 @@ export function Chat({
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   // While the host is being asked whether it is still writing a reply, a conversation is not yet called unanswered.
+  const followVersion = useRef(0);
   const [checking, setChecking] = useState(false);
   const currentTurn = useRef<AbortController | null>(null);
   // Messages sent while something else is running; they go out in order, one turn each.
@@ -285,6 +274,7 @@ export function Chat({
   }
 
   useEffect(() => {
+    mounted.current = true;
     void refresh();
     return () => { mounted.current = false; currentTurn.current?.abort(); forgetPrivateFiles(); };
   }, []);
@@ -296,61 +286,78 @@ export function Chat({
   async function follow(chat: Conversation, known: number): Promise<boolean> {
     if (!api.turnActive || chat.id === INCOGNITO.id) return false;
     // Asked again when the host cannot be reached: this is often called just as the connection broke.
+    const version = ++followVersion.current;
+    const wanted = () => mounted.current && version === followVersion.current && shownChat.current?.id === chat.id;
     setChecking(true);
-    let active = await withReconnect({
-      attempt: () => api.turnActive!(chat.id),
-      transient: (cause) => !(cause instanceof DaemonError) || cause.status === undefined,
-      wanted: () => mounted.current && shownChat.current?.id === chat.id,
-    }).finally(() => setChecking(false));
-    if (active) {
-      hostTurn.current = chat;
-      setBusy('Generating…');
-      setStatus('Still writing on the host…');
-    }
-    // The turn may be waiting behind another user's request rather than being written.
-    const turnQueue = !active || !api.queue ? undefined : setInterval(() => {
-      void api.queue!().then((state) => {
-        if (hostTurn.current?.id !== chat.id) return;
-        setStatus(state?.waiting_for_other_user ? waitingForTurn(hostName) : 'Still writing on the host…');
-      }, () => undefined);
-    }, 3_000);
     try {
-      // A wait that fails is asked again: the network is often not back the moment the app is.
-      for (let failures = 0; active && mounted.current && shownChat.current?.id === chat.id;) {
-        try {
-          const progress = await api.turnProgress?.(chat.id);
-          if (progress?.preview) {
-            if (!mounted.current || shownChat.current?.id !== chat.id) return true;
-            setThinking(progress.preview.reasoning);
-            setStreamed(progress.preview.text);
-            setRunning(progress.preview.calls);
-            await new Promise(resolve => setTimeout(resolve, 750));
-          } else {
-            // Older hosts support waiting but have no live preview.
-            active = progress?.active === false ? false : await api.turnActive(chat.id, 20);
+      let active = await withReconnect({
+        attempt: () => api.turnActive!(chat.id),
+        transient: retryHostRead,
+        wanted,
+      });
+      if (!wanted()) return false;
+      if (active) {
+        hostTurn.current = chat;
+        setBusy('Generating…');
+        setStatus('Still writing on the host…');
+      }
+      // The turn may be waiting behind another user's request rather than being written.
+      const turnQueue = !active || !api.queue ? undefined : setInterval(() => {
+        void api.queue!().then((state) => {
+          if (!wanted() || hostTurn.current?.id !== chat.id) return;
+          setStatus(state?.waiting_for_other_user ? waitingForTurn(hostName) : 'Still writing on the host…');
+        }, () => undefined);
+      }, 3_000);
+      try {
+        // A wait that fails is asked again: the network is often not back the moment the app is.
+        for (let failures = 0; active && wanted();) {
+          try {
+            const progress = await api.turnProgress?.(chat.id);
+            if (progress?.preview) {
+              if (!wanted()) return false;
+              setThinking(progress.preview.reasoning);
+              setStreamed(progress.preview.text);
+              setRunning(progress.preview.calls);
+              await new Promise(resolve => setTimeout(resolve, 750));
+            } else {
+              // Older hosts support waiting but have no live preview.
+              active = progress?.active === false ? false : await api.turnActive(chat.id, 20);
+            }
+            failures = 0;
+          } catch (cause) {
+            if (!retryHostRead(cause) || (failures += 1) > 20) throw cause;
+            await new Promise((resolve) => setTimeout(resolve, 1500));
           }
-          failures = 0;
-        } catch (cause) {
-          if ((cause instanceof DaemonError && cause.status !== undefined) || (failures += 1) > 20) throw cause;
-          await new Promise((resolve) => setTimeout(resolve, 1500));
+        }
+        if (!wanted()) return false;
+        // The branch being viewed stays on screen: a reply to it is added to its end.
+        const all = await withReconnect({
+          attempt: () => api.messages(chat.id),
+          transient: retryHostRead,
+          wanted,
+        });
+        if (!wanted()) return false;
+        const saved = viewedBranch(all, shown.current.at(-1)?.id);
+        show(saved, all);
+        if (saved.slice(known).some(m => m.status === 'failed' || m.status === 'cancelled')) unsend();
+        return saved.length > known;
+      } finally {
+        clearInterval(turnQueue);
+        if (wanted() && hostTurn.current?.id === chat.id) {
+          hostTurn.current = null;
+          setThinking('');
+          setStreamed('');
+          setRunning([]);
+          setStatus('');
+          setBusy((current) => current === 'Generating…' ? '' : current);
         }
       }
-      if (!mounted.current || shownChat.current?.id !== chat.id) return true;
-      // The branch being viewed stays on screen: a reply to it is added to its end.
-      const all = await api.messages(chat.id);
-      const saved = viewedBranch(all, shown.current.at(-1)?.id);
-      show(saved, all);
-      return saved.length > known;
+    } catch (cause) {
+      if (!wanted()) return false;
+      unsend();
+      throw cause;
     } finally {
-      clearInterval(turnQueue);
-      if (hostTurn.current?.id === chat.id) {
-        hostTurn.current = null;
-        setThinking('');
-        setStreamed('');
-        setRunning([]);
-        setStatus('');
-        setBusy((current) => current === 'Generating…' ? '' : current);
-      }
+      if (version === followVersion.current) setChecking(false);
     }
   }
 
@@ -370,10 +377,10 @@ export function Chat({
       if (!api.turnState) return;
       void withReconnect({
         attempt: () => api.turnState!(chat.id),
-        transient: cause => !(cause instanceof DaemonError) || cause.status === undefined,
+        transient: retryHostRead,
         wanted: () => mounted.current && currentTurn.current === turn,
       }).then((state) => {
-        if (state === 'unsupported' || currentTurn.current !== turn) return;
+        if (state === 'unsupported' || !mounted.current || turn.signal.aborted || currentTurn.current !== turn) return;
         detached.current = true;
         turn.abort();
       }, () => undefined);
@@ -423,8 +430,12 @@ export function Chat({
       void openConversation(existing);
       return;
     }
-    void api.conversations().then((history) => {
-      if (!mounted.current) return;
+    const version = followVersion.current;
+    void withReconnect({
+      attempt: () => api.conversations(), transient: retryHostRead,
+      wanted: () => mounted.current && version === followVersion.current && !currentTurn.current,
+    }).then((history) => {
+      if (!mounted.current || version !== followVersion.current || currentTurn.current) return;
       setConversations(history);
       const found = history.find((chat) => chat.id === id) ?? { id, title: 'Chat' };
       void openConversation(found);
@@ -505,7 +516,14 @@ export function Chat({
     ], { cancelable: true });
   }
 
+  function invalidateFollow() {
+    followVersion.current++;
+    setChecking(false);
+  }
+
   async function openConversation(conversation: Conversation) {
+    invalidateFollow();
+    const version = followVersion.current;
     follower.follow();
     // Queued messages were written for the chat being left: they are not sent to another one.
     unsend();
@@ -513,7 +531,11 @@ export function Chat({
     setBusy('Loading conversation…');
     setError('');
     try {
-      const all = await api.messages(conversation.id);
+      const all = await withReconnect({
+        attempt: () => api.messages(conversation.id), transient: retryHostRead,
+        wanted: () => mounted.current && version === followVersion.current,
+      });
+      if (!mounted.current || version !== followVersion.current) return;
       const saved = chatBranch(all);
       setEditing(null);
       show(saved, all);
@@ -524,13 +546,17 @@ export function Chat({
       // A reply started before the app was closed, or from another device, may still be on its way.
       if (!local) await follow(conversation, saved.length);
     } catch (cause) {
-      report(cause);
+      if (mounted.current && (version === followVersion.current || shownChat.current?.id === conversation.id)) {
+        unsend();
+        report(cause);
+      }
     } finally {
-      setBusy((current) => current === 'Loading conversation…' ? '' : current);
+      if (version === followVersion.current) setBusy((current) => current === 'Loading conversation…' ? '' : current);
     }
   }
 
   function newChat(private_ = false) {
+    invalidateFollow();
     resetWeb();
     setQueue([]); setSelected(private_ ? INCOGNITO : null); shownChat.current = private_ ? INCOGNITO : null;
     show([], []); setEditing(null); setDraft(''); setAttachments([]); setError(''); setShowDrawer(false);
@@ -559,7 +585,7 @@ export function Chat({
     const next = { text: prompt, attachments };
     setDraft('');
     setAttachments([]);
-    if (busy || currentTurn.current || !model) return setQueue([...queue.current, next]);
+    if (checking || busy || currentTurn.current || !model) return setQueue([...queue.current, next]);
     Keyboard.dismiss();
     void send(next);
   }
@@ -650,10 +676,10 @@ export function Chat({
     });
 
   useEffect(() => {
-    if (busy || currentTurn.current || !model || !queued.length) return;
+    if (checking || busy || currentTurn.current || !model || !queued.length) return;
     setQueue(queued.slice(1));
     void send(queued[0]);
-  }, [busy, model, queued]);
+  }, [checking, busy, model, queued]);
 
   /**
    * Sends `prompt`. Null answers the message already at the end of the conversation, which was sent but never
@@ -661,7 +687,7 @@ export function Chat({
    */
   async function send(outgoing: Outgoing | null, again?: { user: Message; history: Message[] }) {
     follower.follow();
-    if (!model || busy || currentTurn.current) return;
+    if (!model || checking || busy || currentTurn.current) return;
     const prompt = outgoing ? outgoing.text : null;
     if (prompt === null && (!selected || messages.at(-1)?.role !== 'user')) return;
     const turn = new AbortController();
@@ -784,7 +810,7 @@ export function Chat({
       show(saved);
     } catch (cause) {
       // A stream that broke is not a reply that failed: the host may still be writing it, or have saved it.
-      const lost = hostTurn.current && opened && !answered && (detached.current || !turn.signal.aborted) &&
+      const lost = mounted.current && hostTurn.current && opened && !answered && (detached.current || !turn.signal.aborted) &&
         (detached.current || !(cause instanceof DaemonError) || cause.status === undefined || cause.status === 409);
       if (lost) {
         currentTurn.current = null;
@@ -799,7 +825,7 @@ export function Chat({
       }
       if (answered || !turn.signal.aborted) { failed = true; report(cause); }
     } finally {
-      if (!answered && opened && hostTurn.current?.id === opened.id) {
+      if (mounted.current && !answered && opened && hostTurn.current?.id === opened.id) {
         kept = await follow(opened, known).catch(() => false);
       }
       if (hostTurn.current?.id === opened?.id) hostTurn.current = null;
@@ -826,7 +852,7 @@ export function Chat({
   const blank = !messages.some(({ role }) => role === 'user' || role === 'assistant');
   const redo = useMemo(() => model && selected && !editing ? regenerationPoint(messages) : null, [model, selected, editing, messages]);
   const points = useMemo(() => branchPoints(messages), [messages]);
-  const idle = !busy && !queued.length;
+  const idle = !checking && !busy && !queued.length;
   // Not while a message is being edited: its replacement belongs where the edit began.
   const branchSwitch = (id: string) => <BranchSwitch messages={tree} id={id} disabled={!idle || !!editing}
     onSelect={(to) => show(chatBranch(tree, latestBranchTip(tree, to)))} />;
@@ -836,6 +862,9 @@ export function Chat({
   const launch = !hiddenModes.includes('Voice') && offerVoice(voiceHost?.features, !messages.length && !tree.length, draft,
     !idle || !!editing || !!attaching || !!attachments.length || !!streamed || !!thinking || incognito);
   const sendable = !!draft.trim() || attachments.length > 0;
+  const thoughts = useMemo(() => turnReasoning(messages, message => ({
+    key: message.id, role: message.role, reasoning: reasoningOf(message),
+  })), [messages]);
   const savedCalls = useMemo(() => groupCalls(messages, toolCallsOf(messages)), [messages]);
   const savedMedia = useMemo(() => mediaByMessage(messages), [messages]);
   const toggleTool = (name: string) => onDisabledTools(disabledTools.includes(name)
@@ -891,6 +920,7 @@ export function Chat({
         follower.scrolled({ top: contentOffset.y, contentHeight: contentSize.height, viewHeight: layoutMeasurement.height })} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
       {messages.map((message) => {
         const calls = savedCalls.get(message.id);
+        const reasoning = thoughts.get(message.id);
         const media = savedMedia.media.get(message.id);
         const root = points.get(message.id);
         const written = message.role === 'user' || message.role === 'assistant';
@@ -922,14 +952,14 @@ export function Chat({
           </Pressable> : null}
           {branchSwitch(root)}
         </View> : null;
-        if (!written || (!media && savedMedia.moved.has(message.id))) return under;
+        if ((!text && !media && !calls?.length && !reasoning) || !written || (!media && savedMedia.moved.has(message.id))) return under;
         if (message.role === 'user') {
           return [<View key={message.id} style={{ gap: 6 }}>
             {media && credential ? <MediaList credential={credential} blobs={media} /> : null}
           </View>, under];
         }
         return [<View key={message.id} style={styles.assistant}>
-          <Reasoning text={reasoningOf(message)} />
+          {reasoning ? <Reasoning text={reasoning} /> : null}
           {text ? <Markdown text={text} /> : null}
           {calls?.length ? <ToolCalls calls={calls} /> : null}
           {media && credential ? <MediaList credential={credential} blobs={media} /> : null}

@@ -382,6 +382,7 @@ export type AgentSubagentProgressEvent = EventBase & {
 
 export type AgentEvent =
   | AgentRunStartedEvent
+  | (EventBase & { type: 'run-resumed' | 'run-interrupted' })
   | AgentModelLoadingEvent
   | AgentPrefillProgressEvent
   | AgentTextDeltaEvent

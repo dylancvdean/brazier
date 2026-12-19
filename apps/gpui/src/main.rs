@@ -844,6 +844,8 @@ impl Desktop {
             self.clear_thinking();
             self.chat_tools.clear();
             self.live_segments.clear();
+            self.details
+                .retain(|key| key != "live-trace" && !key.starts_with("tool-collapsed-live-"));
             self.status = "Sending…".into();
         } else {
             self.turn_coordinator_key = None;
@@ -1249,7 +1251,7 @@ impl Desktop {
             agent_approval_reviews: Default::default(),
             agent_expanded_reasoning: Default::default(),
             agent_expanded_subagents: Default::default(),
-            agent_summary_collapsed: false,
+            agent_summary_collapsed: true,
             agent_run_summary: None,
             agent_images: Vec::new(),
             agent_audio: Vec::new(),
@@ -2063,7 +2065,7 @@ impl Desktop {
         if self
             .agent_stream
             .as_ref()
-            .is_some_and(|(_, s, r, _)| s == session && r == run)
+            .is_some_and(|(_, s, r, task)| s == session && r == run && !task.is_finished())
         {
             return;
         }
@@ -2082,6 +2084,7 @@ impl Desktop {
         self.agent_approval_reviews.clear();
         self.agent_expanded_subagents.clear();
         self.agent_run_summary = None;
+        self.agent_summary_collapsed = true;
         let abort = session::follow_agent_stream(
             client,
             host,
@@ -2428,11 +2431,12 @@ impl Desktop {
                 let call_id = text(&event["toolCallId"]);
                 if !call_id.is_empty() && event["tool"] != "spawn_subagent" {
                     if let Some(outputs) = self.panel["tool_executions"].as_array_mut() {
-                        let entry = outputs
-                            .iter_mut()
-                            .find(|output| output["tool_call_id"] == call_id);
+                        let entry = outputs.iter_mut().find(|output| {
+                            output["tool_call_id"] == call_id && output["run_id"] == run
+                        });
                         let value = json!({
-                            "id": format!("live-{call_id}"),
+                            "id": format!("live-{run}-{call_id}"),
+                            "run_id": run,
                             "tool_call_id": call_id,
                             "tool": event["tool"],
                             "arguments": event["args"],
@@ -2460,7 +2464,7 @@ impl Desktop {
                 if let Some(outputs) = self.panel["tool_executions"].as_array_mut()
                     && let Some(output) = outputs
                         .iter_mut()
-                        .find(|output| output["tool_call_id"] == call_id)
+                        .find(|output| output["tool_call_id"] == call_id && output["run_id"] == run)
                 {
                     let existing = text(&output["output_preview"]);
                     output["output_preview"] = Value::String(format!("{existing}{chunk}"));
@@ -2471,7 +2475,7 @@ impl Desktop {
                 if let Some(outputs) = self.panel["tool_executions"].as_array_mut()
                     && let Some(output) = outputs
                         .iter_mut()
-                        .find(|output| output["tool_call_id"] == call_id)
+                        .find(|output| output["tool_call_id"] == call_id && output["run_id"] == run)
                 {
                     output["status"] = json!("completed");
                     output["output_preview"] = event["output"].clone();
@@ -2490,7 +2494,7 @@ impl Desktop {
                 if let Some(outputs) = self.panel["tool_executions"].as_array_mut()
                     && let Some(output) = outputs
                         .iter_mut()
-                        .find(|output| output["tool_call_id"] == call_id)
+                        .find(|output| output["tool_call_id"] == call_id && output["run_id"] == run)
                 {
                     output["status"] = if event["denied"] == true {
                         json!("denied")
@@ -4321,7 +4325,12 @@ impl Desktop {
                 cx.notify();
             }
             Event::AgentEvent(host, session, run, event) => {
-                if host == self.connection_generation {
+                if host == self.connection_generation
+                    && !self
+                        .agent_stream
+                        .as_ref()
+                        .is_some_and(|(_, s, r, _)| s == &session && r != &run)
+                {
                     self.observe_agent_event(&session, &run, &event, cx);
                     let live_text = self.agent_live_text.clone();
                     self.coordinate_agent_event(&session, &run, &event, &live_text);
@@ -4916,7 +4925,7 @@ impl Desktop {
                 self.agent_approval_reviews.clear();
                 self.agent_expanded_reasoning.clear();
                 self.agent_expanded_subagents.clear();
-                self.agent_summary_collapsed = false;
+                self.agent_summary_collapsed = true;
                 self.agent_run_summary = None;
                 self.agent_images.clear();
                 self.agent_audio.clear();
@@ -5190,6 +5199,9 @@ impl Desktop {
                 if let Page::Agent(id) = &page {
                     self.last_agent_session = Some(id.clone());
                     if previous_page != page {
+                        // Events arriving off-page only update the session list.
+                        // Replay the current run to rebuild its partial reply.
+                        self.abort_agent_stream();
                         self.agent_live_text.clear();
                         self.agent_live_reasoning.clear();
                         self.agent_progress = None;

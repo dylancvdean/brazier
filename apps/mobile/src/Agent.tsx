@@ -1,3 +1,4 @@
+import { turnReasoning } from './turnReasoning.ts';
 import { ArrowUp, Ban, Box, Check, ChevronDown, Clock, Folder, LockKeyhole, MessagesSquare, PanelLeft, ScanSearch, Settings2, ShieldCheck, ShieldQuestion, Square, SquarePen, Trash2, TriangleAlert, Wrench, X } from 'lucide-react-native';
 import { VoiceButton, type VoiceHost } from './Voice.tsx';
 import { fetch } from 'expo/fetch';
@@ -17,7 +18,7 @@ import {
 import { daemonClient, DaemonError, type Credential, type Model } from './api.ts';
 import { Markdown } from './Markdown.tsx';
 import { useTheme } from './theme.ts';
-import { DrawerHeader, DrawerLink, SelectionMark, Glyph, Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, ToolBar, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
+import { DrawerHeader, DrawerLink, SelectionMark, Glyph, Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, Reasoning, ToolBar, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
 import { runStatusLabel } from './errors.ts';
 
 type Draft = { model: string; workspace: string; mode: AgentPermissionMode; tools: string[] | null };
@@ -64,7 +65,7 @@ function ToolRow({ entry }: { entry: TimelineEntry }) {
     running: 'running', reviewing: 'checking', 'awaiting-approval': 'needs approval', completed: '', failed: 'failed',
     denied: 'denied',
   }[entry.status];
-  return <Pressable accessibilityRole="button" accessibilityLabel={`${entry.tool} ${state}`} style={styles.card}
+  return <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} accessibilityLabel={`${entry.tool} ${state}`} style={styles.card}
     onPress={() => setOpen(!open)}>
     <View style={[styles.row, { flexWrap: 'nowrap' }]}>
       <Glyph icon={StatusIcon} color={bad ? palette.danger : palette.accent} />
@@ -76,8 +77,10 @@ function ToolRow({ entry }: { entry: TimelineEntry }) {
     </View>
     {entry.reviewNote ? <Text style={styles.listMeta}>{entry.reviewNote}</Text> : null}
     {open ? <>
+      <Text selectable style={styles.mono}>{JSON.stringify(entry.args, null, 2)}</Text>
       {entry.error ? <Text selectable style={[styles.mono, { color: palette.danger }]}>{entry.error}</Text> : null}
-      {entry.output ? <Text selectable style={styles.mono}>{entry.output.slice(-4000)}</Text> : null}
+      {entry.output ? <Text selectable style={styles.mono}>{entry.output}</Text> : null}
+      {entry.truncated ? <Text style={styles.listMeta}>The host supplied a shortened result.</Text> : null}
       {entry.changedPaths?.length ? <Text style={styles.listMeta}>Changed: {entry.changedPaths.join(', ')}</Text> : null}
       {entry.sandbox && !entry.sandbox.isolated ? <Text style={styles.listMeta}>{entry.sandbox.detail}</Text> : null}
     </> : null}
@@ -178,17 +181,13 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
       const { signal } = stream;
       try {
         await api.events(session, run, watch.after, signal, event => {
-          if (event.sequence <= watch.after) return;
+          if (signal.aborted || session !== activeId.current || event.sequence <= watch.after) return;
           watch.after = event.sequence;
-          setView(current => {
-            // Reopening a running task starts with messages already in its history.
-            if (event.type === 'message-committed' && current.messages.some(m =>
-              m.timestamp === event.message.timestamp && m.role === event.message.role)) return current;
-            return { ...applyEvent(current, event), running: true };
-          });
+          setView(current => ({ ...applyEvent(current, event), running: true }));
         });
         if (signal.aborted) return;
         const record = (await api.runs(session)).find(item => item.id === run);
+        if (signal.aborted || session !== activeId.current) return;
         if (!record || runIsActive(record.status)) throw Error('Task stream disconnected.');
         const detail = await api.session(session);
         if (signal.aborted) return;
@@ -202,6 +201,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
       } catch (cause) {
         if (signal.aborted) return;
         if (cause instanceof DaemonError && cause.status && cause.status < 500) {
+          unsend();
           report(cause);
           setView(current => ({ ...current, running: false, progress: '' }));
           setWatch(null);
@@ -533,6 +533,10 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
   const unfinished = !!active && !view.running && !runningElsewhere && !busy && !queued.length &&
     (!!view.error || active.last_run_status === 'failed' || runWasInterrupted(active.last_run_status) || cutShort.current.has(active.id));
   const rows = useMemo(() => transcriptRows(view), [view.messages, view.timeline]);
+  const thoughts = useMemo(() => turnReasoning(rows, row => row.kind === 'message' ? {
+    key: row.key, role: row.message.role,
+    reasoning: row.message.role === 'assistant' ? row.message.reasoning : undefined,
+  } : undefined), [rows]);
   const groups = useMemo(() => {
     const grouped = new Map<string, TimelineEntry[]>();
     let group: TimelineEntry[] | undefined;
@@ -602,13 +606,15 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
         }
         if (message.role === 'system') return <Text key={row.key} style={styles.listMeta}>{message.text}</Text>;
         if (message.role !== 'assistant') return null;
+        const reasoning = thoughts.get(row.key);
+        if (!reasoning && !message.text.trim() && !message.error) return null;
         return <View key={row.key} style={styles.assistant}>
-          {message.reasoning?.trim() ? <Text style={[styles.listMeta, { fontStyle: 'italic' }]}>{message.reasoning.trim()}</Text> : null}
+          {reasoning ? <Reasoning text={reasoning} /> : null}
           {message.text.trim() ? <Markdown text={message.text} /> : null}
           {message.error ? <Text selectable style={styles.error}>{message.error}</Text> : null}
         </View>;
       })}
-      {view.reasoning ? <Text style={[styles.listMeta, { fontStyle: 'italic' }]}>{view.reasoning}</Text> : null}
+      <Reasoning live text={view.reasoning} />
       {view.streaming ? <View style={styles.assistant}><Markdown text={view.streaming} /></View> : null}
       {view.approvals.map((approval) =>
         <ApprovalCard key={approval.id} approval={approval} busy={deciding} onDecide={(...args) => void decide(...args)} />)}

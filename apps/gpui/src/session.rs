@@ -495,6 +495,65 @@ impl QueueClient {
     }
 }
 
+// HTTP chunks can split a UTF-8 code point. Decode only complete SSE lines.
+#[derive(Default)]
+struct StreamLines(Vec<u8>);
+
+impl StreamLines {
+    fn push(&mut self, chunk: &[u8]) {
+        self.0.extend_from_slice(chunk);
+    }
+
+    fn next_line(&mut self) -> Option<String> {
+        let end = self.0.iter().position(|byte| *byte == b'\n')?;
+        let line = String::from_utf8_lossy(&self.0[..end])
+            .trim_end_matches('\r')
+            .to_owned();
+        self.0.drain(..=end);
+        Some(line)
+    }
+}
+
+#[derive(Default)]
+struct AgentReplay {
+    after: i64,
+    interruption: Option<Value>,
+}
+
+impl AgentReplay {
+    fn line(&mut self, data: &mut String, line: &str) -> Option<Value> {
+        if !line.is_empty() {
+            if let Some(rest) = line.strip_prefix("data:") {
+                if !data.is_empty() {
+                    data.push('\n');
+                }
+                data.push_str(rest.trim_start());
+            }
+            return None;
+        }
+        let parsed = serde_json::from_str::<Value>(data);
+        data.clear();
+        let event = parsed.ok()?;
+        let sequence = event["sequence"].as_i64()?;
+        if sequence <= self.after {
+            return None;
+        }
+        self.after = sequence;
+        // Resuming reuses the run id. Only surface an interruption if the
+        // stream ends here and the host confirms it is still interrupted.
+        if event["type"] == "run-interrupted" {
+            self.interruption = Some(event);
+            return None;
+        }
+        self.interruption = None;
+        Some(event)
+    }
+}
+
+fn agent_terminal(kind: &str) -> bool {
+    matches!(kind, "run-completed" | "run-failed" | "run-cancelled")
+}
+
 pub fn follow_agent_stream(
     api: std::sync::Arc<Daemon>,
     host: u64,
@@ -503,7 +562,7 @@ pub fn follow_agent_stream(
     events: UnboundedSender<Event>,
 ) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
-        let mut after = 0i64;
+        let mut replay = AgentReplay::default();
         loop {
             let path = match crate::workspace::segment(&session).and_then(|s| {
                 crate::workspace::segment(&run)
@@ -514,7 +573,7 @@ pub fn follow_agent_stream(
             };
             let response = checked(
                 api.request(Method::GET, &path)
-                    .query(&[("after", after.to_string())])
+                    .query(&[("after", replay.after.to_string())])
                     .header("accept", "text/event-stream"),
             )
             .await;
@@ -522,49 +581,31 @@ pub fn follow_agent_stream(
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 continue;
             };
-            let mut buffer = String::new();
+            let mut buffer = StreamLines::default();
             let mut data = String::new();
-            let mut saw_terminal = false;
+
             while let Some(chunk) = response.chunk().await.ok().flatten() {
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
-                while let Some(pos) = buffer.find('\n') {
-                    let line = buffer[..pos].trim_end_matches('\r').to_owned();
-                    buffer.drain(..=pos);
-                    if line.is_empty() {
-                        if !data.is_empty() {
-                            if let Ok(value) = serde_json::from_str::<Value>(&data) {
-                                let seq = value["sequence"].as_i64().unwrap_or(after);
-                                if seq > after {
-                                    after = seq;
-                                    let kind = text(&value["type"]);
-                                    saw_terminal = matches!(
-                                        kind.as_str(),
-                                        "run-completed"
-                                            | "run-failed"
-                                            | "run-cancelled"
-                                            | "run-interrupted"
-                                    );
-                                    let _ = events.unbounded_send(Event::AgentEvent(
-                                        host,
-                                        session.clone(),
-                                        run.clone(),
-                                        value,
-                                    ));
-                                    if saw_terminal {
-                                        return;
-                                    }
-                                }
-                            }
-                            data.clear();
-                        }
-                    } else if let Some(rest) = line.strip_prefix("data:") {
-                        data.push_str(rest.trim_start());
+                buffer.push(&chunk);
+                while let Some(line) = buffer.next_line() {
+                    let Some(value) = replay.line(&mut data, &line) else {
+                        continue;
+                    };
+                    let terminal = agent_terminal(&text(&value["type"]));
+                    if events
+                        .unbounded_send(Event::AgentEvent(
+                            host,
+                            session.clone(),
+                            run.clone(),
+                            value,
+                        ))
+                        .is_err()
+                        || terminal
+                    {
+                        return;
                     }
                 }
             }
-            if saw_terminal {
-                return;
-            }
+
             let status_path = match (
                 crate::workspace::segment(&session),
                 crate::workspace::segment(&run),
@@ -572,12 +613,16 @@ pub fn follow_agent_stream(
                 (Ok(s), Ok(r)) => format!("{}/{s}/runs/{r}", crate::workspace::AGENTS),
                 _ => return,
             };
-            match crate::workspace::get(&api, &status_path).await {
-                Ok(value) if active_run(&value) => {
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                }
-                _ => return,
+            if let Some(event) = replay.interruption.as_ref()
+                && let Ok(status) = crate::workspace::get(&api, &status_path).await
+                && interrupted_run(&status)
+            {
+                let _ = events.unbounded_send(Event::AgentEvent(host, session, run, event.clone()));
+                return;
             }
+            // A dropped connection may have lost the final event. Replay from
+            // the last complete sequence even when the host already finished.
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     })
     .abort_handle()
@@ -610,12 +655,10 @@ pub fn follow_computer_stream(
                 continue;
             };
             failures = 0;
-            let mut buffer = String::new();
+            let mut buffer = StreamLines::default();
             while let Some(chunk) = response.chunk().await.ok().flatten() {
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
-                while let Some(pos) = buffer.find('\n') {
-                    let line = buffer[..pos].trim_end_matches('\r').to_owned();
-                    buffer.drain(..=pos);
+                buffer.push(&chunk);
+                while let Some(line) = buffer.next_line() {
                     if let Some(data) = line.strip_prefix("data:") {
                         let data = data.trim();
                         if !data.is_empty()
@@ -2685,6 +2728,46 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resumed_stream_skips_prior_interruption_and_replayed_sequences() {
+        let mut replay = AgentReplay::default();
+        let mut data = String::new();
+        let mut kinds = vec![];
+        for (sequence, kind) in [
+            (1, "run-interrupted"),
+            (2, "run-resumed"),
+            (2, "run-resumed"),
+            (3, "text-delta"),
+            (4, "run-completed"),
+        ] {
+            let line = format!("data: {}", json!({"sequence": sequence, "type": kind}));
+            assert!(replay.line(&mut data, &line).is_none());
+            if let Some(event) = replay.line(&mut data, "") {
+                kinds.push(text(&event["type"]));
+            }
+            assert_eq!(replay.interruption.is_some(), sequence == 1);
+        }
+        assert_eq!(kinds, ["run-resumed", "text-delta", "run-completed"]);
+        assert_eq!(replay.after, 4);
+    }
+
+    #[test]
+    fn remote_events_preserve_split_unicode_and_resumes() {
+        let mut lines = StreamLines::default();
+        let mut observed = Vec::new();
+        for byte in "data: café 🔥\r\n\r\ndata: next\n".bytes() {
+            lines.push(&[byte]);
+            if let Some(line) = lines.next_line() {
+                observed.push(line);
+            }
+        }
+        assert_eq!(observed, ["data: café 🔥", "", "data: next"]);
+        assert!(!agent_terminal("run-interrupted"));
+        assert!(!agent_terminal("run-resumed"));
+        assert!(agent_terminal("run-completed"));
+    }
+
     #[test]
     fn chat_computer_reuses_the_same_session_only_for_the_same_chat_host_and_target() {
         let key = ("host".into(), "chat".into(), "browser");
