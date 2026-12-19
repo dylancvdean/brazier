@@ -74,9 +74,8 @@ export function Settings({
       <View style={styles.row}>
         {accentChoices.map(choice => <Pressable key={choice.id} accessibilityRole="radio" accessibilityLabel={choice.name}
           accessibilityState={{ checked: (accent ?? 'ember') === choice.id }} style={styles.iconButton} onPress={() => onAccent(choice.id)}>
-          <View style={{ padding: 3, borderRadius: 16, borderWidth: 2,
-            borderColor: (accent ?? 'ember') === choice.id ? palette.text : 'transparent' }}>
-            <View style={{ width: 22, height: 22, borderRadius: 11, backgroundColor: palette.dark ? choice.dark : choice.light }} />
+          <View style={[styles.accentRing, { borderColor: (accent ?? 'ember') === choice.id ? palette.text : 'transparent' }]}>
+            <View style={[styles.accentSwatch, { backgroundColor: palette.dark ? choice.dark : choice.light }]} />
           </View>
         </Pressable>)}
       </View>

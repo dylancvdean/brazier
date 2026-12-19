@@ -28,6 +28,8 @@ const makeStyles = (p: Palette) => StyleSheet.create({
   },
   topTitle: { flex: 1, fontSize: 16, fontWeight: '600', color: p.text },
   iconButton: { minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center', borderRadius: 10, paddingHorizontal: 8 },
+  accentRing: { padding: 3, borderRadius: 16, borderWidth: 2 },
+  accentSwatch: { width: 22, height: 22, borderRadius: 11 },
   chip: {
     maxWidth: 190, flexDirection: 'row', alignItems: 'center', borderRadius: 9, gap: 6, borderWidth: 1, borderColor: p.line,
     backgroundColor: p.panel, paddingHorizontal: 10, paddingVertical: 7, minHeight: 36,
