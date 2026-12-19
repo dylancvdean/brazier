@@ -25,7 +25,7 @@ pub(crate) fn std_command(program: impl AsRef<OsStr>) -> std::process::Command {
     if let Some(command) = unix::guarded_command(program.as_ref()) {
         return command;
     }
-    std::process::Command::new(program)
+    brazier_protocol::desktop::background_command(program)
 }
 
 #[cfg(unix)]

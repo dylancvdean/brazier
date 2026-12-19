@@ -477,7 +477,7 @@ async fn extract_doc_text(path: &Path) -> anyhow::Result<String> {
         let Some(binary) = resolve_command(name) else {
             continue;
         };
-        let mut command = Command::new(binary);
+        let mut command = Command::from(brazier_protocol::desktop::background_command(binary));
         command
             .args(extra.iter().map(|arg| arg.to_string()))
             .arg(path.display().to_string())

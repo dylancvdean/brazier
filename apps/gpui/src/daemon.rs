@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::{
     fs::OpenOptions,
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     time::Duration,
 };
 
@@ -203,7 +203,7 @@ impl Daemon {
                 });
             }
             if !started {
-                let child = Command::new(binary)
+                let child = brazier_protocol::desktop::background_command(binary)
                     .arg("--desktop")
                     .arg("--shutdown-on-stdin-close")
                     .arg("--data-dir")
@@ -310,6 +310,31 @@ pub async fn checked(request: RequestBuilder) -> Result<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn background_child_has_no_visible_console() {
+        use windows_sys::Win32::{
+            System::Console::GetConsoleWindow, UI::WindowsAndMessaging::IsWindowVisible,
+        };
+        const PROBE: &str = "BRAZIER_TEST_CONSOLE_CHILD";
+        if std::env::var_os(PROBE).is_some() {
+            // SAFETY: The handle belongs to this child's console, if any.
+            let window = unsafe { GetConsoleWindow() };
+            assert!(window.is_null() || unsafe { IsWindowVisible(window) } == 0);
+            println!("console probe passed");
+            return;
+        }
+        let output =
+            brazier_protocol::desktop::background_command(std::env::current_exe().unwrap())
+                .env(PROBE, "1")
+                .args(["background_child_has_no_visible_console", "--nocapture"])
+                .output()
+                .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("console probe passed"));
+    }
+
     #[test]
     fn remote_must_be_https_origin() {
         assert_eq!(

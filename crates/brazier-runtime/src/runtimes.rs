@@ -590,7 +590,7 @@ fn looks_like_commit_sha(revision: &str) -> bool {
 /// Resolve the commit an upstream ref currently points at via `git ls-remote`.
 /// Returns `Ok(None)` when the ref is absent on the remote.
 fn ls_remote_commit(repository: &str, revision: &str) -> anyhow::Result<Option<String>> {
-    let output = std::process::Command::new("git")
+    let output = brazier_protocol::desktop::background_command("git")
         .arg("ls-remote")
         .arg(repository)
         .arg(revision)

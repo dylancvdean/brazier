@@ -243,7 +243,7 @@ fn device_name() -> String {
         .ok()
         .filter(|name| !name.trim().is_empty())
         .or_else(|| {
-            std::process::Command::new("hostname")
+            brazier_protocol::desktop::background_command("hostname")
                 .output()
                 .ok()
                 .filter(|output| output.status.success())
@@ -304,7 +304,7 @@ async fn shared(request: Value) -> Result<Vec<Value>> {
     use tokio::{io::AsyncWriteExt, process::Command};
     let binary = std::env::current_exe()?
         .with_file_name(format!("brazierd{}", std::env::consts::EXE_SUFFIX));
-    let mut child = Command::new(binary)
+    let mut child = Command::from(brazier_protocol::desktop::background_command(binary))
         .arg("--data-dir")
         .arg(brazier_protocol::desktop::default_data_dir())
         .arg("desktop-connections")

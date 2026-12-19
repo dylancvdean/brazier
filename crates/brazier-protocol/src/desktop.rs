@@ -1,5 +1,20 @@
 use std::path::PathBuf;
 
+/// Launch a desktop background process without opening a Windows console.
+/// Keep standard handles configurable for daemon lifetime and helper IPC.
+pub fn background_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let command = std::process::Command::new(program);
+    #[cfg(windows)]
+    let command = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut command = command;
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    };
+    command
+}
+
 pub fn default_data_dir() -> PathBuf {
     if let Some(path) = std::env::var_os("BRAZIER_DATA_DIR") {
         return PathBuf::from(path);

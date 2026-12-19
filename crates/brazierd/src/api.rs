@@ -1536,7 +1536,7 @@ fn host_computer_name() -> String {
     static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     CACHED
         .get_or_init(|| {
-            let from_command = std::process::Command::new("hostname")
+            let from_command = brazier_protocol::desktop::background_command("hostname")
                 .output()
                 .ok()
                 .filter(|output| output.status.success())

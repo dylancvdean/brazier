@@ -288,7 +288,7 @@ fn memory_bytes() -> Option<u64> {
 /// Run a command and return its first non-empty line of output.
 #[allow(dead_code)]
 fn run_first_line(program: &str, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new(program)
+    let output = brazier_protocol::desktop::background_command(program)
         .args(args)
         .output()
         .ok()?;
@@ -304,7 +304,7 @@ fn run_first_line(program: &str, args: &[&str]) -> Option<String> {
 
 /// Run a command and return every non-empty line of output.
 fn run_all_lines(program: &str, args: &[&str]) -> Option<Vec<String>> {
-    let output = std::process::Command::new(program)
+    let output = brazier_protocol::desktop::background_command(program)
         .args(args)
         .output()
         .ok()?;

@@ -1017,13 +1017,14 @@ pub async fn run_build_with_progress(
         // Record the exact commit that was built so update checks can compare it
         // against the upstream ref later, before the checkout is discarded.
         if source.join(".git").exists()
-            && let Ok(output) = tokio::process::Command::new("git")
-                .arg("-C")
-                .arg(&source)
-                .arg("rev-parse")
-                .arg("HEAD")
-                .output()
-                .await
+            && let Ok(output) =
+                tokio::process::Command::from(brazier_protocol::desktop::background_command("git"))
+                    .arg("-C")
+                    .arg(&source)
+                    .arg("rev-parse")
+                    .arg("HEAD")
+                    .output()
+                    .await
             && output.status.success()
         {
             let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();

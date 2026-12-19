@@ -138,7 +138,9 @@ fn require_admin(auth: &AuthContext) -> ApiResult<()> {
 /// `date` command so the daemon does not need a new dependency; falls back to
 /// UTC when unavailable.
 pub(super) fn system_timezone_info() -> (String, i32) {
-    if let Ok(output) = std::process::Command::new("date").args(["+%Z|%z"]).output()
+    if let Ok(output) = brazier_protocol::desktop::background_command("date")
+        .args(["+%Z|%z"])
+        .output()
         && output.status.success()
     {
         let raw = String::from_utf8_lossy(&output.stdout);
@@ -160,7 +162,7 @@ pub(super) fn system_timezone_info() -> (String, i32) {
         }
     }
     if cfg!(windows)
-        && let Ok(output) = std::process::Command::new("powershell")
+        && let Ok(output) = brazier_protocol::desktop::background_command("powershell")
             .args([
                 "-NoProfile",
                 "-Command",

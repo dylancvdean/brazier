@@ -2352,7 +2352,7 @@ async fn enable_disk_cache(
     command: &mut Command,
 ) -> anyhow::Result<bool> {
     // Managed and user-selected builds can have different server options.
-    let mut help = Command::new(binary);
+    let mut help = Command::from(brazier_protocol::desktop::background_command(binary));
     if let Some(dir) = binary.parent() {
         prepend_library_path(help.as_std_mut(), dir);
     }

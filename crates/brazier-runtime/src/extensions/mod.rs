@@ -510,7 +510,7 @@ pub(super) fn verify_checkout(dir: &Path, revision: &str) -> anyhow::Result<()> 
         "expected an absolute engine checkout"
     );
     let git = |args: &[&str]| -> anyhow::Result<String> {
-        let output = std::process::Command::new("git")
+        let output = brazier_protocol::desktop::background_command("git")
             .arg("-C")
             .arg(dir)
             .args(args)
