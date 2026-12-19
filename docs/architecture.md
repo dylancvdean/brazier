@@ -247,8 +247,8 @@ inference connection by ID while execution stays on the session's daemon.
 Agent runtimes are selected by `runtime_id`. Two modes share the built-in native
 harness (`default simple`):
 
-- **Simple** (`simple`) includes file access, shell, search and permission requests.
-- **Powerful** (`powerful`) adds [delegation](agent-api.md#delegation), Git tools and the operator-enabled power tools
+- **Simple** (`simple`) includes file access, shell, search, permission requests and [delegation](agent-api.md#delegation).
+- **Powerful** (`powerful`) adds Git tools and the operator-enabled power tools
   (workspace search/tree, multi-file reads, code symbols, git history/blame,
   project checks, web search, web fetch, LSP diagnostics) toggled under
   Manage → Agent.
@@ -303,13 +303,15 @@ exists. The result is allow, ask, or refuse:
 - `skip-permissions` — sandboxed work is auto-approved; host actions still need
   their own separate opt-in.
 
-**Approve for me** is a per-task setting. When it is on, the daemon asks the
-same model already running the task to review each sandboxed, non-destructive
-approval against the user's instructions before showing a prompt. The reviewer
-sees those instructions and the proposed action, and it can only allow the
-action or hand it back. Host execution, destructive actions, and anything the
-review cannot confirm stay with the user. The timeline says when a check is in
-progress and records when the model allowed one.
+**Approve for me** is a per-task setting. When it is on, the daemon still
+surfaces each held approval immediately, then asks the same model already
+running the task to review eligible sandboxed, non-destructive actions against
+the user's instructions. The reviewer sees those instructions and the proposed
+action and can approve it or decline it. The approval card shows that the
+reviewer is evaluating it, and the user can approve or deny it at any time
+instead. A declined or unreviewable action is refused to the agent rather than
+left waiting on an absent user, so an unattended run can adapt and finish. The
+timeline says when a check is in progress and records the outcome.
 
 An approval is a daemon-side record bound to one session, tool, and argument
 hash. The model cannot fabricate or reuse one: a grant issued for different

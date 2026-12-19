@@ -87,8 +87,8 @@ function ToolRow({ entry }: { entry: TimelineEntry }) {
   </Pressable>;
 }
 
-function ApprovalCard({ approval, busy, onDecide }: {
-  approval: AgentApproval; busy: boolean;
+function ApprovalCard({ approval, busy, reviewNote, onDecide }: {
+  approval: AgentApproval; busy: boolean; reviewNote?: string;
   onDecide: (approval: AgentApproval, decision: 'approve' | 'deny', scope?: 'once' | 'session') => void;
 }) {
   const styles = useStyles();
@@ -116,6 +116,10 @@ function ApprovalCard({ approval, busy, onDecide }: {
       <Text selectable style={[styles.mono, styles.flex, warn && { color: palette.danger }]}>{value}</Text>
     </View>)}
     {!approval.sandbox.isolated ? <Text style={[styles.listMeta, { color: palette.danger }]}>{approval.sandbox.detail}</Text> : null}
+    {reviewNote ? <View style={styles.inline}>
+      <ActivityIndicator size="small" color={palette.accent} />
+      <Text style={[styles.listMeta, styles.flex]}>{reviewNote}</Text>
+    </View> : null}
     <View style={styles.row}>
       <Action label="Deny" danger disabled={busy} onPress={() => onDecide(approval, 'deny')} />
       {approval.allow_session_scope
@@ -743,7 +747,9 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
           live={watch?.session === active.id && watch.run === child.parentRunId && !watch.stopping} />
         </View>)}
       {view.approvals.map((approval) =>
-        <ApprovalCard key={approval.id} approval={approval} busy={deciding} onDecide={(...args) => void decide(...args)} />)}
+        <ApprovalCard key={approval.id} approval={approval} busy={deciding}
+          reviewNote={view.timeline.find(entry => entry.status === 'reviewing')?.reviewNote}
+          onDecide={(...args) => void decide(...args)} />)}
       {view.summary && !view.running ? <Text style={styles.listMeta}>Done · {summaryLine(view.summary)}</Text> : null}
       {unfinished ? <View style={{ gap: 6, alignItems: 'flex-start' }}>
         <Text style={styles.listMeta}>{view.error ? 'This task stopped before it finished.'

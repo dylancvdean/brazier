@@ -271,8 +271,8 @@ export type AgentApprovalReviewedEvent = EventBase & {
   type: 'approval-reviewed'
   toolCallId: string
   approvalId: string
-  /** `escalated` means the request goes to the user as a normal approval. */
-  phase: 'started' | 'approved' | 'escalated'
+  /** `declined` means the reviewer refused it and the call will not run; `escalated` asks the user. */
+  phase: 'started' | 'approved' | 'declined' | 'escalated'
   reason?: string
 }
 /** An approval left the pending state, whoever or whatever decided it. */

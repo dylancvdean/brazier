@@ -75,7 +75,7 @@ export const PERMISSION_LABELS: Record<AgentPermissionMode, { title: string; det
   ask: { title: 'Ask first', detail: 'Approve writes, commands, network use, and anything outside the workspace.' },
   'approve-for-me': {
     title: 'Approve for me',
-    detail: "The task's model approves sandboxed actions that stay within your instructions. Host and destructive actions still ask you.",
+    detail: "The task's model approves sandboxed actions that stay within your instructions. You can approve or deny any action while it checks; otherwise a refusal is final.",
   },
   'sandbox-only': { title: 'Sandbox only', detail: 'Sandboxed work runs without prompts. Host access is refused outright.' },
   'skip-permissions': { title: 'Skip permissions', detail: 'Only available from the host itself.' },
@@ -276,10 +276,12 @@ export function applyEvent(view: AgentView, event: AgentEvent): AgentView {
     }
     case 'approval-reviewed':
       return patch(view, event.toolCallId, event.phase === 'started'
-        ? { status: 'reviewing', reviewNote: 'Checking this against your instructions…' }
+        ? { status: 'reviewing', reviewNote: 'Reviewer is evaluating this action. You can approve or deny it now instead.' }
         : event.phase === 'approved'
           ? { status: 'running', reviewNote: event.reason ? `Approved for you: ${event.reason}` : 'Approved for you.' }
-          : { status: 'awaiting-approval', reviewNote: event.reason ? `Needs you: ${event.reason}` : 'Needs your decision.' });
+          : event.phase === 'declined'
+            ? { status: 'failed', reviewNote: event.reason ? `Reviewer declined: ${event.reason}` : 'Reviewer declined this action.' }
+            : { status: 'awaiting-approval', reviewNote: event.reason ? `Needs you: ${event.reason}` : 'Needs your decision.' });
     case 'approval-required': {
       const approvals = view.approvals.some((entry) => entry.id === event.approval.id)
         ? view.approvals : [...view.approvals, event.approval];

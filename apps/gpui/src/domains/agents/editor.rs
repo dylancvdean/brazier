@@ -22,7 +22,7 @@ pub(super) const PERMISSIONS: [(&str, &str); 4] = [
 pub(super) fn permission_help(mode: &str) -> &'static str {
     match mode {
         "ask" => "Ask before actions that need approval, including sandboxed commands and host access.",
-        "approve-for-me" => "Review safe actions against your instructions and auto-approve them; risky or host actions still ask you.",
+        "approve-for-me" => "Review sandboxed actions against your instructions and auto-approve them. You can approve or deny any action while the reviewer is checking; otherwise a refusal is final.",
         "sandbox-only" => "Run only inside the OS sandbox. Commands cannot access the host and network access is blocked.",
         "skip-permissions" => SKIP_PERMISSIONS_WARNING,
         _ => "Choose how this task asks for approval.",

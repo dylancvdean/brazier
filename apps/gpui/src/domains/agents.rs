@@ -579,6 +579,12 @@ impl Desktop {
                     .child(caption(text(&approval["sandbox"]["detail"]), cx)),
             );
         }
+        let mode_reviews = self.panel["session"]["permission_mode"] == "approve-for-me"
+            && approval["environment"] != "host"
+            && approval["risk"] != "destructive"
+            && approval["sandbox"]["isolated"] != false
+            && approval["elevation"]["requested_host_execution"] != true
+            && approval["elevation"]["requested_network_access"] != true;
         if let Some(review) = review {
             let phase = text(&review["phase"]);
             let reason = review["reason"]
@@ -586,12 +592,22 @@ impl Desktop {
                 .or_else(|| review["auto_approval_reason"].as_str())
                 .unwrap_or_default();
             let line = match phase.as_str() {
-                "reviewing" => "Checking against instructions…".to_owned(),
+                "started" | "reviewing" => {
+                    "Reviewer is evaluating this action. You can approve or deny it now instead."
+                        .to_owned()
+                }
                 "approved" => {
                     if reason.is_empty() {
                         "Auto-approved by your instructions".to_owned()
                     } else {
                         format!("Auto-approved by your instructions: {reason}")
+                    }
+                }
+                "declined" => {
+                    if reason.is_empty() {
+                        "Reviewer declined this action".to_owned()
+                    } else {
+                        format!("Reviewer declined this action: {reason}")
                     }
                 }
                 _ => {
@@ -604,8 +620,19 @@ impl Desktop {
             };
             card_div = card_div.child(
                 row().gap_2().flex_wrap()
-                    .when(phase == "reviewing", |r| r.child(crate::ember::spinner(cx)))
+                    .when(matches!(phase.as_str(), "started" | "reviewing"), |r| {
+                        r.child(crate::ember::spinner(cx))
+                    })
                     .child(caption(line, cx)),
+            );
+        } else if mode_reviews {
+            card_div = card_div.child(
+                row().gap_2().flex_wrap()
+                    .child(crate::ember::spinner(cx))
+                    .child(caption(
+                        "Reviewer is evaluating this action. You can approve or deny it now instead.",
+                        cx,
+                    )),
             );
         }
         let note_input = self.fields.agent_note_for(&approval_id).clone();
@@ -796,11 +823,22 @@ impl Desktop {
                     live = live.child(notice(error, cx))
                 }
             }
-            // The same disclosure owns saved rounds and any live continuation.
-            let mut activity_key = format!("activity:{id}:start");
-            let mut has_activity = false;
-            let mut expanded = self.details.contains(&activity_key);
+            let active = entries(&data["runs"]).iter().any(session::occupied_run);
+            let live_tool_calls: HashSet<String> = self
+                .agent_live_blocks
+                .iter()
+                .filter(|block| block["kind"] == "tool")
+                .map(|block| text(&block["tool_call_id"]))
+                .filter(|id| !id.is_empty())
+                .collect();
             let mut placed_outputs = HashSet::new();
+            let mut rendered_calls: HashSet<String> = HashSet::new();
+            let mut action_index = 0usize;
+            let mut orphan_children = Vec::<Div>::new();
+            let mut orphan_count = 0usize;
+            let mut orphan_running = false;
+            let mut orphan_key = String::new();
+            let mut orphan_expanded = false;
             for (mi, msg) in rows.iter().enumerate() {
                 let role = text(&msg["role"]);
                 let content = {
@@ -816,18 +854,19 @@ impl Desktop {
                 } else {
                     content
                 };
-                if role == "user" {
-                    activity_key = format!("activity:{id}:{}", msg["id"].as_str()
-                        .or_else(|| msg["payload"]["timestamp"].as_str())
-                        .map(str::to_owned).unwrap_or_else(|| mi.to_string()));
-                    expanded = self.details.contains(&activity_key);
-                    has_activity = false;
-                }
-                let calls = agent_calls(&msg["payload"]);
-                let has_calls = !calls.is_empty();
-                if !has_activity && (role == "tool" || has_calls) {
-                    body = body.child(self.activity_toggle(&activity_key, expanded, cx));
-                    has_activity = true;
+                if role != "tool" && orphan_count > 0 {
+                    let children = std::mem::take(&mut orphan_children);
+                    body = body.child(self.agent_action_group(
+                        action_index,
+                        &orphan_key,
+                        orphan_count,
+                        orphan_running,
+                        children,
+                        cx,
+                    ));
+                    action_index += 1;
+                    orphan_count = 0;
+                    orphan_running = false;
                 }
                 if role == "system" {
                     body = body.child(
@@ -850,177 +889,152 @@ impl Desktop {
                 }
                 if role == "tool" {
                     let (call_id, tool_name, preview) = tool_result(&msg["payload"], &content);
-                    if let Some((index, output)) = next_tool_execution(outputs, call_id, &placed_outputs) {
+                    if call_id.is_some_and(|id| rendered_calls.contains(id)) {
+                        if let Some((index, _)) =
+                            next_tool_execution(outputs, call_id, &placed_outputs)
+                        {
+                            placed_outputs.insert(index);
+                        }
+                        continue;
+                    }
+                    if orphan_count == 0 {
+                        orphan_key = format!("actions:{id}:orphan:{mi}");
+                        orphan_expanded = self.details.contains(&orphan_key);
+                        orphan_children.clear();
+                        orphan_running = false;
+                    }
+                    orphan_count += 1;
+                    if let Some((index, output)) =
+                        next_tool_execution(outputs, call_id, &placed_outputs)
+                    {
                         placed_outputs.insert(index);
-                        if expanded {
-                            body = body.child(self.agent_tool_card(index, output, preview, cx));
+                        orphan_running |= output_running(output);
+                        if orphan_expanded {
+                            orphan_children.push(self.agent_tool_card(index, output, preview, cx));
                         }
-                        continue;
+                    } else if orphan_expanded {
+                        orphan_children.push(self.agent_tool_preview(tool_name, preview, cx));
                     }
-                    if !expanded { continue; }
-                    let preview = preview.to_owned();
-                    body = body.child(
-                        card(cx, radius::GROUP)
-                            .p(px(space::MD))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                row()
-                                    .gap_2()
-                                    .child(
-                                        Icon::new(Glyph::Wrench)
-                                            .small()
-                                            .text_color(cx.theme().primary),
-                                    )
-                                    .child(caption(
-                                        tool_name.to_owned(),
-                                        cx,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::LABEL))
-                                    .text_color(cx.theme().secondary_foreground)
-                                    .child(preview),
-                            ),
-                    );
-                } else {
-                    let user = role == "user";
-                    let reasoning = if has_calls && !expanded {
-                        String::new()
-                    } else {
-                        let payload_reasoning = text(&msg["payload"]["reasoning"]);
-                        if payload_reasoning.is_empty() {
-                            text(&msg["reasoning"])
-                        } else {
-                            payload_reasoning
-                        }
-                    };
-                    let has_calls = expanded && calls.iter().any(|call| {
-                        next_tool_execution(outputs, call["id"].as_str(), &placed_outputs).is_none()
-                    });
-                    if !user && content.trim().is_empty() && reasoning.trim().is_empty() && !has_calls && !msg["payload"]["error"].is_string() {
-                        continue;
-                    }
-                    let mut card_div =
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(heading_role(if role == "user" {
-                                "You".into()
-                            } else if role == "assistant" {
-                                "Agent".into()
-                            } else {
-                                role
-                            }));
-                    if !reasoning.trim().is_empty() {
-                        let key = format!("msg:{mi}");
-                        let expanded = self.agent_expanded_reasoning.contains(&key);
-                        let preview: String = reasoning
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                            .chars()
-                            .take(120)
-                            .collect();
-                        card_div = card_div.child(
-                            card(cx, radius::GROUP)
-                                .p_2()
-                                .gap_1()
-                                .child(
-                                    crate::ember::button(("agent-reasoning", mi))
-                                        .ghost()
-                                        .w_full()
-                                        .cursor_pointer()
-                                        .accessibility_label(if expanded {
-                                            "Hide reasoning"
-                                        } else {
-                                            "Show reasoning"
-                                        })
-                                        .child(
-                                            row().w_full().gap_2().min_w_0()
-                                                .child(Icon::new(if expanded {
-                                                    Glyph::ChevronDown
-                                                } else {
-                                                    Glyph::ChevronRight
-                                                }).small().text_color(cx.theme().muted_foreground))
-                                                .child(caption("Reasoning", cx))
-                                                .when(!expanded, |r| r.child(
-                                                    crate::ember::ellipsis(
-                                                        ("agent-reasoning-preview", mi),
-                                                        preview.clone(),
-                                                        cx,
-                                                    ).flex_1().text_size(px(type_scale::CAPTION)).text_color(cx.theme().muted_foreground)
-                                                )),
-                                        )
-                                        .on_click(cx.listener(move |v, _, _, cx| {
-                                            if !v.agent_expanded_reasoning.remove(&key) {
-                                                v.agent_expanded_reasoning.insert(key.clone());
-                                            }
-                                            cx.notify();
-                                        })),
-                                )
-                                .when(expanded, |d| {
-                                    d.child(markdown(("agent-reasoning-body", mi), reasoning.trim()))
-                                }),
-                        );
-                    }
-                    if has_calls {
-                        for call in calls {
-                            if next_tool_execution(outputs, call["id"].as_str(), &placed_outputs).is_some() {
-                                continue;
-                            }
-                            let function = call.get("function").unwrap_or(call);
-                            let name = text(&function["name"]);
-                            let is_sub = name.contains("subagent");
-                            card_div = card_div.child(
-                                row()
-                                    .gap_2()
-                                    .child(
-                                        Icon::new(if is_sub {
-                                            Glyph::GitBranch
-                                        } else {
-                                            Glyph::Wrench
-                                        })
-                                        .small()
-                                        .text_color(cx.theme().primary),
-                                    )
-                                    .child(caption(
-                                        format!(
-                                            "{} {}",
-                                            name,
-                                            tool_arguments(&function["arguments"])
-                                        ),
-                                        cx,
-                                    )),
-                            );
-                        }
-                    }
-                    if !content.is_empty() {
-                        card_div = card_div.child(markdown(("agent-msg", mi), &content));
-                    }
-                    if let Some(error) = msg["payload"]["error"].as_str().filter(|e| !e.is_empty()) {
-                        card_div = card_div.child(crate::ember::notice_kind(
-                            error.to_owned(),
-                            crate::ember::NoticeKind::Error,
-                            cx,
-                        ));
-                    }
-                    body = body.child(row()
-                            .items_start()
-                            .gap(px(space::MD))
-                            .py(px(space::SM))
-                            .when(user, |row| row.rounded(px(radius::CARD)).bg(cx.theme().muted).px(px(space::MD)))
-                            .child(avatar(user, cx))
-                            .child(card_div),
-                    );
+                    continue;
                 }
+                let user = role == "user";
+                let payload_reasoning = text(&msg["payload"]["reasoning"]);
+                let reasoning = if payload_reasoning.is_empty() {
+                    text(&msg["reasoning"])
+                } else {
+                    payload_reasoning
+                };
+                let calls = agent_calls(&msg["payload"]);
+                let error = msg["payload"]["error"]
+                    .as_str()
+                    .filter(|error| !error.is_empty());
+                if !user
+                    && content.trim().is_empty()
+                    && reasoning.trim().is_empty()
+                    && calls.is_empty()
+                    && error.is_none()
+                {
+                    continue;
+                }
+                let mut card_div =
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(heading_role(if role == "user" {
+                            "You".into()
+                        } else if role == "assistant" {
+                            "Agent".into()
+                        } else {
+                            role
+                        }));
+                if !reasoning.trim().is_empty() {
+                    let key = format!("msg:{mi}");
+                    card_div = card_div.child(self.agent_reasoning_card(
+                        ("agent-reasoning", mi),
+                        ("agent-reasoning-preview", mi),
+                        ("agent-reasoning-body", mi),
+                        key,
+                        &reasoning,
+                        "Reasoning",
+                        cx,
+                    ));
+                }
+                if !content.is_empty() {
+                    card_div = card_div.child(markdown(("agent-msg", mi), &content));
+                }
+                if let Some(error) = error {
+                    card_div = card_div.child(crate::ember::notice_kind(
+                        error.to_owned(),
+                        crate::ember::NoticeKind::Error,
+                        cx,
+                    ));
+                }
+                if !calls.is_empty() {
+                    let key = format!("actions:{id}:{mi}");
+                    let expanded = self.details.contains(&key);
+                    let mut children = Vec::<Div>::new();
+                    let mut running = false;
+                    for call in calls {
+                        let function = call.get("function").unwrap_or(call);
+                        let name = text(&function["name"]);
+                        let arguments = tool_arguments(&function["arguments"]);
+                        let call_id = call["id"]
+                            .as_str()
+                            .or_else(|| call["tool_call_id"].as_str());
+                        if let Some(call_id) = call_id {
+                            rendered_calls.insert(call_id.to_owned());
+                        }
+                        if let Some((index, output)) =
+                            next_tool_execution(outputs, call_id, &placed_outputs)
+                        {
+                            placed_outputs.insert(index);
+                            running |= output_running(output);
+                            if expanded {
+                                children.push(self.agent_tool_card(index, output, &arguments, cx));
+                            }
+                        } else {
+                            if call_id.is_some_and(|id| live_tool_calls.contains(id)) {
+                                running = true;
+                            }
+                            if expanded {
+                                children.push(self.agent_tool_preview(&name, &arguments, cx));
+                            }
+                        }
+                    }
+                    card_div = card_div.child(self.agent_action_group(
+                        action_index,
+                        &key,
+                        calls.len(),
+                        running,
+                        children,
+                        cx,
+                    ));
+                    action_index += 1;
+                }
+                body = body.child(row()
+                        .items_start()
+                        .gap(px(space::MD))
+                        .py(px(space::SM))
+                        .when(user, |row| row.rounded(px(radius::CARD)).bg(cx.theme().muted).px(px(space::MD)))
+                        .child(avatar(user, cx))
+                        .child(card_div),
+                );
             }
-            let active = entries(&data["runs"]).iter().any(session::occupied_run);
+            if orphan_count > 0 {
+                let children = std::mem::take(&mut orphan_children);
+                body = body.child(self.agent_action_group(
+                    action_index,
+                    &orphan_key,
+                    orphan_count,
+                    orphan_running,
+                    children,
+                    cx,
+                ));
+                action_index += 1;
+            }
             if active && (!self.agent_live_blocks.is_empty() || self.agent_progress.is_some()) {
                 body = body.child(
                     row().gap(px(space::SM))
@@ -1033,70 +1047,144 @@ impl Desktop {
                         }),
                 );
             }
-            if !has_activity && (outputs.len() > placed_outputs.len()
-                || !self.agent_live_reasoning.trim().is_empty()
-                || self.agent_live_blocks.iter().any(|block| {
-                    block["kind"] != "text" || block["channel"] == "reasoning"
-                }))
-            {
-                body = body.child(self.activity_toggle(&activity_key, expanded, cx));
-            }
-            for (bi, block) in self.agent_live_blocks.iter().enumerate() {
-                if !expanded && (block["kind"] != "text" || block["channel"] == "reasoning") {
-                    continue;
-                }
+            let mut bi = 0usize;
+            while bi < self.agent_live_blocks.len() {
+                let block = &self.agent_live_blocks[bi];
                 match text(&block["kind"]).as_str() {
                     "text" => {
                         let content = text(&block["content"]);
                         if content.trim().is_empty() {
+                            bi += 1;
                             continue;
                         }
                         if block["channel"] == "reasoning" {
-                            body = body.child(
-                                card(cx, radius::GROUP).p_2().child(caption("Reasoning · live", cx))
-                                    .child(markdown(("agent-live-reasoning", bi), content.trim())),
-                            );
+                            let key = format!("live-reasoning:{id}:{bi}");
+                            body = body.child(self.agent_reasoning_card(
+                                ("agent-live-reasoning-toggle", bi),
+                                ("agent-live-reasoning-preview", bi),
+                                ("agent-live-reasoning-body", bi),
+                                key,
+                                content.trim(),
+                                "Reasoning · live",
+                                cx,
+                            ));
                         } else {
                             body = body.child(markdown(("agent-live-block", bi), content.trim()));
                         }
+                        bi += 1;
                     }
                     "progress" => {
                         body = body.child(caption(text(&block["message"]), cx));
+                        bi += 1;
                     }
                     "tool" => {
-                        let call_id = text(&block["tool_call_id"]);
-                        if let Some((index, output)) =
-                            next_tool_execution(outputs, Some(call_id.as_str()), &placed_outputs)
+                        let start = bi;
+                        let mut end = bi;
+                        while end < self.agent_live_blocks.len()
+                            && self.agent_live_blocks[end]["kind"] == "tool"
                         {
-                            placed_outputs.insert(index);
-                            body = body.child(self.agent_tool_card(index, output, "", cx));
-                        } else if !outputs.iter().any(|output| output["tool_call_id"] == call_id.as_str()) {
-                            body = body.child(
-                                row().gap_2()
-                                    .child(crate::ember::spinner(cx))
-                                    .child(caption(format!("{} running…", text(&block["tool"])), cx)),
-                            );
+                            end += 1;
                         }
+                        let first_call = text(&self.agent_live_blocks[start]["tool_call_id"]);
+                        let key = if first_call.is_empty() {
+                            format!("live-actions:{id}:{start}")
+                        } else {
+                            format!("live-actions:{id}:{first_call}")
+                        };
+                        let expanded = self.details.contains(&key);
+                        let mut children = Vec::<Div>::new();
+                        let mut count = 0usize;
+                        let mut running = false;
+                        for block in &self.agent_live_blocks[start..end] {
+                            let call_id = text(&block["tool_call_id"]);
+                            if !call_id.is_empty() && rendered_calls.contains(&call_id) {
+                                continue;
+                            }
+                            if let Some((index, output)) =
+                                next_tool_execution(outputs, Some(call_id.as_str()), &placed_outputs)
+                            {
+                                placed_outputs.insert(index);
+                                count += 1;
+                                running |= output_running(output);
+                                if expanded {
+                                    children.push(self.agent_tool_card(index, output, "", cx));
+                                }
+                            } else if !call_id.is_empty()
+                                && outputs
+                                    .iter()
+                                    .any(|output| output["tool_call_id"] == call_id.as_str())
+                            {
+                                continue;
+                            } else {
+                                count += 1;
+                                running = true;
+                                if expanded {
+                                    children.push(
+                                        row()
+                                            .gap_2()
+                                            .child(crate::ember::spinner(cx))
+                                            .child(caption(
+                                                format!("{} running…", text(&block["tool"])),
+                                                cx,
+                                            )),
+                                    );
+                                }
+                            }
+                        }
+                        if count > 0 {
+                            body = body.child(self.agent_action_group(
+                                action_index,
+                                &key,
+                                count,
+                                running,
+                                children,
+                                cx,
+                            ));
+                            action_index += 1;
+                        }
+                        bi = end;
                     }
                     "approval" => {
                         let phase = text(&block["phase"]);
                         let tool = text(&block["tool"]).replace('_', " ");
                         let reason = text(&block["reason"]);
+                        let note = text(&block["note"]);
                         let decided_by = text(&block["decided_by"]);
                         let status = text(&block["status"]);
-                        let message = if !status.is_empty() {
-                            let mut line = format!(
-                                "Approval {} for {tool}",
-                                match status.as_str() {
-                                    "approved" => "approved",
-                                    "denied" => "denied",
-                                    other => other,
-                                }
-                            );
-                            if !decided_by.is_empty() {
-                                line.push_str(&format!(" by {decided_by}"));
+                        let message = if matches!(phase.as_str(), "started" | "reviewing")
+                            && status.is_empty()
+                        {
+                            format!(
+                                "Reviewer is evaluating {tool}. You can approve or deny it now instead."
+                            )
+                        } else if phase == "declined" && status.is_empty() {
+                            if reason.is_empty() {
+                                format!("Reviewer declined {tool}")
+                            } else {
+                                format!("Reviewer declined {tool}: {reason}")
                             }
-                            line
+                        } else if !status.is_empty() {
+                            if phase == "approved" && status == "approved" && !reason.is_empty() {
+                                format!("Auto-approved {tool}: {reason}")
+                            } else if status == "denied"
+                                && decided_by == "model-review"
+                                && !note.is_empty()
+                            {
+                                note
+                            } else {
+                                let mut line = format!(
+                                    "Approval {} for {tool}",
+                                    match status.as_str() {
+                                        "approved" => "approved",
+                                        "denied" => "denied",
+                                        other => other,
+                                    }
+                                );
+                                if !decided_by.is_empty() {
+                                    line.push_str(&format!(" by {decided_by}"));
+                                }
+                                line
+                            }
                         } else if phase == "approved" {
                             if reason.is_empty() {
                                 format!("Auto-approved {tool} by your instructions")
@@ -1112,14 +1200,19 @@ impl Desktop {
                         };
                         let kind = if phase == "approved" || status == "approved" {
                             crate::ember::NoticeKind::Success
-                        } else if phase == "escalated" || status == "denied" {
+                        } else if matches!(phase.as_str(), "escalated" | "declined")
+                            || status == "denied"
+                        {
                             crate::ember::NoticeKind::Warning
                         } else {
                             crate::ember::NoticeKind::Info
                         };
                         body = body.child(crate::ember::notice_kind(message, kind, cx));
+                        bi += 1;
                     }
-                    _ => {}
+                    _ => {
+                        bi += 1;
+                    }
                 }
             }
             // Compatibility fallback if live state was restored without blocks.
@@ -1127,20 +1220,47 @@ impl Desktop {
                 && (!self.agent_live_text.trim().is_empty()
                     || !self.agent_live_reasoning.trim().is_empty())
             {
-                if expanded && !self.agent_live_reasoning.trim().is_empty() {
-                    body = body.child(
-                        card(cx, radius::GROUP).p_2().child(caption("Reasoning · live", cx))
-                            .child(markdown("agent-live-reasoning-legacy", self.agent_live_reasoning.trim())),
-                    );
+                if !self.agent_live_reasoning.trim().is_empty() {
+                    let key = format!("live-reasoning-legacy:{id}");
+                    body = body.child(self.agent_reasoning_card(
+                        "agent-live-reasoning-toggle",
+                        "agent-live-reasoning-preview",
+                        "agent-live-reasoning-legacy",
+                        key,
+                        self.agent_live_reasoning.trim(),
+                        "Reasoning · live",
+                        cx,
+                    ));
                 }
                 if !self.agent_live_text.trim().is_empty() {
                     body = body.child(markdown("agent-live-stream", self.agent_live_text.trim()));
                 }
             }
-            for (index, output) in outputs.iter().enumerate() {
-                if expanded && !placed_outputs.contains(&index) {
-                    body = body.child(self.agent_tool_card(index, output, "", cx));
+            let remaining: Vec<usize> = outputs
+                .iter()
+                .enumerate()
+                .filter_map(|(index, _)| (!placed_outputs.contains(&index)).then_some(index))
+                .collect();
+            if !remaining.is_empty() {
+                let key = format!("actions:{id}:outputs");
+                let expanded = self.details.contains(&key);
+                let mut children = Vec::<Div>::new();
+                let mut running = false;
+                for &index in &remaining {
+                    let output = &outputs[index];
+                    running |= output_running(output);
+                    if expanded {
+                        children.push(self.agent_tool_card(index, output, "", cx));
+                    }
                 }
+                body = body.child(self.agent_action_group(
+                    action_index,
+                    &key,
+                    remaining.len(),
+                    running,
+                    children,
+                    cx,
+                ));
             }
             let mut groups = Vec::<(&str, Vec<usize>)>::new();
             for (index, child) in self.agent_subagents.iter().enumerate() {
@@ -1565,20 +1685,170 @@ impl Desktop {
         card_div
     }
 
-    fn activity_toggle(&self, key: &str, expanded: bool, cx: &Context<Self>) -> Button {
-        let key = key.to_owned();
-        control(
-            SharedString::from(key.clone()),
-            if expanded { "Hide activity" } else { "Show activity" },
-            expanded,
-            cx,
-        )
-        .on_click(cx.listener(move |view, _, _, cx| {
-            if !view.details.remove(&key) {
-                view.details.insert(key.clone());
-            }
-            cx.notify();
-        }))
+    fn agent_reasoning_card(
+        &self,
+        toggle_id: impl Into<ElementId>,
+        preview_id: impl Into<ElementId>,
+        body_id: impl Into<ElementId>,
+        key: String,
+        reasoning: &str,
+        label: &str,
+        cx: &Context<Self>,
+    ) -> Div {
+        let expanded = self.agent_expanded_reasoning.contains(&key);
+        let preview: String = reasoning
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(120)
+            .collect();
+        let body_text = reasoning.trim().to_owned();
+        card(cx, radius::GROUP)
+            .p_2()
+            .gap_1()
+            .child(
+                crate::ember::button(toggle_id)
+                    .ghost()
+                    .w_full()
+                    .cursor_pointer()
+                    .aria_expanded(expanded)
+                    .accessibility_label(if expanded {
+                        "Hide reasoning"
+                    } else {
+                        "Show reasoning"
+                    })
+                    .child(
+                        row()
+                            .w_full()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                Icon::new(if expanded {
+                                    Glyph::ChevronDown
+                                } else {
+                                    Glyph::ChevronRight
+                                })
+                                .small()
+                                .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(caption(label.to_owned(), cx))
+                            .when(!expanded, |r| {
+                                r.child(
+                                    crate::ember::ellipsis(preview_id, preview.clone(), cx)
+                                        .flex_1()
+                                        .text_size(px(type_scale::CAPTION))
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                            }),
+                    )
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if !v.agent_expanded_reasoning.remove(&key) {
+                            v.agent_expanded_reasoning.insert(key.clone());
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(expanded, move |d| d.child(markdown(body_id, &body_text)))
+    }
+
+    fn agent_action_group(
+        &self,
+        index: usize,
+        key: &str,
+        count: usize,
+        running: bool,
+        children: Vec<Div>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let expanded = self.details.contains(key);
+        let label = if count == 1 {
+            "Took 1 action".to_owned()
+        } else {
+            format!("Took {count} actions")
+        };
+        let toggle_key = key.to_owned();
+        card(cx, radius::GROUP)
+            .p_2()
+            .gap_2()
+            .child(
+                crate::ember::button(("agent-actions", index))
+                    .ghost()
+                    .w_full()
+                    .cursor_pointer()
+                    .aria_expanded(expanded)
+                    .accessibility_label(label.clone())
+                    .child(
+                        row()
+                            .w_full()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                Icon::new(if expanded {
+                                    Glyph::ChevronDown
+                                } else {
+                                    Glyph::ChevronRight
+                                })
+                                .small()
+                                .text_color(cx.theme().muted_foreground),
+                            )
+                            .when(running, |r| r.child(crate::ember::spinner(cx)))
+                            .when(!running, |r| {
+                                r.child(
+                                    Icon::new(Glyph::Wrench)
+                                        .small()
+                                        .text_color(cx.theme().primary),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_left()
+                                    .text_size(px(type_scale::LABEL))
+                                    .child(label),
+                            ),
+                    )
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if !v.details.remove(&toggle_key) {
+                            v.details.insert(toggle_key.clone());
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(expanded, |d| d.child(column().gap(px(space::SM)).children(children)))
+    }
+
+    fn agent_tool_preview(&self, name: &str, preview: &str, cx: &Context<Self>) -> Div {
+        let preview = preview.trim().to_owned();
+        card(cx, radius::GROUP)
+            .p(px(space::MD))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                row()
+                    .gap_2()
+                    .child(
+                        Icon::new(if name.contains("subagent") {
+                            Glyph::GitBranch
+                        } else {
+                            Glyph::Wrench
+                        })
+                        .small()
+                        .text_color(cx.theme().primary),
+                    )
+                    .child(caption(name.to_owned(), cx)),
+            )
+            .when(!preview.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(type_scale::LABEL))
+                        .text_color(cx.theme().secondary_foreground)
+                        .child(preview),
+                )
+            })
     }
 
     fn agent_tool_card(&self, index: usize, output: &Value, fallback: &str, cx: &Context<Self>) -> Div {
@@ -2355,6 +2625,13 @@ impl Desktop {
                 ),
             )
     }
+}
+
+fn output_running(output: &Value) -> bool {
+    matches!(
+        text(&output["status"]).as_str(),
+        "running" | "reviewing" | "awaiting-approval" | "pending"
+    )
 }
 
 fn agent_calls(payload: &Value) -> &[Value] {

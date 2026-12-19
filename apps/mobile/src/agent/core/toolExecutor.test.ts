@@ -440,7 +440,12 @@ describe('AgentToolExecutor approve for me', () => {
       .mockResolvedValueOnce(approvalRequired(approval))
       .mockResolvedValueOnce(completed())
     const waitForApproval = vi.fn(async () => ({ ...approval, status: 'approved' as const }))
-    const decideApproval = vi.fn(async () => ({ ...approval, status: 'approved' as const }))
+    const decideApproval = vi.fn(async (_id: string, decision: 'approve' | 'deny', scope?: string, note?: string) => ({
+      ...approval,
+      status: decision === 'deny' ? ('denied' as const) : ('approved' as const),
+      scope,
+      note
+    }))
     return {
       client: { execTool, waitForApproval, decideApproval } as unknown as BrokerClient,
       execTool,
@@ -449,7 +454,7 @@ describe('AgentToolExecutor approve for me', () => {
     }
   }
 
-  it('approves an in-scope request without asking the user', async () => {
+  it('shows the approval while approving an in-scope request for the user', async () => {
     const approval = pendingApproval()
     const broker = reviewBroker(approval)
     const { executor, events } = makeExecutor(broker.client)
@@ -470,7 +475,8 @@ describe('AgentToolExecutor approve for me', () => {
     const retry = broker.execTool.mock.calls[1]?.[0] as { approvalId?: string }
     expect(retry.approvalId).toBe('approval-1')
     const types = events.map((event) => event.type)
-    expect(types).not.toContain('approval-required')
+    expect(types.indexOf('approval-required')).toBeGreaterThan(-1)
+    expect(types.indexOf('approval-required')).toBeLessThan(types.indexOf('approval-reviewed'))
     expect(events.filter((event) => event.type === 'approval-reviewed')).toMatchObject([
       { phase: 'started' },
       { phase: 'approved', reason: 'User asked for a.txt.' }
@@ -480,10 +486,10 @@ describe('AgentToolExecutor approve for me', () => {
       status: 'approved'
     })
     expect(executor.approvalsAutoApproved).toBe(1)
-    expect(executor.approvalsRequested).toBe(0)
+    expect(executor.approvalsRequested).toBe(1)
   })
 
-  it('hands the request to the user when the review is unsure', async () => {
+  it('declines an unsure review without waiting for the user', async () => {
     const approval = pendingApproval()
     const broker = reviewBroker(approval)
     const { executor, events } = makeExecutor(broker.client)
@@ -494,16 +500,29 @@ describe('AgentToolExecutor approve for me', () => {
 
     const outcome = await executor.execute(request)
 
-    expect(outcome.isError).toBe(false)
-    expect(broker.decideApproval).not.toHaveBeenCalled()
-    expect(broker.waitForApproval).toHaveBeenCalledOnce()
+    expect(outcome.isError).toBe(true)
+    expect(outcome.denied).toBe(true)
+    expect(outcome.output).toContain("Approve for me declined: Not mentioned by the user.")
+    expect(outcome.output).toContain('Do not retry')
+    expect(broker.decideApproval).toHaveBeenCalledWith(
+      'approval-1',
+      'deny',
+      'once',
+      'Approve for me declined: Not mentioned by the user.'
+    )
+    expect(broker.waitForApproval).not.toHaveBeenCalled()
     const types = events.map((event) => event.type)
-    expect(types.indexOf('approval-reviewed')).toBeLessThan(types.indexOf('approval-required'))
+    expect(types.indexOf('approval-required')).toBeLessThan(types.indexOf('approval-reviewed'))
     expect(events.filter((event) => event.type === 'approval-reviewed').at(-1)).toMatchObject({
-      phase: 'escalated',
+      phase: 'declined',
       reason: 'Not mentioned by the user.'
     })
+    expect(events.find((event) => event.type === 'approval-resolved')).toMatchObject({
+      status: 'denied',
+      decidedBy: 'model-review'
+    })
     expect(executor.approvalsRequested).toBe(1)
+    expect(executor.approvalsAutoApproved).toBe(0)
   })
 
   it.each([
@@ -525,20 +544,28 @@ describe('AgentToolExecutor approve for me', () => {
       'oversized-args',
       pendingApproval({ arguments: { blob: 'x'.repeat(4_001) } })
     ]
-  ])('never lets the model decide a %s action', async (_label, approval) => {
+  ])('never lets the model decide a %s action and refuses it without waiting', async (_label, approval) => {
     const broker = reviewBroker(approval)
     const { executor, events } = makeExecutor(broker.client)
     const review = vi.fn(async () => ({ decision: 'approve' as const, reason: 'fine' }))
     executor.setReviewer({ enabled: async () => true, review })
 
-    await executor.execute(request)
+    const outcome = await executor.execute(request)
 
     expect(review).not.toHaveBeenCalled()
-    expect(broker.decideApproval).not.toHaveBeenCalled()
+    expect(outcome.isError).toBe(true)
+    expect(outcome.denied).toBe(true)
+    expect(broker.decideApproval).toHaveBeenCalledWith(
+      'approval-1',
+      'deny',
+      'once',
+      expect.stringContaining('Approve for me declined:')
+    )
+    expect(broker.waitForApproval).not.toHaveBeenCalled()
     expect(events.map((event) => event.type)).toContain('approval-required')
   })
 
-  it('asks the user when the review itself throws', async () => {
+  it('declines when the review itself throws instead of waiting for the user', async () => {
     const broker = reviewBroker(pendingApproval())
     const { executor, events } = makeExecutor(broker.client)
     executor.setReviewer({
@@ -550,15 +577,22 @@ describe('AgentToolExecutor approve for me', () => {
 
     const outcome = await executor.execute(request)
 
-    expect(outcome.isError).toBe(false)
-    expect(broker.waitForApproval).toHaveBeenCalledOnce()
+    expect(outcome.isError).toBe(true)
+    expect(outcome.denied).toBe(true)
+    expect(broker.waitForApproval).not.toHaveBeenCalled()
+    expect(broker.decideApproval).toHaveBeenCalledWith(
+      'approval-1',
+      'deny',
+      'once',
+      'Approve for me declined: The review could not run (model unloaded).'
+    )
     expect(events.filter((event) => event.type === 'approval-reviewed').at(-1)).toMatchObject({
-      phase: 'escalated',
+      phase: 'declined',
       reason: 'The review could not run (model unloaded).'
     })
   })
 
-  it('stays out of the way when the setting is off', async () => {
+  it('shows the approval but otherwise stays out of the way when the setting is off', async () => {
     const approval = pendingApproval()
     const broker = reviewBroker(approval)
     const { executor, events } = makeExecutor(broker.client)
@@ -568,6 +602,7 @@ describe('AgentToolExecutor approve for me', () => {
     await executor.execute(request)
 
     expect(review).not.toHaveBeenCalled()
+    expect(events.map((event) => event.type)).toContain('approval-required')
     expect(events.map((event) => event.type)).not.toContain('approval-reviewed')
   })
 

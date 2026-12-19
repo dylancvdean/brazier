@@ -49,8 +49,7 @@ pub fn definitions_with(flag: &PackFlag) -> Value {
                 // Power tools are the optional "Powerful" mode surface. Simple
                 // mode never exposes them; the Manage → Agent page toggles them.
                 "power_tool": POWER_TOOLS.contains(&name),
-                // The pi-shaped core, which is all Simple mode offers besides
-                // `request_permission`.
+                // The pi-shaped core.
                 "pi_tool": PI_TOOLS.contains(&name),
                 // Offered in Simple mode. Everything else needs Powerful mode.
                 "simple_tool": SIMPLE_TOOLS.contains(&name),
@@ -174,8 +173,8 @@ pub const PI_LS_DEFAULT_LIMIT: usize = 500;
 /// tuned on pi sees the interface it was tuned on. Order is pi's.
 pub const PI_TOOLS: &[&str] = &["read", "bash", "edit", "write", "grep", "find", "ls"];
 
-/// Everything Simple mode offers: the pi core, plus the one tool the sandbox
-/// needs that pi has no equivalent for.
+/// Everything Simple mode offers: the pi core, the sandbox permission tool,
+/// and delegation so a task can split independent work without switching modes.
 pub const SIMPLE_TOOLS: &[&str] = &[
     "read",
     "bash",
@@ -185,6 +184,7 @@ pub const SIMPLE_TOOLS: &[&str] = &[
     "find",
     "ls",
     "request_permission",
+    "spawn_subagent",
 ];
 
 /// pi's one-line prompt snippet for a tool, shown in the `<tools>` section.
@@ -1292,8 +1292,11 @@ pub fn system_prompt_components(
         AgentPermissionMode::ApproveForMe => {
             "Writes, command execution, network access, and anything outside the workspace need \
              approval. A reviewer checks each request against the user's instructions and may \
-             approve sandboxed, non-destructive actions; the user decides the rest. Expect some \
-             calls to come back refused; adapt instead of retrying the same call."
+             approve sandboxed, non-destructive actions; the user can still approve or deny any \
+             action while the reviewer is checking. If the reviewer declines an action, or it \
+             cannot be reviewed, the call comes back refused instead of waiting for the user. \
+             A refusal is final for that action: do not retry it, rephrase it, or appeal it; \
+             adapt or explain the blocker."
         }
         AgentPermissionMode::SandboxOnly => {
             "Sandboxed work runs without prompts. Anything that would leave the workspace or the \
@@ -1629,6 +1632,7 @@ mod tests {
             assert_eq!(entry(name)["executes"], false);
             assert!(prompt_snippet(name).is_some());
         }
+        assert_eq!(entry("spawn_subagent")["simple_tool"], true);
         let spawn = &entry("spawn_subagent")["input_schema"]["properties"];
         assert_eq!(spawn["background"]["default"], false);
         assert_eq!(
@@ -1988,7 +1992,7 @@ mod tests {
     }
 
     #[test]
-    fn simple_mode_is_the_pi_tools_plus_request_permission() {
+    fn simple_mode_is_the_pi_tools_plus_permission_requests_and_delegation() {
         let names = tool_names();
         for name in SIMPLE_TOOLS {
             assert!(
@@ -2001,7 +2005,7 @@ mod tests {
             .iter()
             .filter(|name| !PI_TOOLS.contains(name))
             .collect();
-        assert_eq!(extra, vec![&"request_permission"]);
+        assert_eq!(extra, vec![&"request_permission", &"spawn_subagent"]);
         // Every tool has a `<tools>` line, so Powerful mode's prompt lists its
         // whole superset.
         for name in &names {

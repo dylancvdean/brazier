@@ -4577,10 +4577,143 @@ async fn agent_folder_prefills_source_without_starting_task(cx: &mut TestAppCont
         w.render_frame(cx);
         assert!(w.try_find("recent-agent-folders").is_some());
         assert!(w.try_find(("agent-folder", 2usize)).is_none());
-        w.click(("agent-folder", 0usize), cx);
+        w.click(("agent-folder-new", 0usize), cx);
         assert_eq!(view.read(cx).fields.folder.read(cx).value(), "/repo/web");
-        w.click(("agent-folder", 1usize), cx);
+        w.click(("agent-folder-new", 1usize), cx);
         assert_eq!(view.read(cx).fields.folder.read(cx).value(), "/other/web");
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn agent_folder_groups_collapse_and_expand_on_header_click(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agents;
+            v.agent_sessions = vec![
+                json!({"id":"one","workspace_path":"/repo/web"}),
+                json!({"id":"two","workspace_path":"/repo/web"}),
+                json!({"id":"three","workspace_path":"/other/web"}),
+            ];
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("history-item", 0usize)).is_some());
+        assert!(w.try_find(("history-item", 1usize)).is_some());
+        assert!(w.try_find(("history-item", 2usize)).is_some());
+
+        w.click(("agent-folder", 0usize), cx);
+        assert!(w.try_find(("history-item", 0usize)).is_none());
+        assert!(w.try_find(("history-item", 1usize)).is_none());
+        assert!(w.try_find(("history-item", 2usize)).is_some());
+        assert!(requests.try_recv().is_err());
+
+        w.click(("agent-folder", 0usize), cx);
+        assert!(w.try_find(("history-item", 0usize)).is_some());
+        assert!(w.try_find(("history-item", 1usize)).is_some());
+        assert!(w.try_find(("history-item", 2usize)).is_some());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn agent_transcript_uses_reasoning_and_action_disclosures(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("session".into());
+            v.panel = json!({
+                "session": {"id":"session","model":"m","permission_mode":"ask"},
+                "runs": [{"id":"run","status":"completed"}],
+                "approvals": {},
+                "data": [
+                    {"id":"u1","role":"user","payload":{"text":"Fix it"}},
+                    {"id":"a1","role":"assistant","payload":{
+                        "text":"I will inspect the files.",
+                        "reasoning":"First I should look at the workspace.",
+                        "toolCalls":[
+                            {"id":"c1","name":"read","arguments":{"path":"a.rs"}},
+                            {"id":"c2","name":"read","arguments":{"path":"b.rs"}}
+                        ]
+                    }},
+                    {"id":"t1","role":"tool","payload":{"tool":"read","toolCallId":"c1","output":"alpha"}},
+                    {"id":"t2","role":"tool","payload":{"tool":"read","toolCallId":"c2","output":"beta"}},
+                    {"id":"a2","role":"assistant","payload":{"text":"Done."}}
+                ],
+                "tool_executions": [
+                    {"id":"e1","tool":"read","tool_call_id":"c1","arguments":{"path":"a.rs"},"status":"completed","output_preview":"alpha"},
+                    {"id":"e2","tool":"read","tool_call_id":"c2","arguments":{"path":"b.rs"},"status":"completed","output_preview":"beta"}
+                ]
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("Show activity").is_none());
+        assert!(w.try_find(("agent-reasoning", 1usize)).is_some());
+        assert!(w.try_find(("agent-reasoning-body", 1usize)).is_none());
+        assert!(w.try_find(("agent-actions", 0usize)).is_some());
+        assert!(w.try_find(("agent-tool-card", 0usize)).is_none());
+
+        w.click(("agent-reasoning", 1usize), cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).agent_expanded_reasoning.contains("msg:1"));
+
+        w.click(("agent-actions", 0usize), cx);
+        w.render_frame(cx);
+        assert!(w.try_find(("agent-tool-card", 0usize)).is_some());
+        assert!(w.try_find(("agent-tool-card", 1usize)).is_some());
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn agent_live_reasoning_and_tool_batches_are_disclosures(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("session".into());
+            v.panel = json!({
+                "session": {"id":"session","model":"m","permission_mode":"ask"},
+                "runs": [{"id":"run","status":"running"}],
+                "approvals": {},
+                "tool_executions": [],
+                "data": []
+            });
+            v.apply_agent_event(
+                "session",
+                "run",
+                json!({"type":"text-delta","sequence":1,"channel":"reasoning","delta":"Think first"}),
+                cx,
+            );
+            v.apply_agent_event(
+                "session",
+                "run",
+                json!({"type":"tool-started","sequence":2,"toolCallId":"c1","tool":"read","args":{"path":"a"},"environment":"sandbox"}),
+                cx,
+            );
+            v.apply_agent_event(
+                "session",
+                "run",
+                json!({"type":"tool-started","sequence":3,"toolCallId":"c2","tool":"grep","args":{"pattern":"x"},"environment":"sandbox"}),
+                cx,
+            );
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("agent-live-reasoning-toggle", 0usize)).is_some());
+        assert!(w.try_find(("agent-actions", 0usize)).is_some());
+        assert!(w.try_find(("agent-tool-card", 0usize)).is_none());
+
+        w.click(("agent-live-reasoning-toggle", 0usize), cx);
+        w.click(("agent-actions", 0usize), cx);
+        w.render_frame(cx);
+        assert!(
+            view.read(cx)
+                .agent_expanded_reasoning
+                .contains("live-reasoning:session:0")
+        );
+        assert!(w.try_find(("agent-tool-card", 0usize)).is_some());
+        assert!(w.try_find(("agent-tool-card", 1usize)).is_some());
         assert!(requests.try_recv().is_err());
     })
     .await;
@@ -4785,6 +4918,80 @@ async fn agent_computer_approval_auto_approves_immediately_when_configured(
             requests.try_recv(),
             Ok(Job::Work(Command::Decide(session, run, approval, true, "once", None)))
                 if session == "session" && run == "run" && approval["id"] == "ap-computer"
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn agent_approval_card_shows_the_reviewer_evaluating_and_accepts_a_user_choice(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let approval = json!({
+            "id":"ap-review",
+            "session_id":"session",
+            "tool":"write",
+            "arguments":{"path":"a.txt","content":"hi"},
+            "environment":"sandbox",
+            "risk":"write",
+            "summary":"Write a.txt",
+            "elevation":{
+                "reason":"Write a.txt",
+                "proposed_command":null,
+                "requested_filesystem_paths":[],
+                "requested_network_access":false,
+                "requested_host_execution":false
+            },
+            "sandbox":{"backend":"seatbelt","profile":"workspace","isolated":true,"network":false,"detail":""},
+            "execution_location":{"kind":"daemon","daemon_instance_id":"d","daemon_display_name":"Mac","platform":"macos","arch":"aarch64"},
+            "allow_session_scope":true
+        });
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("session".into());
+            v.panel = json!({
+                "session":{"id":"session","model":"m","permission_mode":"approve-for-me"},
+                "runs":[],
+                "approvals":{},
+                "tool_executions":[],
+                "data":[]
+            });
+            v.apply_agent_event(
+                "session",
+                "run",
+                json!({"type":"run-started","sequence":1}),
+                cx,
+            );
+            v.apply_agent_event(
+                "session",
+                "run",
+                json!({"type":"approval-required","sequence":2,"toolCallId":"call-1","approval":approval}),
+                cx,
+            );
+            v.apply_agent_event(
+                "session",
+                "run",
+                json!({
+                    "type":"approval-reviewed","sequence":3,"approvalId":"ap-review",
+                    "toolCallId":"call-1","tool":"write","phase":"started",
+                    "decision":"reviewing","autoApproved":false
+                }),
+                cx,
+            );
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("decision-once", 0usize)).is_some());
+        assert!(w.try_find(("decision-deny", 0usize)).is_some());
+        assert_eq!(
+            view.read(cx).agent_approval_reviews["ap-review"]["phase"],
+            "started"
+        );
+        w.click(("decision-once", 0usize), cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Decide(session, run, approval, true, "once", None)))
+                if session == "session" && run == "run" && approval["id"] == "ap-review"
         ));
     })
     .await;

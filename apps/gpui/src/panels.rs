@@ -506,58 +506,88 @@ impl Desktop {
             let groups = agent_folder_groups(filtered);
             let weak = cx.weak_entity();
             for (index, (folder, group_items)) in groups.iter().enumerate() {
-                if let Some(path) = folder {
-                    let name = folder_name(path);
-                    let duplicate = groups
-                        .iter()
-                        .filter_map(|(p, _)| *p)
-                        .any(|other| other != *path && folder_name(other) == name);
-                    let label = if duplicate { *path } else { name };
-                    let path = path.to_string();
-                    list = list.child(
-                        crate::ember::button(("agent-folder", index))
-                            .ghost()
+                let group_key = (*folder).unwrap_or_default().to_owned();
+                let collapsed = self.agent_collapsed_folders.contains(&group_key);
+                let label = match folder {
+                    Some(path) => {
+                        let name = folder_name(path);
+                        let duplicate = groups
+                            .iter()
+                            .filter_map(|(p, _)| *p)
+                            .any(|other| other != *path && folder_name(other) == name);
+                        if duplicate {
+                            (*path).to_owned()
+                        } else {
+                            name.to_owned()
+                        }
+                    }
+                    None => "No workspace".to_owned(),
+                };
+                let toggle_key = group_key.clone();
+                let mut header = row().w_full().mt_1().items_center().gap_1().child(
+                    crate::ember::button(("agent-folder", index))
+                        .ghost()
+                        .small()
+                        .flex_1()
+                        .min_w_0()
+                        .cursor_pointer()
+                        .aria_expanded(!collapsed)
+                        .accessibility_label(format!(
+                            "{} {}",
+                            if collapsed { "Expand" } else { "Collapse" },
+                            label
+                        ))
+                        .child(
+                            Icon::new(if collapsed {
+                                Glyph::ChevronRight
+                            } else {
+                                Glyph::ChevronDown
+                            })
                             .small()
-                            .w_full()
-                            .mt_1()
-                            .tooltip(format!("New task in {path}"))
-                            .disabled(self.busy)
-                            .child(
-                                row()
-                                    .w_full()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_left()
-                                            .text_size(px(type_scale::LABEL))
-                                            .child(label.to_owned()),
-                                    )
-                                    .child(Icon::new(Glyph::Plus).small()),
-                            )
-                            .on_click(cx.listener(move |v, _, window, cx| {
-                                v.agent_rename_id = None;
-                                v.fields.folder.update(cx, |field, cx| {
-                                    field.set_value(path.clone(), window, cx)
-                                });
-                                if v.page != Page::Agents {
-                                    v.start(Job::Work(A::Visit(Page::Agents)));
-                                }
-                                cx.notify();
-                            })),
-                    );
-                } else {
-                    list = list.child(
-                        crate::ember::section_label("No workspace", cx)
-                            .px_2()
-                            .pt_1(),
+                            .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_left()
+                                .text_size(px(type_scale::LABEL))
+                                .child(label.clone()),
+                        )
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if !v.agent_collapsed_folders.remove(&toggle_key) {
+                                v.agent_collapsed_folders.insert(toggle_key.clone());
+                            }
+                            cx.notify();
+                        })),
+                );
+                if let Some(path) = folder {
+                    let path = (*path).to_owned();
+                    header = header.child(
+                        icon_button(
+                            ("agent-folder-new", index),
+                            Glyph::Plus,
+                            format!("New task in {path}"),
+                        )
+                        .disabled(self.busy)
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            v.agent_rename_id = None;
+                            v.fields
+                                .folder
+                                .update(cx, |field, cx| field.set_value(path.clone(), window, cx));
+                            if v.page != Page::Agents {
+                                v.start(Job::Work(A::Visit(Page::Agents)));
+                            }
+                            cx.notify();
+                        })),
                     );
                 }
-                for &(i, item) in group_items {
-                    list = list.child(self.agent_history_row(i, item, &weak, cx));
+                list = list.child(header);
+                if !collapsed {
+                    for &(i, item) in group_items {
+                        list = list.child(self.agent_history_row(i, item, &weak, cx));
+                    }
                 }
             }
             return area.child(list);

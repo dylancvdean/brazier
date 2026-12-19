@@ -116,11 +116,15 @@ An optional `note` is a string. Approval is not tool completion; continue
 reading events for the result. The daemon rechecks the approved arguments and
 its policy before execution.
 
-In `approve-for-me` permission mode, the run asks its model to review
-eligible sandboxed actions against the original user instructions. A clear
-approval grants one execution. Host, destructive, unisolated, and network
+In `approve-for-me` permission mode, the run emits `approval-required` first
+so the approval is visible immediately, then asks its model to review eligible
+sandboxed actions against the original user instructions. `approval-reviewed`
+with phase `started` means the reviewer is evaluating it; the user can still
+approve or deny the held approval at any time. A clear approval records one
+execution (`phase: "approved"`). Host, destructive, unisolated, and network
 elevations, an incomplete set of user instructions after compaction, and an
-unclear or failed review all fall back to a human decision.
+unclear or failed review are declined by the daemon (`phase: "declined"`) and
+the tool call is refused to the agent instead of waiting for an absent user.
 
 ## Stream and state
 
@@ -132,7 +136,7 @@ are presented one at a time.
 
 ### Delegation
 
-Powerful sessions with `spawn_subagent` enabled also expose four controls.
+Sessions with `spawn_subagent` enabled also expose four controls.
 Each child ID belongs to one parent run and has a separate transcript.
 Assign distinct files to concurrent writers.
 
@@ -251,7 +255,7 @@ data: {"type":"text-delta","sessionId":"session-id","runId":"client-run","timest
 | `subagent-started` | `toolCallId`, `childSessionId`, `childRunId`, `model`, `prompt` |
 | `subagent-completed` | `toolCallId`, `childSessionId`, `childRunId`, `status`, `summary`, `report` |
 | `approval-required` | `toolCallId`, `approval` (broker approval object) |
-| `approval-reviewed` | `toolCallId`, `approvalId`, `phase` (`started`, `approved`, `escalated`), optional `reason` |
+| `approval-reviewed` | `toolCallId`, `approvalId`, `phase` (`started`, `approved`, `declined`, `escalated`), optional `reason` |
 | `approval-resolved` | `toolCallId`, `approvalId`, `status`, `decidedBy` (`user`, `model-review`, `system`) |
 | `tool-completed` | `toolCallId`, `tool`, `environment`, `sandbox`, `output`, `truncated`, `changedPaths`, `durationMs`; optional or null `artifactId`, `exitCode`, `executionId` |
 | `tool-failed` | `toolCallId`, `tool`, `environment`, `sandbox`, `error`, `denied`, `durationMs` |

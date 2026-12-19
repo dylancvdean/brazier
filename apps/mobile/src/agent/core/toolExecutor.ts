@@ -246,6 +246,18 @@ export class AgentToolExecutor {
       }
 
       if (response.status === 'approval_required' && response.approval) {
+        this.approvalsRequested += 1
+        // Present the approval before any reviewer runs, so the user can see
+        // what is being checked and approve or deny it during the review.
+        this.event(request.runId, 'approval-required', {
+          toolCallId: request.toolCallId,
+          approval: response.approval
+        })
+        this.event(request.runId, 'elevation-requested', {
+          toolCallId: request.toolCallId,
+          approvalId: response.approval.id,
+          request: response.approval.elevation
+        })
         const decided =
           (await this.reviewForUser(request, response.approval)) ??
           (await this.awaitDecision(request, response.approval))
@@ -261,13 +273,16 @@ export class AgentToolExecutor {
           })
           continue
         }
+        const declinedByReview = decided.status === 'denied' && decided.note?.startsWith('Approve for me declined')
         return this.fail(
           request,
-          decided.status === 'denied'
-            ? `The user denied this action.${decided.note ? ` Note: ${decided.note}` : ''}`
-            : decided.status === 'cancelled'
-              ? 'The run was cancelled while this action waited for approval.'
-              : 'The approval request expired before anyone answered it.',
+          declinedByReview
+            ? `${decided.note}. Do not retry or rephrase this action; adapt or explain the blocker.`
+            : decided.status === 'denied'
+              ? `The user denied this action.${decided.note ? ` Note: ${decided.note}` : ''}`
+              : decided.status === 'cancelled'
+                ? 'The run was cancelled while this action waited for approval.'
+                : 'The approval request expired before anyone answered it.',
           true,
           response.duration_ms,
           response.sandbox,
@@ -333,16 +348,6 @@ export class AgentToolExecutor {
     request: ExecuteToolRequest,
     approval: AgentApproval
   ): Promise<DecidedApproval> {
-    this.approvalsRequested += 1
-    this.event(request.runId, 'approval-required', {
-      toolCallId: request.toolCallId,
-      approval
-    })
-    this.event(request.runId, 'elevation-requested', {
-      toolCallId: request.toolCallId,
-      approvalId: approval.id,
-      request: approval.elevation
-    })
     const decided = await this.waitForUser(request, approval)
     this.event(request.runId, 'approval-resolved', {
       toolCallId: request.toolCallId,
@@ -390,10 +395,45 @@ export class AgentToolExecutor {
     return { ...approval, status: 'cancelled' }
   }
 
+  private async declineReview(
+    request: ExecuteToolRequest,
+    approval: AgentApproval,
+    reason: string
+  ): Promise<DecidedApproval | undefined> {
+    this.event(request.runId, 'approval-reviewed', {
+      toolCallId: request.toolCallId,
+      approvalId: approval.id,
+      phase: 'declined',
+      reason
+    })
+    let decided: AgentApproval
+    try {
+      decided = await this.broker.decideApproval(
+        approval.id,
+        'deny',
+        'once',
+        `Approve for me declined: ${reason}`
+      )
+    } catch {
+      // The user may have answered while the reviewer was evaluating; let the
+      // normal wait read whatever the daemon actually recorded.
+      return undefined
+    }
+    if (decided.status !== 'denied') return undefined
+    this.event(request.runId, 'approval-resolved', {
+      toolCallId: request.toolCallId,
+      approvalId: approval.id,
+      status: 'denied',
+      decidedBy: 'model-review'
+    })
+    return decided
+  }
+
   /**
    * "Approve for me": let the session's model approve an in-scope request.
-   * Returns the decided approval when the model approved it, or `undefined`
-   * to put the request to the user as usual.
+   * Returns the decided approval when the model approved or declined it, or
+   * `undefined` when the normal user wait should resolve the approval (the
+   * reviewer is off, or the user already answered while it was evaluating).
    */
   private async reviewForUser(
     request: ExecuteToolRequest,
@@ -409,18 +449,8 @@ export class AgentToolExecutor {
     }
     if (!enabled) return undefined
 
-    const escalate = (reason: string): undefined => {
-      this.event(request.runId, 'approval-reviewed', {
-        toolCallId: request.toolCallId,
-        approvalId: approval.id,
-        phase: 'escalated',
-        reason
-      })
-      return undefined
-    }
-
     const eligibility = reviewEligibility(approval)
-    if (!eligibility.eligible) return escalate(eligibility.reason)
+    if (!eligibility.eligible) return this.declineReview(request, approval, eligibility.reason)
 
     this.event(request.runId, 'approval-reviewed', {
       toolCallId: request.toolCallId,
@@ -432,12 +462,11 @@ export class AgentToolExecutor {
       verdict = await reviewer.review(request, approval)
     } catch (cause) {
       if (request.signal?.aborted) return undefined
-      // A review that cannot run is not a refusal: the user is asked instead.
       const detail = cause instanceof Error ? cause.message : String(cause)
-      return escalate(`The review could not run (${detail}).`)
+      return this.declineReview(request, approval, `The review could not run (${detail}).`)
     }
     if (request.signal?.aborted) return undefined
-    if (verdict.decision !== 'approve') return escalate(verdict.reason)
+    if (verdict.decision !== 'approve') return this.declineReview(request, approval, verdict.reason)
 
     let decided: AgentApproval
     try {
@@ -447,15 +476,12 @@ export class AgentToolExecutor {
         'once',
         `Approved for you by model review: ${verdict.reason}`
       )
-    } catch (cause) {
+    } catch {
       // Usually the user answered first or the request expired; the normal
       // wait reads whatever the daemon actually recorded.
-      const detail = cause instanceof Error ? cause.message : String(cause)
-      return escalate(`The review approved this, but the approval could not be recorded (${detail}).`)
+      return undefined
     }
-    if (decided.status !== 'approved') {
-      return escalate('The approval was already decided elsewhere.')
-    }
+    if (decided.status !== 'approved') return undefined
     this.approvalsAutoApproved += 1
     this.event(request.runId, 'approval-reviewed', {
       toolCallId: request.toolCallId,

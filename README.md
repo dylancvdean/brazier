@@ -103,7 +103,7 @@ remote-code models, network tools, and code execution require explicit trust.
 Agent mode runs model-chosen commands on your machine. It runs on Brazier's
 built-in harness (broker + OS sandbox when available) and asks before anything writes,
 executes, or leaves the workspace. Two modes pick the tool surface: Simple
-exposes the standard set, and Powerful adds the extra tools you enable under
-Manage → Agent. Windows uses AppContainer and Job Object isolation; macOS uses
+exposes the standard set including delegation, and Powerful adds the extra tools
+you enable under Manage → Agent. Windows uses AppContainer and Job Object isolation; macOS uses
 Seatbelt and Linux uses Bubblewrap. `skip-permissions` mode exists and still
 refuses credential paths, but it removes the prompts.

@@ -428,6 +428,10 @@ impl SandboxBackend {
                 let mut env = env;
                 let cwd = sandbox_workspace_path(request);
                 env.insert("PWD".to_owned(), cwd.display().to_string());
+                env.insert(
+                    "XDG_CONFIG_HOME".to_owned(),
+                    "/tmp/brazier-scratch/config".to_owned(),
+                );
                 env.insert("TMPDIR".to_owned(), "/tmp/brazier-scratch".to_owned());
                 env.insert("TEMP".to_owned(), "/tmp/brazier-scratch".to_owned());
                 env.insert("TMP".to_owned(), "/tmp/brazier-scratch".to_owned());
@@ -494,6 +498,45 @@ fn which(program: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+/// Host toolchain directories missing from a Finder-launched app's minimal
+/// PATH. On macOS this uses the active developer directory (the same
+/// `/var/db/xcode_select_link` that `xcode-select` manages) and prefers its
+/// real toolchain binaries over `/usr/bin`'s xcrun shims.
+fn toolchain_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        let developer = std::fs::read_link("/var/db/xcode_select_link")
+            .ok()
+            .filter(|path| path.is_dir())
+            .or_else(|| {
+                [
+                    PathBuf::from("/Applications/Xcode.app/Contents/Developer"),
+                    PathBuf::from("/Library/Developer/CommandLineTools"),
+                ]
+                .into_iter()
+                .find(|path| path.is_dir())
+            });
+        if let Some(developer) = developer {
+            for relative in ["Toolchains/XcodeDefault.xctoolchain/usr/bin", "usr/bin"] {
+                let path = developer.join(relative);
+                if path.is_dir() {
+                    paths.push(path);
+                }
+            }
+        }
+    }
+    if let Some(home) = home_directory() {
+        for relative in [".cargo/bin", ".local/bin"] {
+            let path = home.join(relative);
+            if path.is_dir() {
+                paths.push(path);
+            }
+        }
+    }
+    paths
+}
+
 /// Build the child environment: inherit, drop secrets, then apply the caller's
 /// explicit additions. The secret filter also rejects names supplied via
 /// `extra`: callers cannot smuggle credentials past [`is_secret_env`] or the
@@ -513,7 +556,32 @@ pub fn filtered_env(
         }
         env.insert(key, value);
     }
+    // Finder-launched apps start with a minimal PATH. Prepend the user's
+    // toolchains (including direct Apple toolchain paths so `/usr/bin/git` and
+    // `cc` shims do not need xcrun's host cache) while keeping the inherited
+    // PATH underneath.
+    let current: Vec<PathBuf> = env
+        .get("PATH")
+        .map(|path| std::env::split_paths(path).collect())
+        .unwrap_or_default();
+    let mut paths: Vec<PathBuf> = toolchain_paths()
+        .into_iter()
+        .filter(|path| !current.contains(path))
+        .collect();
+    if !paths.is_empty() {
+        paths.extend(current);
+        if let Ok(joined) = std::env::join_paths(paths) {
+            env.insert("PATH".to_owned(), joined.to_string_lossy().into_owned());
+        }
+    }
     env.insert("PWD".to_owned(), request.cwd.display().to_string());
+    // Match Bubblewrap's hidden `$HOME`: keep global tool config out of the
+    // jail so Cargo/libgit2 does not probe `$HOME/.config/git` and fail on a
+    // denied read. Repo-local config and `.git/info/exclude` still work.
+    env.insert(
+        "XDG_CONFIG_HOME".to_owned(),
+        request.scratch.join("config").display().to_string(),
+    );
     env.insert("TMPDIR".to_owned(), request.scratch.display().to_string());
     env.insert("TEMP".to_owned(), request.scratch.display().to_string());
     env.insert("TMP".to_owned(), request.scratch.display().to_string());
@@ -764,6 +832,7 @@ const SEATBELT_SYSTEM_READ_PATHS: &[&str] = &[
 pub(crate) const HOME_TOOLCHAIN_PATHS: &[&str] = &[
     ".cargo",
     ".rustup",
+    ".local/bin",
     ".local/share/uv",
     ".cache/uv",
     ".cache/pip",
@@ -773,6 +842,7 @@ pub(crate) const HOME_TOOLCHAIN_PATHS: &[&str] = &[
     ".node",
     ".bun",
     ".local/share/pnpm",
+    "Library/Caches/ort.pyke.io",
 ];
 
 /// Generate a Seatbelt profile.
@@ -1160,8 +1230,12 @@ mod tests {
             env.get("AGENT_SANDBOX_PLAIN").map(String::as_str),
             Some("fine")
         );
-        // Scratch replaces the host temp directory.
+        // Scratch replaces the host temp and config directories.
         assert_eq!(env.get("TMPDIR").map(String::as_str), Some("/tmp/scratch"));
+        assert_eq!(
+            env.get("XDG_CONFIG_HOME").map(String::as_str),
+            Some("/tmp/scratch/config")
+        );
         assert_eq!(
             env.get("GIT_TERMINAL_PROMPT").map(String::as_str),
             Some("0")

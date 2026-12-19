@@ -278,6 +278,7 @@ struct Desktop {
     agent_images: Vec<domains::agents::AgentImage>,
     agent_audio: Vec<std::path::PathBuf>,
     agent_rename_id: Option<String>,
+    agent_collapsed_folders: std::collections::HashSet<String>,
     last_agent_session: Option<String>,
     agent_background_outcome: Option<String>,
     agent_outcomes: std::collections::HashMap<String, String>,
@@ -1256,6 +1257,7 @@ impl Desktop {
             agent_images: Vec::new(),
             agent_audio: Vec::new(),
             agent_rename_id: None,
+            agent_collapsed_folders: Default::default(),
             last_agent_session: None,
             agent_background_outcome: None,
             agent_outcomes: Default::default(),
@@ -2394,23 +2396,21 @@ impl Desktop {
                         .to_owned();
                     self.agent_approval_reviews
                         .insert(approval_id.clone(), event.clone());
-                    if phase != "reviewing" {
-                        let block = json!({
-                            "kind": "approval",
-                            "approval_id": approval_id,
-                            "tool": tool,
-                            "phase": phase,
-                            "decision": event["decision"],
-                            "auto_approved": event["autoApproved"],
-                            "reason": reason,
-                        });
-                        if let Some(existing) = self.agent_live_blocks.iter_mut().find(|block| {
-                            block["kind"] == "approval" && block["approval_id"] == approval_id
-                        }) {
-                            *existing = block;
-                        } else {
-                            self.agent_live_blocks.push(block);
-                        }
+                    let block = json!({
+                        "kind": "approval",
+                        "approval_id": approval_id,
+                        "tool": tool,
+                        "phase": phase,
+                        "decision": event["decision"],
+                        "auto_approved": event["autoApproved"],
+                        "reason": reason,
+                    });
+                    if let Some(existing) = self.agent_live_blocks.iter_mut().find(|block| {
+                        block["kind"] == "approval" && block["approval_id"] == approval_id
+                    }) {
+                        *existing = block;
+                    } else {
+                        self.agent_live_blocks.push(block);
                     }
                 }
             }
@@ -2434,6 +2434,7 @@ impl Desktop {
                     .unwrap_or_default()
                     .to_owned();
                 let status = text(&event["status"]);
+                let note = event["note"].as_str().unwrap_or_default().to_owned();
                 if !approval_id.is_empty() {
                     if let Some(existing) = self.agent_live_blocks.iter_mut().find(|block| {
                         block["kind"] == "approval" && block["approval_id"] == approval_id
@@ -2441,6 +2442,9 @@ impl Desktop {
                         existing["status"] = json!(status);
                         if !decided_by.is_empty() {
                             existing["decided_by"] = json!(decided_by.clone());
+                        }
+                        if !note.is_empty() {
+                            existing["note"] = json!(note.clone());
                         }
                     } else {
                         let tool = text(&event["tool"]);
@@ -2451,6 +2455,7 @@ impl Desktop {
                             "phase": status,
                             "status": status,
                             "decided_by": decided_by,
+                            "note": note,
                         }));
                     }
                 }

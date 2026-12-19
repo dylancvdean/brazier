@@ -89,12 +89,15 @@ test('marks a refused call as denied and an errored one as failed', () => {
   assert.deepEqual(view.timeline.map((entry) => entry.status), ['denied', 'failed']);
 });
 
-test('shows "Approve for me" reviewing, approving and escalating', () => {
+test('shows "Approve for me" reviewing, approving, declining and escalating', () => {
   const start: AgentEvent = { ...base(), type: 'tool-started', toolCallId: 'c', tool: 't', args: {}, environment: 'sandbox', sandbox };
-  const review = (phase: 'started' | 'approved' | 'escalated'): AgentEvent =>
+  const review = (phase: 'started' | 'approved' | 'declined' | 'escalated'): AgentEvent =>
     ({ ...base(), type: 'approval-reviewed', toolCallId: 'c', approvalId: 'a', phase, reason: 'in scope' });
   assert.equal(reduce([start, review('started')]).timeline[0]?.status, 'reviewing');
+  assert.match(reduce([start, review('started')]).timeline[0]?.reviewNote ?? '', /approve or deny it now/);
   assert.equal(reduce([start, review('approved')]).timeline[0]?.reviewNote, 'Approved for you: in scope');
+  assert.equal(reduce([start, review('declined')]).timeline[0]?.status, 'failed');
+  assert.match(reduce([start, review('declined')]).timeline[0]?.reviewNote ?? '', /Reviewer declined: in scope/);
   assert.equal(reduce([start, review('escalated')]).timeline[0]?.status, 'awaiting-approval');
 });
 

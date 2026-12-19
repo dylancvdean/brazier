@@ -12937,8 +12937,8 @@ fn validate_agent_enabled_tools(data_dir: &std::path::Path, enabled: &[String]) 
     }
 }
 
-/// Whether Simple mode offers a tool: the pi-shaped core, and the MCP tools
-/// the operator enabled, which are the counterpart of pi's extension tools.
+/// Whether Simple mode offers a tool: the standard core (pi tools, permission
+/// requests and delegation), and the MCP tools the operator enabled.
 fn is_simple_mode_tool(name: &str) -> bool {
     crate::agent_tools::SIMPLE_TOOLS.contains(&name)
         || crate::agent_tools::OPT_IN_TOOLS.contains(&name)
@@ -12946,9 +12946,9 @@ fn is_simple_mode_tool(name: &str) -> bool {
 }
 
 /// The tool names a session gets by default for a given mode. `simple` is the
-/// pi-shaped core (pi's tools, plus `request_permission`). `powerful` is a
-/// superset: the same core, every other Brazier tool, and the power tools the
-/// operator enabled.
+/// standard core (pi's tools, `request_permission` and `spawn_subagent`).
+/// `powerful` is a superset: the same core, every other Brazier tool, and the
+/// power tools the operator enabled.
 fn default_enabled_tools(
     runtime_id: &str,
     enabled_power_tools: &[String],
@@ -12978,7 +12978,7 @@ fn default_enabled_tools(
     tools
 }
 
-/// `simple` mode exposes only the pi-shaped core, even through an explicit
+/// `simple` mode exposes only the standard core, even through an explicit
 /// per-session tool list. `powerful` accepts any known tool. A tool the
 /// session already has (`grandfathered`) stays allowed, so a session created
 /// before Simple mode was narrowed can still be edited.
@@ -15719,6 +15719,413 @@ mod tests {
             assert!(sse.contains(&format!("event: {kind}")), "{sse}");
         }
         assert!(!workspace.path().join("hello.txt").exists());
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn approve_for_me_reviews_and_runs_without_waiting_on_a_person() {
+        let dir = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        if !state.agent_broker.capabilities().isolated {
+            return;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let inference = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(request): Json<Value>| async move {
+                let messages = request["messages"].as_array().unwrap();
+                let review = messages.iter().any(|message| {
+                    message["role"] == "system"
+                        && message["content"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("You review actions that an AI coding agent"))
+                });
+                if review {
+                    assert_eq!(request["max_tokens"], 1024);
+                    let chunk = json!({"choices":[{"index":0,"delta":{"content":"{\"decision\":\"approve\",\"reason\":\"The user asked to write a file.\"}"},"finish_reason":"stop"}]});
+                    return (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                    );
+                }
+                let delta = if messages.iter().any(|message| message["role"] == "tool") {
+                    json!({"content":"The file was written."})
+                } else {
+                    assert!(request["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "write"));
+                    json!({"tool_calls":[{
+                        "index":0,"id":"call-write","type":"function",
+                        "function":{"name":"write","arguments":"{\"path\":\"hello.txt\",\"content\":\"hi\"}"}
+                    }]})
+                };
+                let reason = if delta.get("tool_calls").is_some() { "tool_calls" } else { "stop" };
+                let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                )
+            }),
+        );
+        let mock = tokio::spawn(async move { axum::serve(listener, inference).await.unwrap() });
+        remote::upsert(
+            &state.data_dir,
+            remote::StoredConnection {
+                id: "test".into(),
+                label: "Test".into(),
+                base_url: format!("http://{address}/v1"),
+                api_key: None,
+                enabled: true,
+                llama_cpp_compatible: false,
+                certificate_sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        let app = router(state.clone());
+        let (status, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "workspace_path": workspace.path().display().to_string(),
+                "model": remote::model_id("test", "dummy"),
+                "permission_mode": "approve-for-me"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        let session_id = session["id"].as_str().unwrap();
+        let runs = format!("/api/v1/agent/sessions/{session_id}/runs");
+        let run = format!("{runs}/review-run");
+        let (status, started) = json_request(
+            &app,
+            "POST",
+            &runs,
+            json!({"runId":"review-run","text":"Write hello.txt"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        let completed = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (status, current) = get_request(&app, &run).await;
+                assert_eq!(status, StatusCode::OK, "{current}");
+                assert_ne!(current["status"], "failed", "{current}");
+                if current["status"] == "completed" {
+                    break current;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(completed["status"], "completed");
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("hello.txt")).unwrap(),
+            "hi"
+        );
+        let (_, executions) = get_request(
+            &app,
+            &format!("/api/v1/agent/sessions/{session_id}/tool-executions"),
+        )
+        .await;
+        let executions = executions["data"].as_array().unwrap();
+        assert_eq!(executions.len(), 1, "{executions:?}");
+        let approval_id = executions[0]["approval_id"].as_str().unwrap();
+        let approval = state.db.approval(approval_id).await.unwrap();
+        assert_eq!(approval.status.as_str(), "consumed");
+        assert!(
+            approval
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("Approved for you by model review"))
+        );
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn approve_for_me_shows_the_review_and_lets_the_user_decide_first() {
+        let dir = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        if !state.agent_broker.capabilities().isolated {
+            return;
+        }
+        let review_started = Arc::new(tokio::sync::Notify::new());
+        let release_review = Arc::new(tokio::sync::Notify::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let inference = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let review_started = review_started.clone();
+                let release_review = release_review.clone();
+                move |Json(request): Json<Value>| {
+                    let review_started = review_started.clone();
+                    let release_review = release_review.clone();
+                    async move {
+                        let messages = request["messages"].as_array().unwrap();
+                        let review = messages.iter().any(|message| {
+                            message["role"] == "system"
+                                && message["content"]
+                                    .as_str()
+                                    .is_some_and(|text| text.contains("You review actions"))
+                        });
+                        let chunk = if review {
+                            review_started.notify_one();
+                            release_review.notified().await;
+                            json!({"choices":[{"index":0,"delta":{"content":"{\"decision\":\"approve\",\"reason\":\"In scope.\"}"},"finish_reason":"stop"}]})
+                        } else {
+                            let delta = if messages.iter().any(|message| message["role"] == "tool") {
+                                json!({"content":"The file was written."})
+                            } else {
+                                json!({"tool_calls":[{
+                                    "index":0,"id":"call-write","type":"function",
+                                    "function":{"name":"write","arguments":"{\"path\":\"user-wins.txt\",\"content\":\"ok\"}"}
+                                }]})
+                            };
+                            let reason = if delta.get("tool_calls").is_some() { "tool_calls" } else { "stop" };
+                            json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]})
+                        };
+                        (
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                        )
+                    }
+                }
+            }),
+        );
+        let mock = tokio::spawn(async move { axum::serve(listener, inference).await.unwrap() });
+        remote::upsert(
+            &state.data_dir,
+            remote::StoredConnection {
+                id: "test".into(),
+                label: "Test".into(),
+                base_url: format!("http://{address}/v1"),
+                api_key: None,
+                enabled: true,
+                llama_cpp_compatible: false,
+                certificate_sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        let app = router(state.clone());
+        let (_, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "workspace_path": workspace.path().display().to_string(),
+                "model": remote::model_id("test", "dummy"),
+                "permission_mode": "approve-for-me"
+            }),
+        )
+        .await;
+        let session_id = session["id"].as_str().unwrap();
+        let runs = format!("/api/v1/agent/sessions/{session_id}/runs");
+        let run = format!("{runs}/user-wins");
+        let (status, started) = json_request(
+            &app,
+            "POST",
+            &runs,
+            json!({"runId":"user-wins","text":"Write user-wins.txt"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        tokio::time::timeout(Duration::from_secs(5), review_started.notified())
+            .await
+            .expect("reviewer started");
+
+        // While the reviewer is still evaluating, the held approval is visible
+        // and the run is awaiting a decision that the user may supply first.
+        let (_, pending) = get_request(
+            &app,
+            &format!("/api/v1/agent/sessions/{session_id}/approvals"),
+        )
+        .await;
+        let pending = pending["data"].as_array().unwrap();
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        let approval_id = pending[0]["id"].as_str().unwrap();
+        let (_, current) = get_request(&app, &run).await;
+        assert_eq!(current["status"], "awaiting-approval", "{current}");
+        let events = state.db.agent_run_events("user-wins", 0).await.unwrap();
+        let kinds: Vec<&str> = events
+            .iter()
+            .filter_map(|event| event["type"].as_str())
+            .collect();
+        let required = kinds
+            .iter()
+            .position(|kind| *kind == "approval-required")
+            .expect("approval-required");
+        let started = kinds
+            .iter()
+            .position(|kind| *kind == "approval-reviewed")
+            .expect("approval-reviewed");
+        assert!(required < started, "{kinds:?}");
+        assert_eq!(events[started]["phase"], "started");
+
+        let (status, decided) = json_request(
+            &app,
+            "POST",
+            &format!("{run}/approvals/{approval_id}"),
+            json!({
+                "decision":"approve",
+                "scope":"once",
+                "expected_execution_location": pending[0]["execution_location"],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        assert_eq!(decided["status"], "approved");
+        let completed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (_, current) = get_request(&app, &run).await;
+                assert_ne!(current["status"], "failed", "{current}");
+                if current["status"] == "completed" {
+                    break current;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("user decision releases the run promptly");
+        assert_eq!(completed["status"], "completed");
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("user-wins.txt")).unwrap(),
+            "ok"
+        );
+        let events = state.db.agent_run_events("user-wins", 0).await.unwrap();
+        let reviewed = events
+            .iter()
+            .filter(|event| event["type"] == "approval-reviewed")
+            .collect::<Vec<_>>();
+        assert_eq!(reviewed.len(), 1, "{reviewed:?}");
+        assert_eq!(reviewed[0]["phase"], "started");
+        let resolved = events
+            .iter()
+            .find(|event| event["type"] == "approval-resolved")
+            .expect("approval-resolved");
+        assert_eq!(resolved["status"], "approved");
+        assert_eq!(resolved["decidedBy"], "user");
+        assert_eq!(resolved["autoApproved"], false);
+        release_review.notify_waiters();
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn approve_for_me_declines_without_waiting_for_an_absent_user() {
+        let dir = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        if !state.agent_broker.capabilities().isolated {
+            return;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let inference = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(request): Json<Value>| async move {
+                let messages = request["messages"].as_array().unwrap();
+                let review = messages.iter().any(|message| {
+                    message["role"] == "system"
+                        && message["content"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("You review actions"))
+                });
+                let delta = if review {
+                    json!({"content":"{\"decision\":\"ask_user\",\"reason\":\"Not in the user's instructions.\"}"})
+                } else if let Some(tool) = messages.iter().find(|message| message["role"] == "tool") {
+                    let output = tool["content"].as_str().unwrap_or_default();
+                    assert!(
+                        output.contains("Approve for me declined this action: Not in the user's instructions."),
+                        "{output}"
+                    );
+                    assert!(output.contains("Do not retry"), "{output}");
+                    json!({"content":"I could not write the file because the reviewer declined it."})
+                } else {
+                    json!({"tool_calls":[{
+                        "index":0,"id":"call-write","type":"function",
+                        "function":{"name":"write","arguments":"{\"path\":\"declined.txt\",\"content\":\"no\"}"}
+                    }]})
+                };
+                let reason = if delta.get("tool_calls").is_some() { "tool_calls" } else { "stop" };
+                let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                )
+            }),
+        );
+        let mock = tokio::spawn(async move { axum::serve(listener, inference).await.unwrap() });
+        remote::upsert(
+            &state.data_dir,
+            remote::StoredConnection {
+                id: "test".into(),
+                label: "Test".into(),
+                base_url: format!("http://{address}/v1"),
+                api_key: None,
+                enabled: true,
+                llama_cpp_compatible: false,
+                certificate_sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        let app = router(state.clone());
+        let (_, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "workspace_path": workspace.path().display().to_string(),
+                "model": remote::model_id("test", "dummy"),
+                "permission_mode": "approve-for-me"
+            }),
+        )
+        .await;
+        let session_id = session["id"].as_str().unwrap();
+        let runs = format!("/api/v1/agent/sessions/{session_id}/runs");
+        let run = format!("{runs}/declined-run");
+        let (status, started) = json_request(
+            &app,
+            "POST",
+            &runs,
+            json!({"runId":"declined-run","text":"Write declined.txt"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        let completed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (_, current) = get_request(&app, &run).await;
+                assert_ne!(current["status"], "failed", "{current}");
+                if current["status"] == "completed" {
+                    break current;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("declined review finishes without user input");
+        assert_eq!(completed["status"], "completed");
+        assert!(!workspace.path().join("declined.txt").exists());
+        let events = state.db.agent_run_events("declined-run", 0).await.unwrap();
+        let reviewed = events
+            .iter()
+            .find(|event| event["type"] == "approval-reviewed" && event["phase"] == "declined")
+            .expect("reviewer declined event");
+        assert_eq!(reviewed["reason"], "Not in the user's instructions.");
+        let resolved = events
+            .iter()
+            .find(|event| event["type"] == "approval-resolved")
+            .expect("approval-resolved");
+        assert_eq!(resolved["status"], "denied");
+        assert_eq!(resolved["decidedBy"], "model-review");
+        let failed = events
+            .iter()
+            .find(|event| event["type"] == "tool-failed")
+            .expect("tool-failed");
+        assert_eq!(failed["denied"], true);
         mock.abort();
     }
 
@@ -20273,6 +20680,10 @@ mod tests {
         assert!(
             !simple_tools.iter().any(|entry| entry == "web_search"),
             "simple mode must not expose power tools"
+        );
+        assert!(
+            simple_tools.iter().any(|entry| entry == "spawn_subagent"),
+            "simple mode must expose delegation"
         );
 
         let (_, powerful_session) = json_request(
