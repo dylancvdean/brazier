@@ -112,7 +112,7 @@ export function agentErrorText(message: string): string {
 }
 
 export function argsPreview(tool: string, args: Record<string, unknown>): string {
-  if (typeof args.prompt === 'string' && tool === 'spawn_subagent') return args.prompt.trim().slice(0, 80);
+  if (tool === 'spawn_subagent') return Array.isArray(args.prompts) ? 'Delegate ' + args.prompts.length + ' tasks' : 'Delegate task';
   if (typeof args.command === 'string') return args.command;
   if (typeof args.path === 'string') return args.path;
   if (typeof args.from === 'string' && typeof args.to === 'string') return `${args.from} → ${args.to}`;
@@ -244,7 +244,7 @@ export function applyEvent(view: AgentView, event: AgentEvent): AgentView {
   const patch = patchRun(event.runId);
   switch (event.type) {
     case 'run-interrupted':
-      return { ...view, running: false, streaming: '', reasoning: '', progress: '', approvals: [] };
+      return stopped({ ...view, streaming: '' }, event.timestamp);
     case 'run-resumed':
     case 'run-started':
       return { ...view, running: true, summary: null, streaming: '', reasoning: '', progress: '', error: '' };
@@ -258,12 +258,12 @@ export function applyEvent(view: AgentView, event: AgentEvent): AgentView {
         ? { ...view, progress: '', reasoning: view.reasoning + event.delta }
         : { ...view, progress: '', streaming: view.streaming + event.delta };
     case 'tool-started': {
-      if (event.tool === 'spawn_subagent') return view;
+      if (event.tool === 'spawn_subagent') return { ...view, progress: '' };
       // The call is announced again once approved; keep the note of a review that approved it.
       const sameCall = (entry: TimelineEntry) => entry.toolCallId === event.toolCallId && entry.runId === event.runId;
       const reviewed = view.timeline.find(entry => sameCall(entry) && entry.status === 'running');
       return {
-        ...view, timeline: [...view.timeline.filter(entry => !sameCall(entry)), {
+        ...view, progress: '', timeline: [...view.timeline.filter(entry => !sameCall(entry)), {
           runId: event.runId, toolCallId: event.toolCallId, tool: event.tool, args: event.args, environment: event.environment,
           status: 'running', sandbox: event.sandbox, timestamp: event.timestamp,
           ...(reviewed?.reviewNote ? { reviewNote: reviewed.reviewNote } : {}),
@@ -285,11 +285,19 @@ export function applyEvent(view: AgentView, event: AgentEvent): AgentView {
     case 'approval-required': {
       const approvals = view.approvals.some((entry) => entry.id === event.approval.id)
         ? view.approvals : [...view.approvals, event.approval];
-      return patch({ ...view, approvals }, event.toolCallId,
+      return patch({ ...view, approvals, progress: '' }, event.toolCallId,
         { status: 'awaiting-approval', environment: event.approval.environment });
     }
-    case 'approval-resolved':
-      return { ...view, approvals: view.approvals.filter((entry) => entry.id !== event.approvalId) };
+    case 'approval-resolved': {
+      const next = { ...view, approvals: view.approvals.filter(entry => entry.id !== event.approvalId) };
+      const entry = view.timeline.findLast(item => item.toolCallId === event.toolCallId &&
+        (!item.runId || item.runId === event.runId));
+      // A replay can include a resolution for a call already completed in the snapshot.
+      if (!entry || !['awaiting-approval', 'reviewing'].includes(entry.status)) return next;
+      const status = event.status === 'approved' || event.status === 'consumed' ? 'running'
+        : event.status === 'denied' ? 'denied' : 'failed';
+      return patch(next, event.toolCallId, { status, reviewNote: undefined });
+    }
     case 'tool-completed':
       return patch(view, event.toolCallId, {
         status: 'completed', environment: event.environment, sandbox: event.sandbox, output: event.output,
@@ -312,7 +320,7 @@ export function applyEvent(view: AgentView, event: AgentEvent): AgentView {
         : event.type === 'subagent-recovery' && event.recoveryState === 'needs-review' ? 'interrupted'
         : legacy?.status === 'awaiting-approval' ? 'awaiting-approval' : 'running');
       const child: Delegation = {
-        ...(restart ? { role: prior?.role, task: prior?.task } : prior),
+        ...(restart ? { name: prior?.name, role: prior?.role, task: prior?.task } : prior),
         ...event, parentRunId: event.parentRunId ?? event.runId, status,
       };
       if (legacy?.tool) child.toolActivity = [{ tool: legacy.tool, status: legacy.status }];
@@ -367,3 +375,12 @@ export function summaryLine(summary: AgentRunSummary): string {
 export type ExecutionLocationLine = Pick<ExecutionLocation, 'daemon_display_name' | 'platform' | 'arch'>;
 export const locationLine = (location: ExecutionLocationLine) =>
   `${location.daemon_display_name} · ${location.platform}/${location.arch}`;
+
+// Matches brazier_protocol::agent_types::subagent_name, including replayed sessions.
+export function subagentName(id: string): string {
+  const names = ['Ash', 'Birch', 'Cedar', 'Elm', 'Fern', 'Iris', 'Jade', 'Lark',
+    'Maple', 'Nova', 'Oak', 'Pine', 'Reed', 'Sage', 'Vale', 'Wren'];
+  if (!/^[a-f0-9]{4}/i.test(id)) return 'Agent ' + id.slice(0, 6);
+  const seed = parseInt(id.slice(0, 4), 16);
+  return names[seed >> 12] + ' ' + String(seed & 0xfff).padStart(3, '0');
+}

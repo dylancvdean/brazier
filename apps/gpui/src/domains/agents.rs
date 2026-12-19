@@ -91,11 +91,18 @@ pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<De
     match &view.page {
         Page::Agents => pane.child(view.workspace_scroll().child(view.new_agent(cx))),
         Page::Zots => pane.child(view.workspace_scroll().child(view.zots_workspace(window, cx))),
-        Page::Agent(id) => pane.child(view.agent_header(id, cx))
-            .child(view.workspace_scroll().child(view.agents_panel(
-                column().id("agent-timeline").w_full().max_w(px(WORKSPACE_WIDTH)).p(px(space::LG)).gap(px(space::MD)).flex_shrink_0(), cx,
-            )))
-            .child(view.agent_composer(cx)),
+        Page::Agent(id) => {
+            let timeline = column().id("agent-timeline").w_full().max_w(px(WORKSPACE_WIDTH))
+                .p(px(space::LG)).gap(px(space::MD)).flex_shrink_0();
+            let chat = column().flex_1().min_w_0().h_full()
+                .child(view.agent_header(id, cx))
+                .child(view.workspace_scroll().child(view.agents_panel(timeline, cx)))
+                .child(view.agent_composer(cx));
+            pane.child(row().size_full().min_h_0().child(chat)
+                .when(view.agent_team_open && !view.agent_subagents.is_empty(), |r| {
+                    r.child(view.agent_team(cx))
+                }))
+        }
         _ => unreachable!(),
     }
 }
@@ -296,6 +303,16 @@ impl Desktop {
                             })),
                     ))
                     .child(div().flex_1())
+                    .when(!self.agent_subagents.is_empty(), |r| {
+                        let pending = self.agent_subagents.iter().filter(|c| c["status"] == "awaiting-approval").count();
+                        let label = if pending > 0 { format!("Subagents · {pending} pending") }
+                            else { format!("Subagents · {}", self.agent_subagents.len()) };
+                        r.child(control("toggle-team", label, self.agent_team_open, cx)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.agent_team_open = !v.agent_team_open;
+                                cx.notify();
+                            })))
+                    })
                     .when(has_messages, |r| r.child(
                         task("compact-agent", "Compact context", A::CompactAgent(id.to_owned()), cx)
                             .disabled(self.busy || active)
@@ -1097,10 +1114,6 @@ impl Desktop {
                         }
                         bi += 1;
                     }
-                    "progress" => {
-                        body = body.child(caption(text(&block["message"]), cx));
-                        bi += 1;
-                    }
                     "tool" => {
                         let start = bi;
                         let mut end = bi;
@@ -1288,27 +1301,6 @@ impl Desktop {
                     cx,
                 ));
             }
-            let mut groups = Vec::<(&str, Vec<usize>)>::new();
-            for (index, child) in self.agent_subagents.iter().enumerate() {
-                let run = child["parentRunId"].as_str().unwrap_or_default();
-                if let Some((_, children)) = groups.iter_mut().find(|(id, _)| *id == run) {
-                    children.push(index);
-                } else {
-                    groups.push((run, vec![index]));
-                }
-            }
-            for (run, children) in groups {
-                let title = if run.is_empty() {
-                    "Delegated tasks".to_owned()
-                } else {
-                    format!("Delegated tasks · Run {}", run.chars().take(8).collect::<String>())
-                };
-                let mut tree = column().gap_2().pl_3().border_l_1().border_color(cx.theme().border);
-                for index in children {
-                    tree = tree.child(self.agent_subagent_card(index, &self.agent_subagents[index], cx));
-                }
-                body = body.child(caption(title, cx)).child(tree);
-            }
             if let Some(summary) = &self.agent_run_summary {
                 body = body.child(self.agent_summary_panel(summary, cx));
             }
@@ -1377,12 +1369,47 @@ impl Desktop {
         body
     }
 
+    fn agent_team(&self, cx: &Context<Self>) -> Div {
+        let mut body = column().gap_2().p_3();
+        let mut groups = Vec::<(&str, Vec<usize>)>::new();
+        for (index, child) in self.agent_subagents.iter().enumerate() {
+            let run = child["parentRunId"].as_str().unwrap_or_default();
+            if let Some((_, children)) = groups.iter_mut().find(|(id, _)| *id == run) {
+                children.push(index);
+            } else {
+                groups.push((run, vec![index]));
+            }
+        }
+        for (run, children) in groups {
+            let title = if run.is_empty() {
+                "Delegated tasks".to_owned()
+            } else {
+                format!("Run {}", run.chars().take(8).collect::<String>())
+            };
+            let mut tree = column().gap_2().pl_3().border_l_1().border_color(cx.theme().border);
+            for index in children {
+                tree = tree.child(self.agent_subagent_card(index, &self.agent_subagents[index], cx));
+            }
+            body = body.child(caption(title, cx)).child(tree);
+        }
+        column().w(px(336.)).flex_shrink_0().h_full().border_l_1().border_color(cx.theme().border)
+            .child(row().p_3().justify_between().child("Subagents").child(
+                control("close-team", "Close", false, cx).on_click(cx.listener(|v, _, _, cx| {
+                    v.agent_team_open = false;
+                    cx.notify();
+                }))
+            ))
+            .child(div().id("agent-team-scroll").flex_1().min_h_0().overflow_y_scroll().child(body))
+    }
+
     fn agent_subagent_card(&self, index: usize, subagent: &Value, cx: &Context<Self>) -> Div {
         let key = subagent["childSessionId"]
             .as_str()
             .or_else(|| subagent["toolCallId"].as_str())
             .unwrap_or_default()
             .to_owned();
+        let name = subagent["name"].as_str().map(str::to_owned)
+            .unwrap_or_else(|| brazier_protocol::agent_types::subagent_name(&key));
         let expanded = self.agent_expanded_subagents.contains(&key);
         let status = text(&subagent["status"]);
         let model = text(&subagent["model"]);
@@ -1428,23 +1455,12 @@ impl Desktop {
                                 Glyph::ChevronRight
                             }).small().text_color(cx.theme().muted_foreground))
                             .child(Icon::new(Glyph::GitBranch).small().text_color(cx.theme().primary))
-                            .child(div().font_weight(FontWeight::MEDIUM).child(role))
-                            .when(!model.is_empty(), |r| r.child(caption(model_name(&model), cx)))
+                            .child(div().font_weight(FontWeight::MEDIUM).min_w_0().truncate().child(name))
                             .child(crate::ember::badge(
                                 crate::panels::agent_status_label(if status.is_empty() { "running" } else { &status }),
                                 tone,
                                 cx,
-                            ))
-                            .child(div().flex_1())
-                            .when(!files.is_empty(), |r| {
-                                r.child(caption(format!("{} files changed", files.len()), cx))
-                            })
-                            .when(!tools.is_empty(), |r| {
-                                r.child(caption(format!("{} tools", tools.len()), cx))
-                            })
-                            .when(!approvals.is_empty(), |r| {
-                                r.child(caption(format!("{} pending approvals", approvals.len()), cx))
-                            }),
+                            )),
                     )
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if !v.agent_expanded_subagents.remove(&toggle_key) {
@@ -1453,17 +1469,23 @@ impl Desktop {
                         cx.notify();
                     })),
             )
-            .when(!prompt.is_empty(), |d| {
-                if expanded {
-                    d.child(caption("Prompt", cx))
-                        .child(div().text_size(px(type_scale::BODY)).child(prompt.clone()))
-                } else {
-                    d.child(crate::ember::ellipsis(
-                        ("agent-subagent-prompt", index),
-                        prompt.clone(),
-                        cx,
-                    ))
-                }
+            .child(row().gap_2().flex_wrap()
+                .child(caption(role, cx))
+                .when(expanded && !model.is_empty(), |r| r.child(caption(model_name(&model), cx)))
+                .child(div().flex_1())
+                .when(!files.is_empty(), |r| {
+                    r.child(caption(format!("{} files changed", files.len()), cx))
+                })
+                .when(!tools.is_empty(), |r| {
+                    r.child(caption(format!("{} tools", tools.len()), cx))
+                })
+                .when(!approvals.is_empty(), |r| {
+                    r.child(caption(format!("{} pending approvals", approvals.len()), cx))
+                }),
+            )
+            .when(expanded && !prompt.is_empty(), |d| {
+                d.child(caption("Assignment", cx))
+                    .child(div().text_size(px(type_scale::BODY)).child(prompt))
             });
         if !recovery.is_empty() && recovery != status {
             card_div = card_div.child(caption(
@@ -1850,7 +1872,7 @@ impl Desktop {
     }
 
     fn agent_tool_preview(&self, name: &str, preview: &str, cx: &Context<Self>) -> Div {
-        let preview = preview.trim().to_owned();
+        let preview = if name == "spawn_subagent" { "Delegate task" } else { preview.trim() }.to_owned();
         card(cx, radius::GROUP)
             .p(px(space::MD))
             .flex()

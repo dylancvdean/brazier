@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  agentErrorText, applyEvent, argsPreview, canSendFollowup, emptyView, permissionModesFor, runWasInterrupted, selectableTools, unsentPrompt, summaryLine,
+  subagentName, agentErrorText, applyEvent, argsPreview, canSendFollowup, emptyView, permissionModesFor, runWasInterrupted, selectableTools, unsentPrompt, summaryLine,
   transcriptRows, viewFromDetail, type AgentApproval, type AgentEvent, type AgentView,
 } from './state.ts';
 
@@ -57,10 +57,11 @@ test('does not echo the user turn or show tool-only assistant turns and tool mes
 test('follows a tool call through approval to completion', () => {
   const started: AgentEvent = { ...base(), type: 'tool-started', toolCallId: 'c1', tool: 'run_command', args: { command: 'touch x' }, environment: 'sandbox', sandbox };
   const waiting = reduce([
-    { ...base(), type: 'run-started' }, started,
+    { ...base(), type: 'run-started' }, { ...base(), type: 'model-loading', phase: 'loading', message: 'Loading' }, started,
     { ...base(), type: 'approval-required', toolCallId: 'c1', approval },
     { ...base(), type: 'approval-required', toolCallId: 'c1', approval },
   ]);
+  assert.equal(waiting.progress, '');
   assert.equal(waiting.approvals.length, 1);
   assert.equal(waiting.timeline[0]?.status, 'awaiting-approval');
 
@@ -70,7 +71,11 @@ test('follows a tool call through approval to completion', () => {
     { ...base(), type: 'tool-output', toolCallId: 'c1', tool: 'run_command', chunk: 'tial' },
   ], waiting);
   assert.equal(done.approvals.length, 0);
+  assert.equal(done.timeline[0]?.status, 'running');
   assert.equal(done.timeline[0]?.output, 'partial');
+  const interrupted = applyEvent(waiting, { ...base(), type: 'run-interrupted' });
+  assert.equal(interrupted.approvals.length, 0);
+  assert.equal(interrupted.timeline[0]?.status, 'failed');
 
   const completed = applyEvent(done, {
     ...base(), type: 'tool-completed', toolCallId: 'c1', tool: 'run_command', environment: 'sandbox', sandbox,
@@ -288,7 +293,7 @@ test('tool output stays attached to its own run when a later task reuses a call 
 test('remote child events keep siblings separate and reset approvals across turns', () => {
   const child = { toolCallId: 'batch', childSessionId: 'one', model: 'm', prompt: 'test' };
   const view = reduce([
-    { ...base(), ...child, type: 'subagent-queued', role: 'reviewer' },
+    { ...base(), ...child, type: 'subagent-queued', name: 'QA', role: 'reviewer' },
     { ...base(), ...child, type: 'subagent-started', childRunId: 'first' },
     { ...base(), ...child, type: 'subagent-started', childSessionId: 'two' },
     { ...base(), ...child, type: 'subagent-progress', status: 'awaiting-approval', approvalId: 'approval' },
@@ -302,6 +307,13 @@ test('remote child events keep siblings separate and reset approvals across turn
   assert.equal(done.delegations[0]?.approvalId, null);
   const next = applyEvent(done, { ...base(), ...child, type: 'subagent-started', childRunId: 'second' });
   assert.equal(next.delegations.length, 2);
+  assert.equal(next.delegations[0]?.name, 'QA');
   assert.equal(next.delegations[0]?.role, 'reviewer');
   assert.equal(next.delegations[0]?.summary, undefined);
+});
+
+test('subagent labels survive replay without exposing instructions', () => {
+  assert.equal(subagentName('2007-abcd'), 'Cedar 007');
+  assert.equal(subagentName('ffff-1234'), 'Wren 4095');
+  assert.equal(argsPreview('spawn_subagent', { prompt: 'private task' }), 'Delegate task');
 });

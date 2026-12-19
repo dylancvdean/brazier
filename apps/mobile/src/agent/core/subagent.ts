@@ -219,3 +219,20 @@ export function summarizeSubagentResult(
   }
   return 'Subagent finished without a text reply.'
 }
+
+// Validate before dispatch so a malformed batch cannot mislabel siblings.
+export function collectSpawnNames(args: Record<string, unknown>, count: number): string[] | null {
+  if (args.name === undefined && args.names === undefined) return []
+  const batch = Array.isArray(args.prompts)
+  if (batch && (args.name !== undefined || args.prompt !== undefined || (args.prompts as unknown[]).length !== count)) return null
+  if (!batch && args.names !== undefined) return null
+  const labels = batch ? args.names : [args.name]
+  if (!Array.isArray(labels) || labels.length !== count) return null
+  const names: string[] = []
+  for (const label of labels) {
+    const name = typeof label === 'string' ? label.trim() : ''
+    if (!name || Array.from(name).length > 32 || /\p{Cc}/u.test(name) || names.includes(name)) return null
+    names.push(name)
+  }
+  return names
+}

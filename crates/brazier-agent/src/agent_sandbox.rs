@@ -545,13 +545,32 @@ pub fn filtered_env(
     extra: &BTreeMap<String, String>,
     request: &SandboxRequest<'_>,
 ) -> anyhow::Result<BTreeMap<String, String>> {
+    filtered_env_from(std::env::vars_os(), extra, request)
+}
+
+fn filtered_env_from(
+    inherited: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    extra: &BTreeMap<String, String>,
+    request: &SandboxRequest<'_>,
+) -> anyhow::Result<BTreeMap<String, String>> {
     let mut env = BTreeMap::new();
-    for (key, value) in std::env::vars() {
+    for (key, value) in inherited {
+        // The launcher accepts Unicode. An unrelated non-Unicode host variable
+        // must not panic the daemon or be lossily mapped to a different key.
+        let (Ok(key), Ok(value)) = (key.into_string(), value.into_string()) else {
+            continue;
+        };
+        #[cfg(windows)]
+        let key = if key.eq_ignore_ascii_case("PATH") {
+            "PATH".into()
+        } else {
+            key
+        };
         if is_secret_env(&key) {
             continue;
         }
         // Daemon-private configuration, including its bearer token.
-        if key.starts_with("BRAZIER_") {
+        if key.to_ascii_uppercase().starts_with("BRAZIER_") {
             continue;
         }
         env.insert(key, value);
@@ -593,7 +612,7 @@ pub fn filtered_env(
     env.insert("TERM".to_owned(), "dumb".to_owned());
     env.insert("BRAZIER_AGENT".to_owned(), "1".to_owned());
     for (key, value) in extra {
-        if key.starts_with("BRAZIER_") || is_secret_env(key) {
+        if key.to_ascii_uppercase().starts_with("BRAZIER_") || is_secret_env(key) {
             bail!("refusing to inject secret-looking env var `{key}`");
         }
         env.insert(key.clone(), value.clone());
@@ -1211,40 +1230,36 @@ mod tests {
 
     #[test]
     fn filtered_env_drops_secrets_and_daemon_config() {
-        // SAFETY: single-threaded test process mutating its own environment.
-        unsafe {
-            std::env::set_var("BRAZIER_TEST_MARKER", "1");
-            std::env::set_var("TEST_ACCESS_KEY", "shh");
-            std::env::set_var("AGENT_SANDBOX_PLAIN", "fine");
-        }
-        let workspace = PathBuf::from("/tmp/ws");
-        let scratch = PathBuf::from("/tmp/scratch");
-        let env = filtered_env(
+        let workspace = std::env::temp_dir().join("ws");
+        let scratch = std::env::temp_dir().join("scratch");
+        let env = filtered_env_from(
+            [
+                ("BRAZIER_TEST_MARKER".into(), "1".into()),
+                ("Brazier_Private".into(), "1".into()),
+                ("TEST_ACCESS_KEY".into(), "shh".into()),
+                ("AGENT_SANDBOX_PLAIN".into(), "fine".into()),
+            ],
             &BTreeMap::new(),
             &request(SandboxProfile::Workspace, &workspace, &scratch),
         )
         .expect("plain env filters");
         assert!(!env.contains_key("BRAZIER_TEST_MARKER"));
+        assert!(!env.contains_key("Brazier_Private"));
         assert!(!env.contains_key("TEST_ACCESS_KEY"));
         assert_eq!(
             env.get("AGENT_SANDBOX_PLAIN").map(String::as_str),
             Some("fine")
         );
         // Scratch replaces the host temp and config directories.
-        assert_eq!(env.get("TMPDIR").map(String::as_str), Some("/tmp/scratch"));
+        assert_eq!(PathBuf::from(&env["TMPDIR"]), scratch);
         assert_eq!(
-            env.get("XDG_CONFIG_HOME").map(String::as_str),
-            Some("/tmp/scratch/config")
+            PathBuf::from(&env["XDG_CONFIG_HOME"]),
+            scratch.join("config")
         );
         assert_eq!(
             env.get("GIT_TERMINAL_PROMPT").map(String::as_str),
             Some("0")
         );
-        unsafe {
-            std::env::remove_var("BRAZIER_TEST_MARKER");
-            std::env::remove_var("TEST_ACCESS_KEY");
-            std::env::remove_var("AGENT_SANDBOX_PLAIN");
-        }
     }
 
     #[test]

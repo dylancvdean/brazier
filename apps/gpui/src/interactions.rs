@@ -3099,6 +3099,13 @@ async fn agent_stream_events_update_live_text_tools_and_approvals(cx: &mut TestA
             v.apply_agent_event(
                 "session",
                 "run",
+                json!({"type":"model-loading","message":"Loading model"}),
+                cx,
+            );
+            assert_eq!(v.agent_progress.as_deref(), Some("Loading model"));
+            v.apply_agent_event(
+                "session",
+                "run",
                 json!({"type":"text-delta","sequence":1,"channel":"reasoning","delta":"think"}),
                 cx,
             );
@@ -3108,6 +3115,8 @@ async fn agent_stream_events_update_live_text_tools_and_approvals(cx: &mut TestA
                 json!({"type":"text-delta","sequence":2,"channel":"text","delta":"Hello"}),
                 cx,
             );
+            assert!(v.agent_progress.is_none());
+            assert_eq!(v.agent_live_blocks.len(), 2);
             assert_eq!(v.agent_live_reasoning, "think");
             assert_eq!(v.agent_live_text, "Hello");
             v.apply_agent_event(

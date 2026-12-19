@@ -72,6 +72,7 @@ impl Role {
 }
 
 pub(crate) struct Batch<'a> {
+    pub names: Vec<&'a str>,
     pub prompts: Vec<&'a str>,
     pub model: &'a str,
     pub role: Role,
@@ -149,11 +150,11 @@ pub(crate) fn batch<'a>(
     if args.keys().any(|k| {
         !matches!(
             k.as_str(),
-            "prompt" | "prompts" | "model" | "role" | "reason" | "background"
+            "prompt" | "prompts" | "name" | "names" | "model" | "role" | "reason" | "background"
         )
     }) {
         return Err(
-            "Unknown subagent argument. Use prompt or prompts, role, model, background and reason.",
+            "Unknown subagent argument. Use prompt/name or prompts/names, role, model, background and reason.",
         );
     }
     if args.get("reason").is_some_and(|reason| !reason.is_string()) {
@@ -181,6 +182,30 @@ pub(crate) fn batch<'a>(
         }
         prompts.push(text);
     }
+    let labels = match (args.get("name"), args.get("names")) {
+        (None, None) => &[][..],
+        (Some(name), None) if args.contains_key("prompt") => std::slice::from_ref(name),
+        (None, Some(Value::Array(names)))
+            if args.contains_key("prompts") && names.len() == prompts.len() =>
+        {
+            names.as_slice()
+        }
+        _ => return Err("Use name with prompt or one entry in names per task in prompts."),
+    };
+    let mut names = Vec::new();
+    for label in labels {
+        let name = label
+            .as_str()
+            .map(str::trim)
+            .filter(|name| {
+                (1..=32).contains(&name.chars().count()) && !name.chars().any(char::is_control)
+            })
+            .ok_or("Use a single-line subagent name of 1–32 characters.")?;
+        if names.contains(&name) {
+            return Err("Give each task in the batch a distinct name.");
+        }
+        names.push(name);
+    }
     let role = match args.get("role").map(Value::as_str) {
         None | Some(Some("implementer")) => Role::Implementer,
         Some(Some("researcher")) => Role::Researcher,
@@ -204,6 +229,7 @@ pub(crate) fn batch<'a>(
         return Err("Provide a valid model ID up to 512 bytes.");
     }
     Ok(Batch {
+        names,
         background,
         prompts,
         model,
@@ -281,6 +307,11 @@ mod tests {
             json!({"prompts":["a"," "]}),
             json!({"prompts":["a"," a"]}),
             json!({"prompts":["a","b","c","d","e","f","g","h","i"]}),
+            json!({"prompt":"a","name":" "}),
+            json!({"prompt":"a","name":"x".repeat(33)}),
+            json!({"prompt":"a","names":["x"]}),
+            json!({"prompts":["a","b"],"names":["x"]}),
+            json!({"prompts":["a","b"],"names":["x"," x"]}),
             json!({"prompt":"a","role":"unknown"}),
             json!({"prompt":"a","model":" "}),
             json!({"prompt":"a","background":"true"}),
@@ -292,6 +323,11 @@ mod tests {
         let parsed = batch(&args, None, "m").unwrap();
         assert!(parsed.background && parsed.role.read_only());
         assert_eq!(parsed.model, "m");
+        assert!(parsed.names.is_empty());
+        let single = json!({"prompt":"a","name":" Physics "});
+        assert_eq!(batch(&single, None, "m").unwrap().names, ["Physics"]);
+        let pair = json!({"prompts":["a","b"],"names":["Physics","Tests"]});
+        assert_eq!(batch(&pair, None, "m").unwrap().names, ["Physics", "Tests"]);
     }
 
     #[test]

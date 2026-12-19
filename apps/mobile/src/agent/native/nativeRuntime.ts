@@ -27,6 +27,7 @@ import {
   buildSubagentMetadata,
   buildSubagentSystemPrompt,
   childEnabledTools,
+  collectSpawnNames,
   collectSpawnPrompts,
   isSubagentSession,
   llamaParallelSlots,
@@ -1583,6 +1584,8 @@ export class NativeAgentRuntime implements AgentRuntime {
     if (prompts.length === 0) {
       return fail('Provide `prompt` or a non-empty `prompts` array.')
     }
+    const names = collectSpawnNames(request.args, prompts.length)
+    if (!names) return fail('Use name with prompt or one distinct name per entry in prompts (1–32 characters).')
 
     let profile
     try {
@@ -1625,10 +1628,12 @@ export class NativeAgentRuntime implements AgentRuntime {
     const enabled = childTools.map((tool) => tool.name)
     const capabilities = inferModelCapabilities(modelId)
 
-    const settled = await runWithConcurrency(prompts, mode.concurrency, async (prompt) => {
+    const settled = await runWithConcurrency(prompts, mode.concurrency, async (prompt, index) => {
+      const name = names[index]
       if (mode.kind === 'serialized_shared_slot') {
         return this.runSerializedOnSlotZero(() =>
           this.runOneSubagent({
+            name,
             parent,
             request,
             prompt,
@@ -1653,6 +1658,7 @@ export class NativeAgentRuntime implements AgentRuntime {
         }
         try {
           return await this.runOneSubagent({
+            name,
             parent,
             request,
             prompt,
@@ -1668,6 +1674,7 @@ export class NativeAgentRuntime implements AgentRuntime {
         }
       }
       return this.runOneSubagent({
+        name,
         parent,
         request,
         prompt,
@@ -1698,9 +1705,8 @@ export class NativeAgentRuntime implements AgentRuntime {
         ? results[0]!.summary
         : results
             .map((result, index) => {
-              const label =
-                prompts[index]!.length > 60 ? `${prompts[index]!.slice(0, 60)}…` : prompts[index]
-              return `### Subagent ${index + 1}: ${label}\nStatus: ${result.status}\n${result.summary}`
+              const label = names[index] ?? `Subagent ${index + 1}`
+              return `### ${label}\nStatus: ${result.status}\n${result.summary}`
             })
             .join('\n\n')
 
@@ -1718,6 +1724,7 @@ export class NativeAgentRuntime implements AgentRuntime {
   }
 
   private async runOneSubagent(options: {
+    name?: string
     parent: NativeAgentSession
     request: ExecuteToolRequest
     prompt: string
@@ -1738,7 +1745,7 @@ export class NativeAgentRuntime implements AgentRuntime {
     let childRecord
     try {
       childRecord = await this.broker.createSession({
-        title: `Subagent · ${prompt.slice(0, 48)}`,
+        title: options.name ?? 'Subagent',
         workspace_path: parentState.workspacePath,
         model: modelId,
         permission_mode: parentState.permissionMode,
@@ -1772,6 +1779,7 @@ export class NativeAgentRuntime implements AgentRuntime {
       sequence: 0,
       toolCallId: request.toolCallId,
       childSessionId: childRecord.id,
+      name: options.name,
       model: modelId,
       prompt
     })

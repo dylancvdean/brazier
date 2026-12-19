@@ -101,6 +101,7 @@ struct Job {
     id: String,
     role: subagent::Role,
     model: String,
+    name: String,
     task: String,
     mailbox: Mailbox,
     supervisor: tokio::task::AbortHandle,
@@ -207,7 +208,7 @@ impl Job {
 
     fn describe(&self) -> Value {
         let m = self.mailbox.borrow();
-        json!({"agent_id":self.id,"role":self.role.name(),"model":self.model,"task":self.task,"status":m.status,"pending":m.pending.len()})
+        json!({"agent_id":self.id,"name":self.name,"role":self.role.name(),"model":self.model,"task":self.task,"status":m.status,"pending":m.pending.len()})
     }
 
     async fn wait(&self) {
@@ -239,6 +240,7 @@ impl ModelSlots {
 }
 
 struct Supervisor {
+    name: String,
     inbox: Arc<Mutex<()>>,
     source: Option<String>,
     changes: Arc<SummaryMutex<report::Changes>>,
@@ -273,7 +275,7 @@ impl Supervisor {
                 result.unwrap_or_else(|error| ChildReport::new("failed", error.message, &[]));
             report.agent_id = self.child.id.clone();
             if report.child_run_id.is_empty() {
-                let fields = json!({"childSessionId":self.child.id,"parentRunId":self.parent_run.id,
+                let fields = json!({"childSessionId":self.child.id,"name":self.name,"parentRunId":self.parent_run.id,
                     "status":report.status,"summary":report.summary,"error":report.summary,"report":report,
                     "recoveryState":if report.status=="cancelled" && report.worktree_path.is_none() {"cancelled"} else {"needs-review"}});
                 if let Err(error) = self.patch(fields.clone()).await {
@@ -408,6 +410,7 @@ impl Supervisor {
                 "parentRunId": self.parent_run.id,
                 "toolCallId": self.call_id,
                 "childSessionId": child.id,
+                "name": self.name,
                 "childRunId": run.id,
                 "model": model,
                 "prompt": prompt,
@@ -474,6 +477,7 @@ impl Supervisor {
                 "parentRunId": self.parent_run.id,
                 "toolCallId": self.call_id,
                 "childSessionId": child.id,
+                "name": self.name,
                 "childRunId": run.id,
                 "model": model,
                 "prompt": prompt,
@@ -561,6 +565,7 @@ impl Supervisor {
                 "parentRunId": self.parent_run.id,
                 "toolCallId": self.call_id,
                 "childSessionId": child.id,
+                "name": self.name,
                 "childRunId": run.id,
                 "model": model,
                 "prompt": prompt,
@@ -613,16 +618,15 @@ impl Runner<'_> {
             .filter(|name| !batch.role.read_only() || read_only_tool(name));
         let tools = subagent::child_tools(names);
         let mut jobs = Vec::new();
-        for prompt in &batch.prompts {
+        for (index, prompt) in batch.prompts.iter().enumerate() {
             let mut settings = parent.permission_settings;
             settings.auto_approve_host_actions = false;
-            let title: String = prompt.chars().take(48).collect();
             let child = self
                 .state
                 .db
                 .create_agent_session_owned(
                     CreateAgentSession {
-                        title: Some(format!("Subagent · {title}")),
+                        title: Some("Subagent".into()),
                         workspace_path: parent.workspace_path.clone(),
                         model: model.clone(),
                         runtime_id: Some(parent.runtime_id.clone()),
@@ -640,11 +644,17 @@ impl Runner<'_> {
                 )
                 .await
                 .map_err(ApiError::internal)?;
+            let name = batch
+                .names
+                .get(index)
+                .map(|name| name.to_string())
+                .unwrap_or_else(|| brazier_protocol::agent_types::subagent_name(&child.id));
             self.state
                 .db
                 .update_agent_session(
                     &child.id,
                     UpdateAgentSession {
+                        title: Some(name.clone()),
                         runtime_metadata: Some(subagent::metadata(
                             &parent.id,
                             parent.runtime_metadata.as_ref(),
@@ -655,7 +665,7 @@ impl Runner<'_> {
                 .await
                 .map_err(ApiError::internal)?;
 
-            let saved = json!({"initialTask":prompt,"task":prompt,"role":batch.role.name(),"model":model,
+            let saved = json!({"name":name,"initialTask":prompt,"task":prompt,"role":batch.role.name(),"model":model,
               "status":"queued","recoveryState":"queued","toolCallId":call.id,"parentRunId":self.run.id,
               "parentSessionId":parent.id,"childSessionId":child.id,"source":parent.workspace_path,
               "actor":auth.decision_actor_id(),"user":auth.user_id,"batchSize":batch.prompts.len()});
@@ -668,7 +678,7 @@ impl Runner<'_> {
                 "subagent-queued",
                 json!({
                     "childSessionId":child.id,"parentRunId":self.run.id,"parentSessionId":parent.id,
-                    "toolCallId":call.id,"task":prompt,"role":batch.role.name(),"model":model,
+                    "toolCallId":call.id,"name":name,"task":prompt,"role":batch.role.name(),"model":model,
                     "status":"queued","recoveryState":"queued"
                 }),
             )
@@ -736,7 +746,12 @@ impl Runner<'_> {
         });
         let id = child.id.clone();
         let inbox = Arc::new(Mutex::new(()));
+        let name = saved["name"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| brazier_protocol::agent_types::subagent_name(&child.id));
         let supervisor = Supervisor {
+            name: name.clone(),
             source: saved["source"].as_str().map(str::to_string),
             inbox: inbox.clone(),
             changes: self.team.changes.clone(),
@@ -753,6 +768,7 @@ impl Runner<'_> {
         };
         let handle = tokio::spawn(supervisor.supervise(prompt.clone(), Some(saved)));
         let job = Arc::new(Job {
+            name,
             inbox,
             id,
             role,

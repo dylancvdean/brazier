@@ -212,3 +212,23 @@ describe('reviewApproval', () => {
     expect(streamChatCompletion).not.toHaveBeenCalled()
   })
 })
+
+it('reviews oversized file actions by target and reason without changing execution arguments', () => {
+  const content = 'x'.repeat(8360)
+  for (const [tool, body] of [
+    ['write', { content }],
+    ['edit', { edits: [{ oldText: 'a', newText: content }] }],
+    ['fs_patch', { old_string: 'a', new_string: content, replace_all: true }]
+  ] as const) {
+    const file = { ...approval, tool, arguments: { path: 'src/physics.js', ...body } }
+    expect(reviewEligibility(file).eligible).toBe(true)
+    const prompt = JSON.stringify(buildReviewMessages({
+      approval: file, userInstructions: ['Build a simulation'], agentReason: 'Implement gravity'
+    }))
+    expect(prompt).toContain('src/physics.js')
+    expect(prompt).toContain('Implement gravity')
+    expect(prompt).toContain('body_omitted')
+    expect(prompt).not.toContain(content)
+    expect(JSON.stringify(file.arguments)).toContain(content)
+  }
+})

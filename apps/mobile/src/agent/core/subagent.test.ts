@@ -7,6 +7,7 @@ import {
   buildSubagentMetadata,
   buildSubagentSystemPrompt,
   childEnabledTools,
+  collectSpawnNames,
   collectSpawnPrompts,
   DEFAULT_MAX_SUBAGENTS,
   isSubagentSession,
@@ -450,4 +451,13 @@ describe('NativeAgentRuntime spawn_subagent state machine', () => {
       )
     ).toBe(true)
   })
+})
+
+it('keeps job names aligned with the original prompts', () => {
+  expect(collectSpawnNames({ prompt: 'a', name: ' Physics ' }, 1)).toEqual(['Physics'])
+  const prompts = ['a', 'b']
+  expect(collectSpawnNames({ prompts, names: ['UI', 'Tests'] }, 2)).toEqual(['UI', 'Tests'])
+  expect(collectSpawnNames({ prompts, names: ['UI'] }, 2)).toBeNull()
+  expect(collectSpawnNames({ prompts, names: ['UI', ' UI'] }, 2)).toBeNull()
+  expect(collectSpawnNames({ prompts }, 2)).toEqual([])
 })

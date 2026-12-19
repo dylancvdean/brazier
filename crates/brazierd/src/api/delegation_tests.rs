@@ -57,7 +57,7 @@ async fn exercise_background_agent(cancel: bool, auto_join: bool) {
                 match results.len() {
                     0 => call(
                         "spawn_subagent",
-                        json!({"prompt":"Investigate detail 417","background":true}),
+                        json!({"prompt":"Investigate detail 417","name":"Investigator","background":true}),
                     ),
                     _ if !id.is_string() => json!({"content":"Missing child ID"}),
                     1 if auto_join && has_text("First finding") => {
@@ -155,6 +155,13 @@ async fn exercise_background_agent(cancel: bool, auto_join: bool) {
         "{stream}"
     );
     let events = state.db.agent_run_events("parent-run", 0).await.unwrap();
+    let saved = state.db.delegations("parent-run").await.unwrap();
+    assert_eq!(saved[0]["name"], "Investigator");
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "subagent-started" && event["name"] == "Investigator")
+    );
     let outputs = events
         .iter()
         .filter(|event| {
@@ -175,6 +182,7 @@ async fn exercise_background_agent(cancel: bool, auto_join: bool) {
         serde_json::from_str::<Value>(outputs[idx].as_str().unwrap_or_default())
             .unwrap_or_else(|_| panic!("invalid tool result {idx}: {stream}"))
     };
+    assert_eq!(output(0)["agents"][0]["name"], "Investigator");
     let id = output(0)["agents"][0]["agent_id"].clone();
     assert!(id.is_string());
     assert_eq!(output(1)["agents"][0]["agent_id"], id);
@@ -372,17 +380,40 @@ async fn exercise_delegation_failure(approval: bool, stop_child: bool) {
             let child = held["childSessionId"].as_str().unwrap();
             let run = held["childRunId"].as_str().unwrap();
             let approval_id = held["approvalId"].as_str().unwrap();
-            let control=format!("{runs}/parent-run/delegations/{child}");
-            let (status,_) = json_request(&app,"POST",&control,json!({"action":"stop","childRunId":"previous-run"})).await;
-            assert_eq!(status,StatusCode::CONFLICT);
-            let (status,_) = json_request(&app,"POST",&control,json!({"action":"message","childRunId":run,"message":"Only inspect the file."})).await;
-            assert_eq!(status,StatusCode::ACCEPTED);
-            assert_eq!(state.db.delegations("parent-run").await.unwrap()[0]["pending"],json!(["Only inspect the file."]));
+            let control = format!("{runs}/parent-run/delegations/{child}");
+            let (status, _) = json_request(
+                &app,
+                "POST",
+                &control,
+                json!({"action":"stop","childRunId":"previous-run"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            let (status, _) = json_request(
+                &app,
+                "POST",
+                &control,
+                json!({"action":"message","childRunId":run,"message":"Only inspect the file."}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert_eq!(
+                state.db.delegations("parent-run").await.unwrap()[0]["pending"],
+                json!(["Only inspect the file."])
+            );
             let (status, response) = json_request(
                 &app,
                 "POST",
-                &if stop_child { control } else { format!("{runs}/parent-run/cancel") },
-                if stop_child { json!({"action":"stop","childRunId":run}) } else { json!({}) },
+                &if stop_child {
+                    control
+                } else {
+                    format!("{runs}/parent-run/cancel")
+                },
+                if stop_child {
+                    json!({"action":"stop","childRunId":run})
+                } else {
+                    json!({})
+                },
             )
             .await;
             assert_eq!(status, StatusCode::ACCEPTED, "{response}");
@@ -396,12 +427,18 @@ async fn exercise_delegation_failure(approval: bool, stop_child: bool) {
                     .unwrap();
                 if !current.is_live() && !parent.is_live() {
                     assert_eq!(current.status, "cancelled");
-                    assert_eq!(parent.status, if stop_child { "completed" } else { "cancelled" });
+                    assert_eq!(
+                        parent.status,
+                        if stop_child { "completed" } else { "cancelled" }
+                    );
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            assert_eq!(state.db.delegations("parent-run").await.unwrap()[0]["pending"],json!([]));
+            assert_eq!(
+                state.db.delegations("parent-run").await.unwrap()[0]["pending"],
+                json!([])
+            );
             assert!(state.db.pending_approvals(child).await.unwrap().is_empty());
             let (_, expired) =
                 get_request(&app, &format!("/api/v1/agent/approvals/{approval_id}")).await;
@@ -644,6 +681,16 @@ async fn restart_fixture(point: CrashPoint) {
 
 #[tokio::test]
 async fn delegated_writers_isolate_dirty_files_and_preserve_conflicts() {
+    exercise_writer_conflict(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delegated_writers_merge_sandboxed_shell_changes() {
+    exercise_writer_conflict(true).await;
+}
+
+async fn exercise_writer_conflict(use_shell: bool) {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let repo = workspace.path().join("repo");
@@ -676,8 +723,10 @@ async fn delegated_writers_isolate_dirty_files_and_preserve_conflicts() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let db = state.db.clone();
     let inference=Router::new().route("/v1/chat/completions",post(move|Json(request):Json<Value>|{
         let barrier=barrier.clone();
+        let db=db.clone();
         async move{
             let messages=request["messages"].as_array().unwrap();
             let child=messages.iter().find(|m|m["role"]=="user").unwrap()["content"].as_str().unwrap();
@@ -688,13 +737,19 @@ async fn delegated_writers_isolate_dirty_files_and_preserve_conflicts() {
                 call("spawn_subagent",json!({"prompts":["First","Second"]}))
             }else{
                 barrier.wait().await;
-                // Direct writes are intentionally unavailable on Windows.
-                let command=if cfg!(windows){
-                    format!("<nul set /p \"={child}\" > shared.txt")
-                }else{
-                    format!("printf %s {child} > shared.txt")
-                };
-                call("bash",json!({"command":command}))
+                if use_shell {
+                    call("bash",json!({"command":format!("printf %s {child} > shared.txt")}))
+                } else {
+                    // libtest cannot act as the Windows daemon's AppContainer launcher.
+                    // Simulate an editor in each isolated checkout, then let the
+                    // real writer collect, merge and preserve conflicting changes.
+                    let rows = db.delegations("writers").await.unwrap();
+                    let row = rows.iter().find(|row| row["task"] == child).unwrap();
+                    let checkout = std::path::Path::new(row["writer"]["path"].as_str().unwrap());
+                    assert_eq!(std::fs::read_to_string(checkout.join("dirty")).unwrap(), "keep");
+                    std::fs::write(checkout.join("shared.txt"), child).unwrap();
+                    json!({"content":"Finished"})
+                }
             };
             let reason=if delta.get("tool_calls").is_some(){"tool_calls"}else{"stop"};
             let chunk=json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]});

@@ -322,9 +322,9 @@ fn pi_definitions() -> Vec<OwnedDefinition> {
         ),
         (
             "edit",
-            "Replace exact text in one file. Match all edits against the original. Merge overlapping edits."
+            "Replace exact text in one file. Match all edits against the original. Merge overlapping edits. Include a reason explaining how this file change serves the task."
                 .to_owned(),
-            object(
+            object_with_reason(
                 json!({
                     "path": { "type": "string", "description": "Path to the file to edit (relative or absolute)" },
                     "edits": {
@@ -346,9 +346,9 @@ fn pi_definitions() -> Vec<OwnedDefinition> {
         ),
         (
             "write",
-            "Create or overwrite a file, creating missing parent directories."
+            "Create or overwrite a file, creating missing parent directories. Include a reason explaining how this file change serves the task."
                 .to_owned(),
-            object(
+            object_with_reason(
                 json!({
                     "path": { "type": "string", "description": "Path to the file to write (relative or absolute)" },
                     "content": { "type": "string", "description": "Content to write to the file" }
@@ -890,6 +890,15 @@ fn brazier_definitions() -> Vec<RawDefinition> {
             "Delegate work in this workspace using exactly one of prompt or prompts. Wait by default or return child IDs immediately with background=true. No nesting.",
             object_with_reason(
                 json!({
+                    "name": {
+                        "type":"string", "minLength":1, "maxLength":32,
+                        "description":"Short job title for a single prompt, e.g. Physics or Test Runner."
+                    },
+                    "names": {
+                        "type":"array", "minItems":1, "maxItems":8, "uniqueItems":true,
+                        "items":{"type":"string","minLength":1,"maxLength":32},
+                        "description":"One distinct short job title per entry in prompts, in the same order."
+                    },
                     "background": { "type":"boolean", "default":false },
                     "role": { "type":"string", "enum":["researcher","implementer","reviewer"] },
                     "prompt": {
@@ -1334,7 +1343,7 @@ pub fn system_prompt_components(
         ""
     };
     let spawn_line = if tool_names.iter().any(|name| name == "spawn_subagent") {
-        "- Use spawn_subagent for independent work worth the extra inference. Batch tasks in `prompts`. \
+        "- Use spawn_subagent for independent work worth the extra inference. Give each child a short job title in `name`. Batch tasks in `prompts` with matching `names`. \
            Give each child a goal, context, scope and verification steps. Assign disjoint files to implementers. \
            Use researchers to investigate and reviewers to check completed changes. \
            Set background=true when you can work independently. Use wait_agent when blocked, avoid polling, \
@@ -1940,11 +1949,11 @@ mod tests {
         );
         assert_eq!(
             shape("edit"),
-            ("edits,path".to_owned(), json!(["path", "edits"]))
+            ("edits,path,reason".to_owned(), json!(["path", "edits"]))
         );
         assert_eq!(
             shape("write"),
-            ("content,path".to_owned(), json!(["path", "content"]))
+            ("content,path,reason".to_owned(), json!(["path", "content"]))
         );
         assert_eq!(
             shape("grep"),
@@ -1962,12 +1971,13 @@ mod tests {
             schema("edit")["properties"]["edits"]["items"]["required"],
             json!(["oldText", "newText"])
         );
-        // The catalogue leads with the pi tools, in pi's order, and none of
-        // them asks the model for a `reason`.
         let names = tool_names();
         assert_eq!(&names[..PI_TOOLS.len()], PI_TOOLS);
         for name in PI_TOOLS {
-            assert!(schema(name)["properties"].get("reason").is_none());
+            assert_eq!(
+                schema(name)["properties"].get("reason").is_some(),
+                matches!(*name, "edit" | "write")
+            );
             assert!(prompt_snippet(name).is_some());
         }
         let read = catalog["data"]

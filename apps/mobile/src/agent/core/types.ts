@@ -344,6 +344,7 @@ export type AgentCompactedEvent = EventBase & {
   keptMessages?: AgentMessage[]
 }
 export type Delegation = {
+  name?: string
   childSessionId: string
   parentRunId: string
   childRunId?: string

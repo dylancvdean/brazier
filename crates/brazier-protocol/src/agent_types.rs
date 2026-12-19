@@ -685,3 +685,19 @@ mod tests {
         assert_eq!(changed.workspace_path, Some(Some("/work".to_owned())));
     }
 }
+
+/// Stable across replay, reconnects and older sessions without a stored name.
+/// Keep in sync with mobile's subagentName.
+pub fn subagent_name(id: &str) -> String {
+    let names = [
+        "Ash", "Birch", "Cedar", "Elm", "Fern", "Iris", "Jade", "Lark", "Maple", "Nova", "Oak",
+        "Pine", "Reed", "Sage", "Vale", "Wren",
+    ];
+    let Some(seed) = id
+        .get(..4)
+        .and_then(|prefix| u16::from_str_radix(prefix, 16).ok())
+    else {
+        return format!("Agent {}", id.chars().take(6).collect::<String>());
+    };
+    format!("{} {:03}", names[usize::from(seed >> 12)], seed & 0xfff)
+}

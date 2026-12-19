@@ -991,7 +991,7 @@ impl Runner<'_> {
                 .filter(|message| message.role == "user")
                 .filter_map(|message| message.payload["text"].as_str())
                 .collect();
-            if let Some(input) = review::input(
+            let input = match review::input(
                 &instructions,
                 approval,
                 call.arguments["reason"].as_str(),
@@ -999,68 +999,67 @@ impl Runner<'_> {
                     .as_ref()
                     .map(|delegation| delegation.task.as_str()),
             ) {
-                self.review_event(call, approval, "started", None, RunUpdate::Event)
-                    .await?;
-                match self.wait_for_review_or_decision(approval, &input).await? {
-                    ReviewWait::UserDecided => {
-                        return Ok(ApprovalReviewOutcome::UserDecided);
-                    }
-                    ReviewWait::Completed(Ok(text)) => {
-                        let verdict = review::verdict(&text);
-                        if verdict.approved {
-                            let latest = self
-                                .state
-                                .db
-                                .agent_session(&session.id)
-                                .await
-                                .map_err(ApiError::internal)?;
-                            if latest.permission_mode != AgentPermissionMode::ApproveForMe {
-                                self.review_event(
-                                    call,
-                                    approval,
-                                    "escalated",
-                                    Some("Approve for me was turned off during the review."),
-                                    RunUpdate::Event,
-                                )
-                                .await?;
-                                return Ok(ApprovalReviewOutcome::NeedsUser);
-                            }
-                            let note =
-                                format!("Approved for you by model review: {}", verdict.reason);
-                            if self.record_review_decision(approval, true, note).await? {
-                                self.review_event(
-                                    call,
-                                    approval,
-                                    "approved",
-                                    Some(&verdict.reason),
-                                    RunUpdate::Event,
-                                )
-                                .await?;
-                                return Ok(ApprovalReviewOutcome::AutoApproved);
-                            }
-                            let current = self
-                                .state
-                                .db
-                                .approval(&approval.id)
-                                .await
-                                .map_err(ApiError::internal)?;
-                            if current.status != ApprovalStatus::Pending {
-                                return Ok(ApprovalReviewOutcome::UserDecided);
-                            }
-                            return self
-                                .decline_reviewed_approval(
-                                    call,
-                                    approval,
-                                    "The review approval could not be recorded.",
-                                )
-                                .await;
-                        }
-                        escalation = Some(verdict.reason);
-                    }
-                    ReviewWait::Completed(Err(reason)) => escalation = Some(reason),
+                Ok(input) => input,
+                Err(reason) => return self.decline_reviewed_approval(call, approval, reason).await,
+            };
+            self.review_event(call, approval, "started", None, RunUpdate::Event)
+                .await?;
+            match self.wait_for_review_or_decision(approval, &input).await? {
+                ReviewWait::UserDecided => {
+                    return Ok(ApprovalReviewOutcome::UserDecided);
                 }
-            } else {
-                escalation = Some("No user instructions were available for review.".into());
+                ReviewWait::Completed(Ok(text)) => {
+                    let verdict = review::verdict(&text);
+                    if verdict.approved {
+                        let latest = self
+                            .state
+                            .db
+                            .agent_session(&session.id)
+                            .await
+                            .map_err(ApiError::internal)?;
+                        if latest.permission_mode != AgentPermissionMode::ApproveForMe {
+                            self.review_event(
+                                call,
+                                approval,
+                                "escalated",
+                                Some("Approve for me was turned off during the review."),
+                                RunUpdate::Event,
+                            )
+                            .await?;
+                            return Ok(ApprovalReviewOutcome::NeedsUser);
+                        }
+                        let note = format!("Approved for you by model review: {}", verdict.reason);
+                        if self.record_review_decision(approval, true, note).await? {
+                            self.review_event(
+                                call,
+                                approval,
+                                "approved",
+                                Some(&verdict.reason),
+                                RunUpdate::Event,
+                            )
+                            .await?;
+                            return Ok(ApprovalReviewOutcome::AutoApproved);
+                        }
+                        let current = self
+                            .state
+                            .db
+                            .approval(&approval.id)
+                            .await
+                            .map_err(ApiError::internal)?;
+                        if current.status != ApprovalStatus::Pending {
+                            return Ok(ApprovalReviewOutcome::UserDecided);
+                        }
+                        return self
+                            .decline_reviewed_approval(
+                                call,
+                                approval,
+                                "The review approval could not be recorded.",
+                            )
+                            .await;
+                    }
+                    escalation = Some(verdict.reason);
+                }
+                ReviewWait::Completed(Err(reason)) => escalation = Some(reason),
             }
         }
         let reason =

@@ -269,6 +269,7 @@ struct Desktop {
     agent_outcome: Option<String>,
     agent_scroll: ScrollHandle,
     agent_live_blocks: Vec<Value>,
+    agent_team_open: bool,
     agent_subagents: Vec<Value>,
     agent_approval_reviews: std::collections::HashMap<String, Value>,
     agent_expanded_reasoning: std::collections::HashSet<String>,
@@ -1248,6 +1249,7 @@ impl Desktop {
             agent_outcome: None,
             agent_scroll: ScrollHandle::new(),
             agent_live_blocks: Vec::new(),
+            agent_team_open: false,
             agent_subagents: Vec::new(),
             agent_approval_reviews: Default::default(),
             agent_expanded_reasoning: Default::default(),
@@ -2101,27 +2103,15 @@ impl Desktop {
         if let Some(last) = self.agent_live_blocks.last_mut()
             && last["kind"] == "text"
             && last["channel"] == channel
+            && let Value::String(content) = &mut last["content"]
         {
-            let existing = text(&last["content"]);
-            last["content"] = json!(format!("{existing}{delta}"));
+            content.push_str(delta);
         } else {
             self.agent_live_blocks.push(json!({
                 "kind": "text",
                 "channel": channel,
                 "content": delta,
             }));
-        }
-    }
-
-    fn set_agent_live_progress(&mut self, message: String) {
-        self.agent_progress = Some(message.clone());
-        if let Some(last) = self.agent_live_blocks.last_mut()
-            && last["kind"] == "progress"
-        {
-            last["message"] = json!(message);
-        } else {
-            self.agent_live_blocks
-                .push(json!({"kind": "progress", "message": message}));
         }
     }
 
@@ -2320,23 +2310,16 @@ impl Desktop {
                     self.push_agent_live_text("text", &delta);
                 }
                 self.agent_progress = None;
-                if self
-                    .agent_live_blocks
-                    .last()
-                    .is_some_and(|block| block["kind"] == "progress")
-                {
-                    self.agent_live_blocks.pop();
-                }
             }
             "model-loading" => {
                 let message = text(&event["message"]);
                 if !message.is_empty() {
-                    self.set_agent_live_progress(message);
+                    self.agent_progress = Some(message);
                 }
             }
             "prefill-progress" => {
                 if let Some(label) = session::prefill_label(&event) {
-                    self.set_agent_live_progress(label);
+                    self.agent_progress = Some(label);
                 }
             }
             "message-committed" => {
@@ -2349,7 +2332,8 @@ impl Desktop {
             "compacted" => {
                 self.agent_live_text.clear();
                 self.agent_live_reasoning.clear();
-                self.set_agent_live_progress("Context compacted".into());
+                self.agent_live_blocks.clear();
+                self.agent_progress = Some("Context compacted".into());
             }
             "approval-required" => {
                 let approval = event["approval"].clone();
@@ -2465,6 +2449,7 @@ impl Desktop {
                 self.upsert_agent_subagent(&event, &kind);
             }
             "tool-started" => {
+                self.agent_progress = None;
                 let call_id = text(&event["toolCallId"]);
                 if !call_id.is_empty() && event["tool"] != "spawn_subagent" {
                     if let Some(outputs) = self.panel["tool_executions"].as_array_mut() {
@@ -2503,8 +2488,11 @@ impl Desktop {
                         .iter_mut()
                         .find(|output| output["tool_call_id"] == call_id && output["run_id"] == run)
                 {
-                    let existing = text(&output["output_preview"]);
-                    output["output_preview"] = Value::String(format!("{existing}{chunk}"));
+                    if let Value::String(preview) = &mut output["output_preview"] {
+                        preview.push_str(&chunk);
+                    } else {
+                        output["output_preview"] = Value::String(chunk);
+                    }
                 }
             }
             "tool-completed" => {
@@ -3938,7 +3926,7 @@ impl Desktop {
             .insert((session.to_owned(), run.to_owned()), correlation);
     }
 
-    fn coordinate_agent_event(&mut self, session: &str, run: &str, event: &Value, live_text: &str) {
+    fn coordinate_agent_event(&mut self, session: &str, run: &str, event: &Value) {
         if !self
             .agent_correlations
             .contains_key(&(session.to_owned(), run.to_owned()))
@@ -4033,7 +4021,10 @@ impl Desktop {
                     .as_str()
                     .or_else(|| event["text"].as_str())
                     .filter(|text| !text.trim().is_empty())
-                    .unwrap_or(live_text)
+                    .unwrap_or_else(|| match &self.page {
+                        Page::Agent(id) if id == session => self.agent_live_text.as_str(),
+                        _ => "",
+                    })
                     .to_owned();
                 Some(coordinator::AgentCoordinatorEvent::ResponseFinal {
                     correlation_id: correlation.clone(),
@@ -4370,8 +4361,7 @@ impl Desktop {
                         .is_some_and(|(_, s, r, _)| s == &session && r != &run)
                 {
                     self.observe_agent_event(&session, &run, &event, cx);
-                    let live_text = self.agent_live_text.clone();
-                    self.coordinate_agent_event(&session, &run, &event, &live_text);
+                    self.coordinate_agent_event(&session, &run, &event);
                     self.apply_agent_event(&session, &run, event, cx);
                 }
             }

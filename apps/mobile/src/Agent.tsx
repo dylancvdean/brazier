@@ -1,3 +1,4 @@
+import { subagentName } from './agent/state.ts';
 import { turnReasoning } from './turnReasoning.ts';
 import { ArrowUp, Ban, Box, Check, ChevronDown, Clock, Folder, LockKeyhole, MessagesSquare, PanelLeft, ScanSearch, Settings2, ShieldCheck, ShieldQuestion, Square, SquarePen, Trash2, TriangleAlert, Wrench, X } from 'lucide-react-native';
 import { VoiceButton, type VoiceHost } from './Voice.tsx';
@@ -144,7 +145,7 @@ function ChildCard({ child, api, parent, controls, live }: {
   const review = child.recoveryState === 'needs-review';
   const running = live && !review && ['queued', 'running', 'awaiting-approval'].includes(status);
   const pending = running && (status === 'awaiting-approval' || child.approvalId || child.approvals?.length);
-  const title = [child.role || 'Subagent', child.model].filter(Boolean).join(' · ');
+  const title = child.name || subagentName(id);
   const latest = child.toolActivity?.at(-1);
   useEffect(() => {
     if (!open) return;
@@ -179,7 +180,7 @@ function ChildCard({ child, api, parent, controls, live }: {
   return <>
     <Pressable accessibilityRole="button" style={styles.card} onPress={() => setOpen(true)}>
       <Text style={styles.listText}>{title}</Text>
-      <Text style={styles.body} numberOfLines={2}>{child.task || child.prompt}</Text>
+      <Text style={styles.listMeta} numberOfLines={1}>{[child.role, child.model].filter(Boolean).join(' · ')}</Text>
       <Text style={review || child.error ? styles.error : styles.listMeta}>
         {review ? 'Needs review on host' : pending ? 'Review approval' : status}
         {latest ? ' · ' + latest.tool + ' ' + latest.status : ''}
@@ -245,6 +246,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
   const [catalog, setCatalog] = useState<AgentTool[]>([]);
   const [capabilities, setCapabilities] = useState<AgentCapabilities | null>(null);
   const [sheet, setSheet] = useState<'models' | 'workspace' | 'mode' | 'tools' | null>(null);
+  const [showTeam, setShowTeam] = useState(false);
   const [showDrawer, setShowDrawer] = useState(false);
   const [text, setText] = useState('');
   const [folder, setFolder] = useState('');
@@ -700,6 +702,11 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
       {chip(PERMISSION_LABELS[mode].title, 'Permissions', 'mode')}
       {chip(`${enabledCount}`, `Tools, ${enabledCount} of ${offered.length} on`, 'tools')}
     </View>
+    {active && view.delegations.length ? <Pressable accessibilityRole="button" onPress={() => setShowTeam(true)}
+      style={[styles.row, { paddingHorizontal: 14, paddingVertical: 10, justifyContent: 'space-between' }]}>
+      <Text style={styles.listText}>Subagents · {view.delegations.length}</Text>
+      <Text style={styles.listMeta}>{childApproval ? 'Review approval' : 'View activity'} ›</Text>
+    </Pressable> : null}
     {error || view.error ? <ErrorText message={error || view.error || ''} style={{ marginHorizontal: 10 }} /> : null}
     {blank ? <Pressable accessible={false} style={styles.empty} onPress={Keyboard.dismiss}>
       <Text style={styles.brand}>Agent</Text>
@@ -737,15 +744,6 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
       })}
       <Reasoning live text={view.reasoning} />
       {view.streaming ? <View style={styles.assistant}><Markdown text={view.streaming} /></View> : null}
-      {active && view.delegations.length ? <Text style={styles.listText}>Subagents · {view.delegations.length}</Text> : null}
-      {active && view.delegations.map((child, index) =>
-        <View key={child.childSessionId} style={{ gap: 6 }}>
-          {view.delegations[index - 1]?.parentRunId !== child.parentRunId ?
-            <Text style={styles.listMeta}>{watch?.run === child.parentRunId ? 'Current run' : 'Run ' + child.parentRunId.slice(0, 8)}</Text> : null}
-          <ChildCard child={child} api={api} parent={active.id}
-          controls={!!capabilities?.delegation_controls}
-          live={watch?.session === active.id && watch.run === child.parentRunId && !watch.stopping} />
-        </View>)}
       {view.approvals.map((approval) =>
         <ApprovalCard key={approval.id} approval={approval} busy={deciding}
           reviewNote={view.timeline.find(entry => entry.status === 'reviewing')?.reviewNote}
@@ -771,6 +769,19 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
         disabled={runningElsewhere || !text.trim()} style={[styles.send, (runningElsewhere || !text.trim()) && styles.disabled]} onPress={submit}>
         <ArrowUp size={21} color={palette.onAccent} /></Pressable> : null}
     </View>
+
+    <Sheet title="Subagents" visible={showTeam} onClose={() => setShowTeam(false)}>
+      <ScrollView contentContainerStyle={{ gap: 10, padding: 16 }}>
+        {active && view.delegations.map((child, index) =>
+          <View key={child.childSessionId} style={{ gap: 6 }}>
+            {view.delegations[index - 1]?.parentRunId !== child.parentRunId ?
+              <Text style={styles.listMeta}>{watch?.run === child.parentRunId ? 'Current run' : 'Run ' + child.parentRunId.slice(0, 8)}</Text> : null}
+            <ChildCard child={child} api={api} parent={active.id}
+            controls={!!capabilities?.delegation_controls}
+            live={watch?.session === active.id && watch.run === child.parentRunId && !watch.stopping} />
+          </View>)}
+      </ScrollView>
+    </Sheet>
 
     <Sheet title="Agent model" visible={sheet === 'models'} onClose={() => setSheet(null)}>
       <ScrollView>
