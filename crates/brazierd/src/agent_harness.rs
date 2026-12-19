@@ -69,7 +69,7 @@ pub(crate) fn tool_waves<T>(mut calls: &[T], concurrent: impl Fn(&T) -> bool) ->
 
 #[cfg(test)]
 #[test]
-fn parallel_tools_are_bounded_by_model_capability_and_effect_barriers() {
+fn parallel_tools_capability_only_controls_concurrent_waves() {
     assert!(parallel_tools("remote/lab/Qwen3-32b"));
     assert!(!parallel_tools("gguf:tiny-llama"));
     let calls = ["read", "safe", "write", "read", "unknown", "read", "read"];
@@ -177,6 +177,13 @@ pub(crate) fn request_messages(
         if role != "tool" {
             settle_outstanding(&mut messages, &mut outstanding);
             messages.append(&mut deferred_images);
+            // Strict templates ignore tool exchanges when checking alternation.
+            // Close a stopped turn on the wire only, after all owed results.
+            if matches!(role, "user" | "system")
+                && messages.last().is_some_and(|m| m.role == "tool")
+            {
+                messages.push(message("assistant", json!("[Turn interrupted.]")));
+            }
         }
         match role {
             "user" => {
@@ -558,7 +565,27 @@ mod tests {
                 .unwrap()
                 .contains("Interrupted")
         );
-        assert_eq!(messages[4].content, "second\n\nthird");
+        assert_eq!(messages[4].role, "assistant");
+        assert_eq!(messages[5].content, "second\n\nthird");
+    }
+
+    #[test]
+    fn followup_after_completed_tool_result_closes_the_stopped_turn() {
+        let messages = request_messages(
+            &json!("system"),
+            [
+                json!({"role":"user","text":"read"}),
+                json!({"role":"assistant","text":"","toolCalls":[{"id":"a","name":"read","arguments":{}}]}),
+                json!({"role":"tool","toolCallId":"a","output":"done"}),
+                json!({"role":"user","text":"change direction"}),
+            ],
+            false,
+            &HashMap::new(),
+        );
+        assert_eq!(messages[3].content, "done");
+        assert_eq!(messages[4].role, "assistant");
+        assert!(messages[4].tool_calls.is_none());
+        assert_eq!(messages[5].content, "change direction");
     }
 
     #[test]

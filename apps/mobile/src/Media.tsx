@@ -1,3 +1,4 @@
+import { Play } from 'lucide-react-native';
 import { useEffect, useState } from 'react';
 import { ActivityIndicator, Image, Pressable, Text, View } from 'react-native';
 import { useVideoPlayer, VideoView } from 'expo-video';
@@ -5,7 +6,7 @@ import type { Credential } from './api.ts';
 import { blobFile, saveToPhotos, share } from './blobFiles.ts';
 import { mediaKind, type MediaBlob } from './media.ts';
 import { useTheme } from './theme.ts';
-import { errorText, useStyles } from './ui.tsx';
+import { Glyph, errorText, useStyles } from './ui.tsx';
 
 type Loaded = { uri?: string; error?: string; retry: () => void };
 /** Where a blob's file comes from: a paired host, or something that already has the files. */
@@ -105,7 +106,7 @@ export function MediaThumb({ credential, blob, size }: { credential: MediaSource
     width: size, height: size, borderRadius: 8, backgroundColor: palette.raised,
     alignItems: 'center' as const, justifyContent: 'center' as const, overflow: 'hidden' as const,
   };
-  if (video) return <View style={box}><Text style={{ fontSize: 22, color: palette.soft }}>▶</Text></View>;
+  if (video) return <View style={box}><Glyph icon={Play} size={22} /></View>;
   return <View style={box}><Thumb credential={credential} blob={blob} size={size} /></View>;
 }
 

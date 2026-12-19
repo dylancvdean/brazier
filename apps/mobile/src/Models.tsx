@@ -1,3 +1,4 @@
+import { ChevronDown, ChevronLeft, ChevronRight, ExternalLink } from 'lucide-react-native';
 import { useEffect, useRef, useState } from 'react';
 import { Alert, Keyboard, KeyboardAvoidingView, Linking, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 import type { Model } from './api.ts';
@@ -17,7 +18,7 @@ import {
   type SearchFormat, type SearchPage, type SearchRequest, type SearchResult, type SearchSort,
 } from './local/search.ts';
 import { useTheme } from './theme.ts';
-import { Action, barTextScale, dragDismiss, errorText, IconButton, TextInput, useStyles } from './ui.tsx';
+import { Glyph, Action, barTextScale, dragDismiss, errorText, IconButton, TextInput, useStyles } from './ui.tsx';
 
 const runtimeNames: Record<RuntimeId, string> = { 'llama.cpp': 'llama.cpp', mlx: 'MLX', apple: 'Apple Intelligence', 'sd.cpp': 'stable-diffusion.cpp · images',
 };
@@ -207,10 +208,11 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
     color: palette.accent, backgroundColor: palette.accentSoft, fontWeight: '700', borderRadius: 6, overflow: 'hidden',
     paddingHorizontal: 6, paddingVertical: 2,
   }]}>{label}</Text>;
-  const licenseLine = (license: RepoLicense | null) => <Text accessibilityRole="link" style={styles.listMeta}
+  const licenseLine = (license: RepoLicense | null) => <Pressable accessibilityRole={license ? "link" : undefined} disabled={!license} style={styles.inline}
     onPress={license ? () => void Linking.openURL(license.url) : undefined}>
-    {license ? `Licence: ${license.name}${license.restricted ? '  ·  not an open licence' : ''}  ›` : 'Licence: not stated by the repository'}
-  </Text>;
+    <Text style={[styles.listMeta, { flexShrink: 1 }]}>{license ? `Licence: ${license.name}${license.restricted ? '  ·  not an open licence' : ''}` : 'Licence: not stated by the repository'}</Text>
+    {license ? <Glyph icon={ExternalLink} size={13} /> : null}
+  </Pressable>;
   const chip = (label: string, on: boolean, onPress: () => void) => <Pressable key={label} accessibilityRole="button"
     accessibilityState={{ selected: on }} onPress={onPress}
     style={[styles.chip, on && { borderColor: palette.accent, backgroundColor: palette.accentSoft }]}>
@@ -253,7 +255,7 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
         accessibilityLabel={`${result.slug}, ${files ? 'hide' : 'show'} downloads`} onPress={() => void open(result.slug)} style={{ gap: 4 }}>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
           <Text style={[styles.body, styles.flex]}>{result.slug}</Text>
-          <Text style={styles.iconText}>{files ? '⌄' : '›'}</Text>
+          <Glyph icon={files ? ChevronDown : ChevronRight} />
         </View>
         <Text style={styles.listMeta}>{'named' in result ? 'Open this repository' : [
           `${formatCount(result.downloads)} downloads`, `${formatCount(result.likes)} likes`, formatAge(result.updated, Date.now()),
@@ -285,7 +287,7 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
 
   return <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.container}>
     <View style={styles.topBar}>
-      <IconButton glyph="‹" label="Back" onPress={onClose} />
+      <IconButton icon={ChevronLeft} label="Back" onPress={onClose} />
       <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>Models on this device</Text>
     </View>
     <ScrollView ref={scroll} contentContainerStyle={[styles.panel, keyboard > 0 && { paddingBottom: keyboard }]} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>

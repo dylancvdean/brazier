@@ -67,7 +67,3 @@ export function acceptAttachments<T extends { name: string; mimeType: string }>(
   ].filter(Boolean).join(' ');
   return { accepted, error };
 }
-
-/** The mark shown before an attachment's name. */
-export const attachmentGlyph = (type: string) =>
-  type.startsWith('image/') ? '🖼' : type.startsWith('audio/') ? '♪' : type.startsWith('video/') ? '▶' : '📄';

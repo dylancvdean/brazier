@@ -15689,6 +15689,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn daemon_agent_run_executes_every_call_without_parallel_model_capability() {
+        let dir = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        std::fs::write(workspace.path().join("a.txt"), "alpha").unwrap();
+        std::fs::write(workspace.path().join("b.txt"), "beta").unwrap();
+        let state = test_state(dir.path()).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let inference = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(request): Json<Value>| async move {
+                let messages = request["messages"].as_array().unwrap();
+                let tool_messages = messages
+                    .iter()
+                    .filter(|message| message["role"] == "tool")
+                    .collect::<Vec<_>>();
+                let delta = if tool_messages.is_empty() {
+                    json!({"tool_calls":[
+                        {"index":0,"id":"read-a","type":"function","function":{"name":"read","arguments":"{\"path\":\"a.txt\"}"}},
+                        {"index":1,"id":"read-b","type":"function","function":{"name":"read","arguments":"{\"path\":\"b.txt\"}"}}
+                    ]})
+                } else {
+                    assert_eq!(tool_messages.len(), 2);
+                    let outputs = tool_messages
+                        .iter()
+                        .map(|message| message["content"].as_str().unwrap())
+                        .collect::<Vec<_>>();
+                    assert!(outputs.iter().any(|output| output.contains("alpha")));
+                    assert!(outputs.iter().any(|output| output.contains("beta")));
+                    json!({"content":"Both read."})
+                };
+                let reason = if delta.get("tool_calls").is_some() {
+                    "tool_calls"
+                } else {
+                    "stop"
+                };
+                let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                )
+            }),
+        );
+        let mock = tokio::spawn(async move { axum::serve(listener, inference).await.unwrap() });
+        remote::upsert(
+            &state.data_dir,
+            remote::StoredConnection {
+                id: "inference".into(),
+                label: "Inference".into(),
+                base_url: format!("http://{address}"),
+                api_key: None,
+                enabled: true,
+                llama_cpp_compatible: false,
+                certificate_sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        let app = router(state.clone());
+        let (status, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "model":"gguf:upstream", "enabled_tools":["read"],
+                "workspace_path":workspace.path().display().to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        let id = session["id"].as_str().unwrap();
+        let runs = format!("/api/v1/agent/sessions/{id}/runs");
+        let (status, run) = json_request(
+            &app,
+            "POST",
+            &runs,
+            json!({
+                "runId":"all-calls", "inferenceConnection":"inference",
+                "text":"Read both files",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{run}");
+        let events = tokio::time::timeout(Duration::from_secs(5), async {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{runs}/all-calls/events"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            response.into_body().collect().await.unwrap().to_bytes()
+        })
+        .await
+        .unwrap();
+        let events = std::str::from_utf8(&events).unwrap();
+        assert_eq!(
+            events.matches("event: tool-completed").count(),
+            2,
+            "{events}"
+        );
+        assert!(events.contains("Both read."), "{events}");
+        assert!(!events.contains("limited to one tool per turn"), "{events}");
+        mock.abort();
+    }
+
+    #[tokio::test]
     async fn split_agent_run_sends_the_session_model_to_inference_but_reads_files_locally() {
         exercise_split_agent_run(0).await;
     }

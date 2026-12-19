@@ -1,3 +1,4 @@
+import { Download, X } from 'lucide-react-native';
 import { downloadGroups, isModelJob, jobIsOpen, transferLabel } from './hostModels.ts';
 import type { AudioFeatures } from './voice.ts';
 import { fetch } from 'expo/fetch';
@@ -33,7 +34,7 @@ import {
 } from './storage.ts';
 import { resolvePalette, ThemeContext, useTheme } from './theme.ts';
 import { pinCertificate } from './tlsPinning';
-import { Action, Busy, ErrorText, errorText, KeyboardScreen, Screen, useStyles } from './ui.tsx';
+import { Glyph, Action, Busy, ErrorText, errorText, KeyboardScreen, Screen, useStyles } from './ui.tsx';
 
 type Access = { message: string; pairAgain: boolean };
 
@@ -448,7 +449,7 @@ function Shell({ preferences, onPreferences }: {
     </Pressable>
     <Pressable accessibilityRole="button" accessibilityLabel="Dismiss notification" hitSlop={10}
       onPress={() => setBanner(null)}>
-      <Text style={styles.listMeta}>✕</Text>
+      <Glyph icon={X} size={18} />
     </Pressable>
   </View> : null;
 
@@ -531,7 +532,7 @@ function Shell({ preferences, onPreferences }: {
   return <>
     {completionBanner}
     {downloads && main === 'chat' ? <Pressable style={styles.topBar} accessibilityRole="button" onPress={() => setView('hostModels')}>
-      <Text numberOfLines={1} style={styles.listText}>↓ {downloads}</Text>
+      <Glyph icon={Download} size={18} /><Text numberOfLines={1} style={styles.listText}>{downloads}</Text>
     </Pressable> : null}
     {offline ? <Pressable accessibilityRole="button" accessibilityLabel={`Can’t reach ${name}. Retry now`}
       style={{ paddingHorizontal: 12, paddingVertical: 6 }} onPress={() => setRevision((value) => value + 1)}>

@@ -1,6 +1,7 @@
+import { ChevronLeft, ExternalLink } from 'lucide-react-native';
 import { useState } from 'react';
 import { FlatList, Linking, Pressable, Text, View } from 'react-native';
-import { barTextScale, IconButton, useStyles } from './ui.tsx';
+import { barTextScale, Glyph, IconButton, useStyles } from './ui.tsx';
 
 type Component = { name: string; version: string; license: string; source: string };
 /** Components that share one licence text. Written by `scripts/third-party-licenses.mjs` before the app is bundled. */
@@ -17,7 +18,7 @@ export function Licenses({ onClose }: { onClose: () => void }) {
   const [open, setOpen] = useState<number | null>(null);
   return <View style={styles.container}>
     <View style={styles.topBar}>
-      <IconButton glyph="‹" label="Back" onPress={onClose} />
+      <IconButton icon={ChevronLeft} label="Back" onPress={onClose} />
       <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>Licences</Text>
     </View>
     <FlatList data={notices} keyExtractor={(_, index) => String(index)} contentContainerStyle={styles.panel} initialNumToRender={20}
@@ -31,9 +32,11 @@ export function Licenses({ onClose }: { onClose: () => void }) {
           <Text style={styles.listMeta}>{[...new Set(item.components.map(({ license }) => license))].join(', ')}</Text>
         </Pressable>
         {open === index ? <>
-          {item.components.map(({ name, version, source }) => <Text key={`${name}@${version}`} style={styles.listMeta}
+          {item.components.map(({ name, version, source }) => <Pressable key={`${name}@${version}`} style={styles.inline} disabled={!source}
             accessibilityRole={source ? 'link' : undefined} onPress={source ? () => void Linking.openURL(source) : undefined}>
-            {name}{version ? ` ${version}` : ''}{source ? '  ›' : ''}</Text>)}
+            <Text style={[styles.listMeta, { flexShrink: 1 }]}>{name}{version ? ` ${version}` : ''}</Text>
+            {source ? <Glyph icon={ExternalLink} size={13} /> : null}
+          </Pressable>)}
           <Text selectable style={styles.listMeta}>{item.text}</Text>
         </> : null}
       </View>} />

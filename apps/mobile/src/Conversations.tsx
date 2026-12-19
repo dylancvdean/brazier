@@ -1,3 +1,4 @@
+import { Ellipsis } from 'lucide-react-native';
 import { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, ScrollView, Text, View } from 'react-native';
 import type { Conversation } from './api.ts';
@@ -99,14 +100,14 @@ export function Conversations({ task, api, conversations, selectedId, disabled, 
         {words ? 'No conversation matches.' : 'No saved conversations yet.'}</Text> : null}
       {listed.map((chat) => {
         const day = conversationDay(chat.updated_at);
-        return <View key={chat.id} style={chat.id === selectedId && styles.listItemOn}>
+        return <View key={chat.id} style={[styles.drawerItem, chat.id === selectedId && styles.listItemOn]}>
           <View style={{ flexDirection: 'row', alignItems: 'center' }}>
             <Pressable accessibilityRole="button" disabled={disabled} onPress={() => onOpen(chat)}
-              style={[styles.flex, { paddingLeft: 18, paddingVertical: 10 }]}>
+              style={[styles.flex, { paddingLeft: 10, paddingVertical: 10 }]}>
               <Text numberOfLines={1} style={{ fontSize: 15, color: palette.text }}>{chat.title}</Text>
               {day ? <Text style={styles.listMeta}>{day}</Text> : null}
             </Pressable>
-            <IconButton glyph="⋯" label={`Rename or delete ${chat.title}`} disabled={disabled}
+            <IconButton icon={Ellipsis} label={`Rename or delete ${chat.title}`} disabled={disabled}
               onPress={() => { if (menu === chat.id) closeMenu(); else { closeMenu(); setMenu(chat.id); } }} />
           </View>
           {menu === chat.id ? <View style={{ paddingHorizontal: 18, paddingBottom: 12, gap: 8 }}>

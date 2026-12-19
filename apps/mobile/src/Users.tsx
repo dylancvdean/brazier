@@ -1,3 +1,4 @@
+import { ChevronLeft } from 'lucide-react-native';
 import { useCallback, useEffect, useState } from 'react';
 import { Alert, ScrollView, Share, Text, View } from 'react-native';
 import type { PairingScope } from '../../../packages/pairing/src/invite.ts';
@@ -170,7 +171,7 @@ export function Users({ client, hostName, invite, onChanged, onClose }: {
 
   return <View style={styles.container}>
     <View style={styles.topBar}>
-      <IconButton glyph="‹" label="Back" onPress={onClose} />
+      <IconButton icon={ChevronLeft} label="Back" onPress={onClose} />
       <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>Users</Text>
     </View>
     {!client ? <View style={styles.panel}>

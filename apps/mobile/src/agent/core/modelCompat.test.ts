@@ -175,9 +175,8 @@ describe('parseLooseJson', () => {
 })
 
 describe('inferModelCapabilities', () => {
-  it('limits weak models to one tool call per turn', () => {
+  it('keeps weak models sequential without limiting emitted calls', () => {
     const capabilities = inferModelCapabilities('gguf:acme/tinyllama-1b/model.gguf')
-    expect(capabilities.maxToolsPerTurn).toBe(1)
     expect(capabilities.parallelToolCalling).toBe(false)
     expect(capabilities.reliableJson).toBe(false)
   })
@@ -185,7 +184,6 @@ describe('inferModelCapabilities', () => {
   it('lets known-strong families call tools in parallel', () => {
     const capabilities = inferModelCapabilities('mlx:openai/gpt-oss-20b')
     expect(capabilities.parallelToolCalling).toBe(true)
-    expect(capabilities.maxToolsPerTurn).toBeUndefined()
     expect(capabilities.supportsReasoningStream).toBe(true)
     expect(capabilities.harmony).toBe(true)
   })
@@ -207,11 +205,10 @@ describe('inferModelCapabilities', () => {
       const caps = inferModelCapabilities(modelId)
       expect(caps.parallelToolCalling, modelId).toBe(true)
       expect(caps.supportsReasoningStream, modelId).toBe(true)
-      expect(caps.maxToolsPerTurn, modelId).toBeUndefined()
     }
   })
 
-  it('keeps small parameter variants (<= 7B, E2B, E4B) single-tool even in strong families', () => {
+  it('keeps small parameter variants (<= 7B, E2B, E4B) sequential even in strong families', () => {
     for (const modelId of [
       'gguf:qwen/qwen3-0.5b-instruct.gguf',
       'gguf:qwen/qwen2.5-coder-1.5b.gguf',
@@ -224,7 +221,6 @@ describe('inferModelCapabilities', () => {
     ]) {
       const caps = inferModelCapabilities(modelId)
       expect(caps.parallelToolCalling, modelId).toBe(false)
-      expect(caps.maxToolsPerTurn, modelId).toBe(1)
     }
 
     // Larger MoE variants with small active param tags (e.g. a3b/a4b) stay parallel.

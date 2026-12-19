@@ -1,3 +1,4 @@
+import { ChevronDown, ChevronLeft, X } from 'lucide-react-native';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, Image, Keyboard, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 import { DaemonError, waitingForTurn, type Model } from './api.ts';
@@ -12,7 +13,7 @@ import {
 import { MediaView } from './Media.tsx';
 import { pickPhoto } from './photos.ts';
 import { useTheme } from './theme.ts';
-import { Action, barTextScale, dragDismiss, errorText, IconButton, KeyboardScreen, Sheet, TextInput, useStyles } from './ui.tsx';
+import { SelectionMark, Glyph, Action, barTextScale, dragDismiss, errorText, IconButton, KeyboardScreen, Sheet, TextInput, useStyles } from './ui.tsx';
 
 const blank = (modality: Modality): GenerateForm => ({
   modality, modelId: '', prompt: '', negative: '', steps: '', seed: '', frames: '',
@@ -332,11 +333,11 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
 
   return <KeyboardScreen>
     <View style={styles.topBar}>
-      <IconButton glyph="‹" label="Back to chat" onPress={onClose} />
+      <IconButton icon={ChevronLeft} label="Back to chat" onPress={onClose} />
       <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>Generate</Text>
       <Pressable accessibilityRole="button" accessibilityLabel="Choose generation model" disabled={running}
-        style={[styles.chip, running && styles.disabled]} onPress={() => setShowModels(true)}>
-        <Text numberOfLines={1} style={styles.chipText}>{form.modelId ? label(form.modelId) : 'Choose model'} ▾</Text>
+        style={[styles.chip, styles.modelPicker, running && styles.disabled]} onPress={() => setShowModels(true)}>
+        <Text numberOfLines={1} style={styles.chipText}>{form.modelId ? label(form.modelId) : 'Choose model'}</Text><Glyph icon={ChevronDown} size={14} />
       </Pressable>
     </View>
     <ScrollView ref={scroll} style={styles.flex} contentContainerStyle={[styles.panel, keyboard ? { paddingBottom: keyboard } : null]} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
@@ -385,7 +386,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
             <Action label={uploading === slot ? `Sending to ${hostName}…` : photo ? `Change ${label.toLowerCase()}` : label}
               quiet disabled={running || !!uploading} onPress={() => void attach(slot)} />
           </View>
-          {photo ? <IconButton glyph="✕" label={`Remove ${label.toLowerCase()}`} disabled={running}
+          {photo ? <IconButton icon={X} label={`Remove ${label.toLowerCase()}`} disabled={running}
             onPress={() => setPhotos(({ [slot]: _, ...rest }) => rest)} /> : null}
         </View>;
       })}
@@ -419,10 +420,10 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
     <Sheet title={form.modality === 'image' ? 'Image model' : 'Video model'} visible={showModels}
       onClose={() => setShowModels(false)}>
       <ScrollView>
-        {choices.map(({ id }) => <Pressable key={id} accessibilityRole="button"
+        {choices.map(({ id }) => <Pressable key={id} accessibilityRole="button" accessibilityState={{ selected: id === form.modelId }}
           style={[styles.listItem, id === form.modelId && styles.listItemOn]}
           onPress={() => { set({ modelId: id }); setShowModels(false); }}>
-          <Text style={styles.check}>{id === form.modelId ? '✓' : ''}</Text>
+          <SelectionMark selected={id === form.modelId} />
           <Text style={styles.listText}>{label(id)}</Text>
         </Pressable>)}
         {!choices.length ? <Text style={[styles.emptyText, { padding: 18 }]}>

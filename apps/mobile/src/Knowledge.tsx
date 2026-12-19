@@ -1,3 +1,4 @@
+import { ChevronLeft } from 'lucide-react-native';
 import { useEffect, useState } from 'react';
 import { Alert, ScrollView, Text, View } from 'react-native';
 import type { PairingScope } from '../../../packages/pairing/src/invite.ts';
@@ -120,7 +121,7 @@ export function Knowledge({ client, scopes, hostName, blocked, onClose }: Knowle
 
   return <View style={styles.container}>
     <View style={styles.topBar}>
-      <IconButton glyph="‹" label="Back" onPress={onClose} />
+      <IconButton icon={ChevronLeft} label="Back" onPress={onClose} />
       <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>Knowledge bases</Text>
     </View>
     <ScrollView contentContainerStyle={styles.panel} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>

@@ -92,22 +92,28 @@ function descriptorFor(runtimeId: string): AgentRuntimeDescriptor {
 /** True when a tool can safely execute concurrently alongside adjacent read-only calls. */
 export function isWaveConcurrentTool(
   toolName: string,
-  definition?: Pick<AgentToolDefinition, 'risk'>
+  definition?: Pick<AgentToolDefinition, 'risk'> &
+    Partial<Pick<AgentToolDefinition, 'defaultEnvironment'>>
 ): boolean {
+  if (definition?.defaultEnvironment === 'host') return false
   if (toolName === SPAWN_SUBAGENT_TOOL) return true
   return definition?.risk === 'safe' || definition?.risk === 'read'
 }
 
 /**
  * Partition tool calls into execution waves:
- * - When `parallelToolCalling` is true, consecutive read/safe/`spawn_subagent`
- *   calls form a single concurrent wave, while any write/execute/destructive or
- *   unknown tool runs alone in its own 1-item wave.
+ * - When `parallelToolCalling` is true, consecutive sandbox read/safe/`spawn_subagent`
+ *   calls form a single concurrent wave, while host, write/execute/destructive,
+ *   or unknown tools run alone in their own 1-item wave.
  * - When `parallelToolCalling` is false, every call runs in its own 1-item wave.
  */
 export function partitionToolWaves<T extends { name: string }>(
   calls: readonly T[],
-  definitions: ReadonlyMap<string, Pick<AgentToolDefinition, 'risk'>>,
+  definitions: ReadonlyMap<
+    string,
+    Pick<AgentToolDefinition, 'risk'> &
+      Partial<Pick<AgentToolDefinition, 'defaultEnvironment'>>
+  >,
   parallelToolCalling: boolean
 ): T[][] {
   if (!parallelToolCalling) return calls.map((call) => [call])
@@ -273,7 +279,6 @@ export class NativeAgentSession implements AgentSession {
   private enabledTools: string[]
   private readonly sandbox: SandboxDescription
   private parallelToolCalling: boolean
-  private maxToolsPerTurn?: number
   private harmony: boolean
   private readonly llamaSlot: number
   private readonly maxTurnsPerRun?: number
@@ -330,7 +335,6 @@ export class NativeAgentSession implements AgentSession {
     this.enabledTools = options.state.enabledTools ?? options.definitions.map((tool) => tool.name)
     this.sandbox = options.sandbox
     this.parallelToolCalling = options.capabilities.parallelToolCalling
-    this.maxToolsPerTurn = options.capabilities.maxToolsPerTurn
     this.harmony = options.capabilities.harmony
     this.llamaSlot = options.llamaSlot ?? 0
     this.maxTurnsPerRun = options.maxTurnsPerRun
@@ -578,6 +582,10 @@ export class NativeAgentSession implements AgentSession {
     for (let i = 0; i < messages.length; i += 1) {
       const msg = messages[i]!
       if (msg.role !== 'tool') settleToolBlock()
+      // Strict templates ignore tool exchanges when checking alternation.
+      if ((msg.role === 'user' || msg.role === 'system') && out[out.length - 1]?.role === 'tool') {
+        out.push({ role: 'assistant', content: '[Turn interrupted.]' })
+      }
       switch (msg.role) {
         case 'user': {
           if (i === lastUserIndex && inputImages && inputImages.length > 0) {
@@ -1085,15 +1093,8 @@ export class NativeAgentSession implements AgentSession {
         break
       }
 
-      const executable =
-        this.maxToolsPerTurn !== undefined
-          ? preparedCalls.slice(0, this.maxToolsPerTurn)
-          : preparedCalls
-      const skipped =
-        this.maxToolsPerTurn !== undefined ? preparedCalls.slice(this.maxToolsPerTurn) : []
-
       const waves = partitionToolWaves(
-        executable.map((call) => ({ ...call, name: call.resolvedName })),
+        preparedCalls.map((call) => ({ ...call, name: call.resolvedName })),
         activeDefsMap,
         this.parallelToolCalling
       )
@@ -1218,20 +1219,6 @@ export class NativeAgentSession implements AgentSession {
         if (haltMessage) break
       }
 
-      for (const extra of skipped) {
-        this.commitMessage(
-          {
-            role: 'tool',
-            toolCallId: extra.id,
-            tool: extra.resolvedName,
-            output: `Only ${this.maxToolsPerTurn} tool call per turn is allowed for this model. Make the next call after reading this result.`,
-            isError: false,
-            timestamp: new Date().toISOString()
-          },
-          run
-        )
-      }
-
       if (haltMessage) {
         this.commitMessage(
           {
@@ -1346,7 +1333,6 @@ export class NativeAgentSession implements AgentSession {
     }
     const caps = inferModelCapabilities(model.id)
     this.parallelToolCalling = caps.parallelToolCalling
-    this.maxToolsPerTurn = caps.maxToolsPerTurn
     this.harmony = caps.harmony
     this.state = { ...this.state, model }
     this.latestContextTotal = undefined

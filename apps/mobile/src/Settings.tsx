@@ -1,3 +1,4 @@
+import { ChevronLeft } from 'lucide-react-native';
 import { HostPreferences } from './HostPreferences.tsx';
 import { VoiceButton, type VoiceHost } from './Voice.tsx';
 import type { daemonClient } from './api.ts';
@@ -54,7 +55,7 @@ export function Settings({
 
   return <KeyboardScreen>
     <View style={styles.topBar}>
-      {onClose ? <IconButton glyph="‹" label="Back" onPress={onClose} /> : null}
+      {onClose ? <IconButton icon={ChevronLeft} label="Back" onPress={onClose} /> : null}
       <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale}
         style={[styles.topTitle, !onClose && { paddingLeft: 10 }]}>Settings</Text>
     </View>
@@ -73,7 +74,10 @@ export function Settings({
       <View style={styles.row}>
         {accentChoices.map(choice => <Pressable key={choice.id} accessibilityRole="radio" accessibilityLabel={choice.name}
           accessibilityState={{ checked: (accent ?? 'ember') === choice.id }} style={styles.iconButton} onPress={() => onAccent(choice.id)}>
-          <Text style={[styles.brand, { color: palette.dark ? choice.dark : choice.light }]}>{(accent ?? 'ember') === choice.id ? '◉' : '●'}</Text>
+          <View style={{ padding: 3, borderRadius: 16, borderWidth: 2,
+            borderColor: (accent ?? 'ember') === choice.id ? palette.text : 'transparent' }}>
+            <View style={{ width: 22, height: 22, borderRadius: 11, backgroundColor: palette.dark ? choice.dark : choice.light }} />
+          </View>
         </Pressable>)}
       </View>
       {voiceHost ? <>

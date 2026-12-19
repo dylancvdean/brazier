@@ -1,7 +1,7 @@
-import { ChevronDown, ChevronRight, Wrench, type LucideIcon } from 'lucide-react-native';
+import { Check, ChevronDown, ChevronRight, Wrench, X, type LucideIcon } from 'lucide-react-native';
 import { useEffect, useMemo, useRef, useState, type ComponentPropsWithRef, type ReactNode } from 'react';
 import {
-  ActivityIndicator, Dimensions, Keyboard, KeyboardAvoidingView, LayoutAnimation, Modal, Platform, Pressable, SafeAreaView, StatusBar, StyleSheet, Text,
+  ActivityIndicator, Dimensions, Image, Keyboard, KeyboardAvoidingView, LayoutAnimation, Modal, Platform, Pressable, SafeAreaView, StatusBar, StyleSheet, Text,
   TextInput as NativeTextInput, useWindowDimensions, View,
 } from 'react-native';
 import { keyboardInset } from './navigation.ts';
@@ -22,26 +22,34 @@ const makeStyles = (p: Palette) => StyleSheet.create({
   safe: { flex: 1, backgroundColor: p.bg, paddingTop: androidTop },
   container: { flex: 1, paddingBottom: androidBottom },
   topBar: {
+    backgroundColor: p.panel,
     flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 8, paddingVertical: 6,
     borderBottomWidth: StyleSheet.hairlineWidth, borderColor: p.line,
   },
   topTitle: { flex: 1, fontSize: 16, fontWeight: '600', color: p.text },
   iconButton: { minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center', borderRadius: 10, paddingHorizontal: 8 },
-  iconText: { fontSize: 20, color: p.soft },
   chip: {
-    maxWidth: 190, flexDirection: 'row', alignItems: 'center', borderRadius: 999, borderWidth: 1, borderColor: p.line,
-    backgroundColor: p.panel, paddingHorizontal: 12, paddingVertical: 7, minHeight: 36,
+    maxWidth: 190, flexDirection: 'row', alignItems: 'center', borderRadius: 9, gap: 6, borderWidth: 1, borderColor: p.line,
+    backgroundColor: p.panel, paddingHorizontal: 10, paddingVertical: 7, minHeight: 36,
   },
-  chipText: { fontSize: 13, fontWeight: '600', color: p.soft },
+  chipText: { flexShrink: 1, fontSize: 13, fontWeight: '600', color: p.soft },
   brand: { fontSize: 27, fontWeight: '800', color: p.accent },
   subtitle: { fontSize: 14, color: p.muted, marginTop: 2 },
-  header: { paddingHorizontal: 22, paddingVertical: 16 },
+  header: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 18, paddingVertical: 16 },
+  drawerTitle: { fontSize: 19, fontWeight: '700', color: p.text },
+  drawerLinks: { flexDirection: 'row', flexWrap: 'wrap', padding: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: p.line },
+  drawerLink: { width: '50%', minHeight: 44, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8,
+    flexDirection: 'row', alignItems: 'center', gap: 8 },
+  drawerLabel: { flex: 1, fontSize: 14, fontWeight: '500', color: p.text },
+  drawerItem: { marginHorizontal: 8, marginVertical: 2, borderRadius: 9 },
+  modelPicker: { maxWidth: '43%', backgroundColor: p.raised },
   panel: { padding: 18, gap: 12, width: '100%', maxWidth: 640, alignSelf: 'center' },
   heading: { fontSize: 22, fontWeight: '700', color: p.text },
   body: { fontSize: 16, lineHeight: 23, color: p.text },
   label: { fontSize: 13, fontWeight: '600', color: p.muted },
   section: { fontSize: 12, fontWeight: '700', color: p.muted, textTransform: 'uppercase', letterSpacing: 0.6, marginTop: 10 },
   error: { padding: 10, color: p.danger, backgroundColor: p.dangerSoft, borderRadius: 8, overflow: 'hidden' },
+  inline: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   row: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
   distributed: { justifyContent: 'space-between' },
   settingsHeader: { justifyContent: 'space-between', minHeight: 44 },
@@ -76,12 +84,12 @@ const makeStyles = (p: Palette) => StyleSheet.create({
   empty: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 8, padding: 30 },
   emptyText: { fontSize: 15, color: p.muted, textAlign: 'center' },
   composer: {
-    flexDirection: 'row', alignItems: 'flex-end', gap: 8, margin: 10, padding: 6, borderRadius: 18,
+    flexDirection: 'row', alignItems: 'flex-end', gap: 4, margin: 10, padding: 6, borderRadius: 15,
+    width: '94%', maxWidth: 820, alignSelf: 'center',
     borderWidth: 1, borderColor: p.line, backgroundColor: p.panel,
   },
   composeInput: { flex: 1, minHeight: 40, maxHeight: 130, fontSize: 16, color: p.text, paddingHorizontal: 8, paddingVertical: 8 },
-  send: { width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', backgroundColor: p.accent },
-  sendText: { color: p.onAccent, fontSize: 18, fontWeight: '800' },
+  send: { width: 40, height: 40, borderRadius: 11, alignItems: 'center', justifyContent: 'center', backgroundColor: p.accent },
   status: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 16, paddingBottom: 2 },
   statusText: { flexShrink: 1, fontSize: 12, color: p.muted },
   busy: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10, paddingVertical: 6 },
@@ -100,7 +108,6 @@ const makeStyles = (p: Palette) => StyleSheet.create({
   listItemOn: { backgroundColor: p.accentSoft },
   listText: { flex: 1, fontSize: 15, color: p.text },
   listMeta: { fontSize: 12, color: p.muted },
-  check: { width: 18, fontSize: 15, color: p.accent, fontWeight: '800' },
   segment: { flexDirection: 'row', borderRadius: 10, borderWidth: 1, borderColor: p.line, overflow: 'hidden' },
   segmentItem: { flex: 1, paddingVertical: 10, minHeight: 44, alignItems: 'center', justifyContent: 'center', backgroundColor: p.panel },
   segmentOn: { backgroundColor: p.accentSoft },
@@ -139,7 +146,7 @@ export function Action({ label, onPress, disabled, quiet = false, danger = false
 }) {
   const styles = useStyles();
   return <Pressable accessibilityRole="button" accessibilityState={{ disabled: !!disabled }} disabled={disabled} onPress={onPress}
-    style={[styles.button, (quiet || danger) && styles.quiet, disabled && styles.disabled]}>
+    style={({ pressed }) => [styles.button, (quiet || danger) && styles.quiet, pressed && { opacity: 0.75 }, disabled && styles.disabled]}>
     <Text style={danger ? styles.dangerText : quiet ? styles.quietText : styles.buttonText}>{label}</Text>
   </Pressable>;
 }
@@ -170,13 +177,23 @@ export function ToolBar({ label, count, children }: { label: string; count: numb
   </View>;
 }
 
-export function IconButton({ glyph, icon: Icon, label, onPress, disabled }: {
-  glyph?: string; icon?: LucideIcon; label: string; onPress: () => void; disabled?: boolean;
+export function Glyph({ icon: Icon, size = 18, color }: { icon: LucideIcon; size?: number; color?: string }) {
+  const palette = useTheme();
+  return <Icon accessible={false} size={size} strokeWidth={1.8} color={color ?? palette.soft} />;
+}
+
+export function SelectionMark({ selected }: { selected: boolean }) {
+  const palette = useTheme();
+  return <View style={{ width: 18 }}>{selected ? <Glyph icon={Check} color={palette.accent} /> : null}</View>;
+}
+
+export function IconButton({ icon: Icon, label, onPress, disabled }: {
+  icon: LucideIcon; label: string; onPress: () => void; disabled?: boolean;
 }) {
   const styles = useStyles();
   return <Pressable accessibilityRole="button" accessibilityLabel={label} disabled={disabled} onPress={onPress}
-    accessibilityState={{ disabled: !!disabled }} hitSlop={4} style={[styles.iconButton, disabled && styles.disabled]}>
-    {Icon ? <Icon size={21} color={styles.iconText.color} /> : <Text maxFontSizeMultiplier={barTextScale} style={styles.iconText}>{glyph}</Text>}
+    accessibilityState={{ disabled: !!disabled }} hitSlop={4} style={({ pressed }) => [styles.iconButton, pressed && styles.raisedCard, disabled && styles.disabled]}>
+    <Glyph icon={Icon} size={21} />
   </Pressable>;
 }
 
@@ -261,7 +278,7 @@ export function Sheet({ title, visible, onClose, onDismiss, children }: {
       <Pressable accessible={false} accessibilityViewIsModal style={styles.sheet} onPress={() => undefined}>
         <View style={styles.sheetHead}>
           <Text accessibilityRole="header" style={[styles.heading, styles.flex]}>{title}</Text>
-          <IconButton glyph="✕" label="Close" onPress={onClose} />
+          <IconButton icon={X} label="Close" onPress={onClose} />
         </View>
         {children}
       </Pressable>
@@ -277,4 +294,29 @@ export function Screen({ children }: { children: ReactNode }) {
     <StatusBar barStyle={palette.dark ? 'light-content' : 'dark-content'} backgroundColor={palette.bg} />
     {children}
   </SafeAreaView>;
+}
+
+export function DrawerHeader({ subtitle }: { subtitle: string }) {
+  const styles = useStyles();
+  return <View style={styles.header}>
+    <Image accessible={false} source={require('../../../assets/brazier-icon.png')} style={{ width: 40, height: 40, borderRadius: 10 }} />
+    <View style={styles.flex}>
+      <Text accessibilityRole="header" style={styles.drawerTitle}>Brazier</Text>
+      <Text numberOfLines={1} style={styles.subtitle}>{subtitle}</Text>
+    </View>
+  </View>;
+}
+
+export function DrawerLink({ icon, label, onPress, disabled, count = 0 }: {
+  icon: LucideIcon; label: string; onPress: () => void; disabled?: boolean; count?: number;
+}) {
+  const styles = useStyles();
+  const palette = useTheme();
+  return <Pressable accessibilityRole="button" accessibilityState={{ disabled: !!disabled }} disabled={disabled}
+    onPress={onPress} style={({ pressed }) => [styles.drawerLink, pressed && styles.raisedCard, disabled && styles.disabled]}>
+    <Glyph icon={icon} size={18} />
+    <Text style={styles.drawerLabel}>{label}</Text>
+    {count > 0 ? <Text style={{ color: palette.onAccent, backgroundColor: palette.accent, overflow: 'hidden',
+      fontSize: 11, fontWeight: '700', borderRadius: 10, paddingHorizontal: 6, lineHeight: 20 }}>{count}</Text> : null}
+  </Pressable>;
 }

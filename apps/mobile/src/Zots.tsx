@@ -1,3 +1,4 @@
+import { ArrowUp, Check, ChevronLeft, RefreshCw, Settings2, Square, X } from 'lucide-react-native';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AppState, Keyboard, Pressable, ScrollView, Text, View } from 'react-native';
 import {
@@ -16,7 +17,7 @@ import { Markdown } from './Markdown.tsx';
 import { withReconnect } from './reconnect.ts';
 import { useTheme } from './theme.ts';
 import {
-  Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Sheet, TextInput, useStyles,
+  Action, Glyph, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Sheet, TextInput, useStyles,
 } from './ui.tsx';
 
 export type ZotClient = {
@@ -92,8 +93,9 @@ function ToolChips({ events }: { events: readonly ZotToolEvent[] }) {
   if (!events.length) return null;
   return <View style={{ gap: 4 }}>
     {events.map((ev, index) => <View key={`${ev.name}-${index}`} style={[styles.chip, { maxWidth: '100%', alignSelf: 'flex-start', paddingVertical: 4, minHeight: 28 }]}>
-      <Text numberOfLines={2} style={[styles.listMeta, { color: ev.ok ? palette.soft : palette.danger }]}>
-        {ev.ok ? '✓' : '✕'} {ev.summary || ev.name}
+      <Glyph icon={ev.ok ? Check : X} size={14} color={ev.ok ? palette.soft : palette.danger} />
+      <Text numberOfLines={2} style={[styles.listMeta, { flexShrink: 1, color: ev.ok ? palette.soft : palette.danger }]}>
+        {ev.summary || ev.name}
       </Text>
     </View>)}
   </View>;
@@ -444,15 +446,15 @@ export function Zots({
 
   return <KeyboardScreen>
     <View style={styles.topBar}>
-      <IconButton glyph="‹" label="Back to chat" onPress={onClose} />
+      <IconButton icon={ChevronLeft} label="Back to chat" onPress={onClose} />
       <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>
         {selectedAgent ? selectedAgent.name : 'Zots'}
       </Text>
-      <IconButton glyph="⚙" label="Zot notifications" onPress={() => {
+      <IconButton icon={Settings2} label="Zot notifications" onPress={() => {
         setWebhookDraft(overview?.settings.notify_webhook_url ?? '');
         setShowSettings(true);
       }} />
-      <IconButton glyph="↻" label="Refresh Zots" disabled={!!busy} onPress={() => {
+      <IconButton icon={RefreshCw} label="Refresh Zots" disabled={!!busy} onPress={() => {
         void refreshOverview();
         if (selectedAgent) void loadMessages(selectedAgent.id, true).catch(report);
       }} />
@@ -649,10 +651,10 @@ export function Zots({
           multiline
         />
         {sending ? <Pressable accessibilityRole="button" accessibilityLabel="Stop reply" hitSlop={6} style={styles.send}
-          onPress={stopReply}><Text style={styles.sendText}>■</Text></Pressable>
+          onPress={stopReply}><Square size={15} color={palette.onAccent} fill={palette.onAccent} /></Pressable>
           : <Pressable accessibilityRole="button" accessibilityLabel="Send message" hitSlop={6}
             disabled={!draft.trim()} style={[styles.send, !draft.trim() && styles.disabled]}
-            onPress={() => void sendMessage()}><Text style={styles.sendText}>↑</Text></Pressable>}
+            onPress={() => void sendMessage()}><ArrowUp size={21} color={palette.onAccent} /></Pressable>}
       </View>
     </> : <ScrollView style={styles.flex} contentContainerStyle={styles.panel} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
       {agentGoals.length === 0 ? <View style={styles.card}>

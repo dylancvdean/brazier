@@ -1,3 +1,4 @@
+import { ChevronLeft, ChevronRight, X } from 'lucide-react-native';
 import { useEffect, useMemo, useState } from 'react';
 import { Alert, Modal, Pressable, ScrollView, Text, useWindowDimensions, View } from 'react-native';
 import { historyDays, searchHistory, whenLabel, type HistoryFilter } from './history.ts';
@@ -100,10 +101,10 @@ export function Gallery({ source, history, label, emptyText, reuseDisabled, onRe
     <Modal visible={!!open} animationType="slide" onRequestClose={() => setOpenId(null)}>
       <Screen>
         <View style={styles.topBar}>
-          <IconButton glyph="✕" label="Close" onPress={() => setOpenId(null)} />
+          <IconButton icon={X} label="Close" onPress={() => setOpenId(null)} />
           <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>{index + 1} of {found.length}</Text>
-          <IconButton glyph="‹" label="Newer" disabled={index <= 0} onPress={() => show(found[index - 1])} />
-          <IconButton glyph="›" label="Older" disabled={index >= found.length - 1} onPress={() => show(found[index + 1])} />
+          <IconButton icon={ChevronLeft} label="Newer" disabled={index <= 0} onPress={() => show(found[index - 1])} />
+          <IconButton icon={ChevronRight} label="Older" disabled={index >= found.length - 1} onPress={() => show(found[index + 1])} />
         </View>
         {open ? <ScrollView contentContainerStyle={styles.panel}>
           <MediaView key={open.id} credential={source} blob={open.blob} />

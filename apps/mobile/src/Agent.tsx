@@ -1,4 +1,4 @@
-import { ArrowUp, Square } from 'lucide-react-native';
+import { ArrowUp, Ban, Box, Check, ChevronDown, Clock, Folder, LockKeyhole, MessagesSquare, PanelLeft, ScanSearch, Settings2, ShieldCheck, ShieldQuestion, Square, SquarePen, Trash2, TriangleAlert, Wrench, X } from 'lucide-react-native';
 import { VoiceButton, type VoiceHost } from './Voice.tsx';
 import { fetch } from 'expo/fetch';
 import { createBottomFollower } from './bottomFollower.ts';
@@ -9,7 +9,7 @@ import {
 import { AgentController } from './agent/controller.ts';
 import { agentApi } from './agent/rest.ts';
 import {
-  agentErrorText, applyEvent, argsPreview, emptyView, locationLine, PERMISSION_LABELS, permissionModesFor,
+  agentErrorText, applyEvent, argsPreview, canSendFollowup, emptyView, locationLine, PERMISSION_LABELS, permissionModesFor,
   CONTINUE_PROMPT, runIsActive, runWasInterrupted, selectableTools, summaryLine, unsentPrompt, transcriptRows, viewFromDetail,
   type AgentApproval, type AgentCapabilities, type AgentPermissionMode, type AgentSessionSummary, type AgentTool,
   type AgentView, type TimelineEntry,
@@ -17,7 +17,7 @@ import {
 import { daemonClient, DaemonError, type Credential, type Model } from './api.ts';
 import { Markdown } from './Markdown.tsx';
 import { useTheme } from './theme.ts';
-import { Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, ToolBar, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
+import { DrawerHeader, DrawerLink, SelectionMark, Glyph, Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, ToolBar, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
 import { runStatusLabel } from './errors.ts';
 
 type Draft = { model: string; workspace: string; mode: AgentPermissionMode; tools: string[] | null };
@@ -59,7 +59,7 @@ function ToolRow({ entry }: { entry: TimelineEntry }) {
   const palette = useTheme();
   const [open, setOpen] = useState(false);
   const bad = entry.status === 'failed' || entry.status === 'denied';
-  const glyph = { running: '…', reviewing: '…', 'awaiting-approval': '?', completed: '✓', failed: '✕', denied: '⊘' }[entry.status];
+  const StatusIcon = { running: Clock, reviewing: ScanSearch, 'awaiting-approval': ShieldQuestion, completed: Check, failed: X, denied: Ban }[entry.status];
   const state = {
     running: 'running', reviewing: 'checking', 'awaiting-approval': 'needs approval', completed: '', failed: 'failed',
     denied: 'denied',
@@ -67,7 +67,7 @@ function ToolRow({ entry }: { entry: TimelineEntry }) {
   return <Pressable accessibilityRole="button" accessibilityLabel={`${entry.tool} ${state}`} style={styles.card}
     onPress={() => setOpen(!open)}>
     <View style={[styles.row, { flexWrap: 'nowrap' }]}>
-      <Text style={[styles.check, bad && { color: palette.danger }]}>{glyph}</Text>
+      <Glyph icon={StatusIcon} color={bad ? palette.danger : palette.accent} />
       <Text numberOfLines={open ? 6 : 1} style={[styles.mono, styles.flex]}>
         <Text style={{ color: palette.text, fontWeight: '700' }}>{entry.tool}</Text>
         {'  '}{argsPreview(entry.tool, entry.args)}</Text>
@@ -103,7 +103,10 @@ function ApprovalCard({ approval, busy, onDecide }: {
     ['Network', elevation.requested_network_access ? 'Outbound access requested' : 'Blocked', !!elevation.requested_network_access],
   ];
   return <View accessibilityRole="alert" style={[styles.card, { borderColor: host ? palette.danger : palette.accent }]}>
-    <Text style={[styles.body, { fontWeight: '700' }]}>{host ? '⚠ ' : '🔒 '}{approval.summary}</Text>
+    <View style={styles.inline}>
+      <Glyph icon={host ? TriangleAlert : LockKeyhole} color={host ? palette.danger : palette.accent} />
+      <Text style={[styles.body, styles.flex, { fontWeight: '700' }]}>{approval.summary}</Text>
+    </View>
     {elevation.reason ? <Text style={styles.listMeta}>{elevation.reason}</Text> : null}
     {facts.map(([label, value, warn]) => <View key={label} style={{ flexDirection: 'row', gap: 8 }}>
       <Text style={[styles.listMeta, { width: 86 }]}>{label}</Text>
@@ -152,7 +155,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
   }), [credential]);
   useEffect(() => () => controller.dispose(), [controller]);
   // A host run outlives this screen. Only its event subscription belongs to the phone.
-  const [watch, setWatch] = useState<{ session: string; run: string; after: number } | null>(null);
+  const [watch, setWatch] = useState<{ session: string; run: string; after: number; stopping?: boolean } | null>(null);
   const followRun = (session: string, run: string) => {
     setRunningElsewhere(false);
     cutShort.current.delete(session);
@@ -190,8 +193,11 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
         const detail = await api.session(session);
         if (signal.aborted) return;
         replace(detail.session);
+        const proceed = canSendFollowup(record.status, !!watch.stopping);
+        const stopped = record.status === 'cancelled' && !(proceed && queue.current.length);
+        if (!proceed) unsend();
         setView(current => ({ ...viewFromDetail(detail), summary: current.summary,
-          error: record.error || current.error || (record.status === 'cancelled' ? 'Task stopped.' : '') }));
+          error: record.error || current.error || (stopped ? 'Task stopped.' : '') }));
         setWatch(null);
       } catch (cause) {
         if (signal.aborted) return;
@@ -401,7 +407,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
     void send(prompt);
   }
 
-  // A run that failed or was stopped does not carry on with the queue: it goes back to the composer.
+  // Failures and external stops return queued work to the composer.
   useEffect(() => {
     if (locked || runningElsewhere || !queued.length) return;
     if (view.error || error) return unsend();
@@ -485,13 +491,28 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
     if (read && prompt && activeId.current === id) void send(prompt);
   }
 
-  async function stop() {
-    unsend();
+  async function stop(interrupt = false) {
     if (!active) return;
+    if (interrupt) {
+      if (!watch || watch.stopping || !text.trim()) return;
+      setError('');
+      setQueue([text.trim(), ...queue.current]);
+      setText('');
+      Keyboard.dismiss();
+    } else unsend();
     try {
-      if (watch) await api.stop(active.id, watch.run);
-      else await controller.cancel(active.id);
+      if (watch) {
+        // Acknowledging cancellation doesn't release the session. The stream
+        // unlocks the queue only after the host confirms a terminal status.
+        watch.stopping = true;
+        await api.stop(active.id, watch.run);
+      } else await controller.cancel(active.id);
     } catch (cause) {
+      if (watch) {
+        if (watch.session !== activeId.current) return;
+        watch.stopping = false;
+        unsend();
+      }
       report(cause);
     }
   }
@@ -533,25 +554,26 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
   const modelName = (id: string) => models.find((entry) => entry.id === id)?.name ?? id;
   const chip = (label: string, hint: string, target: NonNullable<typeof sheet>) =>
     <Pressable accessibilityRole="button" accessibilityLabel={hint} disabled={locked || runningElsewhere}
-      hitSlop={6} style={[styles.chip, (locked || runningElsewhere) && styles.disabled]} onPress={() => { setFolder(workspace); setSheet(target); }}>
-      <Text numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.chipText}>{label} ▾</Text>
+      hitSlop={6} style={[styles.chip, target === 'models' && styles.modelPicker, (locked || runningElsewhere) && styles.disabled]} onPress={() => { setFolder(workspace); setSheet(target); }}>
+      <Glyph icon={{ workspace: Folder, tools: Wrench, mode: ShieldCheck, models: Box }[target]} size={15} />
+      <Text numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.chipText}>{label}</Text><Glyph icon={ChevronDown} size={14} />
     </Pressable>;
 
   return <KeyboardScreen>
     <View style={styles.topBar}>
-      <IconButton glyph="☰" label="Tasks" onPress={() => {
+      <IconButton icon={PanelLeft} label="Tasks" onPress={() => {
         Keyboard.dismiss();
         setShowDrawer(true);
         void api.sessions().then(setSessions).catch((cause) => { if (refused(cause)) onUnauthorized(cause); });
       }} />
       <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>{active?.title ?? 'New task'}</Text>
       {chip(modelName(model) || 'Choose model', 'Choose model', 'models')}
-      <IconButton glyph="＋" label="New task" disabled={locked} onPress={newTask} />
+      <IconButton icon={SquarePen} label="New task" disabled={locked} onPress={newTask} />
     </View>
     <View style={[styles.row, { paddingHorizontal: 10, paddingVertical: 8 }]}>
-      {chip(workspace ? `▤ ${folderName(workspace)}` : '▤ Choose folder', 'Choose folder', 'workspace')}
+      {chip(workspace ? folderName(workspace) : 'Choose folder', 'Choose folder', 'workspace')}
       {chip(PERMISSION_LABELS[mode].title, 'Permissions', 'mode')}
-      {chip(`⚙ ${enabledCount}`, `Tools, ${enabledCount} of ${offered.length} on`, 'tools')}
+      {chip(`${enabledCount}`, `Tools, ${enabledCount} of ${offered.length} on`, 'tools')}
     </View>
     {error || view.error ? <ErrorText message={error || view.error || ''} style={{ marginHorizontal: 10 }} /> : null}
     {blank ? <Pressable accessible={false} style={styles.empty} onPress={Keyboard.dismiss}>
@@ -598,6 +620,8 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
       </View> : null}
       <Queued messages={queued} onRemove={(index) => setQueue(queued.filter((_, at) => at !== index))} />
     </ScrollView>}
+    {watch && view.running && text.trim() && !watch.stopping ?
+      <Action label="Interrupt and send" quiet onPress={() => void stop(true)} /> : null}
     {status ? <Busy inline label={status} /> : null}
     <View style={styles.composer}>
       {voiceHost ? <VoiceButton host={voiceHost} mode="dictate" insert={words => setText(old => [old, words].filter(Boolean).join(' '))} /> : null}
@@ -614,9 +638,9 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
       <ScrollView>
         {models.length === 0 ? <Text style={[styles.emptyText, { padding: 18 }]}>
           No chat models on this host. Add one on the host, then refresh.</Text> : null}
-        {models.map(({ id }) => <Pressable key={id} accessibilityRole="button"
+        {models.map(({ id }) => <Pressable key={id} accessibilityRole="button" accessibilityState={{ selected: id === model }}
           style={[styles.listItem, id === model && styles.listItemOn]} onPress={() => void chooseModel(id)}>
-          <Text style={styles.check}>{id === model ? '✓' : ''}</Text>
+          <SelectionMark selected={id === model} />
           <Text style={styles.listText}>{modelName(id)}</Text>
         </Pressable>)}
         <View style={{ padding: 18 }}><Action label="Refresh" quiet disabled={!!busy} onPress={() => void refresh()} /></View>
@@ -634,9 +658,9 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
         {error ? <Text selectable accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
         <Action label={busy || 'Use this folder'} disabled={!folder.trim() || !!busy} onPress={() => void chooseWorkspace(folder)} />
         {folders.length ? <Text style={styles.section}>Used before</Text> : null}
-        {folders.map((path) => <Pressable key={path} accessibilityRole="button" style={[styles.listItem, { paddingHorizontal: 0 }]}
+        {folders.map((path) => <Pressable key={path} accessibilityRole="button" accessibilityState={{ selected: path === workspace }} style={[styles.listItem, { paddingHorizontal: 0 }]}
           onPress={() => void chooseWorkspace(path)}>
-          <Text style={styles.check}>{path === workspace ? '✓' : ''}</Text>
+          <SelectionMark selected={path === workspace} />
           <Text numberOfLines={2} style={[styles.mono, styles.flex]}>{path}</Text>
         </Pressable>)}
       </ScrollView>
@@ -644,9 +668,9 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
 
     <Sheet title="Permissions" visible={sheet === 'mode'} onClose={() => setSheet(null)}>
       <ScrollView>
-        {modes.map((option) => <Pressable key={option} accessibilityRole="button"
+        {modes.map((option) => <Pressable key={option} accessibilityRole="button" accessibilityState={{ selected: option === mode }}
           style={[styles.listItem, option === mode && styles.listItemOn]} onPress={() => void chooseMode(option)}>
-          <Text style={styles.check}>{option === mode ? '✓' : ''}</Text>
+          <SelectionMark selected={option === mode} />
           <View style={styles.flex}>
             <Text style={styles.listText}>{PERMISSION_LABELS[option].title}</Text>
             <Text style={styles.listMeta}>{PERMISSION_LABELS[option].detail}</Text>
@@ -665,7 +689,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
         </View>
         {offered.map((tool) => <Pressable key={tool.name} accessibilityRole="switch" disabled={!!busy}
           accessibilityState={{ checked: isOn(tool.name) }} style={styles.listItem} onPress={() => toggleTool(tool.name)}>
-          <Text style={styles.check}>{isOn(tool.name) ? '✓' : ''}</Text>
+          <SelectionMark selected={isOn(tool.name)} />
           <View style={styles.flex}>
             <Text style={styles.listText}>{tool.label || tool.name}  <Text style={styles.listMeta}>{tool.risk}</Text></Text>
             {tool.description ? <Text numberOfLines={2} style={styles.listMeta}>{tool.description}</Text> : null}
@@ -677,10 +701,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
     <Modal transparent visible={showDrawer} animationType="fade" onRequestClose={() => setShowDrawer(false)}>
       <View style={styles.backdrop}>
         <SafeAreaView style={styles.drawer}>
-          <View style={styles.header}>
-            <Text style={styles.brand}>Brazier</Text>
-            <Text numberOfLines={1} style={styles.subtitle}>{hostName} · Agent</Text>
-          </View>
+          <DrawerHeader subtitle={hostName + ' · Agent'} />
           <View style={{ paddingHorizontal: 18 }}><Action label="New task" disabled={locked} onPress={newTask} /></View>
           <Text style={[styles.section, { paddingHorizontal: 18 }]}>Tasks</Text>
           <ScrollView style={styles.flex}>
@@ -688,7 +709,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
             {sessions.length === 0 && !busy ? <Text style={[styles.listMeta, { padding: 18 }]}>
               No tasks from this device yet.</Text> : null}
             {sessions.map((session) => <Pressable key={session.id} accessibilityRole="button" disabled={locked}
-              style={[styles.listItem, session.id === active?.id && styles.listItemOn]}
+              style={[styles.listItem, styles.drawerItem, { paddingHorizontal: 10, paddingVertical: 4 }, session.id === active?.id && styles.listItemOn]}
               onPress={() => void openSession(session)}>
               <View style={styles.flex}>
                 <Text numberOfLines={1} style={styles.listText}>{session.title}</Text>
@@ -698,15 +719,13 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
                     : cutShort.current.has(session.id) ? 'Interrupted'
                     : runStatusLabel(session.last_run_status)}</Text>
               </View>
-              <IconButton glyph="✕" label={`Delete ${session.title}`} disabled={locked} onPress={() => removeSession(session)} />
+              <IconButton icon={Trash2} label={`Delete ${session.title}`} disabled={locked} onPress={() => removeSession(session)} />
             </Pressable>)}
           </ScrollView>
-          <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => { setShowDrawer(false); onOpenChat(); }}>
-            <Text style={styles.iconText}>💬</Text><Text style={styles.listText}>Chat</Text>
-          </Pressable>
-          <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => { setShowDrawer(false); onOpenSettings(); }}>
-            <Text style={styles.iconText}>⚙</Text><Text style={styles.listText}>Settings</Text>
-          </Pressable>
+          <View style={styles.drawerLinks}>
+            <DrawerLink icon={MessagesSquare} label="Chat" onPress={() => { setShowDrawer(false); onOpenChat(); }} />
+            <DrawerLink icon={Settings2} label="Settings" onPress={() => { setShowDrawer(false); onOpenSettings(); }} />
+          </View>
         </SafeAreaView>
         <Pressable style={styles.flex} accessibilityLabel="Close tasks" onPress={() => setShowDrawer(false)} />
       </View>

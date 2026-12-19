@@ -79,7 +79,7 @@ const REASONING_FAMILIES = [
   'grok-'
 ]
 
-/** Small parameter variants (<= 7B, plus Gemma E2B/E4B) stay single-tool per turn. */
+/** Small parameter variants (<= 7B, plus Gemma E2B/E4B) stay sequential per turn. */
 const SMALL_PARAM_VARIANT_RE =
   /(?:^|[-_:./])(0\.\d+|[1-6](?:\.\d+)?|7(?:\.0)?|e[24])b(?:$|[-_:./])/i
 
@@ -100,9 +100,7 @@ export function inferModelCapabilities(modelId: string): AgentModelCapabilities 
     parallelToolCalling: canParallel,
     supportsReasoningStream: reasoning,
     harmony,
-    reliableJson: strong,
-    // One call per turn keeps a weak or small model's mistakes cheap to recover from.
-    maxToolsPerTurn: canParallel ? undefined : 1
+    reliableJson: strong
   }
 }
 

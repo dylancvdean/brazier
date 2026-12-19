@@ -134,6 +134,11 @@ export function runIsActive(status: string): boolean {
   return status === 'running' || status === 'awaiting-approval';
 }
 
+/** Only a local stop can leave an intentional replacement in the queue. */
+export function canSendFollowup(status: string, stopping: boolean): boolean {
+  return status === 'completed' || (status === 'cancelled' && stopping);
+}
+
 /** What the "Continue" button sends after a run that did not finish. */
 export const CONTINUE_PROMPT = 'Continue from where you stopped.';
 

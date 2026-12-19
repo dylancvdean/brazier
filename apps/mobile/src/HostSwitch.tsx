@@ -1,8 +1,9 @@
+import { ChevronDown } from 'lucide-react-native';
 import { useRef, useState } from 'react';
 import { Platform, Pressable, ScrollView, Text, View } from 'react-native';
 import { identityName, locationChoices } from './hosts.ts';
 import type { SavedHosts } from './storage.ts';
-import { Action, barTextScale, Sheet, useStyles } from './ui.tsx';
+import { SelectionMark, Glyph, Action, barTextScale, Sheet, useStyles } from './ui.tsx';
 
 /**
  * Shows where inference runs and lets it be changed in place, the mobile form of the desktop's location
@@ -33,12 +34,12 @@ export function HostSwitch({ saved, title, busy = false, onSelect, onManage }: {
     {title === undefined
       ? <Pressable accessibilityRole="button" accessibilityLabel={hint} hitSlop={6} style={[styles.chip, { alignSelf: 'center' }]}
         onPress={() => setOpen(true)}>
-        <Text numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.chipText}>{current} ▾</Text>
+        <Text numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.chipText}>{current}</Text><Glyph icon={ChevronDown} size={14} />
       </Pressable>
       : <Pressable accessibilityRole="button" accessibilityLabel={`${title}. ${hint}`} hitSlop={4}
         style={{ flex: 1, minHeight: 44, justifyContent: 'center' }} onPress={() => setOpen(true)}>
         <Text numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={[styles.topTitle, { flex: 0 }]}>{title}</Text>
-        <Text numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.listMeta}>{current} ▾</Text>
+        <View style={styles.inline}><Text numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={[styles.listMeta, { flexShrink: 1 }]}>{current}</Text><Glyph icon={ChevronDown} size={14} /></View>
       </Pressable>}
     <Sheet title="Inference runs on" visible={open} onClose={() => setOpen(false)} onDismiss={dismissed}>
       <ScrollView>
@@ -46,7 +47,7 @@ export function HostSwitch({ saved, title, busy = false, onSelect, onManage }: {
           accessibilityState={{ checked: selected, disabled: busy && !selected }} disabled={busy && !selected}
           style={[styles.listItem, selected && styles.listItemOn, busy && !selected && styles.disabled]}
           onPress={() => selected ? setOpen(false) : leave(() => onSelect(id))}>
-          <Text style={styles.check}>{selected ? '✓' : ''}</Text>
+          <SelectionMark selected={selected} />
           <View style={styles.flex}>
             <Text numberOfLines={1} style={styles.listText}>{name}</Text>
             <Text numberOfLines={1} style={styles.listMeta}>{detail}</Text>

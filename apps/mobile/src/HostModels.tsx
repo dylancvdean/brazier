@@ -1,3 +1,4 @@
+import { ChevronDown, ChevronLeft } from 'lucide-react-native';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, AppState, Linking, Pressable, ScrollView, Text, View } from 'react-native';
 import type { PairingScope } from '../../../packages/pairing/src/invite.ts';
@@ -14,7 +15,7 @@ import { formatBytes } from './local/huggingface.ts';
 import { ModelSettings } from './ModelSettings.tsx';
 import { modelKindFor, profileCount, type HostDefaults } from './modelSettings.ts';
 import { useTheme } from './theme.ts';
-import { Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Sheet, TextInput, useStyles } from './ui.tsx';
+import { SelectionMark, Glyph, Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Sheet, TextInput, useStyles } from './ui.tsx';
 
 type Client = ReturnType<typeof daemonClient>;
 type Tab = 'library' | 'recommended' | 'download';
@@ -578,7 +579,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
         accessibilityLabel={`${component.role} size: ${picked[index] ?? 'default'}`} style={[styles.input, styles.row, { justifyContent: 'space-between' }]}
         onPress={() => setVariantPicker({ bundle, index })}>
         <Text style={[styles.listText, { textTransform: 'capitalize' }]}>{component.role}</Text>
-        <Text style={styles.listMeta}>{picked[index] ?? 'Default size'} ▾</Text>
+        <Text style={styles.listMeta}>{picked[index] ?? 'Default size'}</Text><Glyph icon={ChevronDown} size={14} />
       </Pressable> : null)}
       <Action label={busy === id ? 'Queuing…' : bundle.installed ? 'Install again' : 'Install'} quiet={bundle.installed}
         disabled={busy !== null} onPress={() => startBundle(bundle, picked, id)} />
@@ -619,7 +620,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
   const picking = variantPicker ? variantPicker.bundle.components[variantPicker.index] : null;
   return <KeyboardScreen>
     <View style={styles.topBar}>
-      <IconButton glyph="‹" label="Back" onPress={onClose} />
+      <IconButton icon={ChevronLeft} label="Back" onPress={onClose} />
       <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>Models on {hostName}</Text>
     </View>
     <ScrollView contentContainerStyle={styles.panel} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
@@ -651,7 +652,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
               });
               setVariantPicker(null);
             }}>
-            <Text style={styles.check}>{current === variant.label ? '✓' : ''}</Text>
+            <SelectionMark selected={current === variant.label} />
             <View style={styles.flex}>
               <Text style={styles.listText}>{variant.label || 'Default size'}{variant.approx_bytes ? ` · ${formatBytes(variant.approx_bytes)}` : ''}</Text>
               {variant.label && variant.note ? <Text style={styles.listMeta}>{variant.note}</Text> : null}

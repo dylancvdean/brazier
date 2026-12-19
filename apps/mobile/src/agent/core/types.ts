@@ -120,7 +120,7 @@ export type AgentModelReference = {
 
 /**
  * What a model can be trusted to do. Weak local models need argument repair and
- * one tool call per turn; capable ones do not.
+ * sequential execution; capable ones may run calls concurrently.
  */
 export type AgentModelCapabilities = {
   nativeToolCalling: boolean
@@ -129,6 +129,7 @@ export type AgentModelCapabilities = {
   /** gpt-oss / OpenAI Harmony wire format (functions.* tool names). */
   harmony: boolean
   reliableJson: boolean
+  /** @deprecated Calls are no longer truncated; retained for compatibility. */
   maxToolsPerTurn?: number
 }
 

@@ -200,6 +200,26 @@ describe('partitionToolWaves', () => {
     ])
   })
 
+  it('keeps host read tools isolated from concurrent sandbox waves', () => {
+    const hostTool: AgentToolDefinition = {
+      ...tools[0],
+      name: 'lsp_diagnostics',
+      defaultEnvironment: 'host'
+    }
+    const definitions = new Map(defsMap).set(hostTool.name, hostTool)
+    const calls = [
+      { id: '1', name: 'read' },
+      { id: '2', name: 'lsp_diagnostics' },
+      { id: '3', name: 'read' }
+    ]
+    const waves = partitionToolWaves(calls, definitions, true)
+    expect(waves.map((wave) => wave.map((c) => c.id))).toEqual([
+      ['1'],
+      ['2'],
+      ['3']
+    ])
+  })
+
   it('keeps all calls 1-per-wave when parallelToolCalling is false', () => {
     const calls = [
       { id: '1', name: 'read' },
@@ -303,6 +323,63 @@ describe('NativeAgentRuntime & NativeAgentSession', () => {
 
     expect(maxConcurrentReads).toBe(2)
     expect(maxConcurrentWrites).toBe(1)
+  })
+
+  it('executes every emitted call for weak models in sequential waves', async () => {
+    let turn = 0
+    const executed: string[] = []
+    const broker = makeMockBroker({
+      execTool: vi.fn(async (req: { tool: string }) => {
+        executed.push(req.tool)
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        return {
+          status: 'completed',
+          tool: req.tool,
+          environment: 'sandbox',
+          risk: 'read',
+          sandbox,
+          output: `ok:${req.tool}`,
+          truncated: false,
+          changed_paths: [],
+          duration_ms: 5,
+          is_error: false
+        }
+      }),
+      streamChatCompletion: vi.fn(async (): Promise<StreamChatCompletionResult> => {
+        turn += 1
+        if (turn === 1) {
+          return {
+            content: '',
+            reasoning: '',
+            toolCalls: [
+              { id: 'c1', name: 'read', arguments: '{"path":"a.ts"}' },
+              { id: 'c2', name: 'git_status', arguments: '{}' }
+            ],
+            finishReason: 'tool_calls'
+          }
+        }
+        return { content: 'Done.', reasoning: '', toolCalls: [], finishReason: 'stop' }
+      })
+    })
+
+    const runtime = new NativeAgentRuntime(broker)
+    const model = 'gguf:acme/tinyllama-1b/model.gguf'
+    const session = await runtime.createSession({
+      sessionId: 'sess-weak-calls',
+      model: { id: model, contextWindow: 32768 },
+      systemPrompt: 'Prompt',
+      tools,
+      capabilities: inferModelCapabilities(model)
+    })
+
+    const events: AgentEvent[] = []
+    for await (const event of session.run({ text: 'inspect both' })) {
+      events.push(event)
+    }
+
+    expect(executed).toEqual(['read', 'git_status'])
+    expect(events.filter((event) => event.type === 'tool-failed')).toHaveLength(0)
+    expect(events.at(-1)?.type).toBe('run-completed')
   })
 
   it('populates keptMessages on compacted event, proactively auto-compacts at >=82% context, and recovers from ContextOverflowError', async () => {
@@ -571,6 +648,12 @@ describe('NativeAgentSession run lifecycle', () => {
     }))
     const secondEvents = await second
     expect(terminal(secondEvents)).toEqual(['run-completed'])
+    const retry = vi.mocked(broker.streamChatCompletion).mock.calls.at(-1)![0]
+    expect(retry.messages.slice(-3)).toMatchObject([
+      { role: 'tool', tool_call_id: 'c1' },
+      { role: 'assistant', content: '[Turn interrupted.]' },
+      { role: 'user', content: 'again' }
+    ])
     expect(new Set(secondEvents.map((event) => event.runId)).size).toBe(1)
     expect(session.isBusy()).toBe(false)
   })

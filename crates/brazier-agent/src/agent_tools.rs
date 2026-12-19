@@ -1190,6 +1190,10 @@ fn prompt_rules(tool_names: &[String]) -> String {
             }
         }
     }
+    rules.push(
+        "When tasks are independent, issue multiple tool calls in the same turn; sandbox read-only calls \
+         may run concurrently and other calls run in order",
+    );
     rules.push("Be concise in your responses");
     rules.push("Show file paths clearly when working with files");
     rules
@@ -1721,8 +1725,9 @@ mod tests {
         assert!(prompt.contains("\n</tools>\n\n<rules>\n"));
         assert!(prompt.contains("- Use read to examine files instead of cat or sed.\n"));
         assert!(prompt.contains(
-            "- Be concise in your responses\n- Show file paths clearly when working with \
-             files\n</rules>\n\n<permissions>\n"
+            "- When tasks are independent, issue multiple tool calls in the same turn; sandbox read-only \
+             calls may run concurrently and other calls run in order\n- Be concise in your responses\n\
+             - Show file paths clearly when working with files\n</rules>\n\n<permissions>\n"
         ));
         assert!(prompt.contains("call request_permission"));
         assert!(

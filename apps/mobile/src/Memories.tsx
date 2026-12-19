@@ -1,3 +1,4 @@
+import { ChevronLeft } from 'lucide-react-native';
 import { useEffect, useState } from 'react';
 import { Alert, FlatList, Text, View } from 'react-native';
 import { DaemonError } from './api.ts';
@@ -68,7 +69,7 @@ export function Memories({ client, onDevice, hostName, onClose }: {
 
   return <View style={styles.container}>
     <View style={styles.topBar}>
-      <IconButton glyph="‹" label="Back" onPress={onClose} />
+      <IconButton icon={ChevronLeft} label="Back" onPress={onClose} />
       <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>Memory</Text>
     </View>
     {!client ? <View style={styles.panel}>

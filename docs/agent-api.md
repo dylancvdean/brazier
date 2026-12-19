@@ -124,10 +124,11 @@ unclear or failed review all fall back to a human decision.
 
 ## Stream and state
 
-Models known to handle multiple calls can run consecutive safe/read tools
-concurrently. Other actions run one at a time. Tool messages are committed in
-model call order, and any held actions are presented one at a time. Models
-without that capability execute at most one call per turn.
+All calls emitted by the model are executed. For models known to handle
+parallel calls, consecutive sandbox safe/read tools run concurrently; other
+models, host actions, and all effectful actions run one at a time as effect
+barriers. Tool messages are committed in model call order, and any held actions
+are presented one at a time.
 
 When a run delegates work, use the session and run IDs from
 `subagent-started` to subscribe to the child's stream and answer any of
@@ -185,6 +186,14 @@ batch might have changed the workspace before exiting; the daemon refuses to
 resume it. Cancel that run and inspect the workspace before starting new work.
 On `run-interrupted` or `run-resumed`, discard provisional deltas not followed
 by a committed message.
+
+To interrupt with a new instruction, cancel the current run and wait for
+`cancelled` (or `completed` if it finished first) before starting a new run
+in the same session. A cancellation acknowledgement alone can arrive while
+the session is still busy. When a follow-up comes directly after tool
+results, the harness closes the previous turn with an assistant marker in
+the inference request only. This preserves role alternation without
+replaying tools or modifying stored messages.
 
 Within v1, clients should use the run/sequence pair for identity, tolerate
 additive fields and skip unknown event types while still advancing their

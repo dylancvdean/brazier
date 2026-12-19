@@ -1,9 +1,19 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  agentErrorText, applyEvent, argsPreview, emptyView, permissionModesFor, runWasInterrupted, selectableTools, unsentPrompt, summaryLine,
+  agentErrorText, applyEvent, argsPreview, canSendFollowup, emptyView, permissionModesFor, runWasInterrupted, selectableTools, unsentPrompt, summaryLine,
   transcriptRows, viewFromDetail, type AgentApproval, type AgentEvent, type AgentView,
 } from './state.ts';
+
+test('interrupt waits for cancellation and never drains the queue after an external stop or failure', () => {
+  for (const status of ['running', 'awaiting-approval', 'interrupted', 'failed']) {
+    assert.equal(canSendFollowup(status, true), false);
+  }
+  assert.equal(canSendFollowup('cancelled', false), false);
+  assert.equal(canSendFollowup('cancelled', true), true);
+  assert.equal(canSendFollowup('completed', true), true);
+  assert.equal(canSendFollowup('completed', false), true);
+});
 
 let sequence = 0;
 const base = () => ({ sessionId: 's', runId: 'r', sequence: sequence += 1, timestamp: `2026-01-01T00:00:${String(sequence).padStart(2, '0')}Z` });

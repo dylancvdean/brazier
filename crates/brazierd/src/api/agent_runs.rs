@@ -1223,9 +1223,8 @@ impl Runner<'_> {
                 .await?;
             rounds += 1;
             let mut halt = false;
-            let executable = if parallel { calls.len() } else { 1 };
-            for wave in agent_harness::tool_waves(&calls[..executable], |call| {
-                concurrent_tool(call, &prepared_tools)
+            for wave in agent_harness::tool_waves(&calls, |call| {
+                parallel && concurrent_tool(call, &prepared_tools)
             }) {
                 let checks = wave.iter().map(|call| {
                     let notice = if halt {
@@ -1262,9 +1261,6 @@ impl Runner<'_> {
                     };
                     self.commit_tool(call, &output, error).await?;
                 }
-            }
-            for call in &calls[executable..] {
-                self.commit_tool(call, "This model is limited to one tool per turn. Reissue the call in the next turn if it is still needed.", true).await?;
             }
             if halt {
                 return Ok(None);

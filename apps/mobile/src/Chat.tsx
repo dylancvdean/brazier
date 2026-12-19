@@ -1,8 +1,8 @@
-import { ArrowUp, Square, Paperclip, Wrench, CircleOff } from 'lucide-react-native';
+import { ArrowUp, AudioLines, Bot, ChevronDown, ChevronLeft, ChevronRight, CircleOff, CircleX, FileText, Film, Globe, Images, Library, MessagesSquare, Mic, Orbit, PanelLeft, Paperclip, Pencil, RotateCw, Settings2, SlidersHorizontal, Sparkles, Square, SquarePen, Wrench, X, type LucideIcon } from 'lucide-react-native';
 import { friendlyName } from './hostModels.ts';
 import { offerVoice } from './voice.ts';
 import { HostPreferences } from './HostPreferences.tsx';
-import { Waveform, VoiceSheet, VoiceButton, type VoiceHost } from './Voice.tsx';
+import { VoiceSheet, VoiceButton, type VoiceHost } from './Voice.tsx';
 import { withReconnect } from './reconnect.ts';
 import { createBottomFollower } from './bottomFollower.ts';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -15,7 +15,7 @@ import {
   type Attachment, type AttachmentSupport, type Conversation, type Credential, type Message, type Model, type Tool, type ToolCall,
   type TranscriptMessage,
 } from './api.ts';
-import { acceptAttachments, attachmentGlyph } from './attachments.ts';
+import { acceptAttachments } from './attachments.ts';
 import { allowCompletionNotice, cancelCompletionNotice, noticeWhenDone } from './backgroundWait.ts';
 import { AgentWorkspaceSheet } from './AgentWorkspace.tsx';
 import { WEB_TOOLS, type AgentWorkspace } from './local/agent.ts';
@@ -29,7 +29,7 @@ import { forgetBlobFile } from './blobFiles.ts';
 import { MediaList } from './Media.tsx';
 import { pickFiles, pickLibraryMedia, type PickedFile } from './photos.ts';
 import { useTheme } from './theme.ts';
-import { Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, ToolBar, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
+import { DrawerHeader, DrawerLink, SelectionMark, Glyph, Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, ToolBar, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
 
 // Keep one expandable list for all rounds of a reply.
 function groupCalls(messages: readonly Message[], calls: Map<string, ToolCall[]>) {
@@ -53,8 +53,10 @@ function ToolCalls({ calls }: { calls: readonly ToolCall[] }) {
   if (!latest) return null;
   return <ToolBar label={latest.name + (latest.pending ? '…' : latest.is_error ? ' failed' : '')} count={calls.length}>{calls.map((call) => <Pressable key={call.call_id} accessibilityRole="button" style={styles.card}
     onPress={() => setOpen(open === call.call_id ? null : call.call_id)}>
-    <Text style={call.is_error ? styles.error : styles.listMeta}>
-      {call.is_error ? '✕' : '⚙'} {call.name}{call.is_error ? ' failed' : ''}</Text>
+    <View style={styles.inline}>
+      <Glyph icon={call.is_error ? CircleX : Wrench} size={15} />
+      <Text style={call.is_error ? styles.error : styles.listMeta}>{call.name}{call.is_error ? ' failed' : ''}</Text>
+    </View>
     {open === call.call_id ? <>
       <Text selectable style={styles.mono}>{call.arguments}</Text>
       {call.output ? <Text selectable style={styles.mono}>{call.output.slice(0, 4000)}</Text> : null}
@@ -73,7 +75,10 @@ function Reasoning({ text, live = false }: { text: string; live?: boolean }) {
   if (!trimmed) return null;
   return <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }}
     accessibilityLabel={live ? 'Reasoning, in progress' : 'Reasoning'} style={styles.card} onPress={() => setOpen(!open)}>
-    <Text style={styles.listMeta}>{open ? '▾' : '▸'} {live ? 'Reasoning…' : 'Reasoning'}</Text>
+    <View style={styles.inline}>
+      <Glyph icon={open ? ChevronDown : ChevronRight} size={14} />
+      <Text style={styles.listMeta}>{live ? 'Reasoning…' : 'Reasoning'}</Text>
+    </View>
     <Text selectable={open} numberOfLines={open ? undefined : 2} style={[styles.listMeta, { fontStyle: 'italic' }]}>
       {open ? trimmed : trimmed.replace(/\s+/g, ' ').slice(live ? -160 : 0)}</Text>
   </Pressable>;
@@ -81,8 +86,11 @@ function Reasoning({ text, live = false }: { text: string; live?: boolean }) {
 
 /** A message waiting to be sent, with the files attached to it. */
 type Outgoing = { text: string; attachments: Attachment[] };
+const attachmentIcon = (type: string) =>
+  type.startsWith('image/') ? Images : type.startsWith('audio/') ? AudioLines : type.startsWith('video/') ? Film : FileText;
+
 const outgoingLabel = ({ text, attachments }: Outgoing) =>
-  [text, attachments.map(({ name }) => `📎 ${name}`).join(', ')].filter(Boolean).join('\n');
+  [text, attachments.map(({ name }) => name).join(', ')].filter(Boolean).join('\n');
 
 /** An incognito chat is kept in this screen's memory only: no conversation is made for it, here or on a host. */
 const INCOGNITO: Conversation = { id: 'incognito', title: 'Incognito chat' };
@@ -96,17 +104,17 @@ function BranchSwitch({ messages, id, disabled, onSelect }: {
   const siblings = branchSiblings(messages, id);
   const index = siblings.findIndex((message) => message.id === id);
   if (siblings.length < 2 || index < 0) return null;
-  const step = (glyph: string, label: string, to: number) => {
+  const step = (Icon: LucideIcon, label: string, to: number) => {
     const off = disabled || to < 0 || to >= siblings.length;
     return <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled: off }} disabled={off}
       hitSlop={10} style={[{ paddingHorizontal: 6 }, off && styles.disabled]} onPress={() => onSelect(siblings[to].id)}>
-      <Text style={[styles.listMeta, { fontSize: 18 }]}>{glyph}</Text>
+      <Glyph icon={Icon} size={16} />
     </Pressable>;
   };
   return <View accessibilityLabel={`Branch ${index + 1} of ${siblings.length}`} style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-    {step('‹', 'Previous branch', index - 1)}
+    {step(ChevronLeft, 'Previous branch', index - 1)}
     <Text style={styles.listMeta}>{index + 1}/{siblings.length}</Text>
-    {step('›', 'Next branch', index + 1)}
+    {step(ChevronRight, 'Next branch', index + 1)}
   </View>;
 }
 
@@ -837,18 +845,18 @@ export function Chat({
 
   return <KeyboardScreen>
     <View style={styles.topBar}>
-      <IconButton glyph="☰" label="Conversations" onPress={() => { Keyboard.dismiss(); setShowDrawer(true); }} />
+      <IconButton icon={PanelLeft} label="Conversations" onPress={() => { Keyboard.dismiss(); setShowDrawer(true); }} />
       {location?.(selected?.title ?? 'New chat', !!busy)
         ?? <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>{selected?.title ?? (workspace ? 'New task' : 'New chat')}</Text>}
       <Pressable accessibilityRole="button" accessibilityLabel="Choose model" disabled={!!busy}
-        hitSlop={6} style={[styles.chip, !!busy && styles.disabled]} onPress={() => setShowModels(true)}>
-        <Text numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.chipText}>{modelName(model) || 'Choose model'} ▾</Text>
+        hitSlop={6} style={[styles.chip, styles.modelPicker, !!busy && styles.disabled]} onPress={() => setShowModels(true)}>
+        <Text numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.chipText}>{modelName(model) || 'Choose model'}</Text><Glyph icon={ChevronDown} size={14} />
       </Pressable>
-      <IconButton glyph="＋" label={workspace ? 'New task' : 'New chat'} disabled={!!busy} onPress={() => discardThen(newChat)} />
+      <IconButton icon={SquarePen} label={workspace ? 'New task' : 'New chat'} disabled={!!busy} onPress={() => discardThen(newChat)} />
     </View>
     {workspace ? <View style={[styles.row, { paddingHorizontal: 14, paddingVertical: 6 }]}>
       <Pressable accessibilityRole="button" hitSlop={6} onPress={onOpenAgent}>
-        <Text style={[styles.chipText, { color: palette.accent }]}>‹ Chat</Text>
+        <Text style={[styles.chipText, { color: palette.accent }]}>Chat</Text>
       </Pressable>
       <Text style={[styles.listMeta, styles.flex]}>Device agent · Web {enabledTools.some((tool) => tool.network) ? 'on' : 'off'}</Text>
       <Pressable style={[styles.chip, !!busy && styles.disabled]} accessibilityRole="button"
@@ -894,13 +902,13 @@ export function Chat({
             {text && !(files.length && text === 'Non-text message') ? <View style={styles.userBubble}><Text selectable style={styles.body}>{text}</Text></View> : null}
             {files.length ? <View style={[styles.row, { justifyContent: 'flex-end' }]}>
               {files.map((file) => <View key={file.id} accessible accessibilityLabel={`Attached file ${file.name}`} style={styles.chip}>
-                <Text numberOfLines={1} style={styles.chipText}>{attachmentGlyph(file.type)} {file.name}{file.text?.truncated ? ' · cut short' : ''}</Text>
+                <Glyph icon={attachmentIcon(file.type)} size={15} /><Text numberOfLines={1} style={styles.chipText}>{file.name}{file.text?.truncated ? ' · cut short' : ''}</Text>
               </View>)}
             </View> : null}
             {media && credential ? <MediaList credential={credential} blobs={media} /> : null}
             <View style={{ flexDirection: 'row', alignSelf: 'flex-end', alignItems: 'center', gap: 14 }}>
               {editable ? <Pressable accessibilityRole="button" accessibilityLabel="Edit and resend as a new branch" hitSlop={10}
-                onPress={() => edit(message)}><Text style={styles.listMeta}>✎ Edit</Text></Pressable> : null}
+                onPress={() => edit(message)}><View style={styles.inline}><Glyph icon={Pencil} size={14} /><Text style={styles.listMeta}>Edit</Text></View></Pressable> : null}
               {branchSwitch(message.id)}
             </View>
           </View>;
@@ -910,7 +918,7 @@ export function Chat({
         const under = root ? <View key={`${message.id}-branch`} style={{ flexDirection: 'row', alignItems: 'center', gap: 14 }}>
           {last && redo && idle ? <Pressable accessibilityRole="button" accessibilityLabel="Regenerate reply"
             hitSlop={6} onPress={() => void send({ text: messageText(redo.user.content), attachments: [] }, redo)}>
-            <Text style={styles.listMeta}>↻ Regenerate</Text>
+            <View style={styles.inline}><Glyph icon={RotateCw} size={14} /><Text style={styles.listMeta}>Regenerate</Text></View>
           </Pressable> : null}
           {branchSwitch(root)}
         </View> : null;
@@ -953,7 +961,7 @@ export function Chat({
     {attachments.length ? <View style={[styles.row, { paddingHorizontal: 12, paddingTop: 6 }]}>
       {attachments.map((file) => <Pressable key={file.id} accessibilityRole="button" accessibilityLabel={`Remove ${file.name}`}
         style={styles.chip} onPress={() => setAttachments((current) => current.filter(({ id }) => id !== file.id))}>
-        <Text numberOfLines={1} style={styles.chipText}>{attachmentGlyph(file.type)} {file.name}  ✕</Text>
+        <Glyph icon={attachmentIcon(file.type)} size={15} /><Text numberOfLines={1} style={styles.chipText}>{file.name}</Text><Glyph icon={X} size={14} />
       </Pressable>)}
     </View> : null}
     <View style={styles.composer}>
@@ -983,7 +991,7 @@ export function Chat({
           {workspace ? 'Add a GGUF model that supports tool calling.' : local ? 'No models on this device yet.' : 'No chat models on this host. Add one on the host, then refresh.'}</Text> : null}
         {models.map(({ id }) => <Pressable key={id} accessibilityRole="button" accessibilityState={{ selected: id === model }}
           style={[styles.listItem, id === model && styles.listItemOn]} onPress={() => void chooseModel(id)}>
-          <Text style={styles.check}>{id === model ? '✓' : ''}</Text>
+          <SelectionMark selected={id === model} />
           <Text style={styles.listText}>{modelName(id)}</Text>
         </Pressable>)}
         <View style={{ padding: 18 }}>{local
@@ -994,7 +1002,7 @@ export function Chat({
 
     <Sheet title="Attach files" visible={showAttach} onClose={() => setShowAttach(false)} onDismiss={dismissed}>
       {local ? null : <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => attach(pickLibraryMedia)}>
-        <Text style={styles.iconText}>🖼</Text>
+        <Glyph icon={Images} size={19} />
         <View style={styles.flex}>
           <Text style={styles.listText}>Photos</Text>
           <Text style={styles.listMeta}>{support.image ? (support.video ? 'Photos and videos' : 'Photos') + ' from your library.'
@@ -1002,7 +1010,7 @@ export function Chat({
         </View>
       </Pressable>}
       <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => attach(pickFiles)}>
-        <Text style={styles.iconText}>📄</Text>
+        <Glyph icon={FileText} size={19} />
         <View style={styles.flex}>
           <Text style={styles.listText}>Files</Text>
           <Text style={styles.listMeta}>{local ? 'Text files, and the text of Word (.docx), RTF and HTML documents. A long file is cut short.'
@@ -1015,7 +1023,7 @@ export function Chat({
       <ScrollView>
         {local ? <Text style={[styles.listMeta, { paddingHorizontal: 18, paddingBottom: 8 }]}>
           {workspace ? 'Enabling web access allows the agent to include task and file contents in requests. Only enable it for trusted tasks. ' : ''}
-          These run on this phone. Tools marked 🌐 send the search or the address to the web when the model uses them.</Text> : null}
+          These run on this phone. Tools with a globe icon send the search or the address to the web when the model uses them.</Text> : null}
         <View style={[styles.row, { paddingHorizontal: 18, paddingBottom: 8 }]}>
           <Action label="All" quiet onPress={() => onDisabledTools([])} />
           <Action label="None" quiet onPress={() => onDisabledTools(offeredTools.map(({ name }) => name))} />
@@ -1025,10 +1033,11 @@ export function Chat({
           {offeredTools.filter((tool) => groupOf(tool) === group).map((tool) => {
             const on = !disabledTools.includes(tool.name);
             return <Pressable key={tool.name} accessibilityRole="switch" accessibilityState={{ checked: on }}
+              accessibilityHint={tool.network ? "Uses the internet" : undefined}
               style={styles.listItem} onPress={() => toggleTool(tool.name)}>
-              <Text style={styles.check}>{on ? '✓' : ''}</Text>
+              <SelectionMark selected={on} />
               <View style={styles.flex}>
-                <Text style={styles.listText}>{tool.title || tool.name}{tool.network ? '  🌐' : ''}</Text>
+                <View style={styles.inline}><Text style={styles.listText}>{tool.title || tool.name}</Text>{tool.network ? <Glyph icon={Globe} size={15} /> : null}</View>
                 {tool.description ? <Text numberOfLines={2} style={styles.listMeta}>{tool.description}</Text> : null}
               </View>
             </Pressable>;
@@ -1040,10 +1049,7 @@ export function Chat({
     <Modal transparent visible={showDrawer} animationType="fade" onRequestClose={() => setShowDrawer(false)} onDismiss={dismissed}>
       <View style={styles.backdrop}>
         <SafeAreaView style={styles.drawer}>
-          <View style={styles.header}>
-            <Text style={styles.brand}>Brazier</Text>
-            <Text numberOfLines={1} style={styles.subtitle}>{hostName}</Text>
-          </View>
+          <DrawerHeader subtitle={hostName} />
           <View style={{ paddingHorizontal: 18, gap: 8 }}>
             <Action label={workspace ? 'New task' : 'New chat'} disabled={!!busy} onPress={() => discardThen(newChat)} />
             {workspace ? null : <Action label={incognito ? 'Leave incognito' : 'Incognito chat'} quiet disabled={!!busy}
@@ -1065,35 +1071,18 @@ export function Chat({
               onUnauthorized(cause);
               return true;
             }} />
-          {local ? <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(onOpenModels!)}>
-            <Text style={styles.iconText}>▤</Text><Text style={styles.listText}>Models</Text>
-          </Pressable> : null}
-          {!hiddenModes.includes('Generate') ? <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(onOpenGenerate)}>
-            <Text style={styles.iconText}>✦</Text><Text style={styles.listText}>Generate</Text>
-          </Pressable> : null}
-          {onOpenZots && !hiddenModes.includes('Zots') ? <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(onOpenZots)}>
-            <Text style={styles.iconText}>◎</Text>
-            <Text style={styles.listText}>Zots</Text>
-            {zotUnreadCount > 0 ? <View style={{
-              minWidth: 20, height: 20, borderRadius: 10, paddingHorizontal: 6,
-              backgroundColor: palette.accent, alignItems: 'center', justifyContent: 'center',
-            }}>
-              <Text style={{ color: palette.onAccent, fontSize: 11, fontWeight: '700' }}>{zotUnreadCount}</Text>
-            </View> : null}
-          </Pressable> : null}
-          {voiceHost?.features.voice_enabled && !hiddenModes.includes('Voice') ? <Pressable accessibilityRole="button" style={styles.listItem}
-            disabled={!idle} onPress={() => leave(() => setVoiceSetup(true))}>
-            <Waveform /><Text style={styles.listText}>Voice</Text>
-          </Pressable> : null}
-          {voiceHost?.manage ? <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(() => setChatSettings(true))}>
-            <Text style={styles.iconText}>☷</Text><Text style={styles.listText}>Chat settings</Text>
-          </Pressable> : null}
-          {workspace || !hiddenModes.includes('Agent') ? <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(onOpenAgent)}>
-            <Text style={styles.iconText}>🛠</Text><Text style={styles.listText}>{workspace ? 'Chat' : 'Agent'}</Text>
-          </Pressable> : null}
-          <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(onOpenSettings)}>
-            <Text style={styles.iconText}>⚙</Text><Text style={styles.listText}>Settings</Text>
-          </Pressable>
+          <View style={styles.drawerLinks}>
+            {workspace || !hiddenModes.includes('Agent') ? <DrawerLink icon={workspace ? MessagesSquare : Bot}
+              label={workspace ? 'Chat' : 'Agent'} onPress={() => leave(onOpenAgent)} /> : null}
+            {!hiddenModes.includes('Generate') ? <DrawerLink icon={Sparkles} label="Generate" onPress={() => leave(onOpenGenerate)} /> : null}
+            {onOpenZots && !hiddenModes.includes('Zots') ? <DrawerLink icon={Orbit} label="Zots" count={zotUnreadCount}
+              onPress={() => leave(onOpenZots)} /> : null}
+            {voiceHost?.features.voice_enabled && !hiddenModes.includes('Voice') ? <DrawerLink icon={Mic} label="Voice"
+              disabled={!idle} onPress={() => leave(() => setVoiceSetup(true))} /> : null}
+            {local ? <DrawerLink icon={Library} label="Models" onPress={() => leave(onOpenModels!)} /> : null}
+            {voiceHost?.manage ? <DrawerLink icon={SlidersHorizontal} label="Chat settings" onPress={() => leave(() => setChatSettings(true))} /> : null}
+            <DrawerLink icon={Settings2} label="Settings" onPress={() => leave(onOpenSettings)} />
+          </View>
         </SafeAreaView>
         <Pressable style={styles.flex} accessibilityLabel="Close conversations" onPress={() => setShowDrawer(false)} />
       </View>

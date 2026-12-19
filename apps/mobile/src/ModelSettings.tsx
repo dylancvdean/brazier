@@ -1,3 +1,4 @@
+import { ChevronDown, ChevronLeft, ChevronRight } from 'lucide-react-native';
 import { SettingSwitch, SettingDescription, SettingsCard } from './SettingsUI.tsx';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, BackHandler, Platform, Pressable, ScrollView, Text, View } from 'react-native';
@@ -10,7 +11,7 @@ import {
 } from './modelSettings.ts';
 import { withReconnect } from './reconnect.ts';
 import { useTheme } from './theme.ts';
-import { Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Sheet, TextInput, useStyles } from './ui.tsx';
+import { SelectionMark, Glyph, Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Sheet, TextInput, useStyles } from './ui.tsx';
 
 type Client = ReturnType<typeof daemonClient>;
 type Choice = { value: string; label: string };
@@ -135,7 +136,7 @@ export function ModelSettings({ client, model, kind, profile, defaults, models, 
       <Pressable accessibilityRole="button" accessibilityLabel={`${field.label}: ${shown}`} style={[styles.input, styles.row, styles.distributed]}
         onPress={() => setPicker({ title: field.label, current, choices, onPick })}>
         <Text numberOfLines={1} style={[styles.body, styles.flex, current === '' && { color: palette.muted }]}>{shown}</Text>
-        <Text style={styles.listMeta}>▾</Text>
+        <Glyph icon={ChevronDown} size={15} />
       </Pressable>
       {hint(field)}
     </View>;
@@ -293,7 +294,7 @@ export function ModelSettings({ client, model, kind, profile, defaults, models, 
 
   return <KeyboardScreen>
     <View style={styles.topBar}>
-      <IconButton glyph="‹" label="Back" onPress={leave} />
+      <IconButton icon={ChevronLeft} label="Back" onPress={leave} />
       <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>Configure {name}</Text>
     </View>
     <ScrollView contentContainerStyle={styles.panel} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
@@ -312,7 +313,7 @@ export function ModelSettings({ client, model, kind, profile, defaults, models, 
                 {[group.summary, count ? `${count} set` : ''].filter(Boolean).join(' · ')}
               </SettingDescription>
             </View>
-            <Text style={styles.iconText}>{shown ? '▾' : '▸'}</Text>
+            <Glyph icon={shown ? ChevronDown : ChevronRight} />
           </Pressable>
           {shown ? <>
             {group.fields.map(renderField)}
@@ -335,7 +336,7 @@ export function ModelSettings({ client, model, kind, profile, defaults, models, 
           accessibilityState={{ selected: choice.value === picker.current }}
           style={[styles.listItem, choice.value === picker.current && styles.listItemOn]}
           onPress={() => { picker.onPick(choice.value); setPicker(null); }}>
-          <Text style={styles.check}>{choice.value === picker.current ? '✓' : ''}</Text>
+          <SelectionMark selected={choice.value === picker.current} />
           <Text style={styles.listText}>{choice.label}</Text>
         </Pressable>)}
       </ScrollView>
