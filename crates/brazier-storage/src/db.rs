@@ -1357,6 +1357,14 @@ impl Database {
                 .await?;
             tx.commit().await?;
         }
+        if version < 26 {
+            let mut tx = self.pool.begin().await?;
+            crate::agent_run_store::delegation::migrate(&mut tx).await?;
+            sqlx::query("INSERT INTO schema_migrations(version) VALUES (26)")
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
 
         Ok(())
     }

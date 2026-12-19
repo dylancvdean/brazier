@@ -744,9 +744,9 @@ async fn run_tool(
         "process_list" => process_list(context, plan, arguments).await,
         "code_symbols" => code_symbols(context, plan, workspace, arguments).await,
         "request_permission" => request_permission(context).await,
-        "spawn_subagent" => anyhow::bail!(
-            "`spawn_subagent` runs in the agent worker, not through the daemon exec path"
-        ),
+        "spawn_subagent" | "send_message" | "wait_agent" | "list_agents" | "stop_agent" => {
+            anyhow::bail!("`{}` is only available in the agent worker", request.tool)
+        }
         "wikipedia" => wikipedia(context, arguments).await,
         "knowledge_sources" => Ok(ToolOutcome::text(
             brazier_runtime::knowledge::sources_tool(context.data_dir, arguments).await?,

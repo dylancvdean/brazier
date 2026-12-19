@@ -292,6 +292,44 @@ fn file_size(path: &std::path::Path) -> u64 {
     std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
 }
 
+/// A local server can batch only compatible streams, each on its own KV slot.
+/// Hold the lease across preparation and generation, never across agent tool calls.
+#[derive(Default)]
+struct LlamaStreams {
+    profile: tokio::sync::RwLock<(String, bool)>,
+    // Parent plus at most eight delegated workers.
+    slots: [Mutex<()>; 9],
+}
+
+impl LlamaStreams {
+    async fn acquire(
+        &self,
+        model: &str,
+        agent: bool,
+        slot: u32,
+    ) -> (
+        tokio::sync::RwLockReadGuard<'_, (String, bool)>,
+        tokio::sync::MutexGuard<'_, ()>,
+    ) {
+        let slot = self
+            .slots
+            .get(slot as usize)
+            .unwrap_or(&self.slots[0])
+            .lock()
+            .await;
+        let profile = self.profile.read().await;
+        let profile = if profile.0 == model && profile.1 == agent {
+            profile
+        } else {
+            drop(profile);
+            let mut next = self.profile.write().await;
+            *next = (model.to_owned(), agent);
+            tokio::sync::RwLockWriteGuard::downgrade(next)
+        };
+        (profile, slot)
+    }
+}
+
 /// Runtime that lists on-disk GGUF models and serves them through llama-server.
 pub struct Runtime {
     data_dir: PathBuf,
@@ -308,6 +346,7 @@ pub struct Runtime {
     settings: Mutex<RuntimeSettings>,
     models_cache: Mutex<Option<Vec<ModelDescriptor>>>,
     llama_op: Mutex<()>,
+    llama_streams: LlamaStreams,
     mlx_op: Mutex<()>,
     vllm_op: Mutex<()>,
     /// The daemon's database, for the tools that read and write it.
@@ -420,6 +459,7 @@ impl Runtime {
             settings: Mutex::new(settings),
             models_cache: Mutex::new(None),
             llama_op: Mutex::new(()),
+            llama_streams: LlamaStreams::default(),
             mlx_op: Mutex::new(()),
             vllm_op: Mutex::new(()),
             database: std::sync::OnceLock::new(),
@@ -3085,6 +3125,18 @@ impl Runtime {
         let request = request.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
+            let _lease = if runtimes::engine_for_model_id(&request.model) == Some(runtimes::ENGINE)
+            {
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    lease = runtime.llama_streams.acquire(&request.model,
+                        request.brazier_mode.as_deref() == Some("agent"),
+                        request.llama_slot.unwrap_or(0)) => Some(lease),
+                }
+            } else {
+                None
+            };
             let prepared = runtime
                 .prepare_with_recovery(&request, Some(tx.clone()), false)
                 .await;
@@ -4194,6 +4246,19 @@ mod tests {
         assert!(uses_apple_unified_memory("macos", 1));
         assert!(!uses_apple_unified_memory("macos", 0));
         assert!(!uses_apple_unified_memory("linux", -1));
+    }
+
+    #[tokio::test]
+    async fn llama_streams_share_only_compatible_distinct_slots() {
+        let streams = LlamaStreams::default();
+        let parent = streams.acquire("a", true, 0).await;
+        let child = streams.acquire("a", true, 1).await;
+        for (model, agent, slot) in [("a", true, 1), ("a", false, 2), ("b", true, 2)] {
+            let mut pending = Box::pin(streams.acquire(model, agent, slot));
+            assert!(futures::poll!(&mut pending).is_pending());
+        }
+        drop((parent, child));
+        let _next = streams.acquire("b", true, 0).await;
     }
 
     #[test]

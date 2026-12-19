@@ -187,6 +187,8 @@ pub struct TextProfile {
     // --- agent ---
     /// Model id for `spawn_subagent` children. `None` means the parent's model.
     pub subagent_model: Option<String>,
+    /// Optional researcher override. Falls back to the regular subagent model.
+    pub research_model: Option<String>,
     /// Max concurrent subagents a parent may run. Default 2 when unset.
     pub max_subagents: Option<u32>,
     /// When true, llama-server starts with `--parallel = 1 + max_subagents` so
@@ -536,12 +538,20 @@ fn validate_text(profile: &TextProfile) -> anyhow::Result<()> {
         );
     }
     anyhow::ensure!(profile.stop.len() <= 8, "at most eight stop sequences");
-    if let Some(model) = &profile.subagent_model {
+    for (name, model) in [
+        ("subagent", &profile.subagent_model),
+        ("research", &profile.research_model),
+    ] {
+        let Some(model) = model else { continue };
         anyhow::ensure!(
             !model.trim().is_empty(),
-            "subagent model must not be empty when set"
+            "{name} model must not be empty when set"
         );
-        anyhow::ensure!(model.len() <= 512, "subagent model id is too long");
+        anyhow::ensure!(model.len() <= 512, "{name} model id is too long");
+        anyhow::ensure!(
+            !model.chars().any(char::is_control),
+            "{name} model id contains control characters"
+        );
     }
     ensure_range(profile.max_subagents, 1, 8, "max subagents")?;
     ensure_range(profile.mtp_draft_tokens, 1, 6, "MTP draft tokens")?;
@@ -929,6 +939,18 @@ pub fn resolve_control_net(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn research_model_is_optional_and_validated() {
+        let mut profile: TextProfile = serde_json::from_str("{}").unwrap();
+        assert_eq!(profile.research_model, None);
+        for invalid in [" ".to_owned(), "a\nb".to_owned(), "a".repeat(513)] {
+            profile.research_model = Some(invalid);
+            assert!(validate_text(&profile).is_err());
+        }
+        profile.research_model = Some("gguf:small".into());
+        validate_text(&profile).unwrap();
+    }
 
     #[test]
     fn accepts_model_reported_context_windows_above_one_million_tokens() {

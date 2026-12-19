@@ -4,17 +4,19 @@
  */
 import type {
   AgentApproval, AgentEvent, AgentMessage, AgentPermissionMode, AgentPermissionSettings, AgentRunSummary,
-  ExecutionLocation, SandboxDescription, ToolExecutionRecord,
+  Delegation, ExecutionLocation, SandboxDescription, ToolExecutionRecord,
 } from './core/types';
 
-export type { AgentApproval, AgentEvent, AgentMessage, AgentPermissionMode, AgentRunSummary };
+export type { AgentApproval, AgentEvent, AgentMessage, AgentPermissionMode, AgentRunSummary, Delegation };
 
 export type AgentSessionSummary = {
+  runtime_metadata?: { kind?: string; parent_session_id?: string } | null;
   id: string; title: string; workspace_path?: string | null; model: string; runtime_id: string;
   permission_mode: AgentPermissionMode; permission_settings: AgentPermissionSettings;
   enabled_tools?: string[] | null; last_run_status: string; created_at: string; updated_at: string;
 };
 export type AgentSessionDetail = {
+  delegations?: Delegation[];
   session: AgentSessionSummary;
   messages: { payload: AgentMessage }[];
   tool_executions: ToolExecutionRecord[];
@@ -26,6 +28,8 @@ export type AgentTool = {
   simple_tool?: boolean;
 };
 export type AgentCapabilities = {
+  delegation_controls?: boolean;
+  runtimes?: { id: string; available: boolean }[];
   sandbox: { backend: string; isolated: boolean; sandboxed_execution: boolean; detail: string };
   permission_modes: AgentPermissionMode[];
   /** The mode a new task gets. Absent on hosts from before modes had different tool sets. */
@@ -44,6 +48,7 @@ export type TimelineEntry = {
 };
 
 export type AgentView = {
+  delegations: Delegation[];
   messages: AgentMessage[];
   timeline: TimelineEntry[];
   approvals: AgentApproval[];
@@ -58,6 +63,7 @@ export type AgentView = {
 };
 
 export const emptyView: AgentView = {
+  delegations: [],
   messages: [], timeline: [], approvals: [], streaming: '', reasoning: '', running: false, progress: '',
   summary: null, error: '',
 };
@@ -90,8 +96,10 @@ export function selectableTools(
   catalog: readonly AgentTool[], enabled: readonly string[] | null | undefined, runtimeId?: string,
 ): AgentTool[] {
   const simple = runtimeId === 'simple' && catalog.some((tool) => tool.simple_tool);
-  return catalog.filter((tool) => enabled?.includes(tool.name)
-    || (simple ? tool.simple_tool === true || tool.name.startsWith('mcp/') : !tool.power_tool));
+  // The host grants these together with spawn_subagent.
+  return catalog.filter((tool) => !['list_agents', 'wait_agent', 'send_message', 'stop_agent'].includes(tool.name)
+    && (enabled?.includes(tool.name)
+      || (simple ? tool.simple_tool === true || tool.name.startsWith('mcp/') : !tool.power_tool)));
 }
 
 /** Daemon refusals a paired device cannot fix by itself, said in terms of what to do on the host. */
@@ -160,6 +168,7 @@ export function unsentPrompt(shown: readonly AgentMessage[], stored: readonly Ag
 export function viewFromDetail(detail: AgentSessionDetail): AgentView {
   return {
     ...emptyView, messages: detail.messages.map((record) => record.payload),
+    delegations: detail.delegations ?? [],
     timeline: timelineFromRecords(detail.tool_executions), approvals: detail.pending_approvals,
   };
 }
@@ -289,19 +298,29 @@ export function applyEvent(view: AgentView, event: AgentEvent): AgentView {
         status: event.denied ? 'denied' : 'failed', environment: event.environment, sandbox: event.sandbox,
         error: event.error, durationMs: event.durationMs,
       });
+    case 'subagent-queued':
     case 'subagent-started':
-      return {
-        ...view, timeline: [...view.timeline.filter((entry) => entry.toolCallId !== event.childSessionId), {
-          toolCallId: event.childSessionId, tool: 'subagent', args: { prompt: event.prompt }, environment: 'sandbox',
-          status: 'running', timestamp: event.timestamp,
-        }],
-      };
     case 'subagent-progress':
-      return event.activity.status === 'awaiting-approval'
-        ? patch(view, event.childSessionId, { status: 'awaiting-approval' }) : view;
-    case 'subagent-completed':
-      return patch(view, event.childSessionId, event.status === 'completed'
-        ? { status: 'completed', output: event.summary } : { status: 'failed', error: event.summary });
+    case 'subagent-recovery':
+    case 'subagent-completed': {
+      const prior = view.delegations.find(d => d.childSessionId === event.childSessionId);
+      const legacy = event.type === 'subagent-progress' ? event.activity : undefined;
+      const restart = event.type === 'subagent-started' || event.type === 'subagent-queued';
+      const status = event.status ?? (event.type === 'subagent-queued' ? 'queued'
+        : event.type === 'subagent-recovery' && event.recoveryState === 'needs-review' ? 'interrupted'
+        : legacy?.status === 'awaiting-approval' ? 'awaiting-approval' : 'running');
+      const child: Delegation = {
+        ...(restart ? { role: prior?.role, task: prior?.task } : prior),
+        ...event, parentRunId: event.parentRunId ?? event.runId, status,
+      };
+      if (legacy?.tool) child.toolActivity = [{ tool: legacy.tool, status: legacy.status }];
+      if (status !== 'awaiting-approval' && !(status === 'running' && (event.approvalId || event.approvals?.length))) {
+        child.approvals = [];
+        child.approvalId = null;
+      }
+      return { ...view, delegations: prior
+        ? view.delegations.map(d => d === prior ? child : d) : [...view.delegations, child] };
+    }
     case 'message-committed': {
       // The composer already showed the user's own turn.
       if (event.message.role === 'user') return view;

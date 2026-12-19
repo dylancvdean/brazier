@@ -26,13 +26,13 @@ fn schema(model: &str) -> (&'static str, &'static str, &'static str, &'static st
             "text",
             "temperature top_k top_p min_p max_tokens seed presence_penalty frequency_penalty max_subagents",
             "enable_reasoning capability_vision capability_reasoning capability_tools capability_computer_use",
-            "system_prompt subagent_model stop",
+            "system_prompt subagent_model research_model stop",
         ),
         "mlx" | "mlx-vlm" => (
             "text",
             "gpu_memory_gib ram_memory_gib context_size max_tokens temperature top_k top_p min_p typical_p repeat_penalty repeat_last_n presence_penalty frequency_penalty seed reasoning_budget_tokens threads max_subagents",
             "ssd_streaming enable_reasoning capability_vision capability_reasoning capability_tools capability_computer_use",
-            "system_prompt subagent_model stop extra_args",
+            "system_prompt subagent_model research_model stop extra_args",
         ),
         "sdcpp-image" => (
             "image",
@@ -50,7 +50,7 @@ fn schema(model: &str) -> (&'static str, &'static str, &'static str, &'static st
             "text",
             "gpu_memory_gib ram_memory_gib context_size max_tokens temperature top_k top_p min_p typical_p repeat_penalty repeat_last_n presence_penalty frequency_penalty seed reasoning_budget_tokens threads gpu_layers batch_size ubatch_size max_subagents main_gpu n_cpu_moe cache_reuse defrag_threshold rope_freq_base rope_freq_scale yarn_orig_ctx mtp_draft_tokens dry_multiplier dry_base dry_allowed_length mirostat mirostat_tau mirostat_eta",
             "ssd_streaming enable_reasoning flash_attention parallel_subagents mtp mlock no_mmap jinja capability_vision capability_reasoning capability_tools capability_computer_use",
-            "system_prompt subagent_model kv_cache_type_k kv_cache_type_v rope_scaling tensor_split split_mode speculative_draft_model speculative_draft_type stop chat_template extra_args",
+            "system_prompt subagent_model research_model kv_cache_type_k kv_cache_type_v rope_scaling tensor_split split_mode speculative_draft_model speculative_draft_type stop chat_template extra_args",
         ),
     }
 }
@@ -106,7 +106,7 @@ fn numeric_field(key: &str) -> Option<crate::ember::NumericField> {
         "threads" => NumericField::integer("Threads", 1, 4096),
         "gpu_layers" => NumericField::integer("GPU layers", -1, 999),
         "batch_size" | "ubatch_size" => NumericField::integer("Batch size", 1, 8192),
-        "max_subagents" => NumericField::integer("Max subagents", 1, 16),
+        "max_subagents" => NumericField::integer("Max subagents", 1, 8),
         "main_gpu" => NumericField::integer("Main GPU", 0, 16),
         "n_cpu_moe" => NumericField::integer("MoE layers on CPU", 0, 999),
         "repeat_last_n" => NumericField::integer("Repetition window", -1, 1_000_000),
@@ -185,7 +185,7 @@ fn profile_field_help(key: &str) -> Option<String> {
         "drop_reasoning_between_turns" => {
             "Omit earlier thinking from multi-turn context to save tokens."
         }
-        "max_subagents" => "Most concurrent subagents this model may coordinate (1–16).",
+        "max_subagents" => "Most concurrent subagents this model may coordinate (1–8).",
         "width" | "height" => "Generation size in pixels (64–8192).",
         "steps" => "Diffusion sampling steps (1–500). More steps cost more time.",
         "cfg_scale" => "Classifier-free guidance scale. Distilled models often use 1.",
@@ -1696,7 +1696,7 @@ fn profile_group(key: &str) -> &'static str {
         | "capability_reasoning"
         | "capability_tools"
         | "capability_computer_use" => "Capabilities",
-        "max_subagents" | "subagent_model" | "parallel_subagents" => "Agent",
+        "max_subagents" | "subagent_model" | "research_model" | "parallel_subagents" => "Agent",
         "system_prompt" | "chat_template" | "negative_prompt" | "initial_prompt"
         | "persona_text" => "Prompts and conditioning",
         "context_size" | "max_tokens" | "batch_size" | "ubatch_size" | "gpu_layers"
@@ -1804,6 +1804,7 @@ fn profile_field_label(key: &str) -> String {
         "jinja" => "Jinja templates".to_owned(),
         "system_prompt" => "System prompt".to_owned(),
         "subagent_model" => "Subagent model".to_owned(),
+        "research_model" => "Research model".to_owned(),
         "kv_cache_type_k" => "KV cache · keys".to_owned(),
         "kv_cache_type_v" => "KV cache · values".to_owned(),
         "rope_scaling" => "RoPE scaling".to_owned(),
@@ -2300,11 +2301,16 @@ impl Editor {
                 else {
                     continue;
                 };
-                if *key == "subagent_model" {
+                if matches!(*key, "subagent_model" | "research_model") {
+                    let fallback = if *key == "research_model" {
+                        "Use subagent model"
+                    } else {
+                        "This model"
+                    };
                     let current = input.read(cx).value().trim().to_owned();
                     let mut btns = row().gap_2().flex_wrap();
                     for (oi, (opt_label, opt_val)) in
-                        std::iter::once(("This model".to_owned(), String::new()))
+                        std::iter::once((fallback.to_owned(), String::new()))
                             .chain(self.model_options.iter().cloned())
                             .enumerate()
                     {
@@ -3010,7 +3016,13 @@ mod tests {
         ] {
             assert!(flags.split_whitespace().any(|item| item == key), "{key}");
         }
-        for key in ["stop", "chat_template", "extra_args", "subagent_model"] {
+        for key in [
+            "stop",
+            "chat_template",
+            "extra_args",
+            "subagent_model",
+            "research_model",
+        ] {
             assert!(strings.split_whitespace().any(|item| item == key), "{key}");
         }
         assert_eq!(profile_field_label("gpu_memory_gib"), "GPU budget (GiB)");
@@ -3282,6 +3294,9 @@ mod tests {
     }
     #[test]
     fn profile_numeric_fields_reject_out_of_range_values_with_helpful_ranges() {
+        let workers = numeric_field("max_subagents").unwrap();
+        assert!(workers.parse("8").is_ok());
+        assert!(workers.parse("9").is_err());
         let temperature = numeric_field("temperature").unwrap();
         assert_eq!(
             temperature.parse("2.5").unwrap_err(),

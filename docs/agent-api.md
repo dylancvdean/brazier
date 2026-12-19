@@ -130,6 +130,94 @@ models, host actions, and all effectful actions run one at a time as effect
 barriers. Tool messages are committed in model call order, and any held actions
 are presented one at a time.
 
+### Delegation
+
+Powerful sessions with `spawn_subagent` enabled also expose four controls.
+Each child ID belongs to one parent run and has a separate transcript.
+Assign distinct files to concurrent writers.
+
+| Tool | Behavior |
+| --- | --- |
+| `spawn_subagent` | Supply one `prompt` or 1–8 distinct nonempty strings in `prompts`. By default the caller waits for the batch. Set `background: true` to receive `agents[].agent_id` immediately. |
+| `list_agents` | Show each child's ID, task, role, model, status and pending message count. |
+| `send_message` | Queue a `message` for `agent_id`. A busy child reads messages between tool rounds. A message left after completion starts another run in the same child session. |
+| `wait_agent` | Wait for all children or a subset in `agent_ids`. The default timeout is 30 seconds. Set `timeout_ms` from 1 to 300000. A timeout returns available reports and leaves work running. |
+| `stop_agent` | Cancel one `agent_id` and wait for its terminal status. |
+
+The default `implementer` role inherits eligible parent tools. `researcher`
+and `reviewer` use a read-only tool list. An explicit `model` takes precedence,
+then the profile's `research_model` for researchers, then `subagent_model`,
+then the parent model. Configure the research model to use a smaller model
+for investigations.
+
+The concurrency ceiling is `max_subagents` (default 2, range 1–8).
+Local scheduling also considers available llama.cpp slots and memory warnings.
+Every slot on one local llama.cpp server has the same context capacity.
+Each child has its own transcript and compaction budget. Compatible streams
+can share a server on distinct slots. A different local GGUF model waits for
+active streams to finish and uses slot zero. Switching models can incur a reload.
+Children share a budget of 32 model calls and 4 MiB of input per configured
+worker across batches and follow-ups. Tool responses expose `remainingBudget`.
+Output tokens and monetary cost are outside this budget.
+
+Reports include status, summary, observed file changes, commands, recognized
+verification commands and failures. `conflicts` lists overlapping reported
+paths across children and the parent. Before publishing a final answer, the
+parent collects any unread results and gets another model turn.
+
+### Writer isolation
+
+At a Git repository root, each new implementer gets a private shallow
+repository containing the current HEAD commit and a snapshot of staged,
+unstaged and non-ignored untracked files. It has independent objects,
+refs, configuration, hooks and index. It has no parent remotes or earlier
+history. Preparing the copy costs disk space and time proportional to
+the snapshots. The normal sandbox and approvals still apply. Read-only roles inspect
+the parent workspace. For a non-Git workspace or repository subdirectory,
+the daemon serializes writers and parent mutations for that workspace.
+
+The daemon compares changed paths with the original snapshot, checks the
+whole binary patch, and applies it under a workspace lock. An overlapping
+path blocks the whole patch, even if different lines changed. Successful
+integration removes the temporary checkout unless the writer made a commit
+or added a branch, tag or stash. A conflict preserves it. Only file changes
+are applied to the parent. Older linked checkouts still share Git metadata.
+Expand the delegated task in the desktop app to copy its path and inspect
+the child transcript. Compare the retained files with the current parent
+checkout before carrying over any changes. External editors and independent
+shell processes do not participate in the daemon's workspace lock.
+
+### Restart recovery
+
+SQLite records the parent and child IDs, actor, model, role, task, pending
+messages, remaining budget, worktree state and results. Consuming an inbox
+and appending its message to the child transcript share one transaction.
+The daemon rechecks the original actor's access at startup. It reconstructs
+registered batches, resumes safe checkpoints and delivers missing reports.
+It never automatically reissues an interrupted command or unconfirmed
+patch. An ambiguous outcome appears as `needs-review`. Inspect the workspace
+and child transcript before cancelling that interrupted run and continuing
+in a new turn. An explicit cancellation or orderly daemon shutdown ends
+active work. Only interrupted runs qualify for restart recovery.
+
+Session detail includes a `delegations` array grouped in the desktop app by
+`parentRunId`. Each entry identifies the child with `childSessionId` and
+includes `recoveryState`, plus any available `report` and `worktreePath`.
+
+### Remote child controls
+
+Hosts advertising `delegation_controls` accept
+`POST /api/v1/agent/sessions/{session_id}/runs/{run_id}/delegations/{child_id}`.
+Use the parent session and run, and the child's session ID. Send
+`{"action":"message","childRunId":"…","message":"Check the tests"}` to queue
+guidance or `{"action":"stop","childRunId":"…"}` to cancel only that child.
+Omit `childRunId` only to stop a queued child that has no run yet.
+A 202 acknowledges the request. On 409, refresh the parent before acting
+again. Guidance does not resolve approvals. Fetch the full pending request
+from the child session and submit its expected execution location as usual.
+
+### Delegation events
+
 When a run delegates work, use the session and run IDs from
 `subagent-started` to subscribe to the child's stream and answer any of
 its approval requests. Its transcript is distinct from the parent's; the
@@ -159,8 +247,9 @@ data: {"type":"text-delta","sessionId":"session-id","runId":"client-run","timest
 | `tool-call-proposed` | `toolCallId`, `tool`, `args`, `environment`, `risk` |
 | `tool-started` | `toolCallId`, `tool`, `args`, `environment`, `sandbox` |
 | `tool-output` | `toolCallId`, `tool`, `chunk` |
+| `subagent-queued`, `subagent-recovery` | `parentRunId`, `childSessionId`, `recoveryState` |
 | `subagent-started` | `toolCallId`, `childSessionId`, `childRunId`, `model`, `prompt` |
-| `subagent-completed` | `toolCallId`, `childSessionId`, `childRunId`, `status`, `summary` |
+| `subagent-completed` | `toolCallId`, `childSessionId`, `childRunId`, `status`, `summary`, `report` |
 | `approval-required` | `toolCallId`, `approval` (broker approval object) |
 | `approval-reviewed` | `toolCallId`, `approvalId`, `phase` (`started`, `approved`, `escalated`), optional `reason` |
 | `approval-resolved` | `toolCallId`, `approvalId`, `status`, `decidedBy` (`user`, `model-review`, `system`) |

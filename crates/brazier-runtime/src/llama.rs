@@ -1974,9 +1974,8 @@ impl LaunchPlan {
     fn apply(&self, command: &mut Command, _harmony: bool) {
         // llama-server interprets --ctx-size as the aggregate KV cache and
         // divides it across --parallel slots. Brazier's context settings are
-        // per agent, so reserve that much for every slot. All llama.cpp slots
-        // are physically equal; an explicitly larger child context therefore
-        // raises the physical size of every slot.
+        // per slot. All slots use the same model profile, even when the
+        // individual transcripts have very different token counts.
         command
             .arg("--ctx-size")
             .arg(self.aggregate_context_size().to_string())

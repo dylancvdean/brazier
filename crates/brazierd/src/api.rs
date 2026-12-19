@@ -60,7 +60,7 @@ mod agent_runs;
 mod automations;
 mod extensions;
 mod pirateface;
-pub use agent_runs::AgentRuns;
+pub use agent_runs::{AgentRuns, recover_delegations};
 
 /// A direct download still needs a durable job row: the HTTP response is only
 /// how the current screen receives progress, while the download tray is what
@@ -12853,6 +12853,7 @@ async fn agent_capabilities(State(state): State<AppState>) -> ApiResult<Json<Val
         // Package versions are reported by the agent worker when it loads them.
         "runtimes": agent_runtime_catalog(),
         "default_runtime_id": default_runtime_id,
+        "delegation_controls": true,
         "tool_output_limit_chars": 24_000,
         // Here as well as in the runtime settings, which a paired client may not read.
         "max_tool_rounds": state.runtime.settings().await.max_tool_rounds,
@@ -13153,6 +13154,11 @@ async fn get_agent_session(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let session = authorized_agent_session(&state, &auth, &id).await?;
+    let delegations = state
+        .db
+        .session_delegations(&id)
+        .await
+        .map_err(ApiError::internal)?;
     let messages = state
         .db
         .agent_messages(&id)
@@ -13175,6 +13181,7 @@ async fn get_agent_session(
         .map_err(ApiError::internal)?;
     Ok(Json(json!({
         "session": session,
+        "delegations":delegations,
         "messages": messages,
         "tool_executions": executions,
         "pending_approvals": pending,
@@ -13192,6 +13199,19 @@ async fn patch_agent_session(
     Json(mut update): Json<crate::agent_types::UpdateAgentSession>,
 ) -> ApiResult<Json<crate::agent_types::AgentSessionRecord>> {
     let authorized = authorized_agent_session(&state, &auth, &id).await?;
+    if is_subagent_session(authorized.runtime_metadata.as_ref())
+        && (update.workspace_path.is_some()
+            || update.permission_settings.is_some()
+            || update.permission_mode.is_some()
+            || update.model.is_some()
+            || update.enabled_tools.is_some()
+            || update.runtime_metadata.is_some()
+            || update.confine_to_worktree.is_some())
+    {
+        return Err(ApiError::conflict(
+            "The parent run manages this delegated session.",
+        ));
+    }
     let confine = update.confine_to_worktree.take();
     let discard_unapplied = update.discard_unapplied.take().unwrap_or(false);
     let confirm_elevated = update.confirm_elevated_permissions.take().unwrap_or(false);
@@ -13559,7 +13579,7 @@ async fn agent_system_prompt(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let session = authorized_agent_session(&state, &auth, &id).await?;
-    let names = match session.enabled_tools.clone() {
+    let mut names = match session.enabled_tools.clone() {
         Some(tools) => tools,
         None => {
             let enabled_power_tools = match session.runtime_id.as_str() {
@@ -13571,6 +13591,13 @@ async fn agent_system_prompt(
             default_enabled_tools(&session.runtime_id, &enabled_power_tools, &state.data_dir)
         }
     };
+    let controls = crate::agent_tools::SUBAGENT_CONTROLS;
+    names.retain(|name| !controls.contains(&name.as_str()));
+    if !is_subagent_session(session.runtime_metadata.as_ref())
+        && names.iter().any(|n| n == "spawn_subagent")
+    {
+        names.extend(controls.iter().map(|name| name.to_string()));
+    }
     let workspace_key = agent_session_workspace_key(&state, &session)?;
     let custom = match workspace_key {
         Some(ref key) => state
@@ -13833,7 +13860,14 @@ async fn authorize_agent_tool(
 ) -> ApiResult<crate::agent_types::AgentSessionRecord> {
     let session = authorized_agent_session(state, auth, &request.session_id).await?;
     if let Some(enabled) = &session.enabled_tools
-        && !crate::agent_policy::selection_enables(enabled, &request.tool)
+        && !crate::agent_policy::selection_enables(
+            enabled,
+            if crate::agent_tools::SUBAGENT_CONTROLS.contains(&request.tool.as_str()) {
+                "spawn_subagent"
+            } else {
+                &request.tool
+            },
+        )
     {
         return Err(ApiError::bad_request(format!(
             "tool `{}` is not enabled for this session",
@@ -15976,6 +16010,7 @@ mod tests {
         mock.abort();
     }
 
+    include!("api/delegation_tests.rs");
     #[tokio::test]
     async fn delegated_agent_run_keeps_its_own_event_stream_and_returns_its_answer() {
         let dir = tempdir().unwrap();
@@ -15985,7 +16020,8 @@ mod tests {
         let inference = Router::new().route("/v1/chat/completions", post(|Json(request): Json<Value>| async move {
             let messages = request["messages"].as_array().unwrap();
             let delta = if messages.iter().any(|message| message["role"] == "tool") {
-                assert_eq!(messages.last().unwrap()["content"], "Child answer");
+                let result: Value = serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap()).unwrap();
+                assert_eq!(result["reports"][0]["summary"], "Child answer");
                 json!({"content":"Parent answer"})
             } else if messages.iter().any(|message| message["content"] == "Find one detail") {
                 assert!(request["tools"].as_array().unwrap().iter().all(|tool| tool["function"]["name"] != "spawn_subagent"));

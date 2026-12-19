@@ -36,52 +36,179 @@ fn child_models_keep_an_explicit_remote_connection() {
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    Researcher,
+    Implementer,
+    Reviewer,
+}
+
+impl Role {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Researcher => "researcher",
+            Self::Implementer => "implementer",
+            Self::Reviewer => "reviewer",
+        }
+    }
+
+    pub(crate) fn instructions(self) -> &'static str {
+        match self {
+            Self::Researcher => {
+                "Research the assigned question without changing files. Report evidence, source locations and uncertainties."
+            }
+            Self::Implementer => {
+                "Implement only the assigned change, preserve concurrent edits, and report changed files, verification and remaining risks."
+            }
+            Self::Reviewer => {
+                "Review without changing files. Prioritize concrete regressions, give file and line evidence and suggest verification steps."
+            }
+        }
+    }
+
+    pub(crate) fn read_only(self) -> bool {
+        self != Self::Implementer
+    }
+}
+
 pub(crate) struct Batch<'a> {
     pub prompts: Vec<&'a str>,
     pub model: &'a str,
-    pub limit: usize,
+    pub role: Role,
+    pub background: bool,
+}
+
+pub(crate) fn limit(profile: Option<&TextProfile>) -> usize {
+    profile
+        .and_then(|profile| profile.max_subagents)
+        .unwrap_or(crate::model_settings::DEFAULT_MAX_SUBAGENTS)
+        .clamp(1, 8) as usize
+}
+
+pub(crate) fn concurrency(
+    parent_limit: usize,
+    profile: Option<&TextProfile>,
+    model: &str,
+    residency: &brazier_runtime::engine::ModelResidency,
+) -> usize {
+    let cap = parent_limit
+        .min(profile.and_then(|p| p.max_subagents).unwrap_or(8) as usize)
+        .clamp(1, 8);
+    if brazier_runtime::remote::is_remote_model(model) {
+        return cap;
+    }
+    if residency.warning.is_some()
+        || matches!((residency.gpu_bytes, residency.gpu_capacity_bytes), (Some(used), Some(capacity)) if used >= capacity)
+    {
+        return 1;
+    }
+    if residency.backend == "llama.cpp" {
+        // One slot is reserved for the parent when parallel generation is enabled.
+        let planned = crate::model_settings::llama_parallel_slots(profile);
+        let slots = residency.parallel_slots.unwrap_or(planned).min(planned);
+        return cap.min(slots.saturating_sub(1).max(1) as usize);
+    }
+    cap
+}
+
+// Shared by every child across all batches in a parent run. Charge both
+// dimensions together so a rejected request consumes neither allowance.
+pub(crate) struct Budget(std::sync::Mutex<(usize, usize)>);
+
+impl Budget {
+    pub(crate) fn new(profile: Option<&TextProfile>) -> Self {
+        let workers = limit(profile);
+        Self(std::sync::Mutex::new((
+            32 * workers,
+            4 * 1024 * 1024 * workers,
+        )))
+    }
+
+    pub(crate) fn remaining(&self) -> (usize, usize) {
+        self.0
+            .lock()
+            .map(|remaining| *remaining)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn update(&self, value: (usize, usize)) {
+        let mut remaining = self.0.lock().expect("budget lock");
+        remaining.0 = remaining.0.min(value.0);
+        remaining.1 = remaining.1.min(value.1);
+    }
 }
 
 pub(crate) fn batch<'a>(
     arguments: &'a Value,
     profile: Option<&'a TextProfile>,
     parent: &'a str,
-) -> Batch<'a> {
-    let limit = profile
-        .and_then(|profile| profile.max_subagents)
-        .unwrap_or(2)
-        .clamp(1, 8) as usize;
-    let mut prompts = arguments["prompts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .take(8)
-        .collect::<Vec<_>>();
-    if prompts.is_empty()
-        && let Some(prompt) = arguments["prompt"]
+) -> Result<Batch<'a>, &'static str> {
+    let args = arguments
+        .as_object()
+        .ok_or("Expected a subagent task object.")?;
+    if args.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "prompt" | "prompts" | "model" | "role" | "reason" | "background"
+        )
+    }) {
+        return Err(
+            "Unknown subagent argument. Use prompt or prompts, role, model, background and reason.",
+        );
+    }
+    if args.get("reason").is_some_and(|reason| !reason.is_string()) {
+        return Err("Expected a string reason.");
+    }
+    let background = match args.get("background") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return Err("Expected a boolean background flag."),
+    };
+    let tasks = match (args.get("prompt"), args.get("prompts")) {
+        (Some(task), None) => std::slice::from_ref(task),
+        (None, Some(Value::Array(tasks))) if (1..=8).contains(&tasks.len()) => tasks.as_slice(),
+        _ => return Err("Provide either one prompt or an array of 1 to 8 prompts."),
+    };
+    let mut prompts = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        let text = task
             .as_str()
             .map(str::trim)
-            .filter(|prompt| !prompt.is_empty())
-    {
-        prompts.push(prompt);
+            .filter(|s| !s.is_empty())
+            .ok_or("Every subagent prompt must be a non-empty string.")?;
+        if prompts.contains(&text) {
+            return Err("Provide distinct subagent tasks.");
+        }
+        prompts.push(text);
     }
-    let model = [
-        arguments["model"].as_str(),
-        profile.and_then(|profile| profile.subagent_model.as_deref()),
-    ]
-    .into_iter()
-    .flatten()
-    .map(str::trim)
-    .find(|model| !model.is_empty())
-    .unwrap_or(parent);
-    Batch {
+    let role = match args.get("role").map(Value::as_str) {
+        None | Some(Some("implementer")) => Role::Implementer,
+        Some(Some("researcher")) => Role::Researcher,
+        Some(Some("reviewer")) => Role::Reviewer,
+        _ => return Err("Use researcher, implementer or reviewer as the subagent role."),
+    };
+    let model = match args.get("model") {
+        Some(value) => value.as_str().ok_or("Expected a string model ID.")?.trim(),
+        None => profile
+            .and_then(|p| {
+                p.research_model
+                    .as_deref()
+                    .filter(|id| role == Role::Researcher && !id.trim().is_empty())
+                    .or(p.subagent_model.as_deref())
+            })
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or(parent),
+    };
+    if model.is_empty() || model.len() > 512 || model.chars().any(char::is_control) {
+        return Err("Provide a valid model ID up to 512 bytes.");
+    }
+    Ok(Batch {
+        background,
         prompts,
         model,
-        limit,
-    }
+        role,
+    })
 }
 
 pub(crate) fn child_tools<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
@@ -103,6 +230,9 @@ pub(crate) fn metadata(parent: &str, previous: Option<&Value>) -> Value {
 
 pub(crate) fn summary(messages: impl DoubleEndedIterator<Item = Value>) -> String {
     for message in messages.rev() {
+        if message["role"] == "user" {
+            break;
+        }
         if message["role"] == "assistant"
             && let Some(text) = message["text"].as_str().map(str::trim)
             && !matches!(text, "" | "null" | "undefined")
@@ -118,19 +248,106 @@ mod tests {
     use super::*;
 
     #[test]
+    fn research_override_only_applies_to_implicit_researcher_models() {
+        let profile = TextProfile {
+            research_model: Some("small".into()),
+            subagent_model: Some("regular".into()),
+            ..Default::default()
+        };
+        for (role, expected) in [
+            ("researcher", "small"),
+            ("reviewer", "regular"),
+            ("implementer", "regular"),
+        ] {
+            let mut args = json!({"role":role,"prompt":"task"});
+            assert_eq!(
+                batch(&args, Some(&profile), "parent").unwrap().model,
+                expected
+            );
+            args["model"] = json!("explicit");
+            assert_eq!(
+                batch(&args, Some(&profile), "parent").unwrap().model,
+                "explicit"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_batches_never_partially_launch() {
+        for args in [
+            json!({}),
+            json!({"prompt":"a","prompts":["b"]}),
+            json!({"prompts":["a",1]}),
+            json!({"prompts":["a"," "]}),
+            json!({"prompts":["a"," a"]}),
+            json!({"prompts":["a","b","c","d","e","f","g","h","i"]}),
+            json!({"prompt":"a","role":"unknown"}),
+            json!({"prompt":"a","model":" "}),
+            json!({"prompt":"a","background":"true"}),
+            json!({"prompt":"a","backgrond":true}),
+        ] {
+            assert!(batch(&args, None, "m").is_err(), "{args}");
+        }
+        let args = json!({"prompt":"a","background":true,"role":"reviewer"});
+        let parsed = batch(&args, None, "m").unwrap();
+        assert!(parsed.background && parsed.role.read_only());
+        assert_eq!(parsed.model, "m");
+    }
+
+    #[test]
+    fn late_debits_cannot_raise_the_cached_budget() {
+        let budget = Budget(std::sync::Mutex::new((2, 10)));
+        budget.update((0, 2));
+        budget.update((1, 8));
+        assert_eq!(budget.remaining(), (0, 2));
+    }
+
+    #[test]
+    fn concurrency_respects_slots_and_memory_pressure() {
+        use brazier_runtime::engine::{ModelResidency, ModelResidencyPlacement};
+        let mut residency = ModelResidency {
+            placement: ModelResidencyPlacement::Gpu,
+            backend: "llama.cpp",
+            description: String::new(),
+            gpu_bytes: Some(80),
+            cpu_bytes: None,
+            ssd_bytes: None,
+            warning: None,
+            gpu_kv_bytes: None,
+            cpu_kv_bytes: None,
+            gpu_capacity_bytes: Some(100),
+            aggregate_context_tokens: None,
+            parallel_slots: Some(3),
+        };
+        let profile = TextProfile {
+            parallel_subagents: Some(true),
+            max_subagents: Some(4),
+            ..Default::default()
+        };
+        assert_eq!(concurrency(4, None, "m", &residency), 1);
+        assert_eq!(concurrency(4, Some(&profile), "m", &residency), 2);
+        residency.gpu_bytes = Some(100);
+        assert_eq!(concurrency(4, Some(&profile), "m", &residency), 1);
+        assert_eq!(
+            concurrency(4, Some(&profile), "remote:a/base", &residency),
+            4
+        );
+    }
+
+    #[test]
     fn tasks_and_model_follow_precedence_and_children_cannot_spawn_or_control_the_computer() {
-        let arguments = json!({"prompts":[1," "," a ","b"],"prompt":"fallback","model":" "});
+        let arguments = json!({"prompts":[" a ","b"],"role":"researcher"});
         let profile = TextProfile {
             subagent_model: Some("gguf:child".into()),
             max_subagents: Some(20),
             ..Default::default()
         };
-        let parsed = batch(&arguments, Some(&profile), "gguf:parent");
+        let parsed = batch(&arguments, Some(&profile), "gguf:parent").unwrap();
         assert_eq!(parsed.prompts, ["a", "b"]);
         assert_eq!(parsed.model, "gguf:child");
-        assert_eq!(parsed.limit, 8);
+        assert_eq!(limit(Some(&profile)), 8);
         let explicit = json!({"prompt":" fallback ","model":"gguf:override"});
-        let parsed = batch(&explicit, Some(&profile), "gguf:parent");
+        let parsed = batch(&explicit, Some(&profile), "gguf:parent").unwrap();
         assert_eq!(parsed.prompts, ["fallback"]);
         assert_eq!(parsed.model, "gguf:override");
         assert_eq!(
@@ -142,6 +359,16 @@ mod tests {
 
     #[test]
     fn returns_the_latest_meaningful_child_answer() {
+        assert_eq!(
+            summary(
+                [
+                    json!({"role":"assistant","text":"stale"}),
+                    json!({"role":"user","text":"follow up"})
+                ]
+                .into_iter()
+            ),
+            "Subagent finished without a text reply."
+        );
         assert_eq!(
             summary(
                 [

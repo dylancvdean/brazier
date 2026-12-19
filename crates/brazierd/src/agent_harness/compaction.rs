@@ -4,6 +4,7 @@ use crate::agent_types::{AgentMessageRecord, ToolExecutionRecord};
 
 const KEEP_TAIL: usize = 6;
 const MAX_KEPT_OUTPUT: usize = 16_384;
+const CLIP_NOTICE: &str = "\n[Earlier output clipped to fit the model context.]";
 const NARRATIVE_INPUT_LIMIT: usize = 24_000;
 const NARRATIVE_LIMIT: usize = 2_000;
 
@@ -104,11 +105,9 @@ pub(crate) fn plan(
         for item in &mut kept {
             if item["role"] == "tool" {
                 let output = string(item, "output");
-                let bounded = clip(output, MAX_KEPT_OUTPUT);
-                if bounded.len() < output.len() {
-                    item["output"] = json!(format!(
-                        "{bounded}\n[Earlier output clipped to fit the model context.]"
-                    ));
+                if output.len() > MAX_KEPT_OUTPUT {
+                    let bounded = clip(output, MAX_KEPT_OUTPUT - CLIP_NOTICE.len());
+                    item["output"] = json!(format!("{bounded}{CLIP_NOTICE}"));
                     clipped = true;
                 }
             }
@@ -317,6 +316,33 @@ mod tests {
         assert_eq!(plan.removed, 1);
         assert_eq!(plan.kept.len(), 9);
         assert_eq!(plan.kept[8]["output"], 7);
+    }
+
+    #[test]
+    fn clipping_never_grows_output_or_reports_progress_twice() {
+        let output = format!("{}x", "🧪".repeat(MAX_KEPT_OUTPUT / 4));
+        let assistant = || {
+            record(
+                "assistant",
+                json!({"role":"assistant","toolCalls":[{"id":"a","name":"read"}]}),
+            )
+        };
+        let tool = record(
+            "tool",
+            json!({"role":"tool","toolCallId":"a","output":output}),
+        );
+        let first = plan(&[assistant(), tool], &[], true);
+        let clipped = string(&first.kept[1], "output");
+        assert!(first.clipped);
+        assert!(clipped.len() <= MAX_KEPT_OUTPUT);
+        assert!(clipped.ends_with(CLIP_NOTICE));
+        let second = plan(
+            &[assistant(), record("tool", first.kept[1].clone())],
+            &[],
+            true,
+        );
+        assert!(!second.clipped);
+        assert_eq!(second.kept, first.kept);
     }
 
     #[test]

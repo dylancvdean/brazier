@@ -1,5 +1,5 @@
 //! Host-side prompt templates shared by the chat and agent editors.
-pub const DEFAULT_CHAT: &str = "You are a helpful assistant in Brazier. Answer directly, explain uncertainty, and use available tools when they help.\n\nModel: {model}\nLocal date: {date}";
+pub const DEFAULT_CHAT: &str = "You are a helpful assistant. Answer directly, explain uncertainty, and use available tools when they help.\n\nModel: {model}\nLocal date: {date}";
 
 pub const COMMON: &[(&str, &str)] = &[
     ("model", "Selected model identifier"),

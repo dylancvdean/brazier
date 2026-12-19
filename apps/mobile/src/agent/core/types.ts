@@ -343,7 +343,33 @@ export type AgentCompactedEvent = EventBase & {
   state: AgentCompactionState
   keptMessages?: AgentMessage[]
 }
-export type AgentSubagentStartedEvent = EventBase & {
+export type Delegation = {
+  childSessionId: string
+  parentRunId: string
+  childRunId?: string
+  model?: string
+  role?: string
+  prompt?: string
+  task?: string
+  status: string
+  recoveryState?: string
+  worktreePath?: string | null
+  toolCount?: number
+  toolActivity?: { tool: string; status: string; error?: string | null }[]
+  approvals?: { approvalId: string; summary: string }[]
+  approvalId?: string | null
+  summary?: string
+  error?: string | null
+  report?: {
+    filesChanged?: string[]
+    commandsRun?: string[]
+    verification?: {command: string; status: string; exitCode?: number | null}[]
+    failures?: string[]
+    truncated?: boolean
+  }
+}
+type ChildEvent = EventBase & Partial<Delegation> & { childSessionId: string }
+export type AgentSubagentStartedEvent = ChildEvent & {
   type: 'subagent-started'
   /** Parent `spawn_subagent` tool call id. */
   toolCallId: string
@@ -351,7 +377,7 @@ export type AgentSubagentStartedEvent = EventBase & {
   model: string
   prompt: string
 }
-export type AgentSubagentCompletedEvent = EventBase & {
+export type AgentSubagentCompletedEvent = ChildEvent & {
   type: 'subagent-completed'
   toolCallId: string
   childSessionId: string
@@ -366,11 +392,11 @@ export type AgentModelLoadingEvent = EventBase & {
 }
 
 /** Live nested work from a child session, for the parent timeline. */
-export type AgentSubagentProgressEvent = EventBase & {
+export type AgentSubagentProgressEvent = ChildEvent & {
   type: 'subagent-progress'
   toolCallId: string
   childSessionId: string
-  activity: {
+  activity?: {
     id: string
     tool?: string
     args?: Record<string, unknown>
@@ -403,6 +429,7 @@ export type AgentEvent =
   | AgentSubagentStartedEvent
   | AgentSubagentCompletedEvent
   | AgentSubagentProgressEvent
+  | (ChildEvent & { type: 'subagent-queued' | 'subagent-recovery' })
 
 /** End-of-run report the UI renders. */
 export type AgentRunSummary = {

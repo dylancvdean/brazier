@@ -728,6 +728,14 @@ impl Desktop {
         let rows = entries(&data["data"]);
         let outputs = entries(&data["tool_executions"]);
         if let Page::Agent(id) = &self.page {
+            if let Some(parent) = data["session"]["runtime_metadata"]["parent_session_id"].as_str() {
+                body = body.child(task(
+                    "agent-parent-task",
+                    "Back to parent task",
+                    A::Visit(Page::Agent(parent.to_owned())),
+                    cx,
+                ));
+            }
             if let Some(editor) = self.agent_editor_panel(cx) {
                 body = body.child(editor);
             }
@@ -1134,8 +1142,26 @@ impl Desktop {
                     body = body.child(self.agent_tool_card(index, output, "", cx));
                 }
             }
-            for (index, subagent) in self.agent_subagents.iter().enumerate() {
-                body = body.child(self.agent_subagent_card(index, subagent, cx));
+            let mut groups = Vec::<(&str, Vec<usize>)>::new();
+            for (index, child) in self.agent_subagents.iter().enumerate() {
+                let run = child["parentRunId"].as_str().unwrap_or_default();
+                if let Some((_, children)) = groups.iter_mut().find(|(id, _)| *id == run) {
+                    children.push(index);
+                } else {
+                    groups.push((run, vec![index]));
+                }
+            }
+            for (run, children) in groups {
+                let title = if run.is_empty() {
+                    "Delegated tasks".to_owned()
+                } else {
+                    format!("Delegated tasks · Run {}", run.chars().take(8).collect::<String>())
+                };
+                let mut tree = column().gap_2().pl_3().border_l_1().border_color(cx.theme().border);
+                for index in children {
+                    tree = tree.child(self.agent_subagent_card(index, &self.agent_subagents[index], cx));
+                }
+                body = body.child(caption(title, cx)).child(tree);
             }
             if let Some(summary) = &self.agent_run_summary {
                 body = body.child(self.agent_summary_panel(summary, cx));
@@ -1214,6 +1240,16 @@ impl Desktop {
         let expanded = self.agent_expanded_subagents.contains(&key);
         let status = text(&subagent["status"]);
         let model = text(&subagent["model"]);
+        let role = match subagent["role"].as_str() {
+            Some("researcher") => "Researcher",
+            Some("implementer") => "Implementer",
+            Some("reviewer") => "Reviewer",
+            _ => "Subagent",
+        };
+        let recovery = subagent["recoveryState"].as_str().unwrap_or_default();
+        let needs_review = matches!(recovery, "conflict" | "needs-review");
+        let worktree = text(&subagent["worktreePath"]);
+        let files = entries(&subagent["report"]["filesChanged"]);
         let prompt = subagent["prompt"]
             .as_str()
             .or_else(|| subagent["task"].as_str())
@@ -1239,14 +1275,14 @@ impl Desktop {
                         "Show subagent details"
                     })
                     .child(
-                        row().w_full().gap_2().min_w_0()
+                        row().w_full().gap_2().min_w_0().flex_wrap()
                             .child(Icon::new(if expanded {
                                 Glyph::ChevronDown
                             } else {
                                 Glyph::ChevronRight
                             }).small().text_color(cx.theme().muted_foreground))
                             .child(Icon::new(Glyph::GitBranch).small().text_color(cx.theme().primary))
-                            .child(div().font_weight(FontWeight::MEDIUM).child("Subagent"))
+                            .child(div().font_weight(FontWeight::MEDIUM).child(role))
                             .when(!model.is_empty(), |r| r.child(caption(model_name(&model), cx)))
                             .child(crate::ember::badge(
                                 crate::panels::agent_status_label(if status.is_empty() { "running" } else { &status }),
@@ -1254,6 +1290,9 @@ impl Desktop {
                                 cx,
                             ))
                             .child(div().flex_1())
+                            .when(!files.is_empty(), |r| {
+                                r.child(caption(format!("{} files changed", files.len()), cx))
+                            })
                             .when(!tools.is_empty(), |r| {
                                 r.child(caption(format!("{} tools", tools.len()), cx))
                             })
@@ -1280,6 +1319,51 @@ impl Desktop {
                     ))
                 }
             });
+        if !recovery.is_empty() && recovery != status {
+            card_div = card_div.child(caption(
+                format!("Recovery · {}", recovery.replace('-', " ")), cx,
+            ));
+        }
+        if needs_review {
+            let detail = if error.is_empty() {
+                "Review the child changes before applying them to the parent workspace.".to_owned()
+            } else {
+                error.clone()
+            };
+            card_div = card_div.child(crate::ember::notice_kind(detail, crate::ember::NoticeKind::Error, cx));
+        }
+        if expanded || needs_review {
+            if !files.is_empty() {
+                let mut list = column().gap(px(2.)).child(caption("Changed files", cx));
+                for file in files.iter().filter_map(Value::as_str) {
+                    list = list.child(caption(file.to_owned(), cx));
+                }
+                if subagent["report"]["truncated"] == true {
+                    list = list.child(caption("Report truncated. Open the child task for details.", cx));
+                }
+                card_div = card_div.child(list);
+            }
+            if !worktree.is_empty() {
+                let copy_key = format!("agent-worktree-{key}");
+                card_div = card_div.child(
+                    row().gap_2().flex_wrap()
+                        .child(caption(worktree.clone(), cx))
+                        .child(crate::ember::copy_button(
+                            ("copy-child-worktree", index), copy_key.clone(), "Copy worktree path",
+                            worktree, self.copy_feedback_is_copied(&copy_key), cx,
+                        )),
+                );
+            }
+        }
+        if (expanded || needs_review || status == "awaiting-approval")
+            && let Some(child) = subagent["childSessionId"].as_str()
+        {
+            card_div = card_div.child(task(
+                ("open-child-task", index),
+                if status == "awaiting-approval" { "Review approval" } else { "Open child task" },
+                A::Visit(Page::Agent(child.to_owned())), cx,
+            ));
+        }
         if expanded {
             if !tools.is_empty() {
                 let mut list = column().gap(px(2.)).child(caption("Tool activity", cx));
@@ -1321,7 +1405,7 @@ impl Desktop {
             if !summary.is_empty() {
                 card_div = card_div.child(caption("Result", cx)).child(markdown(("agent-subagent-summary", index), &summary));
             }
-            if !error.is_empty() {
+            if !error.is_empty() && !needs_review {
                 card_div = card_div.child(crate::ember::notice_kind(error, crate::ember::NoticeKind::Error, cx));
             }
         }

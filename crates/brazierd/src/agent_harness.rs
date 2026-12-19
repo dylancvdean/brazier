@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use crate::{agent_types::ToolImage, types::OpenAiMessage};
 
 pub(crate) mod compaction;
+pub(crate) mod report;
 pub(crate) mod review;
 pub(crate) mod stream;
 pub(crate) mod subagent;
@@ -176,7 +177,7 @@ pub(crate) fn request_messages(
         let role = entry["role"].as_str().unwrap_or_default();
         if role != "tool" {
             settle_outstanding(&mut messages, &mut outstanding);
-            messages.append(&mut deferred_images);
+            push_user_parts(&mut messages, std::mem::take(&mut deferred_images));
             // Strict templates ignore tool exchanges when checking alternation.
             // Close a stopped turn on the wire only, after all owed results.
             if matches!(role, "user" | "system")
@@ -199,7 +200,7 @@ pub(crate) fn request_messages(
                             .iter()
                             .map(|url| json!({ "type": "image_url", "image_url": { "url": url } })),
                     );
-                    messages.push(message("user", json!(parts)));
+                    push_user_parts(&mut messages, parts);
                 } else {
                     push_user_text(&mut messages, text);
                 }
@@ -251,11 +252,11 @@ pub(crate) fn request_messages(
                                 }
                             })
                         }));
-                        deferred_images.push(message("user", json!(parts)));
+                        deferred_images.extend(parts);
                     }
                 } else {
                     settle_outstanding(&mut messages, &mut outstanding);
-                    messages.append(&mut deferred_images);
+                    push_user_parts(&mut messages, std::mem::take(&mut deferred_images));
                     push_user_text(
                         &mut messages,
                         &format!(
@@ -270,7 +271,7 @@ pub(crate) fn request_messages(
         }
     }
     settle_outstanding(&mut messages, &mut outstanding);
-    messages.append(&mut deferred_images);
+    push_user_parts(&mut messages, deferred_images);
     messages
 }
 
@@ -284,12 +285,33 @@ fn message(role: &str, content: Value) -> OpenAiMessage {
     }
 }
 
+// Keep adjacent context, screenshots and user input in one turn for strict templates.
+fn push_user_parts(messages: &mut Vec<OpenAiMessage>, mut parts: Vec<Value>) {
+    if parts.is_empty() {
+        return;
+    }
+    if let Some(previous) = messages.last_mut().filter(|m| m.role == "user") {
+        if let Some(existing) = previous.content.as_array_mut() {
+            existing.append(&mut parts);
+        } else {
+            parts.insert(0, json!({"type":"text", "text":previous.content}));
+            previous.content = Value::Array(parts);
+        }
+    } else {
+        messages.push(message("user", Value::Array(parts)));
+    }
+}
+
 fn push_user_text(messages: &mut Vec<OpenAiMessage>, text: &str) {
     if let Some(previous) = messages.last_mut()
         && previous.role == "user"
-        && let Some(prior) = previous.content.as_str()
     {
-        previous.content = json!(format!("{prior}\n\n{text}"));
+        if let Some(parts) = previous.content.as_array_mut() {
+            parts.push(json!({"type":"text","text":text}));
+        } else {
+            let prior = previous.content.as_str().unwrap_or_default();
+            previous.content = json!(format!("{prior}\n\n{text}"));
+        }
     } else {
         messages.push(message("user", json!(text)));
     }
@@ -311,7 +333,7 @@ fn settle_outstanding(messages: &mut Vec<OpenAiMessage>, outstanding: &mut Vec<(
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RunSummary {
-    files_changed: Vec<String>,
+    pub(crate) files_changed: Vec<String>,
     commands_run: Vec<String>,
     tool_calls: usize,
     tool_call_list: Vec<Value>,
@@ -627,9 +649,30 @@ mod tests {
             "data:image/png;base64,AAAA"
         );
         assert_eq!(
-            messages[5].content[1]["image_url"]["url"],
+            messages[4].content[3]["image_url"]["url"],
             "data:image/jpeg;base64,BBBB"
         );
+        assert_eq!(messages.len(), 5);
+    }
+
+    #[test]
+    fn context_surrounding_an_image_stays_in_one_user_turn() {
+        let messages = request_messages(
+            &json!("system"),
+            [
+                json!({"role":"system","text":"before"}),
+                json!({"role":"user","text":"inspect","images":["photo"]}),
+                json!({"role":"system","text":"after"}),
+            ],
+            false,
+            &HashMap::new(),
+        );
+        assert_eq!(messages.len(), 2);
+        let parts = &messages[1].content;
+        assert_eq!(parts[0]["text"], "[context] before");
+        assert_eq!(parts[1]["text"], "inspect");
+        assert_eq!(parts[2]["image_url"]["url"], "photo");
+        assert_eq!(parts[3]["text"], "[context] after");
     }
 
     #[test]

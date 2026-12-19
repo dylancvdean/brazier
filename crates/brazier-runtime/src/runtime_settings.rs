@@ -461,6 +461,8 @@ pub fn settings_path(data_dir: &Path) -> PathBuf {
     data_dir.join("runtime-settings.json")
 }
 
+const LEGACY_CHAT_PROMPT: &str = "You are a helpful assistant in Brazier. Answer directly, explain uncertainty, and use available tools when they help.\n\nModel: {model}\nLocal date: {date}";
+
 pub fn load(data_dir: &Path) -> RuntimeSettings {
     let path = settings_path(data_dir);
     let Ok(bytes) = std::fs::read(&path) else {
@@ -473,6 +475,9 @@ pub fn load(data_dir: &Path) -> RuntimeSettings {
             .map(|_| settings)
     }) {
         Ok(mut settings) => {
+            if settings.default_chat_prompt == LEGACY_CHAT_PROMPT {
+                settings.default_chat_prompt = default_chat_prompt();
+            }
             // An override that does not name llama-server cannot be a
             // llama-server: earlier builds could store a voice interpreter here,
             // which broke every chat request and, while it stayed set, also
@@ -522,6 +527,30 @@ pub async fn save(data_dir: &Path, settings: &RuntimeSettings) -> anyhow::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_old_factory_chat_prompt_is_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom = format!("{LEGACY_CHAT_PROMPT}\nBe concise.");
+        for prompt in [LEGACY_CHAT_PROMPT, custom.as_str(), ""] {
+            let settings = RuntimeSettings {
+                default_chat_prompt: prompt.into(),
+                ..Default::default()
+            };
+            std::fs::write(
+                settings_path(dir.path()),
+                serde_json::to_vec(&settings).unwrap(),
+            )
+            .unwrap();
+            let actual = load(dir.path()).default_chat_prompt;
+            if prompt == LEGACY_CHAT_PROMPT {
+                assert_eq!(actual, default_chat_prompt());
+                assert!(!actual.contains("Brazier"));
+            } else {
+                assert_eq!(actual, prompt);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn showing_generated_images_is_reset_once_then_kept_as_chosen() {

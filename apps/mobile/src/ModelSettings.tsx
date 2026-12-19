@@ -202,10 +202,11 @@ export function ModelSettings({ client, model, kind, profile, defaults, models, 
       }
       case 'subagent': {
         const current = typeof value === 'string' ? value : '';
-        const others = models.filter((other) => other.id !== model.id && modelKindFor(other.id) === 'text')
+        const research = field.key === 'research_model';
+        const others = models.filter((other) => (research || other.id !== model.id) && modelKindFor(other.id) === 'text')
           .map((other) => ({ value: other.id, label: modelName(other).name })).sort((a, b) => a.label.localeCompare(b.label));
         // A model that has since been removed stays listed, so the saved choice is never changed silently.
-        const choices = [{ value: '', label: 'This model' }, ...others,
+        const choices = [{ value: '', label: research ? 'Use subagent model' : 'This model' }, ...others,
           ...(current && !others.some((other) => other.value === current) ? [{ value: current, label: modelName({ id: current }).name }] : [])];
         return choiceRow(field, choices.find((choice) => choice.value === current)?.label ?? 'This model', choices, current,
           (next) => set(field.key, next || null));

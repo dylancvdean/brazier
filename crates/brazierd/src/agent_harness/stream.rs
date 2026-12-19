@@ -296,13 +296,11 @@ pub(crate) fn extract(mut remaining: &str, enabled: &[&str]) -> (String, Vec<Acc
                     }) {
                         return None;
                     }
-                    let total = items.len();
                     let values = json_calls(value);
-                    (values.len() == total
-                        && values.iter().all(|(name, _)| {
-                            enabled.contains(&logical_name(name, enabled).as_str())
-                        }))
-                    .then_some((tail, values))
+                    values
+                        .iter()
+                        .all(|(name, _)| enabled.contains(&logical_name(name, enabled).as_str()))
+                        .then_some((tail, values))
                 }),
             _ => harmony_segment(remaining),
         };
@@ -330,9 +328,10 @@ fn json_calls(value: Value) -> TextCalls {
         Value::Array(items) => items,
         item => vec![item],
     };
+    // A malformed entry must not silently turn a batch into a different set of actions.
     items
         .into_iter()
-        .filter_map(|item| {
+        .map(|item| {
             let name = item
                 .pointer("/function/name")
                 .or_else(|| item.get("name"))
@@ -350,7 +349,8 @@ fn json_calls(value: Value) -> TextCalls {
             };
             (!name.trim().is_empty()).then(|| (name.to_owned(), arguments))
         })
-        .collect()
+        .collect::<Option<TextCalls>>()
+        .unwrap_or_default()
 }
 
 fn xml_segment(text: &str) -> Option<(&str, TextCalls)> {
@@ -363,11 +363,14 @@ fn xml_call(name: &str, mut body: &str) -> TextCalls {
     let mut arguments = Map::new();
     while let Some((_, rest)) = body.split_once("<parameter=") {
         let Some((key, tail)) = rest.split_once('>') else {
-            break;
+            return Vec::new();
         };
         let Some((value, remainder)) = tail.split_once("</parameter>") else {
-            break;
+            return Vec::new();
         };
+        if value.contains("<parameter=") {
+            return Vec::new();
+        }
         let value = value
             .strip_prefix("\r\n")
             .or_else(|| value.strip_prefix('\n'))
@@ -470,6 +473,20 @@ mod tests {
             structured.push("<think>literal</think>"),
             [("text", "<think>literal</think>".into())]
         );
+    }
+
+    #[test]
+    fn malformed_tool_output_stays_visible_without_partial_calls() {
+        for snippet in [
+            r#"[TOOL_CALLS] [{"name":"read"}, {"arguments":{}}]"#,
+            r#"<tool_call>[{"name":"read"},{"name":"write","arguments":"{"}]</tool_call>"#,
+            "<function=read><parameter=path>a</parameter><parameter=limit>3</function>",
+            "<function=read><parameter=path>a<parameter=limit>3</parameter></function>",
+        ] {
+            let (visible, calls) = extract(snippet, &["read", "write"]);
+            assert!(calls.is_empty(), "{snippet}");
+            assert_eq!(visible, snippet);
+        }
     }
 
     #[test]

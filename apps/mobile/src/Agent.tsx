@@ -13,7 +13,7 @@ import {
   agentErrorText, applyEvent, argsPreview, canSendFollowup, emptyView, locationLine, PERMISSION_LABELS, permissionModesFor,
   CONTINUE_PROMPT, runIsActive, runWasInterrupted, selectableTools, summaryLine, unsentPrompt, transcriptRows, viewFromDetail,
   type AgentApproval, type AgentCapabilities, type AgentPermissionMode, type AgentSessionSummary, type AgentTool,
-  type AgentView, type TimelineEntry,
+  type Delegation, type AgentSessionDetail, type AgentView, type TimelineEntry,
 } from './agent/state.ts';
 import { daemonClient, DaemonError, type Credential, type Model } from './api.ts';
 import { Markdown } from './Markdown.tsx';
@@ -21,7 +21,7 @@ import { useTheme } from './theme.ts';
 import { DrawerHeader, DrawerLink, SelectionMark, Glyph, Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, Reasoning, ToolBar, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
 import { runStatusLabel } from './errors.ts';
 
-type Draft = { model: string; workspace: string; mode: AgentPermissionMode; tools: string[] | null };
+type Draft = { runtime?: 'simple' | 'powerful'; model: string; workspace: string; mode: AgentPermissionMode; tools: string[] | null };
 
 const folderName = (path: string) => path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path;
 
@@ -125,6 +125,103 @@ function ApprovalCard({ approval, busy, onDecide }: {
   </View>;
 }
 
+function ChildCard({ child, api, parent, controls, live }: {
+  child: Delegation; api: ReturnType<typeof agentApi>; parent: string; controls: boolean; live: boolean;
+}) {
+  const styles = useStyles();
+  const [open, setOpen] = useState(false);
+  const [detail, setDetail] = useState<AgentSessionDetail>();
+  const [reload, refresh] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+  const { childSessionId: id, childRunId: run, status, report } = child;
+  const review = child.recoveryState === 'needs-review';
+  const running = live && !review && ['queued', 'running', 'awaiting-approval'].includes(status);
+  const pending = running && (status === 'awaiting-approval' || child.approvalId || child.approvals?.length);
+  const title = [child.role || 'Subagent', child.model].filter(Boolean).join(' · ');
+  const latest = child.toolActivity?.at(-1);
+  useEffect(() => {
+    if (!open) return;
+    let current = true;
+    setDetail(undefined);
+    api.session(id).then(data => {
+      if (current && data.session.id === id) setDetail(data);
+    }, cause => { if (current) setError(errorText(cause)); });
+    return () => { current = false; };
+  }, [api, id, open, run, status, child.approvalId, child.toolCount, reload]);
+
+  async function act(action: () => Promise<unknown>, success: string) {
+    setBusy(true);
+    setNotice('');
+    setError('');
+    try {
+      await action();
+      setNotice(success);
+    } catch (cause) { setError(errorText(cause)); }
+    finally { setBusy(false); refresh(n => n + 1); }
+  }
+
+  function stopChild() {
+    Alert.alert('Stop this subagent?', 'The parent task and other subagents can continue.', [
+      { text: 'Keep running', style: 'cancel' },
+      { text: 'Stop subagent', style: 'destructive', onPress: () => void act(() => controls
+        ? api.manageChild(parent, child.parentRunId, id, { action: 'stop', childRunId: run })
+        : api.stop(id, run!), 'Stop requested.') },
+    ]);
+  }
+
+  return <>
+    <Pressable accessibilityRole="button" style={styles.card} onPress={() => setOpen(true)}>
+      <Text style={styles.listText}>{title}</Text>
+      <Text style={styles.body} numberOfLines={2}>{child.task || child.prompt}</Text>
+      <Text style={review || child.error ? styles.error : styles.listMeta}>
+        {review ? 'Needs review on host' : pending ? 'Review approval' : status}
+        {latest ? ' · ' + latest.tool + ' ' + latest.status : ''}
+        {report?.filesChanged?.length ? ' · ' + report.filesChanged.length + ' files' : ''}</Text>
+      {child.summary ? <Text numberOfLines={2} style={styles.listMeta}>{child.summary}</Text> : null}
+    </Pressable>
+    {open ? <Sheet visible title={title} onClose={() => setOpen(false)}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 18, gap: 12 }}>
+        <Text selectable style={styles.body}>{child.task || child.prompt}</Text>
+        <Text style={styles.listMeta}>{status} · {child.toolCount ?? detail?.tool_executions.length ?? 0} tools</Text>
+        {review ? <Text style={styles.error}>Review the saved changes on the host before continuing.</Text> : null}
+        {child.worktreePath ? <Text selectable style={styles.mono}>{child.worktreePath}</Text> : null}
+        {error ? <Text style={styles.error}>{error}</Text> : null}
+        {notice ? <Text style={styles.listMeta}>{notice}</Text> : null}
+        {running && detail?.pending_approvals.filter(a => a.session_id === id && a.status === 'pending'
+          && (!child.approvalId || a.id === child.approvalId)).map(a =>
+          <ApprovalCard key={a.id} approval={a} busy={busy} onDecide={(approval, decision, scope) =>
+            void act(() => api.decide(approval, decision, scope), 'Decision sent.')} />)}
+        {running && controls && run ? <>
+          <TextInput accessibilityLabel="Subagent guidance" placeholder="Queue guidance for this subagent"
+            value={message} editable={!busy} onChangeText={setMessage} multiline style={styles.composeInput} />
+          <Action label="Queue guidance" disabled={busy || !message.trim()} onPress={() => void act(async () => {
+            await api.manageChild(parent, child.parentRunId, id, { action: 'message', childRunId: run, message: message.trim() });
+            setMessage('');
+          }, 'Queued for the next turn. Pending approvals still need a decision.')} />
+        </> : null}
+        <View style={styles.row}>
+          <Action label="Refresh" quiet disabled={busy} onPress={() => { setError(''); refresh(n => n + 1); }} />
+          {running && (controls || run) ? <Action label="Stop subagent" quiet disabled={busy} onPress={stopChild} /> : null}
+        </View>
+        {child.summary || child.error ? <Text selectable style={styles.body}>{child.summary || child.error}</Text> : null}
+        {report?.filesChanged?.map(path => <Text selectable key={path} style={styles.mono}>{path}</Text>)}
+        {report?.verification?.map((v, i) => <Text selectable key={i} style={styles.mono}>{v.status} · {v.command}</Text>)}
+        {report?.failures?.map((failure, i) => <Text key={i} style={styles.error}>{failure}</Text>)}
+        {report?.truncated ? <Text style={styles.listMeta}>The host shortened this report.</Text> : null}
+        {detail && transcriptRows(viewFromDetail(detail)).map(row => {
+          if (row.kind === 'tool') return <ToolRow key={row.key} entry={row.entry} />;
+          const message = row.message;
+          if (message.role !== 'user' && message.role !== 'assistant') return null;
+          return <Text selectable key={row.key} style={styles.body}>{message.role === 'user' ? 'Task · ' : ''}{message.text}</Text>;
+        })}
+      </ScrollView>
+    </Sheet> : null}
+  </>;
+}
+
 const refused = (cause: unknown) => cause instanceof DaemonError && (cause.status === 401 || cause.status === 403);
 
 export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthorized, onOpenChat, onOpenSettings }: {
@@ -195,7 +292,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
         const proceed = canSendFollowup(record.status, !!watch.stopping);
         const stopped = record.status === 'cancelled' && !(proceed && queue.current.length);
         if (!proceed) unsend();
-        setView(current => ({ ...viewFromDetail(detail), summary: current.summary,
+        setView(current => ({ ...viewFromDetail(detail), delegations: detail.delegations ?? current.delegations, summary: current.summary,
           error: record.error || current.error || (stopped ? 'Task stopped.' : '') }));
         setWatch(null);
       } catch (cause) {
@@ -225,8 +322,8 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
   const model = active?.model ?? draft.model;
   const workspace = active?.workspace_path ?? draft.workspace;
   const mode = active?.permission_mode ?? draft.mode;
-  const offered = selectableTools(
-    catalog, active?.enabled_tools, active?.runtime_id ?? capabilities?.default_runtime_id);
+  const runtime = active?.runtime_id ?? draft.runtime ?? capabilities?.default_runtime_id;
+  const offered = selectableTools(catalog, active?.enabled_tools, runtime);
   const enabled = active ? active.enabled_tools ?? null : draft.tools;
   const isOn = (name: string) => enabled ? enabled.includes(name) : true;
   const enabledCount = offered.filter((tool) => isOn(tool.name)).length;
@@ -422,6 +519,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
       const created = await attempt('Starting task…', async () => {
         session = await api.createSession({
           title: Array.from(prompt).slice(0, 60).join(''), workspace_path: workspace, model, permission_mode: mode,
+          ...(draft.runtime ? { runtime_id: draft.runtime } : {}),
           ...(draft.tools ? { enabled_tools: draft.tools } : {}),
         });
         select(session);
@@ -474,6 +572,23 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
         throw cause;
       });
       const existing = runs.find(run => runIsActive(run.status) || run.status === 'interrupted');
+      if (existing?.status === 'interrupted' && existing.canResume === false) {
+        prompt = '';
+        setView(viewFromDetail(detail));
+        Alert.alert('Review the interrupted task', 'The host cannot safely repeat the last action. Check the workspace and subagent reports before ending this run and sending new instructions.', [
+          { text: 'Keep for review', style: 'cancel' },
+          { text: 'End interrupted run', style: 'destructive', onPress: () => void attempt('Ending run…', async () => {
+            await api.stop(id, existing.id);
+            const latest = await api.session(id);
+            if (activeId.current === id) {
+              cutShort.current.delete(id);
+              replace(latest.session);
+              setView(viewFromDetail(latest));
+            }
+          }) },
+        ]);
+        return;
+      }
       if (existing) {
         if (existing.status === 'interrupted') await api.resume(id, existing.id);
         prompt = '';
@@ -552,9 +667,11 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
   }, [rows]);
   const modes = permissionModesFor(capabilities);
   const folders = [...new Set(sessions.flatMap((session) => session.workspace_path ? [session.workspace_path] : []))];
-  const status = busy || view.progress || (runningElsewhere ? 'Running elsewhere. Reopen this task to refresh.'
+  const childApproval = watch && view.delegations.some(child => child.parentRunId === watch.run &&
+    (child.status === 'awaiting-approval' || child.approvalId || child.approvals?.length));
+  const status = busy || (childApproval && 'A subagent needs approval…') || view.progress || (runningElsewhere ? 'Running elsewhere. Reopen this task to refresh.'
     : view.running ? view.approvals.length ? 'Waiting for your approval…' : 'Working…' : '');
-  const blank = rows.length === 0 && !view.running && !queued.length;
+  const blank = !view.delegations.length && rows.length === 0 && !view.running && !queued.length;
   const modelName = (id: string) => models.find((entry) => entry.id === id)?.name ?? id;
   const chip = (label: string, hint: string, target: NonNullable<typeof sheet>) =>
     <Pressable accessibilityRole="button" accessibilityLabel={hint} disabled={locked || runningElsewhere}
@@ -616,6 +733,15 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
       })}
       <Reasoning live text={view.reasoning} />
       {view.streaming ? <View style={styles.assistant}><Markdown text={view.streaming} /></View> : null}
+      {active && view.delegations.length ? <Text style={styles.listText}>Subagents · {view.delegations.length}</Text> : null}
+      {active && view.delegations.map((child, index) =>
+        <View key={child.childSessionId} style={{ gap: 6 }}>
+          {view.delegations[index - 1]?.parentRunId !== child.parentRunId ?
+            <Text style={styles.listMeta}>{watch?.run === child.parentRunId ? 'Current run' : 'Run ' + child.parentRunId.slice(0, 8)}</Text> : null}
+          <ChildCard child={child} api={api} parent={active.id}
+          controls={!!capabilities?.delegation_controls}
+          live={watch?.session === active.id && watch.run === child.parentRunId && !watch.stopping} />
+        </View>)}
       {view.approvals.map((approval) =>
         <ApprovalCard key={approval.id} approval={approval} busy={deciding} onDecide={(...args) => void decide(...args)} />)}
       {view.summary && !view.running ? <Text style={styles.listMeta}>Done · {summaryLine(view.summary)}</Text> : null}
@@ -690,6 +816,15 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
     <Sheet title={`Tools · ${enabledCount} of ${offered.length} on`} visible={sheet === 'tools'} onClose={() => setSheet(null)}>
       <ScrollView>
         <View style={[styles.row, { paddingHorizontal: 18, paddingBottom: 8 }]}>
+          {!active && (['simple', 'powerful'] as const).map(id =>
+            capabilities?.runtimes?.some(r => r.id === id && r.available) ?
+              <Action key={id} label={id === 'simple' ? 'Simple' : 'Powerful'} quiet={runtime !== id}
+                disabled={!!busy} onPress={() => setDraft(current => ({ ...current, runtime: id,
+                  tools: current.tools?.filter(name => selectableTools(catalog, null, id).some(t => t.name === name)) ?? null }))} />
+              : null)}
+          {capabilities?.runtimes?.some(r => r.id === 'powerful' && r.available) ?
+            <Text style={styles.listMeta}>{active && runtime === 'simple' ? 'Start a new Powerful task to use subagents.'
+              : 'Powerful tasks can delegate work with spawn_subagent.'}</Text> : null}
           <Action label="All" quiet disabled={!!busy} onPress={() => void setTools(offered.map((tool) => tool.name))} />
           <Action label="None" quiet disabled={!!busy} onPress={() => void setTools([])} />
         </View>

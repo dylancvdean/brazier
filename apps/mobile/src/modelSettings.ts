@@ -130,6 +130,8 @@ function textGroups({ engine, defaults }: FieldContext): FieldGroup[] {
     fields: [
       { type: 'subagent', key: 'subagent_model', label: 'Subagent model',
         hint: 'Model used when this agent spawns a subagent. Leave on This model to reuse the parent.' },
+      { type: 'subagent', key: 'research_model', label: 'Research model',
+        hint: 'Researchers use the subagent model unless you choose another model here.' },
       number('max_subagents', 'Max subagents', { min: 1, max: 8, inherited: 2, hint: 'How many child agents may run at once. Default 2.' }),
       ...(llama ? [toggle('parallel_subagents', 'Parallel subagents',
         'Off keeps one llama.cpp slot (safest on memory). On starts the server with one slot per subagent plus one, so ' +

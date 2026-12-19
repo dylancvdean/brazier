@@ -111,3 +111,22 @@ test('remote runs reconnect from the last sequence without starting another task
   await api.stop('s/1', run.id);
   assert.match(calls[2].url, /runs\/r\/cancel$/);
 });
+
+test('remote child actions target the parent run and the exact child generation', async () => {
+  const calls: Call[] = [];
+  const api = agentApi(host(202, {}, calls), credential);
+  const message = { action: 'message', message: 'Check tests', childRunId: 'generation' } as const;
+  await api.manageChild('s/a', 'r/b', 'c/d', message);
+  assert.equal(calls[0]?.url, credential.origin + '/api/v1/agent/sessions/s%2Fa/runs/r%2Fb/delegations/c%2Fd');
+  assert.equal(calls[0]?.init.method, 'POST');
+  assert.deepEqual(JSON.parse(calls[0]!.init.body!), message);
+  await api.manageChild('s', 'r', 'queued', { action: 'stop' });
+  assert.deepEqual(JSON.parse(calls[1]!.init.body!), { action: 'stop' });
+});
+
+test('child worktrees never seed the remote task drawer', async () => {
+  const api = agentApi(host(200, { data: [
+    { id: 'child', runtime_metadata: { kind: 'subagent' } }, { id: 'parent' },
+  ] }), credential);
+  assert.deepEqual(await api.sessions(), [{ id: 'parent' }]);
+});

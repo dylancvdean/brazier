@@ -78,6 +78,10 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec { name: "code_symbols", risk: ToolRiskLevel::Read, executes: false, needs_workspace: true },
     ToolSpec { name: "request_permission", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
     ToolSpec { name: "spawn_subagent", risk: ToolRiskLevel::Execute, executes: false, needs_workspace: false },
+    ToolSpec { name: "send_message", risk: ToolRiskLevel::Execute, executes: false, needs_workspace: false },
+    ToolSpec { name: "wait_agent", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
+    ToolSpec { name: "list_agents", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
+    ToolSpec { name: "stop_agent", risk: ToolRiskLevel::Execute, executes: false, needs_workspace: false },
     ToolSpec { name: "wikipedia", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
     ToolSpec { name: "knowledge_sources", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
     ToolSpec { name: "knowledge_search", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
@@ -657,6 +661,21 @@ fn summarize(
             };
             format!("Spawn subagent(s) {where_}: {preview}")
         }
+        "send_message" => format!(
+            "Message subagent {}: {}",
+            argument_str(arguments, "agent_id").unwrap_or("(missing ID)"),
+            argument_str(arguments, "message")
+                .unwrap_or_default()
+                .chars()
+                .take(100)
+                .collect::<String>()
+        ),
+        "stop_agent" => format!(
+            "Stop subagent {}",
+            argument_str(arguments, "agent_id").unwrap_or("(missing ID)")
+        ),
+        "wait_agent" => "Wait for subagent results".to_owned(),
+        "list_agents" => "List this run's subagents".to_owned(),
         "knowledge_sources" => "List offline knowledge sources".to_owned(),
         "knowledge_search" => format!(
             "Search offline knowledge for `{}`",

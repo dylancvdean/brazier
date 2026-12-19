@@ -6,6 +6,8 @@ use uuid::Uuid;
 
 use crate::db::Database;
 
+pub(crate) mod delegation;
+
 pub(crate) async fn migrate(tx: &mut Transaction<'_, Sqlite>) -> anyhow::Result<()> {
     sqlx::raw_sql(
         r#"
@@ -225,6 +227,27 @@ impl Database {
         model_override: Option<&str>,
     ) -> anyhow::Result<Option<AgentRunRecord>> {
         let mut tx = self.pool.begin().await?;
+        let run = Self::insert_run(
+            &mut tx,
+            session_id,
+            user_id,
+            run_id,
+            message,
+            model_override,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(run)
+    }
+
+    async fn insert_run(
+        tx: &mut Transaction<'_, Sqlite>,
+        session_id: &str,
+        user_id: &str,
+        run_id: &str,
+        message: Option<&AppendAgentMessage>,
+        model_override: Option<&str>,
+    ) -> anyhow::Result<Option<AgentRunRecord>> {
         let mut run: Option<AgentRunRecord> = sqlx::query_as(
             "INSERT INTO agent_runs(id, session_id, model, status, can_resume)
              SELECT ?, id, COALESCE(?, model), 'running', ? FROM agent_sessions
@@ -236,14 +259,14 @@ impl Database {
         .bind(message.is_some())
         .bind(session_id)
         .bind(user_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         if let Some(run) = &mut run {
-            update_session_status(&mut tx, session_id, "running").await?;
-            append_event(&mut tx, run_id, session_id, "run-started", json!({}), None).await?;
+            update_session_status(tx, session_id, "running").await?;
+            append_event(tx, run_id, session_id, "run-started", json!({}), None).await?;
             if let Some(message) = message {
                 append_event(
-                    &mut tx,
+                    tx,
                     run_id,
                     session_id,
                     "message-committed",
@@ -254,10 +277,9 @@ impl Database {
             }
             run.updated_at = sqlx::query_scalar("SELECT updated_at FROM agent_runs WHERE id = ?")
                 .bind(run_id)
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await?;
         }
-        tx.commit().await?;
         Ok(run)
     }
 

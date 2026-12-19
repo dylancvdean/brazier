@@ -2080,7 +2080,6 @@ impl Desktop {
         self.agent_progress = None;
         self.agent_outcome = None;
         self.agent_live_blocks.clear();
-        self.agent_subagents.clear();
         self.agent_approval_reviews.clear();
         self.agent_expanded_subagents.clear();
         self.agent_run_summary = None;
@@ -2124,18 +2123,49 @@ impl Desktop {
         }
     }
 
+    fn restore_agent_delegations(&mut self, data: &Value) {
+        for child in panels::entries(&data["delegations"]) {
+            // Active runs replay from sequence zero. Keep newer live activity
+            // when a slower background session refresh arrives.
+            if self.agent_stream.as_ref().is_some_and(|(_, _, run, _)| {
+                child["parentRunId"] == *run
+                    && panels::entries(&data["runs"])
+                        .iter()
+                        .any(|r| r["id"] == *run && session::active_run(r))
+            }) {
+                continue;
+            }
+            self.upsert_agent_subagent(child, "snapshot");
+        }
+    }
+
     fn upsert_agent_subagent(&mut self, event: &Value, kind: &str) {
         let key = event["childSessionId"]
             .as_str()
             .or_else(|| event["toolCallId"].as_str())
             .unwrap_or_default()
             .to_owned();
-        if let Some(existing) = self.agent_subagents.iter_mut().find(|entry| {
+        if key.is_empty() {
+            return;
+        }
+        let child = if let Some(existing) = self.agent_subagents.iter_mut().find(|entry| {
             entry["childSessionId"]
                 .as_str()
                 .or_else(|| entry["toolCallId"].as_str())
                 == Some(key.as_str())
         }) {
+            if kind == "subagent-started" && event["childRunId"] != existing["childRunId"] {
+                for key in [
+                    "report",
+                    "summary",
+                    "error",
+                    "approvals",
+                    "toolActivity",
+                    "recoveryState",
+                ] {
+                    existing[key] = Value::Null;
+                }
+            }
             if let (Some(existing), Some(update)) = (existing.as_object_mut(), event.as_object()) {
                 for (field, value) in update {
                     if !value.is_null() || field == "error" || field == "summary" {
@@ -2143,12 +2173,14 @@ impl Desktop {
                     }
                 }
             }
+            existing
         } else {
-            let mut value = event.clone();
-            if kind == "subagent-completed" {
-                value["toolActivity"] = json!([]);
-            }
-            self.agent_subagents.push(value);
+            self.agent_subagents.push(event.clone());
+            self.agent_subagents.last_mut().unwrap()
+        };
+        if kind == "subagent-completed" || child["status"] != "awaiting-approval" {
+            child["approvals"] = json!([]);
+            child["approvalId"] = Value::Null;
         }
     }
 
@@ -2272,7 +2304,6 @@ impl Desktop {
                 self.agent_progress = None;
                 self.agent_outcome = None;
                 self.agent_live_blocks.clear();
-                self.agent_subagents.clear();
                 self.agent_approval_reviews.clear();
                 self.agent_expanded_subagents.clear();
                 self.agent_run_summary = None;
@@ -2424,7 +2455,8 @@ impl Desktop {
                     }
                 }
             }
-            "subagent-started" | "subagent-progress" | "subagent-completed" => {
+            "subagent-queued" | "subagent-started" | "subagent-progress" | "subagent-completed"
+            | "subagent-recovery" => {
                 self.upsert_agent_subagent(&event, &kind);
             }
             "tool-started" => {
@@ -4254,6 +4286,7 @@ impl Desktop {
                     if !self.busy {
                         let follow = self.agent_is_near_bottom();
                         let messages_changed = self.panel["data"] != data["data"];
+                        self.restore_agent_delegations(&data);
                         self.panel = data;
                         if messages_changed && follow {
                             self.agent_scroll_to_bottom();
@@ -5213,6 +5246,7 @@ impl Desktop {
                         self.agent_run_summary = None;
                         self.agent_stream_cursor = 0;
                     }
+                    self.restore_agent_delegations(&data);
                 }
                 if let Page::Preferences(section) = page {
                     let same_page = self.page == page;

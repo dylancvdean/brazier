@@ -134,10 +134,12 @@ test('restores a stored session and interleaves messages with tool calls by time
       id: 'e2', session_id: 's', tool: 'run_command', arguments: {}, environment: 'host', risk: 'execute',
       status: 'error', truncated: false, created_at: '2026-01-01 00:00:05',
     }],
+    delegations: [{ childSessionId: 'c', parentRunId: 'r', status: 'interrupted', recoveryState: 'needs-review' }],
     pending_approvals: [approval],
   });
   assert.deepEqual(transcriptRows(view).map((row) => row.kind === 'tool' ? `${row.entry.tool}:${row.entry.status}` : row.message.role),
     ['user', 'read_file:completed', 'assistant', 'run_command:failed']);
+  assert.equal(view.delegations[0]?.recoveryState, 'needs-review');
   assert.equal(view.timeline[1]?.environment, 'host');
   assert.equal(view.approvals.length, 1);
 });
@@ -278,4 +280,25 @@ test('tool output stays attached to its own run when a later task reuses a call 
     { ...base(), type: 'tool-output', toolCallId: 'c', tool: 't', chunk: ' late' }]);
   assert.deepEqual(view.timeline.map(entry => entry.output), ['first late', 'second']);
   assert.equal(new Set(transcriptRows(view).map(row => row.key)).size, 2);
+});
+
+test('remote child events keep siblings separate and reset approvals across turns', () => {
+  const child = { toolCallId: 'batch', childSessionId: 'one', model: 'm', prompt: 'test' };
+  const view = reduce([
+    { ...base(), ...child, type: 'subagent-queued', role: 'reviewer' },
+    { ...base(), ...child, type: 'subagent-started', childRunId: 'first' },
+    { ...base(), ...child, type: 'subagent-started', childSessionId: 'two' },
+    { ...base(), ...child, type: 'subagent-progress', status: 'awaiting-approval', approvalId: 'approval' },
+    { ...base(), ...child, type: 'subagent-progress', childSessionId: 'two',
+      activity: { id: 'op', status: 'running', tool: 'read' } },
+  ]);
+  assert.equal(view.delegations[0]?.approvalId, 'approval');
+  assert.equal(view.delegations[1]?.toolActivity?.[0]?.tool, 'read');
+  assert.equal(view.delegations[0]?.parentRunId, 'r');
+  const done = applyEvent(view, { ...base(), ...child, type: 'subagent-completed', status: 'completed', summary: 'ok' });
+  assert.equal(done.delegations[0]?.approvalId, null);
+  const next = applyEvent(done, { ...base(), ...child, type: 'subagent-started', childRunId: 'second' });
+  assert.equal(next.delegations.length, 2);
+  assert.equal(next.delegations[0]?.role, 'reviewer');
+  assert.equal(next.delegations[0]?.summary, undefined);
 });

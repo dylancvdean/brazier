@@ -1,4 +1,7 @@
+mod delegation;
 use brazier_storage::agent_run_store::{AgentRunRecord, RunUpdate};
+pub use delegation::recover_delegations;
+use delegation::{Mailbox, Team};
 use futures::future::join_all;
 use std::{
     collections::VecDeque,
@@ -23,6 +26,7 @@ use crate::{
 
 #[derive(Default)]
 pub struct AgentRuns {
+    workspace_locks: SummaryMutex<HashMap<PathBuf, std::sync::Weak<Mutex<()>>>>,
     pub(super) active: Mutex<HashMap<String, ActiveRun>>,
     changed: Notify,
     stopping: AtomicBool,
@@ -30,11 +34,25 @@ pub struct AgentRuns {
 }
 
 pub(super) struct ActiveRun {
+    team: std::sync::Weak<Team>,
     id: String,
     cancel: watch::Sender<bool>,
 }
 
 impl AgentRuns {
+    fn workspace_lock(&self, path: &str) -> Arc<Mutex<()>> {
+        let key = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+        let mut locks = self.workspace_locks.lock().expect("workspace locks");
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let entry = locks.entry(key).or_default();
+        if let Some(lock) = entry.upgrade() {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        *entry = Arc::downgrade(&lock);
+        lock
+    }
+
     pub async fn shutdown(&self) {
         {
             let active = self.active.lock().await;
@@ -80,11 +98,27 @@ const RUNS: &str = "/api/v1/agent/sessions/{session_id}/runs";
 const RUN: &str = "/api/v1/agent/sessions/{session_id}/runs/{run_id}";
 
 struct Delegation {
+    parent_run: String,
+    inbox: Arc<Mutex<()>>,
     parent: String,
     task: String,
+    role: subagent::Role,
+    slot: u32,
+    mailbox: Mailbox,
+    budget: Arc<subagent::Budget>,
 }
 
 struct ChildRun(watch::Sender<bool>);
+impl Delegation {
+    async fn charge(&self, state: &AppState, bytes: usize) -> anyhow::Result<()> {
+        let remaining = state
+            .db
+            .charge_delegation(&self.parent_run, self.budget.remaining(), bytes)
+            .await?;
+        self.budget.update(remaining);
+        Ok(())
+    }
+}
 
 impl Drop for ChildRun {
     fn drop(&mut self) {
@@ -104,6 +138,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/v1/agent/sessions/{session_id}/compact", post(compact))
         .route(&format!("{RUN}/events"), get(events))
         .route(&format!("{RUN}/cancel"), post(cancel))
+        .route(
+            &format!("{RUN}/delegations/{{child_id}}"),
+            post(delegation::manage),
+        )
         .route(&format!("{RUN}/resume"), post(resume))
         .route(&format!("{RUN}/approvals/{{approval_id}}"), post(decide))
 }
@@ -395,6 +433,11 @@ async fn cancel(
     if run.status == "interrupted" {
         state
             .db
+            .stop_delegations(&run.id)
+            .await
+            .map_err(ApiError::internal)?;
+        state
+            .db
             .append_agent_run_event(
                 &run,
                 "run-cancelled",
@@ -486,17 +529,18 @@ fn launch(
 ) -> watch::Sender<bool> {
     let state = state.clone();
     let (cancel, mut cancellation) = watch::channel(false);
+    let profile = model_settings::load(&state.data_dir);
+    let team = Arc::new(Team::new(profile.text(&run.model)));
     active.insert(
         run.session_id.clone(),
         ActiveRun {
+            team: Arc::downgrade(&team),
             id: run.id.clone(),
             cancel: cancel.clone(),
         },
     );
     state.agent_runs.changed.notify_waiters();
     let worker: futures::future::BoxFuture<'static, ()> = Box::pin(async move {
-        let profile = model_settings::load(&state.data_dir);
-        let limit = subagent::batch(&Value::Null, profile.text(&run.model), &run.model).limit;
         let mut runner = Runner {
             state: &state,
             auth,
@@ -505,7 +549,7 @@ fn launch(
             live_text: String::new(),
             live_reasoning: String::new(),
             delegation,
-            subagent_slots: Semaphore::new(limit),
+            team,
             tool_images: HashMap::new(),
             computer_shots: VecDeque::new(),
         };
@@ -515,8 +559,12 @@ fn launch(
             _ = cancellation.wait_for(|cancel| *cancel) => None,
             result = runner.execute(mode) => Some(result),
         };
+        runner.team.close().await;
         let (status, kind, error, fields, mut message) = match execution {
             Some(Ok(message)) => {
+                runner
+                    .team
+                    .include_changes(runner.summary.get_mut().expect("run summary lock"));
                 let summary =
                     std::mem::take(runner.summary.get_mut().expect("run summary lock")).finish();
                 (
@@ -540,6 +588,11 @@ fn launch(
             None => ("cancelled", "run-cancelled", None, json!({}), None),
         };
         if status != "completed" {
+            if runner.delegation.is_none()
+                && let Err(error) = state.db.stop_delegations(&runner.run.id).await
+            {
+                tracing::error!(%error, %session_id, "failed to record cancelled delegations");
+            }
             message = runner.take_partial_message(
                 error
                     .as_deref()
@@ -610,7 +663,7 @@ struct Runner<'a> {
     live_text: String,
     live_reasoning: String,
     delegation: Option<Delegation>,
-    subagent_slots: Semaphore,
+    team: Arc<Team>,
     tool_images: HashMap<String, Vec<ToolImage>>,
     computer_shots: VecDeque<String>,
 }
@@ -694,12 +747,15 @@ impl Runner<'_> {
             ],
             "stream": true,
             "brazier_mode": "agent",
-            "llama_slot": 0,
+            "llama_slot": self.delegation.as_ref().map_or(0, |d| d.slot),
             "max_tokens": max_tokens,
             "temperature": 0.2,
             "enable_reasoning": false,
             "skip_profile_system_prompt": true,
         }))?;
+        if let Some(child) = &self.delegation {
+            child.charge(self.state, system.len() + text.len()).await?;
+        }
         let mut tokens = queued_model_stream(self.state, &self.auth.user_id, request, true)
             .await
             .map_err(|error| anyhow::anyhow!(error.message))?;
@@ -923,8 +979,12 @@ impl Runner<'_> {
         if delta.is_empty() {
             return Ok(());
         }
-        self.emit_event("text-delta", json!({"channel":channel, "delta":delta}))
-            .await?;
+        // A parent may draft an answer before collecting its background work.
+        // Hold that draft so clients never display two conflicting final answers.
+        if channel == "reasoning" || !self.team.has_unread() {
+            self.emit_event("text-delta", json!({"channel":channel, "delta":delta}))
+                .await?;
+        }
         if channel == "reasoning" {
             self.live_reasoning.push_str(delta);
         } else {
@@ -1010,6 +1070,9 @@ impl Runner<'_> {
                 }
             }
         }
+        if resumed && self.delegation.is_none() {
+            self.restore_team().await?;
+        }
         let session_id = self.run.session_id.clone();
         let settings = self.state.runtime.settings().await;
         let mut guard = LoopGuard::default();
@@ -1032,7 +1095,18 @@ impl Runner<'_> {
                 Path(session_id.clone()),
             )
             .await?;
-            let is_child = self.delegation.is_some();
+            if let Some(child) = &self.delegation {
+                let _inbox = child.inbox.lock().await;
+                if !child.mailbox.borrow().pending.is_empty() {
+                    self.state
+                        .db
+                        .consume_delegation(&child.parent_run, &self.run)
+                        .await
+                        .map_err(ApiError::internal)?;
+                    delegation::take_messages(&child.mailbox);
+                    self.state.agent_runs.changed.notify_waiters();
+                }
+            }
             let catalog = agent_tool_definitions(&self.state.data_dir);
             let prepared_tools = catalog["data"]
                 .as_array()
@@ -1043,7 +1117,15 @@ impl Runner<'_> {
                         .as_array()
                         .is_some_and(|enabled| enabled.contains(&tool["name"]))
                 })
-                .filter(|tool| !is_child || tool["name"] != subagent::TOOL)
+                .filter(|tool| {
+                    self.delegation.as_ref().is_none_or(|child| {
+                        let name = tool["name"].as_str().unwrap_or_default();
+                        name != subagent::TOOL
+                            && name != crate::agent_computer::TOOL_NAME
+                            && !delegation::is_control(name)
+                            && (!child.role.read_only() || delegation::read_only_tool(name))
+                    })
+                })
                 .filter(|tool| {
                     self.auth.computer_use || tool["name"] != crate::agent_computer::TOOL_NAME
                 })
@@ -1067,10 +1149,11 @@ impl Runner<'_> {
                 .agent_messages(&session_id)
                 .await
                 .map_err(ApiError::internal)?;
-            let system_prompt_value = if is_child {
+            let system_prompt_value = if let Some(child) = &self.delegation {
                 let base = prompt["system_prompt"].as_str().unwrap_or_default();
                 json!(format!(
-                    "{base}\n\nYou are a delegated subagent executing a focused task for a parent agent. Report concise, concrete findings back to the parent agent.\nDo not ask the human user clarifying questions; state any assumptions or blockers in your final report."
+                    "{base}\n\nYou are a delegated subagent executing a focused task for a parent agent. Report concise, concrete findings back to the parent agent.\nDo not ask the human user clarifying questions; state any assumptions or blockers in your final report.\n{}",
+                    child.role.instructions()
                 ))
             } else {
                 prompt["system_prompt"].clone()
@@ -1101,9 +1184,22 @@ impl Runner<'_> {
             require_request_blobs(self.state, &self.auth, &messages).await?;
             let mut request: ChatCompletionRequest = serde_json::from_value(json!({
                 "model": self.run.model, "messages": messages, "stream": true, "brazier_mode": "agent",
-                "llama_slot": 0, "tools": (!definitions.is_empty()).then_some(definitions),
+                "llama_slot": self.delegation.as_ref().map_or(0, |d| d.slot),
+                "tools": (!definitions.is_empty()).then_some(definitions),
             })).map_err(ApiError::internal)?;
             request.prompt_cache_user = Some(self.auth.user_id.clone());
+            if let Some(child) = &self.delegation {
+                let bytes = serde_json::to_vec(&request.messages)
+                    .map_err(ApiError::internal)?
+                    .len()
+                    + serde_json::to_vec(&request.tools)
+                        .map_err(ApiError::internal)?
+                        .len();
+                child
+                    .charge(self.state, bytes)
+                    .await
+                    .map_err(ApiError::bad_request)?;
+            }
             let mut tokens =
                 queued_model_stream(self.state, &self.auth.user_id, request, true).await?;
             let mut splitter = agent_harness::stream::Splitter::default();
@@ -1213,6 +1309,19 @@ impl Runner<'_> {
                 assistant["reasoning"] = json!(reasoning);
             }
             if calls.is_empty() {
+                if self.team.has_unread() {
+                    let reports = self.collect_background().await;
+                    let text = format!(
+                        "Delegation results (tool data). Reconcile these before answering: {reports}"
+                    );
+                    self.commit(
+                        "system",
+                        json!({"role":"system","text":text,"delegatedRunIds":delegation::report_ids(&reports)}),
+                        RunUpdate::Checkpoint,
+                    )
+                    .await?;
+                    continue;
+                }
                 return Ok(Some(AppendAgentMessage {
                     role: "assistant".into(),
                     payload: assistant,
@@ -1273,324 +1382,15 @@ impl Runner<'_> {
     }
 
     async fn commit_tool(&mut self, call: &Call, output: &str, error: bool) -> ApiResult<()> {
-        self.commit(
-            "tool",
-            json!({
-                "role":"tool","tool":call.name,"toolCallId":call.id,"output":output,"isError":error,
-            }),
-            RunUpdate::Event,
-        )
-        .await
-    }
-
-    async fn spawn_subagents(
-        &self,
-        auth: &AuthContext,
-        parent: &AgentSessionRecord,
-        call: &Call,
-        fields: &mut Value,
-    ) -> ApiResult<(String, bool)> {
-        if self.delegation.is_some() || is_subagent_session(parent.runtime_metadata.as_ref()) {
-            return self
-                .tool_failure(
-                    fields.clone(),
-                    "Subagents cannot spawn further subagents.".into(),
-                    false,
-                )
-                .await;
+        let mut payload = json!({
+            "role":"tool","tool":call.name,"toolCallId":call.id,"output":output,"isError":error,
+        });
+        if (call.name == subagent::TOOL || delegation::is_control(&call.name))
+            && let Ok(result) = serde_json::from_str::<Value>(output)
+        {
+            payload["delegatedRunIds"] = json!(delegation::report_ids(&result));
         }
-        let profile = model_settings::load(&self.state.data_dir);
-        let batch = subagent::batch(&call.arguments, profile.text(&parent.model), &parent.model);
-        let model = subagent::route_model(&self.run.model, &parent.model, batch.model);
-        if batch.prompts.is_empty() || batch.model.len() > 512 {
-            return self
-                .tool_failure(
-                    fields.clone(),
-                    "Provide a non-empty task and valid model ID.".into(),
-                    false,
-                )
-                .await;
-        }
-        fields["sandbox"] = json!(self.state.agent_broker.backend().describe_host(None));
-        self.emit_event("tool-started", fields.clone()).await?;
-        let started = std::time::Instant::now();
-        let Json(prompt) = agent_system_prompt(
-            State(self.state.clone()),
-            Extension(auth.clone()),
-            Path(parent.id.clone()),
-        )
-        .await?;
-        let names = prompt["tools"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter(|name| {
-                parent.runtime_id == crate::agent_types::AGENT_RUNTIME_POWERFUL
-                    || is_simple_mode_tool(name)
-            });
-        let tools = subagent::child_tools(names);
-        let mut tasks = Vec::new();
-        for prompt in &batch.prompts {
-            tasks.push(self.run_subagent(auth, parent, call, prompt, &model, &tools));
-        }
-        let results = join_all(tasks).await;
-        let mut output = Vec::new();
-        let mut failed = false;
-        for (index, result) in results.into_iter().enumerate() {
-            let (status, summary) = match result {
-                Ok(result) => result,
-                Err(error) => ("failed", format!("Subagent failed: {}", error.message)),
-            };
-            failed |= status != "completed";
-            if batch.prompts.len() == 1 {
-                output.push(summary);
-            } else {
-                let label: String = batch.prompts[index].chars().take(60).collect();
-                output.push(format!(
-                    "### Subagent {}: {label}\nStatus: {status}\n{summary}",
-                    index + 1
-                ));
-            }
-        }
-        let output = output.join("\n\n");
-        fields["durationMs"] = json!(started.elapsed().as_millis() as u64);
-        if failed {
-            return self.tool_failure(fields.clone(), output, false).await;
-        }
-        fields["output"] = json!(output);
-        fields["truncated"] = json!(false);
-        fields["changedPaths"] = json!([]);
-        self.emit_event("tool-completed", fields.clone()).await?;
-        Ok((output, false))
-    }
-
-    async fn run_subagent(
-        &self,
-        auth: &AuthContext,
-        parent: &AgentSessionRecord,
-        call: &Call,
-        prompt: &str,
-        model: &str,
-        tools: &[String],
-    ) -> ApiResult<(&'static str, String)> {
-        let _permit = self
-            .subagent_slots
-            .acquire()
-            .await
-            .map_err(ApiError::internal)?;
-        let auth = current_auth(self.state, auth).await?;
-        require_inference(&auth)?;
-        let mut settings = parent.permission_settings;
-        settings.auto_approve_host_actions = false;
-        let title: String = prompt.chars().take(48).collect();
-        let child = self
-            .state
-            .db
-            .create_agent_session_owned(
-                CreateAgentSession {
-                    title: Some(format!("Subagent · {title}")),
-                    workspace_path: parent.workspace_path.clone(),
-                    model: model.into(),
-                    runtime_id: Some(parent.runtime_id.clone()),
-                    permission_mode: Some(match parent.permission_mode {
-                        AgentPermissionMode::SkipPermissions => AgentPermissionMode::Ask,
-                        mode => mode,
-                    }),
-                    permission_settings: Some(settings),
-                    enabled_tools: Some(tools.to_vec()),
-                    confine_to_worktree: false,
-                    confirm_elevated_permissions: false,
-                },
-                auth.decision_actor_id(),
-                &auth.user_id,
-            )
-            .await
-            .map_err(ApiError::internal)?;
-        self.state
-            .db
-            .update_agent_session(
-                &child.id,
-                UpdateAgentSession {
-                    runtime_metadata: Some(subagent::metadata(
-                        &parent.id,
-                        parent.runtime_metadata.as_ref(),
-                    )),
-                    ..Default::default()
-                },
-            )
-            .await
-            .map_err(ApiError::internal)?;
-        let child_run = {
-            let mut active = self.state.agent_runs.active.lock().await;
-            self.state.agent_runs.require_running()?;
-            let run = self
-                .state
-                .db
-                .create_agent_run(
-                    &child.id,
-                    &auth.user_id,
-                    &Uuid::new_v4().to_string(),
-                    Some(&AppendAgentMessage {
-                        role: "user".into(),
-                        payload: json!({"role":"user","text":prompt}),
-                    }),
-                    None,
-                )
-                .await
-                .map_err(ApiError::internal)?
-                .ok_or_else(|| ApiError::conflict("Could not start the delegated run."))?;
-            let cancel = launch(
-                self.state,
-                auth,
-                &mut active,
-                run.clone(),
-                RunMode::Start,
-                Some(Delegation {
-                    parent: parent.id.clone(),
-                    task: prompt.into(),
-                }),
-            );
-            (run, ChildRun(cancel))
-        };
-        let (run, _cancel_on_drop) = child_run;
-        self.emit_event(
-            "subagent-started",
-            json!({
-                "parentSessionId": parent.id,
-                "parentRunId": self.run.id,
-                "toolCallId": call.id,
-                "childSessionId": child.id,
-                "childRunId": run.id,
-                "model": model,
-                "prompt": prompt,
-                "task": prompt,
-                "status": "running",
-            }),
-        )
-        .await?;
-        let mut last_progress: Option<Value> = None;
-        let completed = loop {
-            let notify = self.state.agent_runs.changed.notified();
-            tokio::pin!(notify);
-            notify.as_mut().enable();
-            let current = self
-                .state
-                .db
-                .agent_run(&child.id, &run.id)
-                .await
-                .map_err(ApiError::internal)?
-                .ok_or_else(|| ApiError::not_found("Delegated run not found."))?;
-            let executions = self
-                .state
-                .db
-                .list_tool_executions(&child.id)
-                .await
-                .unwrap_or_default();
-            let pending = self
-                .state
-                .db
-                .pending_approvals(&child.id)
-                .await
-                .unwrap_or_default();
-            let tool_activity: Vec<Value> = executions
-                .iter()
-                .rev()
-                .take(8)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .map(|execution| {
-                    json!({
-                        "tool": execution.tool,
-                        "toolCallId": execution.tool_call_id,
-                        "status": execution.status,
-                        "environment": execution.environment,
-                        "error": execution.error,
-                    })
-                })
-                .collect();
-            let approvals: Vec<Value> = pending
-                .iter()
-                .map(|approval| {
-                    json!({
-                        "approvalId": approval.id,
-                        "tool": approval.tool,
-                        "risk": approval.risk,
-                        "status": approval.status,
-                        "summary": approval.summary,
-                    })
-                })
-                .collect();
-            let progress = json!({
-                "parentSessionId": parent.id,
-                "parentRunId": self.run.id,
-                "toolCallId": call.id,
-                "childSessionId": child.id,
-                "childRunId": run.id,
-                "model": model,
-                "prompt": prompt,
-                "task": prompt,
-                "status": current.status,
-                "approvalId": current.approval_id,
-                "error": current.error,
-                "toolCount": executions.len(),
-                "toolActivity": tool_activity,
-                "approvals": approvals,
-            });
-            if last_progress.as_ref() != Some(&progress) {
-                self.emit_event("subagent-progress", progress.clone())
-                    .await?;
-                last_progress = Some(progress);
-            }
-            if !matches!(current.status.as_str(), "running" | "awaiting-approval") {
-                break current;
-            }
-            notify.await;
-        };
-        let (status, summary) = match completed.status.as_str() {
-            "completed" => {
-                let messages = self
-                    .state
-                    .db
-                    .agent_messages(&child.id)
-                    .await
-                    .map_err(ApiError::internal)?;
-                (
-                    "completed",
-                    subagent::summary(messages.into_iter().map(|message| message.payload)),
-                )
-            }
-            "cancelled" => ("cancelled", "Subagent was cancelled.".into()),
-            _ => (
-                "failed",
-                format!(
-                    "Subagent failed: {}",
-                    completed
-                        .error
-                        .as_deref()
-                        .unwrap_or("the child run was interrupted")
-                ),
-            ),
-        };
-        self.emit_event(
-            "subagent-completed",
-            json!({
-                "parentSessionId": parent.id,
-                "parentRunId": self.run.id,
-                "toolCallId": call.id,
-                "childSessionId": child.id,
-                "childRunId": run.id,
-                "model": model,
-                "prompt": prompt,
-                "task": prompt,
-                "status": status,
-                "summary": summary,
-                "error": completed.error,
-            }),
-        )
-        .await?;
-        Ok((status, summary))
+        self.commit("tool", payload, RunUpdate::Event).await
     }
 
     async fn start_tool(
@@ -1635,10 +1435,8 @@ impl Runner<'_> {
         proposed["risk"] = definition["risk"].clone();
         self.emit_event("tool-call-proposed", proposed).await?;
         let response = match authorize_agent_tool(self.state, &auth, &request).await {
-            Ok(session) if call.name == subagent::TOOL => {
-                let output = self
-                    .spawn_subagents(&auth, &session, call, &mut fields)
-                    .await?;
+            Ok(session) if delegation::is_control(&call.name) || call.name == subagent::TOOL => {
+                let output = self.delegate(&auth, &session, call, fields).await?;
                 return Ok(Err(output));
             }
             Ok(session) => self.exec_tool(&session, &request, &mut fields).await,
@@ -1761,6 +1559,7 @@ impl Runner<'_> {
             }
             Ok(response) => {
                 fields["durationMs"] = json!(response.duration_ms);
+                fields["exitCode"] = json!(response.exit_code);
                 let denied = matches!(
                     response.status,
                     ToolExecStatus::Denied | ToolExecStatus::ApprovalRequired
@@ -1810,6 +1609,20 @@ impl Runner<'_> {
             computer: Some(&self.state.computer_broker),
         };
         let (sender, mut output) = mpsc::unbounded_channel();
+        let _workspace = if self.delegation.is_none()
+            && !delegation::read_only_tool(&request.tool)
+            && let Some(path) = session.workspace_path.as_deref()
+        {
+            Some(
+                self.state
+                    .agent_runs
+                    .workspace_lock(path)
+                    .lock_owned()
+                    .await,
+            )
+        } else {
+            None
+        };
         let execution = crate::agent_exec::execute_streaming(&context, request, sender);
         tokio::pin!(execution);
         let response = loop {

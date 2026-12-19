@@ -377,6 +377,7 @@ async fn serve(
         automations: Arc::default(),
         client_requests: Arc::default(),
     };
+    api::recover_delegations(&state).await?;
     // Gated-model access is watched on a daemon timer (every five minutes, up
     // to twenty-four checks) rather than on the settings page poll, so a grant
     // is noticed even when nobody is looking at the queue.

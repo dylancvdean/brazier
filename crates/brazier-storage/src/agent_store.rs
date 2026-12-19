@@ -338,6 +338,28 @@ impl Database {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
+    pub(crate) async fn invalidate_agent_authorization(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        id: &str,
+    ) -> anyhow::Result<()> {
+        // Session grants describe one exact model/workspace/policy/tool context.
+        // A mutation of that context invalidates both durable grants and
+        // approvals that may still be open in another client window.
+        sqlx::query("DELETE FROM agent_grants WHERE session_id = ?")
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query(
+            "UPDATE agent_approvals SET status = 'expired' \
+                 WHERE session_id = ? AND status IN ('pending', 'approved')",
+        )
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+
+        Ok(())
+    }
+
     pub async fn update_agent_session(
         &self,
         id: &str,
@@ -381,20 +403,7 @@ impl Database {
         // transaction so a failed patch is all-or-nothing.
         let mut tx = self.pool.begin().await?;
         if invalidate_authorization {
-            // Session grants describe one exact model/workspace/policy/tool context.
-            // A mutation of that context invalidates both durable grants and
-            // approvals that may still be open in another client window.
-            sqlx::query("DELETE FROM agent_grants WHERE session_id = ?")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query(
-                "UPDATE agent_approvals SET status = 'expired' \
-                 WHERE session_id = ? AND status IN ('pending', 'approved')",
-            )
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+            Self::invalidate_agent_authorization(&mut tx, id).await?;
         }
         if let Some(title) = update.title {
             sqlx::query("UPDATE agent_sessions SET title = ? WHERE id = ?")
@@ -1078,6 +1087,122 @@ mod tests {
             confine_to_worktree: false,
             confirm_elevated_permissions: false,
         }
+    }
+
+    #[tokio::test]
+    async fn delegation_workspace_only_changes_for_inactive_children() -> anyhow::Result<()> {
+        let (_dir, db) = database().await;
+        let session = db.create_agent_session(session_request(None)).await?;
+        let metadata = json!({"kind":"subagent","parent_session_id":"parent"});
+        assert!(
+            db.set_delegation_workspace(&session.id, "first", metadata.clone())
+                .await
+                .is_err()
+        );
+        db.update_agent_session(
+            &session.id,
+            UpdateAgentSession {
+                runtime_metadata: Some(metadata.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        db.set_delegation_workspace(&session.id, "first", metadata.clone())
+            .await?;
+        db.create_agent_run(&session.id, &session.user_id, "active", None, None)
+            .await?
+            .unwrap();
+        assert!(
+            db.set_delegation_workspace(&session.id, "second", metadata)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            db.agent_session(&session.id)
+                .await?
+                .workspace_path
+                .as_deref(),
+            Some("first")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delegation_inbox_and_recovery_do_not_replay_messages() -> anyhow::Result<()> {
+        let (dir, db) = database().await;
+        let parent = db.create_agent_session(session_request(None)).await?;
+        let child = db.create_agent_session(session_request(None)).await?;
+        let run = db
+            .create_agent_run(&parent.id, &parent.user_id, "parent", None, None)
+            .await?
+            .unwrap();
+        let registration = json!({"initialTask":"inspect","role":"reviewer"});
+        db.patch_delegation(&run.id, &child.id, registration.clone())
+            .await?;
+        db.patch_delegation(&run.id, &child.id, json!({"model":"remote"}))
+            .await?;
+        assert!(
+            db.create_delegated_run(&run.id, &child.id, "wrong-user", "child")
+                .await?
+                .is_none()
+        );
+        let child_run = db
+            .create_delegated_run(&run.id, &child.id, &child.user_id, "child")
+            .await?
+            .unwrap();
+        db.patch_delegation(&run.id, &child.id, registration)
+            .await?;
+        db.enqueue_delegation(&run.id, &child.id, "one").await?;
+        db.enqueue_delegation(&run.id, &child.id, "two").await?;
+        let (a, b) = tokio::join!(
+            db.consume_delegation(&run.id, &child_run),
+            db.consume_delegation(&run.id, &child_run)
+        );
+        let delivered = [a?, b?].into_iter().flatten().collect::<Vec<_>>();
+        assert_eq!(delivered, ["one\n\ntwo"]);
+        db.enqueue_delegation(&run.id, &child.id, "after restart")
+            .await?;
+        drop(db);
+        let db = Database::open(&dir.path().join("brazier.sqlite")).await?;
+        db.recover_agent_runs().await?;
+        let parents = db.interrupted_delegation_parents().await?;
+        assert_eq!(parents.len(), 1);
+        assert!(!parents[0].can_resume);
+        db.allow_delegation_resume(&parents[0]).await?;
+        assert!(db.interrupted_delegation_parents().await?[0].can_resume);
+        assert!(db.allow_delegation_resume(&child_run).await.is_err());
+        assert!(db.consume_delegation(&run.id, &child_run).await.is_err());
+        let state = &db.delegations(&run.id).await?[0];
+        assert_eq!(state["agent_id"], child.id);
+        assert_eq!(state["childRunId"], child_run.id);
+        assert_eq!(state["model"], "remote");
+        assert_eq!(state["pending"], json!(["after restart"]));
+        let messages = db.agent_messages(&child.id).await?;
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].payload["text"], "inspect");
+        assert_eq!(messages[1].payload["text"], "one\n\ntwo");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delegation_debits_are_atomic_across_workers_and_restarts() -> anyhow::Result<()> {
+        let (dir, db) = database().await;
+        let parent = db.create_agent_session(session_request(None)).await?;
+        db.create_agent_run(&parent.id, &parent.user_id, "parent", None, None)
+            .await?
+            .unwrap();
+        let (a, b) = tokio::join!(
+            db.charge_delegation("parent", (2, 12), 8),
+            db.charge_delegation("parent", (2, 12), 8)
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        drop(db);
+        let db = Database::open(&dir.path().join("brazier.sqlite")).await?;
+        assert_eq!(db.delegation_budget("parent").await?, Some((1, 4)));
+        assert_eq!(db.charge_delegation("parent", (100, 100), 3).await?, (0, 1));
+        assert!(db.charge_delegation("parent", (100, 100), 1).await.is_err());
+        assert_eq!(db.delegation_budget("parent").await?, Some((0, 1)));
+        Ok(())
     }
 
     #[tokio::test]

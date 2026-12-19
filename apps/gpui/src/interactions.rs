@@ -4611,6 +4611,59 @@ fn agent_sidebar_search_matches_metadata() {
 }
 
 #[gpui_kit::test]
+async fn delegation_tree_survives_replay_and_reopens_completed_conflicts(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _requests, _w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("parent".into());
+            let snapshot = json!({
+                "runs":[{"id":"old","status":"completed"}],
+                "delegations":[{
+                    "parentRunId":"old","childSessionId":"child","childRunId":"work",
+                    "role":"implementer","model":"gguf:child","status":"completed",
+                    "report":{"filesChanged":["src/lib.rs"]},"worktreePath":"/tmp/child",
+                    "recoveryState":"conflict","error":"Parent file changed"
+                }]
+            });
+            v.restore_agent_delegations(&snapshot);
+            v.restore_agent_delegations(&snapshot);
+            v.apply_agent_event(
+                "parent",
+                "current",
+                json!({"type":"run-started","sequence":1}),
+                cx,
+            );
+            v.apply_agent_event(
+                "parent",
+                "current",
+                json!({
+                    "type":"subagent-queued","sequence":2,"parentRunId":"current",
+                    "childSessionId":"next","role":"researcher","status":"queued"
+                }),
+                cx,
+            );
+            v.apply_agent_event(
+                "parent",
+                "current",
+                json!({
+                    "type":"subagent-recovery","sequence":3,"parentRunId":"current",
+                    "childSessionId":"next","recoveryState":"recovered","status":"completed"
+                }),
+                cx,
+            );
+            assert_eq!(v.agent_subagents.len(), 2);
+            assert_eq!(v.agent_subagents[0]["recoveryState"], "conflict");
+            assert_eq!(
+                v.agent_subagents[0]["report"]["filesChanged"][0],
+                "src/lib.rs"
+            );
+            assert_eq!(v.agent_subagents[1]["role"], "researcher");
+            assert_eq!(v.agent_subagents[1]["recoveryState"], "recovered");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn agent_subagent_review_and_summary_events_update_live_state(cx: &mut TestAppContext) {
     in_workspace(cx, |view, _requests, _w, cx| {
         view.update(cx, |v, cx| {
@@ -4657,6 +4710,7 @@ async fn agent_subagent_review_and_summary_events_update_live_state(cx: &mut Tes
                 cx,
             );
             assert_eq!(v.agent_subagents[0]["status"], "completed");
+            assert_eq!(v.agent_subagents[0]["approvals"], json!([]));
             assert_eq!(v.agent_subagents[0]["summary"], "Auth reviewed.");
             v.apply_agent_event(
                 "session",

@@ -14,6 +14,8 @@ use crate::{
 use brazier_protocol::agent_types::{AgentPermissionMode, AgentSessionRecord};
 use brazier_protocol::knowledge_packs::PackFlag;
 
+pub const SUBAGENT_CONTROLS: &[&str] = &["send_message", "wait_agent", "list_agents", "stop_agent"];
+
 /// Full catalog: JSON Schema for the model, risk metadata for the UI.
 pub fn definitions() -> Value {
     definitions_with(&PackFlag::current())
@@ -113,6 +115,10 @@ fn label(name: &str) -> &'static str {
         "code_symbols" => "Symbols",
         "request_permission" => "Request access",
         "spawn_subagent" => "Spawn subagent",
+        "send_message" => "Message subagent",
+        "wait_agent" => "Wait for subagents",
+        "list_agents" => "List subagents",
+        "stop_agent" => "Stop subagent",
         "wikipedia" => "Wikipedia",
         "knowledge_sources" => "Knowledge sources",
         "knowledge_search" => "Knowledge search",
@@ -229,6 +235,10 @@ pub fn prompt_snippet(name: &str) -> Option<&'static str> {
         "process_list" => "List the user's processes",
         "code_symbols" => "Extract a symbol index from source files",
         "spawn_subagent" => "Run focused tasks in parallel child agents",
+        "send_message" => "Guide a child or give it a follow-up task",
+        "wait_agent" => "Collect child results",
+        "list_agents" => "Check child IDs and status",
+        "stop_agent" => "Cancel a child task",
         "wikipedia" => "Look up an article in the offline Wikipedia archives",
         "knowledge_sources" => "List the offline knowledge sources installed",
         "knowledge_search" => "Search offline knowledge sources by title",
@@ -271,8 +281,7 @@ pub fn prompt_guidelines(name: &str) -> &'static [&'static str] {
              number.",
         ],
         "spawn_subagent" => &[
-            "Use spawn_subagent for focused parallel work. Pass independent tasks together in \
-             prompts so the children run concurrently.",
+            "Batch independent tasks in prompts. Children share your workspace. Give each writer exclusive paths and verify the combined diff.",
         ],
         _ => &[],
     }
@@ -878,26 +887,63 @@ fn brazier_definitions() -> Vec<RawDefinition> {
         ),
         (
             "spawn_subagent",
-            "Run sandboxed child agents and wait for results. Batch independent tasks in prompts for parallel execution. No nesting.",
+            "Delegate work in this workspace using exactly one of prompt or prompts. Wait by default or return child IDs immediately with background=true. No nesting.",
             object_with_reason(
                 json!({
+                    "background": { "type":"boolean", "default":false },
+                    "role": { "type":"string", "enum":["researcher","implementer","reviewer"] },
                     "prompt": {
                         "type": "string",
                         "description": "Task for a single child agent. Prefer `prompts` when you have several independent tasks."
                     },
                     "prompts": {
                         "type": "array",
-                        "description": "Independent tasks to run concurrently in this one call, up to the session max. Prefer this over calling spawn_subagent once per task across turns.",
+                        "description": "Independent tasks. Excess work queues until a concurrency slot opens.",
                         "items": { "type": "string" },
                         "minItems": 1,
                         "maxItems": 8
                     },
                     "model": {
                         "type": "string",
-                        "description": "Optional Brazier model id. Defaults to the parent profile's subagent model, then this model."
+                        "description": "Optional model ID. Defaults to the parent profile's subagent model, then this model."
                     }
                 }),
                 vec![],
+            ),
+        ),
+        (
+            "send_message",
+            "Guide a child from this run or give a completed child a follow-up task with its existing context.",
+            object_with_reason(
+                json!({
+                    "agent_id":{"type":"string","minLength":1},
+                    "message":{"type":"string","minLength":1}
+                }),
+                vec!["agent_id", "message"],
+            ),
+        ),
+        (
+            "wait_agent",
+            "Wait for all selected children of this run (default all) or timeout. A timeout leaves work running.",
+            object(
+                json!({
+                    "agent_ids":{"type":"array","items":{"type":"string","minLength":1},"minItems":1},
+                    "timeout_ms":{"type":"integer","minimum":1,"maximum":300000,"default":30000}
+                }),
+                vec![],
+            ),
+        ),
+        (
+            "list_agents",
+            "List child IDs and status for this run.",
+            object(json!({}), vec![]),
+        ),
+        (
+            "stop_agent",
+            "Cancel one child in this run. Completed edits remain in the shared workspace.",
+            object_with_reason(
+                json!({"agent_id":{"type":"string","minLength":1}}),
+                vec!["agent_id"],
             ),
         ),
         (
@@ -1285,9 +1331,11 @@ pub fn system_prompt_components(
         ""
     };
     let spawn_line = if tool_names.iter().any(|name| name == "spawn_subagent") {
-        "- Use spawn_subagent for focused parallel work. When tasks are independent, pass them \
-           together in `prompts` (or issue several spawn_subagent calls in the same turn) so \
-           children run concurrently — do not serialize one child after another across turns.\n"
+        "- Use spawn_subagent for independent work worth the extra inference. Batch tasks in `prompts`. \
+           Give each child a goal, context, scope and verification steps. Assign disjoint files to implementers. \
+           Use researchers to investigate and reviewers to check completed changes. \
+           Set background=true when you can work independently. Use wait_agent when blocked, avoid polling, \
+           and reconcile conflicts and test results before finishing.\n"
     } else {
         ""
     };
@@ -1563,6 +1611,42 @@ mod tests {
             assert_eq!(entry["power_tool"], true, "{name}");
             assert_eq!(entry["default_environment"], "host", "{name}");
         }
+    }
+
+    #[test]
+    fn delegation_controls_are_worker_only_and_expose_their_arguments() {
+        let catalog = definitions();
+        let entry = |name: &str| {
+            catalog["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["name"] == name)
+                .unwrap()
+        };
+        for name in SUBAGENT_CONTROLS {
+            assert_eq!(entry(name)["simple_tool"], false);
+            assert_eq!(entry(name)["executes"], false);
+            assert!(prompt_snippet(name).is_some());
+        }
+        let spawn = &entry("spawn_subagent")["input_schema"]["properties"];
+        assert_eq!(spawn["background"]["default"], false);
+        assert_eq!(
+            spawn["role"]["enum"],
+            json!(["researcher", "implementer", "reviewer"])
+        );
+        assert_eq!(
+            entry("send_message")["input_schema"]["required"],
+            json!(["agent_id", "message"])
+        );
+        assert_eq!(
+            entry("stop_agent")["input_schema"]["required"],
+            json!(["agent_id"])
+        );
+        assert_eq!(
+            entry("wait_agent")["input_schema"]["properties"]["timeout_ms"]["maximum"],
+            300000
+        );
     }
 
     #[test]

@@ -247,9 +247,8 @@ inference connection by ID while execution stays on the session's daemon.
 Agent runtimes are selected by `runtime_id`. Two modes share the built-in native
 harness (`default simple`):
 
-- **Simple** (`simple`) — the standard broker-sandboxed tool set: files, shell,
-  git, subagents. This is the everyday surface.
-- **Powerful** (`powerful`) — the same base plus the operator-enabled power tools
+- **Simple** (`simple`) includes file access, shell, search and permission requests.
+- **Powerful** (`powerful`) adds [delegation](agent-api.md#delegation), Git tools and the operator-enabled power tools
   (workspace search/tree, multi-file reads, code symbols, git history/blame,
   project checks, web search, web fetch, LSP diagnostics) toggled under
   Manage → Agent.

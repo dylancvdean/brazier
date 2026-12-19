@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 use tokio::{io::AsyncWriteExt, process::Command};
 use uuid::Uuid;
 
+mod writer;
+pub use writer::{create_writer, is_git_root, merge_writer, writer_patch};
+
 /// Metadata stored on the session under `runtime_metadata.worktree`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeInfo {
@@ -233,8 +236,27 @@ async fn snapshot_tree(path: &Path) -> anyhow::Result<String> {
     let index_path =
         std::env::temp_dir().join(format!("brazier-worktree-index-{}", Uuid::new_v4()));
     let result = async {
-        let read = git_output_with_env(path, &["read-tree", "HEAD"], "GIT_INDEX_FILE", &index_path)
-            .await?;
+        // Seed from a copy of the actual index, including force-added ignored files.
+        // Re-reading its tree drops cached stat information before scanning the disk.
+        let real_index = git_output(
+            path,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        )
+        .await?;
+        anyhow::ensure!(real_index.status.success(), "{}", git_stderr(&real_index));
+        let real_index = std::str::from_utf8(&real_index.stdout)?.trim_end_matches(['\r', '\n']);
+        let seed = if Path::new(real_index).try_exists()? {
+            std::fs::copy(real_index, &index_path)?;
+            let staged =
+                git_output_with_env(path, &["write-tree"], "GIT_INDEX_FILE", &index_path).await?;
+            anyhow::ensure!(staged.status.success(), "{}", git_stderr(&staged));
+            std::fs::remove_file(&index_path)?;
+            String::from_utf8(staged.stdout)?.trim().to_owned()
+        } else {
+            "HEAD".to_owned()
+        };
+        let read =
+            git_output_with_env(path, &["read-tree", &seed], "GIT_INDEX_FILE", &index_path).await?;
         if !read.status.success() {
             bail!("could not prepare worktree snapshot: {}", git_stderr(&read));
         }
@@ -315,16 +337,42 @@ pub async fn apply_to_source(info: &WorktreeInfo) -> anyhow::Result<ApplyWorktre
         }
     };
     let new_tree = snapshot_tree(&path).await?;
-    let names = git_output(&path, &["diff", "--name-only", "-z", &old_tree, &new_tree]).await?;
+    apply_delta(info, &old_tree, new_tree).await
+}
+
+async fn changed_files(path: &Path, old_tree: &str, new_tree: &str) -> anyhow::Result<Vec<String>> {
+    let names = git_output(
+        path,
+        &[
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            old_tree,
+            new_tree,
+            "--",
+        ],
+    )
+    .await?;
     if !names.status.success() {
         bail!("could not list worktree changes: {}", git_stderr(&names));
     }
-    let changed_paths = names
+    Ok(names
         .stdout
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
-        .map(|path| String::from_utf8_lossy(path).into_owned())
-        .collect::<Vec<_>>();
+        .map(|path| std::str::from_utf8(path).map(str::to_owned))
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+async fn apply_delta(
+    info: &WorktreeInfo,
+    old_tree: &str,
+    new_tree: String,
+) -> anyhow::Result<ApplyWorktreeResult> {
+    let source = Path::new(&info.source_path);
+    let path = Path::new(&info.path);
+    let changed_paths = changed_files(path, old_tree, &new_tree).await?;
     if old_tree == new_tree {
         return Ok(ApplyWorktreeResult {
             worktree: info.clone(),
@@ -333,12 +381,25 @@ pub async fn apply_to_source(info: &WorktreeInfo) -> anyhow::Result<ApplyWorktre
         });
     }
 
-    let patch = git_output(&path, &["diff", "--binary", &old_tree, &new_tree, "--"]).await?;
+    let patch = git_output(
+        path,
+        &[
+            "diff",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--binary",
+            old_tree,
+            &new_tree,
+            "--",
+        ],
+    )
+    .await?;
     if !patch.status.success() {
         bail!("could not prepare worktree patch: {}", git_stderr(&patch));
     }
     let check = git_with_input(
-        &source,
+        source,
         &["apply", "--check", "--binary", "-"],
         &patch.stdout,
     )
@@ -349,7 +410,7 @@ pub async fn apply_to_source(info: &WorktreeInfo) -> anyhow::Result<ApplyWorktre
             git_stderr(&check)
         );
     }
-    let applied = git_with_input(&source, &["apply", "--binary", "-"], &patch.stdout).await?;
+    let applied = git_with_input(source, &["apply", "--binary", "-"], &patch.stdout).await?;
     if !applied.status.success() {
         bail!("could not apply worktree changes: {}", git_stderr(&applied));
     }
