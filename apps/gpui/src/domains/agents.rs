@@ -20,6 +20,26 @@ pub(crate) struct AgentImage {
     pub(crate) preview: std::sync::Arc<Image>,
 }
 
+struct ReasoningCardIds {
+    toggle: ElementId,
+    preview: ElementId,
+    body: ElementId,
+}
+
+impl ReasoningCardIds {
+    fn new(
+        toggle: impl Into<ElementId>,
+        preview: impl Into<ElementId>,
+        body: impl Into<ElementId>,
+    ) -> Self {
+        Self {
+            toggle: toggle.into(),
+            preview: preview.into(),
+            body: body.into(),
+        }
+    }
+}
+
 fn agent_image_format(path: &std::path::Path) -> Option<(&'static str, ImageFormat)> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     Some(match ext.as_str() {
@@ -953,9 +973,11 @@ impl Desktop {
                 if !reasoning.trim().is_empty() {
                     let key = format!("msg:{mi}");
                     card_div = card_div.child(self.agent_reasoning_card(
-                        ("agent-reasoning", mi),
-                        ("agent-reasoning-preview", mi),
-                        ("agent-reasoning-body", mi),
+                        ReasoningCardIds::new(
+                            ("agent-reasoning", mi),
+                            ("agent-reasoning-preview", mi),
+                            ("agent-reasoning-body", mi),
+                        ),
                         key,
                         &reasoning,
                         "Reasoning",
@@ -1060,9 +1082,11 @@ impl Desktop {
                         if block["channel"] == "reasoning" {
                             let key = format!("live-reasoning:{id}:{bi}");
                             body = body.child(self.agent_reasoning_card(
-                                ("agent-live-reasoning-toggle", bi),
-                                ("agent-live-reasoning-preview", bi),
-                                ("agent-live-reasoning-body", bi),
+                                ReasoningCardIds::new(
+                                    ("agent-live-reasoning-toggle", bi),
+                                    ("agent-live-reasoning-preview", bi),
+                                    ("agent-live-reasoning-body", bi),
+                                ),
                                 key,
                                 content.trim(),
                                 "Reasoning · live",
@@ -1223,9 +1247,11 @@ impl Desktop {
                 if !self.agent_live_reasoning.trim().is_empty() {
                     let key = format!("live-reasoning-legacy:{id}");
                     body = body.child(self.agent_reasoning_card(
-                        "agent-live-reasoning-toggle",
-                        "agent-live-reasoning-preview",
-                        "agent-live-reasoning-legacy",
+                        ReasoningCardIds::new(
+                            "agent-live-reasoning-toggle",
+                            "agent-live-reasoning-preview",
+                            "agent-live-reasoning-legacy",
+                        ),
                         key,
                         self.agent_live_reasoning.trim(),
                         "Reasoning · live",
@@ -1687,14 +1713,17 @@ impl Desktop {
 
     fn agent_reasoning_card(
         &self,
-        toggle_id: impl Into<ElementId>,
-        preview_id: impl Into<ElementId>,
-        body_id: impl Into<ElementId>,
+        ids: ReasoningCardIds,
         key: String,
         reasoning: &str,
         label: &str,
         cx: &Context<Self>,
     ) -> Div {
+        let ReasoningCardIds {
+            toggle: toggle_id,
+            preview: preview_id,
+            body: body_id,
+        } = ids;
         let expanded = self.agent_expanded_reasoning.contains(&key);
         let preview: String = reasoning
             .split_whitespace()
