@@ -8,6 +8,11 @@ use crate::shell::Picker;
 use crate::workspace::Action as A;
 use crate::*;
 
+enum ThinkingChoices<'a> {
+    Budget,
+    Effort(Vec<&'a str>),
+}
+
 enum ChatFile {
     Import,
     Image,
@@ -1089,12 +1094,32 @@ impl Desktop {
     }
 
     fn effort_levels(&self) -> Vec<&str> {
-        self.models.iter()
+        let mut levels = Vec::new();
+        for level in self.models.iter()
             .find(|m| m["id"] == self.model)
             .and_then(|m| m["capabilities"]["reasoning_modes"].as_array())
             .into_iter().flatten()
             .filter_map(|mode| mode.as_str()?.strip_prefix("effort:"))
-            .collect()
+        {
+            if !level.trim().is_empty() && !levels.contains(&level) {
+                levels.push(level);
+            }
+        }
+        levels
+    }
+
+    fn thinking_choices(&self) -> Option<ThinkingChoices<'_>> {
+        if self.model.is_empty() || self.residency["model_id"] != self.model {
+            return None;
+        }
+        let levels = self.effort_levels();
+        if levels.len() >= 2 {
+            Some(ThinkingChoices::Effort(levels))
+        } else {
+            // A token budget supplies the low/medium/high presets. A simple
+            // reasoning toggle or a single fixed effort has no levels to pick.
+            self.thinking_support().1.then_some(ThinkingChoices::Budget)
+        }
     }
 
     fn thinking_support(&self) -> (bool, bool) {
@@ -1214,21 +1239,14 @@ impl Desktop {
                         cx.notify()
                     })),
             )
-            .when(self.thinking_support().0, |bar| {
-                let budget = self.thinking_support().1;
-                let levels = self.effort_levels();
-                let current = if levels.is_empty() {
-                    (self.options.reasoning, self.options.reasoning_budget.filter(|_| budget), None)
+            .when_some(self.thinking_choices(), |bar, levels| {
+                let current = if matches!(levels, ThinkingChoices::Budget) {
+                    (self.options.reasoning, self.options.reasoning_budget, None)
                 } else {
                     (None, None, self.options.reasoning_effort.clone())
                 };
                 let mut choices = vec![((None, None, None), "Default".to_owned(), "Model default".to_owned())];
-                if levels.is_empty() {
-                    choices.extend([
-                        ((Some(false), None, None), "Off".to_owned(), "Off".to_owned()),
-                        ((Some(true), None, None), "On".to_owned(), "On".to_owned()),
-                    ]);
-                } else {
+                if let ThinkingChoices::Effort(levels) = levels {
                     choices.extend(levels.into_iter().map(|key| {
                         let mut label = key.to_owned();
                         if let Some(first) = label.get_mut(..1) {
@@ -1236,9 +1254,10 @@ impl Desktop {
                         }
                         ((None, None, Some(key.to_owned())), label.clone(), label)
                     }));
-                }
-                if budget {
+                } else {
                     choices.extend([
+                        ((Some(false), None, None), "Off".to_owned(), "Off".to_owned()),
+                        ((Some(true), None, None), "On".to_owned(), "On".to_owned()),
                         ((Some(true), Some(1024), None), "Low".to_owned(), "Low · 1,024 tokens".to_owned()),
                         ((Some(true), Some(4096), None), "Medium".to_owned(), "Medium · 4,096 tokens".to_owned()),
                         ((Some(true), Some(8192), None), "High".to_owned(), "High · 8,192 tokens".to_owned()),

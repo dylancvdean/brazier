@@ -1044,6 +1044,45 @@ async fn workspace_refresh_shows_cached_data_and_clears_on_host_change(cx: &mut 
 }
 
 #[gpui_kit::test]
+async fn thinking_picker_requires_a_loaded_model_with_variable_levels(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        for (selected, loaded, modes, visible) in [
+            ("", "test", json!(["budget"]), false),
+            ("test", "", json!(["budget"]), false),
+            ("test", "other", json!(["effort:low", "effort:high"]), false),
+            ("test", "test", json!(null), false),
+            ("test", "test", json!(["off", "on"]), false),
+            (
+                "test",
+                "test",
+                json!(["effort:high", "effort:high", "effort:"]),
+                false,
+            ),
+            ("test", "test", json!(["effort:fast", "effort:deep"]), true),
+            ("test", "", json!(["effort:fast", "effort:deep"]), false),
+            ("test", "test", json!(["off", "on", "budget"]), true),
+        ] {
+            view.update(cx, |v, cx| {
+                v.page = Page::Chat;
+                v.model = selected.into();
+                v.models = vec![json!({"id":"test","capabilities":{
+                    "reasoning":true, "reasoning_modes":modes
+                }})];
+                v.receive(Event::ModelResidency(json!({"model_id":loaded})), w, cx);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(
+                w.try_find("thinking").is_some(),
+                visible,
+                "selected={selected}, loaded={loaded}, modes={modes}"
+            );
+        }
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn standalone_chat_defaults_and_thinking_controls(cx: &mut TestAppContext) {
     in_workspace(cx, |view, _, w, cx| {
         view.update(cx, |v, cx| {
