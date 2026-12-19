@@ -10,6 +10,38 @@ use tokio::{
 use super::{LocalModel, Package};
 use crate::{model_settings::TextProfile, runtime_settings::RuntimeSettings};
 
+// On Linux another thread may fork while the installer is writing a staged
+// binary. Until that process execs, its inherited descriptor can cause ETXTBSY
+// even after persist() has closed our own copy. Never retry a started child.
+async fn launch_engine<T>(
+    mut spawn: impl FnMut() -> std::io::Result<T>,
+    executable: &Path,
+    expected: &str,
+) -> anyhow::Result<T> {
+    let mut delays = [10, 25, 50, 100, 200].into_iter();
+    loop {
+        match spawn() {
+            Ok(child) => return Ok(child),
+            Err(error) => {
+                let Some(delay) = delays
+                    .next()
+                    .filter(|_| error.kind() == std::io::ErrorKind::ExecutableFileBusy)
+                else {
+                    let message = format!("launch external engine: {error}");
+                    return Err(error).context(message);
+                };
+                sleep(Duration::from_millis(delay)).await;
+                let path = executable.to_owned();
+                let digest = tokio::task::spawn_blocking(move || super::file_hash(&path)).await??;
+                ensure!(
+                    digest == expected,
+                    "external executable changed before launch retry"
+                );
+            }
+        }
+    }
+}
+
 pub struct Server {
     child: Child,
     #[cfg(unix)]
@@ -248,7 +280,8 @@ impl Server {
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         drop(listener);
-        let mut child = command.spawn().context("launch external engine")?;
+        let mut child =
+            launch_engine(|| command.spawn(), &executable, &package.executable_sha256).await?;
         let (stderr, _drain) = crate::llama::spawn_stderr_drain(
             child.stderr.take().context("capture engine diagnostics")?,
         );
@@ -321,5 +354,64 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.terminate();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[tokio::test]
+    async fn launch_retries_only_busy_unchanged_executables() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path();
+        let digest = crate::extensions::file_hash(path).unwrap();
+        let mut calls = 0;
+        launch_engine(
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Err(ErrorKind::ExecutableFileBusy.into())
+                } else {
+                    Ok(())
+                }
+            },
+            path,
+            &digest,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls, 2);
+
+        let error = launch_engine::<()>(
+            || {
+                calls += 1;
+                Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "fixture denied",
+                ))
+            },
+            path,
+            &digest,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(calls, 3);
+        assert!(error.to_string().contains("fixture denied"));
+
+        let error = launch_engine::<()>(
+            || {
+                calls += 1;
+                std::fs::write(path, "changed").unwrap();
+                Err(ErrorKind::ExecutableFileBusy.into())
+            },
+            path,
+            &digest,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(calls, 4);
+        assert!(error.to_string().contains("changed before launch retry"));
     }
 }
