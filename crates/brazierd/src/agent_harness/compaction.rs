@@ -20,7 +20,7 @@ pub(crate) fn should_compact(
             .saturating_add(message_chars(transcript))
             .div_ceil(4) as u64)
             * 100
-            >= u64::from(context) * 82
+            >= u64::from(context) * 75
 }
 
 fn message_chars(messages: &[AgentMessageRecord]) -> usize {
@@ -270,6 +270,15 @@ mod tests {
             payload: value,
             created_at: String::new(),
         }
+    }
+
+    #[test]
+    fn auto_compaction_starts_at_three_quarters_of_the_window() {
+        let messages: Vec<_> = (0..9).map(|_| record("user", json!({"text":""}))).collect();
+        assert!(!should_compact(&messages, 2996, 1000));
+        assert!(should_compact(&messages, 3000, 1000));
+        assert!(!should_compact(&messages, 3000, 2000));
+        assert!(!should_compact(&messages[..8], 3000, 1000));
     }
 
     #[test]

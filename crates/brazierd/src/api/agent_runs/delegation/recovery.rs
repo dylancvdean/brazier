@@ -101,6 +101,7 @@ impl Supervisor {
         let Some(writer) = writer else {
             return Ok(match report.status.as_str() {
                 "completed" => "completed",
+                "partial" => "partial",
                 "cancelled" => "cancelled",
                 _ => "failed",
             });
@@ -110,6 +111,12 @@ impl Supervisor {
             .terminate_session_processes(&self.child.id)
             .await;
         report.worktree_path = Some(writer.path.clone());
+        if report.status == "partial" {
+            if let Ok(paths) = agent_worktree::writer_patch(&writer).await {
+                report.record_paths(paths);
+            }
+            return Ok("partial");
+        }
         if report.status != "completed" {
             return Ok("needs-review");
         }
@@ -214,13 +221,6 @@ impl Runner<'_> {
             .map_err(ApiError::internal)?;
         if rows.is_empty() {
             return Ok(());
-        }
-        if let Some(balance) = db
-            .delegation_budget(&self.run.id)
-            .await
-            .map_err(ApiError::internal)?
-        {
-            self.team.budget.update(balance);
         }
         // A model has seen a result only when the parent transcript transaction
         // committed. Tool-completed alone can precede a crash before that commit.

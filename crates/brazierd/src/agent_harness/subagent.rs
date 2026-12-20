@@ -132,30 +132,36 @@ pub(crate) fn concurrency(
     cap
 }
 
-// Shared by every child across all batches in a parent run. Charge both
-// dimensions together so a rejected request consumes neither allowance.
-pub(crate) struct Budget(std::sync::Mutex<(usize, usize)>);
+/// Watch whole rounds so a parallel batch of failed probes counts only once.
+#[derive(Default)]
+pub(crate) struct ProgressGuard {
+    failed_rounds: u8,
+    repeated_rounds: u8,
+    last: Option<u64>,
+}
 
-impl Budget {
-    pub(crate) fn new(profile: Option<&TextProfile>) -> Self {
-        let workers = limit(profile);
-        Self(std::sync::Mutex::new((
-            64 * workers,
-            32 * 1024 * 1024 * workers,
-        )))
-    }
-
-    pub(crate) fn remaining(&self) -> (usize, usize) {
-        self.0
-            .lock()
-            .map(|remaining| *remaining)
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn update(&self, value: (usize, usize)) {
-        let mut remaining = self.0.lock().expect("budget lock");
-        remaining.0 = remaining.0.min(value.0);
-        remaining.1 = remaining.1.min(value.1);
+impl ProgressGuard {
+    pub(crate) fn observe(&mut self, text: &str, results: &[(bool, u64)]) -> Option<&'static str> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        self.failed_rounds = if results.iter().all(|(failed, _)| *failed) {
+            self.failed_rounds.saturating_add(1)
+        } else {
+            0
+        };
+        if self.failed_rounds >= 6 {
+            return Some("six consecutive tool rounds failed");
+        }
+        // Repeated narration alone is normal while working through different files.
+        let mut hash = DefaultHasher::new();
+        (text.trim(), results).hash(&mut hash);
+        let digest = hash.finish();
+        let repeated = self.last.replace(digest) == Some(digest);
+        self.repeated_rounds = if !text.trim().is_empty() && repeated {
+            self.repeated_rounds.saturating_add(1)
+        } else {
+            1
+        };
+        (self.repeated_rounds >= 5).then_some("repeated responses and unchanged tool results")
     }
 }
 
@@ -354,11 +360,19 @@ mod tests {
     }
 
     #[test]
-    fn late_debits_cannot_raise_the_cached_budget() {
-        let budget = Budget(std::sync::Mutex::new((2, 10)));
-        budget.update((0, 2));
-        budget.update((1, 8));
-        assert_eq!(budget.remaining(), (0, 2));
+    fn progress_guard_counts_stalled_rounds_not_total_turns() {
+        let mut guard = ProgressGuard::default();
+        for i in 0..1000 {
+            assert_eq!(guard.observe("Checking", &[(true, 1), (false, i)]), None);
+        }
+        for i in 0..5 {
+            assert_eq!(guard.observe("", &[(true, i)]), None);
+        }
+        assert!(guard.observe("", &[(true, 6)]).is_some());
+        for _ in 0..4 {
+            assert_eq!(guard.observe("Checking", &[(false, 1)]), None);
+        }
+        assert!(guard.observe("Checking", &[(false, 1)]).is_some());
     }
 
     #[test]

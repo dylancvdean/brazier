@@ -1185,27 +1185,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delegation_debits_are_atomic_across_workers_and_restarts() -> anyhow::Result<()> {
-        let (dir, db) = database().await;
-        let parent = db.create_agent_session(session_request(None)).await?;
-        db.create_agent_run(&parent.id, &parent.user_id, "parent", None, None)
-            .await?
-            .unwrap();
-        let (a, b) = tokio::join!(
-            db.charge_delegation("parent", (2, 12), 8),
-            db.charge_delegation("parent", (2, 12), 8)
-        );
-        assert_ne!(a.is_ok(), b.is_ok());
-        drop(db);
-        let db = Database::open(&dir.path().join("brazier.sqlite")).await?;
-        assert_eq!(db.delegation_budget("parent").await?, Some((1, 4)));
-        assert_eq!(db.charge_delegation("parent", (100, 100), 3).await?, (0, 1));
-        assert!(db.charge_delegation("parent", (100, 100), 1).await.is_err());
-        assert_eq!(db.delegation_budget("parent").await?, Some((0, 1)));
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn agent_compaction_waits_for_another_writer() {
         let (_dir, db) = database().await;
         let session = db

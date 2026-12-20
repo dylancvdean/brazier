@@ -1,8 +1,9 @@
 use super::*;
 use serde_json::json;
 
-const COMMANDS: [(&str, &str); 8] = [
+const COMMANDS: [(&str, &str); 9] = [
     ("/new", "Start a new task"),
+    ("/goal", "Set a goal with /goal <objective>, show it with /goal, or use /goal clear"),
     ("/compact", "Compact the session context"),
     ("/prompt", "Open the workspace system prompt"),
     ("/worktree", "Inspect or isolate the workspace"),
@@ -19,10 +20,17 @@ fn completions(input: &str) -> impl Iterator<Item = (&'static str, &'static str)
 }
 
 impl Desktop {
+    fn fill_agent_command(&self, name: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.fields.agent.update(cx, |field, cx| {
+            field.set_value(name, window, cx);
+            field.set_selected_range(name.len()..name.len(), cx);
+        });
+        self.fields.agent.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
     pub(crate) fn agent_key_down(
-        &mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>,
+        &mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>,
     ) -> bool {
-        let key = &event.keystroke;
         if !matches!(self.page, Page::Agents | Page::Agent(_))
             || !matches!(key.key.as_str(), "enter" | "tab")
             || key.modifiers.shift
@@ -37,7 +45,7 @@ impl Desktop {
         if key.key == "tab" {
             let input = self.fields.agent.read(cx).value().to_ascii_lowercase();
             let Some((command, _)) = completions(&input).next() else { return false };
-            self.fields.agent.update(cx, |field, cx| field.set_value(command, window, cx));
+            self.fill_agent_command(command, window, cx);
         } else {
             self.send_agent_input(
                 key.modifiers.control || key.modifiers.platform,
@@ -66,7 +74,20 @@ impl Desktop {
         let active = entries(&self.panel["runs"]).iter()
             .find(|run| session::occupied_run(run));
         let typed_command = prompt.to_ascii_lowercase();
-        if let Some((command, _)) = COMMANDS.into_iter().find(|(name, _)| typed_command == *name) {
+        let goal = typed_command.split_whitespace().next() == Some("/goal");
+        if goal && (self.agent_is_subagent() || active.is_some()) {
+            self.notice = "Use /goal on the main task after finishing or stopping the current run.".into();
+            cx.notify();
+            return;
+        }
+        if goal && matches!(self.page, Page::Agents)
+            && matches!(typed_command["/goal".len()..].trim(), "" | "clear")
+        {
+            self.notice = "Start a task with /goal followed by your objective.".into();
+            cx.notify();
+            return;
+        }
+        if let Some((command, _)) = COMMANDS.into_iter().find(|(name, _)| !goal && typed_command == *name) {
             if self.agent_is_subagent() {
                 self.notice = "Slash commands are only available on the main task.".into();
                 cx.notify();
@@ -164,8 +185,7 @@ impl Desktop {
         row().gap(px(space::XS)).flex_wrap().children(completions(&value).map(|(name, detail)| {
             control(name, name, false, cx).tooltip(detail).on_click(cx.listener(
                 move |view, _, window, cx| {
-                    view.fields.agent.update(cx, |field, cx| field.set_value(name, window, cx));
-                    view.fields.agent.read(cx).focus_handle(cx).focus(window, cx);
+                    view.fill_agent_command(name, window, cx);
                 },
             ))
         }))

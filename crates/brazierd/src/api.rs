@@ -16724,7 +16724,11 @@ mod tests {
                     id,
                     &[AppendAgentMessage {
                         role: "user".into(),
-                        payload: json!({"role":"user","text":format!("message {index}")}),
+                        payload: if index == 0 {
+                            json!({"role":"user","text":"/goal Check all cases","activeGoal":"Check all cases"})
+                        } else {
+                            json!({"role":"user","text":format!("message {index}")})
+                        },
                     }],
                     false,
                 )
@@ -16762,6 +16766,10 @@ mod tests {
         let messages = state.db.agent_messages(id).await.unwrap();
         assert_eq!(messages.len(), 7);
         assert_eq!(messages[0].role, "system");
+        assert_eq!(
+            crate::agent_harness::goal::active(&messages),
+            Some("Check all cases")
+        );
         assert_eq!(messages[6].payload["text"], "message 8");
     }
 

@@ -22,7 +22,6 @@ pub(super) struct Team {
     jobs: SummaryMutex<Vec<Arc<Job>>>,
     slots: Arc<Semaphore>,
     models: SummaryMutex<HashMap<String, Arc<ModelSlots>>>,
-    budget: Arc<subagent::Budget>,
 }
 
 impl Team {
@@ -32,7 +31,6 @@ impl Team {
             jobs: Default::default(),
             slots: Arc::new(Semaphore::new(subagent::limit(profile))),
             models: Default::default(),
-            budget: Arc::new(subagent::Budget::new(profile)),
         }
     }
 
@@ -272,7 +270,6 @@ struct Supervisor {
     slots: Arc<Semaphore>,
     shared_generation: bool,
     model_slots: Arc<ModelSlots>,
-    budget: Arc<subagent::Budget>,
 }
 
 impl Supervisor {
@@ -324,7 +321,8 @@ impl Supervisor {
             }
             self.changes.lock().unwrap().record(&report);
             let inbox = self.inbox.lock().await;
-            if report.worktree_path.is_some() {
+            let retained = report.worktree_path.is_some() && report.status != "partial";
+            if retained {
                 let _ = self
                     .state
                     .db
@@ -332,7 +330,7 @@ impl Supervisor {
                     .await;
             }
             self.mailbox.send_modify(|m| {
-                if report.worktree_path.is_some() {
+                if retained {
                     m.stopped = true;
                 }
                 if m.stopped {
@@ -363,7 +361,25 @@ impl Supervisor {
     }
 
     async fn run_task(&self, prompt: &str, saved: Option<Value>) -> ApiResult<ChildReport> {
-        let saved = saved.unwrap_or_default();
+        // A partial writer must continue in its existing checkout. Only reuse
+        // the writer metadata, never replay the already delivered report.
+        let saved = match saved {
+            Some(row) => row,
+            None if !self.role.read_only() => {
+                let rows = self
+                    .state
+                    .db
+                    .delegations(&self.parent_run.id)
+                    .await
+                    .map_err(ApiError::internal)?;
+                let row = rows
+                    .iter()
+                    .find(|row| row["agent_id"] == self.child.id)
+                    .ok_or_else(|| ApiError::conflict("Missing delegated writer."))?;
+                json!({"writer":row["writer"]})
+            }
+            None => Value::Null,
+        };
         if saved["report"].is_object()
             && saved["status"] != "running"
             && saved["pending"].as_array().is_none_or(Vec::is_empty)
@@ -452,7 +468,6 @@ impl Supervisor {
                     role: self.role,
                     slot: *slot,
                     mailbox: self.mailbox.clone(),
-                    budget: self.budget.clone(),
                 }),
             );
             (run, ChildRun(cancel), effective_prompt)
@@ -585,8 +600,11 @@ impl Supervisor {
                     .agent_messages(&child.id)
                     .await
                     .map_err(ApiError::internal)?;
+                let partial = messages
+                    .last()
+                    .is_some_and(|m| m.payload["partial"] == true);
                 (
-                    "completed",
+                    if partial { "partial" } else { "completed" },
                     subagent::summary(messages.into_iter().map(|message| message.payload)),
                 )
             }
@@ -607,12 +625,17 @@ impl Supervisor {
             .map_err(ApiError::internal)?;
         report.agent_id = child.id.clone();
         report.child_run_id = run.id.clone();
+        let retained_writer = if status == "partial" {
+            json!(&writer)
+        } else {
+            Value::Null
+        };
         let recovery = self.integrate(&mut report, writer).await?;
         self.patch(json!({
             "status":report.status, "summary":report.summary, "report":report,
             "allPaths":report.all_paths, "recoveryState":recovery,
             "worktreePath":report.worktree_path, "approvals":[], "approvalId":null,
-            "writer":null, "error":if report.status=="completed"{None}else{Some(&report.summary)}
+            "writer":retained_writer, "error":if report.status=="completed"{None}else{Some(&report.summary)}
         }))
         .await?;
         self.emit_event(
@@ -647,14 +670,6 @@ impl Runner<'_> {
         let profiles = model_settings::load(&self.state.data_dir);
         let batch = subagent::batch(&call.arguments, profiles.text(&parent.model), &parent.model)
             .map_err(ApiError::bad_request)?;
-        let (turns, bytes) = self.team.budget.remaining();
-        if turns < batch.prompts.len()
-            || bytes < batch.prompts.iter().map(|text| text.len()).sum::<usize>()
-        {
-            return Err(ApiError::bad_request(
-                "Insufficient shared subagent budget for this batch.",
-            ));
-        }
         let model = subagent::route_model(&self.run.model, &parent.model, batch.model);
         let Json(config) = agent_system_prompt(
             State(self.state.clone()),
@@ -840,7 +855,6 @@ impl Runner<'_> {
             slots: self.team.slots.clone(),
             shared_generation: shared,
             model_slots: model_slots.clone(),
-            budget: self.team.budget.clone(),
         };
         let handle = tokio::spawn(supervisor.supervise(prompt.clone(), Some(saved)));
         let job = Arc::new(Job {
@@ -980,12 +994,10 @@ impl Runner<'_> {
             self.control(call).await
         };
         fields["durationMs"] = json!(start.elapsed().as_millis() as u64);
-        let mut value = match result {
+        let value = match result {
             Ok(v) => v,
             Err(e) => return self.tool_failure(fields, e.message, false).await,
         };
-        let (turns, bytes) = self.team.budget.remaining();
-        value["remainingBudget"] = json!({"modelTurns":turns,"inputBytes":bytes});
         let output = value.to_string();
         if call.name == subagent::TOOL
             && value["reports"]

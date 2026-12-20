@@ -14,7 +14,9 @@ use tokio::sync::{Mutex, Notify, Semaphore, watch};
 
 use super::*;
 use crate::{
-    agent_harness::{self, LoopDecision, LoopGuard, RunSummary, compaction, review, subagent},
+    agent_harness::{
+        self, LoopDecision, LoopGuard, RunSummary, compaction, goal, review, subagent,
+    },
     agent_types::{
         AgentApproval, AgentEnvironment, AgentPermissionMode, AgentSessionRecord,
         AppendAgentMessage, ApprovalDecisionRequest, ApprovalScope, ApprovalStatus,
@@ -105,20 +107,9 @@ struct Delegation {
     role: subagent::Role,
     slot: u32,
     mailbox: Mailbox,
-    budget: Arc<subagent::Budget>,
 }
 
 struct ChildRun(watch::Sender<bool>);
-impl Delegation {
-    async fn charge(&self, state: &AppState, bytes: usize) -> anyhow::Result<()> {
-        let remaining = state
-            .db
-            .charge_delegation(&self.parent_run, self.budget.remaining(), bytes)
-            .await?;
-        self.budget.update(remaining);
-        Ok(())
-    }
-}
 
 impl Drop for ChildRun {
     fn drop(&mut self) {
@@ -227,6 +218,7 @@ async fn start(
     let mut active = state.agent_runs.active.lock().await;
     state.agent_runs.require_running()?;
     let mut payload = json!({ "role": "user", "text": input.text });
+    goal::annotate(&mut payload).map_err(ApiError::bad_request)?;
     if !input.images.is_empty() {
         payload["images"] = json!(input.images);
     }
@@ -887,7 +879,7 @@ impl Runner<'_> {
             .compact_agent_run(
                 &self.run,
                 json!({
-                    "summary": summary, "removedMessages": plan.removed, "summarySource": source,
+                    "activeGoal": goal::active(transcript), "summary": summary, "removedMessages": plan.removed, "summarySource": source,
                 }),
                 plan.kept,
             )
@@ -1272,6 +1264,9 @@ impl Runner<'_> {
         let session_id = self.run.session_id.clone();
         let settings = self.state.runtime.settings().await;
         let mut guard = LoopGuard::default();
+        let mut progress = subagent::ProgressGuard::default();
+        let mut pause = None;
+        let mut last_goal_check = None;
         let mut rounds = 0;
         let mut overflow_retried = false;
         let mut already_compacted = false;
@@ -1302,6 +1297,9 @@ impl Runner<'_> {
                         .await
                         .map_err(ApiError::internal)?;
                     delegation::take_messages(&child.mailbox);
+                    guard = LoopGuard::default();
+                    progress = subagent::ProgressGuard::default();
+                    pause = None;
                     self.state.agent_runs.changed.notify_waiters();
                 }
             }
@@ -1328,9 +1326,10 @@ impl Runner<'_> {
                     self.auth.computer_use || tool["name"] != crate::agent_computer::TOOL_NAME
                 })
                 .collect::<Vec<_>>();
-            let exhausted = settings
-                .max_tool_rounds
-                .is_some_and(|limit| rounds >= limit);
+            let exhausted = pause.is_some()
+                || settings
+                    .max_tool_rounds
+                    .is_some_and(|limit| rounds >= limit);
             let definitions: Vec<_> = if exhausted {
                 Vec::new()
             } else {
@@ -1347,7 +1346,7 @@ impl Runner<'_> {
                 .agent_messages(&session_id)
                 .await
                 .map_err(ApiError::internal)?;
-            let system_prompt_value = if let Some(child) = &self.delegation {
+            let mut system_prompt_value = if let Some(child) = &self.delegation {
                 let base = prompt["system_prompt"].as_str().unwrap_or_default();
                 json!(format!(
                     "{base}\n\nYou are a delegated subagent executing a focused task for a parent agent. Report concise, concrete findings back to the parent agent.\nDo not ask the human user clarifying questions; state any assumptions or blockers in your final report.\n{}",
@@ -1356,9 +1355,47 @@ impl Runner<'_> {
             } else {
                 prompt["system_prompt"].clone()
             };
+            let objective = if self.delegation.is_none() {
+                let active = goal::active(&transcript);
+                if let Some(command) = transcript
+                    .last()
+                    .and_then(|m| m.payload["goalCommand"].as_str())
+                {
+                    let text = match (command, active) {
+                        ("clear", _) => "Goal cleared.".to_owned(),
+                        (_, Some(current)) => format!("Active goal: {current}"),
+                        _ => "No active goal. Use /goal followed by an objective.".to_owned(),
+                    };
+                    return Ok(Some(AppendAgentMessage {
+                        role: "assistant".into(),
+                        payload: json!({"role":"assistant","text":text}),
+                    }));
+                }
+                active
+            } else {
+                None
+            };
+            if objective.is_some() {
+                system_prompt_value = json!(format!(
+                    "{}\n{}",
+                    system_prompt_value.as_str().unwrap_or_default(),
+                    goal::GUIDE
+                ));
+            }
+            let partial = (self.delegation.is_some() || objective.is_some()) && exhausted;
+            if partial {
+                let reason = pause.unwrap_or("configured tool round limit reached");
+                system_prompt_value = json!(format!(
+                    "{}\nTool use paused: {reason}. Give a partial report now, including findings, edits, verification, and what remains. Do not call tools.",
+                    system_prompt_value.as_str().unwrap_or_default()
+                ));
+            }
             let messages = agent_harness::request_messages(
                 &system_prompt_value,
-                transcript.iter().map(|entry| entry.payload.clone()),
+                objective
+                    .map(|text| json!({"role":"user","text":format!("Active goal: {text}")}))
+                    .into_iter()
+                    .chain(transcript.iter().map(|entry| entry.payload.clone())),
                 settings.drop_reasoning_between_turns,
                 &self.tool_images,
             );
@@ -1367,6 +1404,7 @@ impl Runner<'_> {
                 && compaction::should_compact(
                     &transcript,
                     system_prompt_value.as_str().map_or(0, str::len)
+                        + objective.map_or(0, str::len)
                         + definitions
                             .iter()
                             .map(|tool| tool.to_string().len())
@@ -1386,18 +1424,6 @@ impl Runner<'_> {
                 "tools": (!definitions.is_empty()).then_some(definitions),
             })).map_err(ApiError::internal)?;
             request.prompt_cache_user = Some(self.auth.user_id.clone());
-            if let Some(child) = &self.delegation {
-                let bytes = serde_json::to_vec(&request.messages)
-                    .map_err(ApiError::internal)?
-                    .len()
-                    + serde_json::to_vec(&request.tools)
-                        .map_err(ApiError::internal)?
-                        .len();
-                child
-                    .charge(self.state, bytes)
-                    .await
-                    .map_err(ApiError::bad_request)?;
-            }
             let mut tokens =
                 queued_model_stream(self.state, &self.auth.user_id, request, true).await?;
             let mut splitter = agent_harness::stream::Splitter::default();
@@ -1513,6 +1539,14 @@ impl Runner<'_> {
                     assistant["reasoningMs"] = json!(ms);
                 }
             }
+            if partial {
+                let reason = pause.unwrap_or("configured tool round limit reached");
+                assistant["partial"] = json!(true);
+                assistant["text"] = json!(format!(
+                    "Partial report ({reason}). {}",
+                    assistant["text"].as_str().unwrap_or_default()
+                ));
+            }
             if calls.is_empty() {
                 if self.team.has_unread() {
                     let reports = self.collect_background().await;
@@ -1535,11 +1569,40 @@ impl Runner<'_> {
                         .await?;
                     continue;
                 }
+                if let Some(objective) = objective
+                    && !exhausted
+                {
+                    let answer = assistant["text"].as_str().unwrap_or_default();
+                    let input = goal::review_input(objective, &transcript, answer);
+                    let verdict = self
+                        .model_text(goal::REVIEW, &input, 32)
+                        .await
+                        .unwrap_or_default();
+                    match verdict.trim() {
+                        "VERIFIED" => {
+                            assistant["activeGoal"] = Value::Null;
+                            assistant["goalStatus"] = json!("verified");
+                        }
+                        "CONTINUE" if last_goal_check != Some(rounds) => {
+                            last_goal_check = Some(rounds);
+                            self.commit("system", json!({"role":"system","text":"Goal verification found unfinished work. Continue with a concrete action or report the specific blocker."}), RunUpdate::Checkpoint).await?;
+                            continue;
+                        }
+                        _ => {
+                            assistant["text"] = json!(format!(
+                                "{answer}\n\nGoal paused. Completion could not be verified."
+                            ));
+                            assistant["goalStatus"] = json!("blocked");
+                        }
+                    }
+                }
                 return Ok(Some(AppendAgentMessage {
                     role: "assistant".into(),
                     payload: assistant,
                 }));
             }
+            let narration = assistant["text"].as_str().unwrap_or_default().to_owned();
+            let mut outcomes = Vec::new();
             assistant["toolCalls"] = json!(calls);
             self.commit("assistant", assistant, RunUpdate::ToolsPending)
                 .await?;
@@ -1585,6 +1648,12 @@ impl Runner<'_> {
                         Ok(started) => self.finish_tool(call, started).await?,
                         Err(result) => result,
                     };
+                    if self.delegation.is_some() || objective.is_some() {
+                        use std::hash::{DefaultHasher, Hash, Hasher};
+                        let mut hash = DefaultHasher::new();
+                        (&call.name, &output).hash(&mut hash);
+                        outcomes.push((error, hash.finish()));
+                    }
                     let output = if notice.is_none() && !exempt {
                         guard.after(&call.name, &call.arguments, error, &output)
                     } else {
@@ -1593,7 +1662,13 @@ impl Runner<'_> {
                     self.commit_tool(call, &output, error).await?;
                 }
             }
-            if halt {
+            if self.delegation.is_some() || objective.is_some() {
+                pause = if halt {
+                    Some("repeated blocked tool call")
+                } else {
+                    progress.observe(&narration, &outcomes)
+                };
+            } else if halt {
                 return Ok(None);
             }
             self.emit("run-checkpoint", json!({}), None, RunUpdate::Checkpoint)

@@ -3007,6 +3007,13 @@ impl Desktop {
             .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
                 v.attach_agent_paths(paths.paths().iter().cloned(), cx);
             }));
+        if matches!(self.page, Page::Agent(_)) && !self.agent_is_subagent()
+            && let Some(goal) = entries(&self.panel["data"]).iter().rev()
+                .find_map(|message| message["payload"].get("activeGoal")).and_then(Value::as_str)
+        {
+            box_div = box_div.child(ember::ellipsis("agent-active-goal", format!("Goal · {goal}"), cx)
+                .w_full().text_size(px(type_scale::LABEL)).text_color(cx.theme().primary));
+        }
         if let Some(attachments) = self.agent_attachments(cx) {
             box_div = box_div.child(
                 column()

@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use crate::{agent_types::ToolImage, types::OpenAiMessage};
 
 pub(crate) mod compaction;
+pub(crate) mod goal;
 pub(crate) mod report;
 pub(crate) mod review;
 pub(crate) mod stream;

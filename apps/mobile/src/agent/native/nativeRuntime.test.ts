@@ -382,7 +382,7 @@ describe('NativeAgentRuntime & NativeAgentSession', () => {
     expect(events.at(-1)?.type).toBe('run-completed')
   })
 
-  it('populates keptMessages on compacted event, proactively auto-compacts at >=82% context, and recovers from ContextOverflowError', async () => {
+  it('populates keptMessages on compacted event, proactively auto-compacts at >=75% context, and recovers from ContextOverflowError', async () => {
     const priorHistory: AgentMessage[] = Array.from({ length: 10 }, (_, idx) =>
       idx % 2 === 0
         ? { role: 'user', text: `question ${idx}: ${'x'.repeat(800)}`, timestamp: '2026-01-01T00:00:00Z' }
@@ -461,10 +461,10 @@ describe('NativeAgentRuntime & NativeAgentSession', () => {
     expect(events.at(-1)?.type).toBe('run-completed')
   })
 
-  it('proactively auto-compacts before a model call when estimated prompt tokens >= 82% of contextWindow', async () => {
+  it('proactively auto-compacts before a model call when estimated prompt tokens >= 75% of contextWindow', async () => {
     const heavyHistory: AgentMessage[] = Array.from({ length: 10 }, (_, idx) => ({
       role: idx % 2 === 0 ? ('user' as const) : ('assistant' as const),
-      text: 'w'.repeat(1600), // 400 tokens each -> 4000+ tokens on a 4096 window (>82%)
+      text: 'w'.repeat(1250), // ~313 tokens each -> 3125+ tokens on a 4096 window (>75%)
       timestamp: '2026-01-01T00:00:00Z'
     }))
 

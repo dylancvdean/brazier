@@ -1,4 +1,4 @@
-//! Durable parent-owned child state, follow-up inboxes and shared inference budgets.
+//! Durable parent-owned child state and follow-up inboxes.
 use super::{
     AgentRunRecord, AppendAgentMessage, Database, Sqlite, Transaction, Value, append_event, json,
 };
@@ -201,47 +201,6 @@ impl Database {
         .await?;
         tx.commit().await?;
         Ok(Some(text))
-    }
-
-    pub async fn delegation_budget(&self, parent: &str) -> Result<Option<(usize, usize)>> {
-        let row: Option<(i64, i64)> = sqlx::query_as(
-            "SELECT turns,bytes FROM agent_delegation_budgets WHERE parent_run_id=?",
-        )
-        .bind(parent)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(|(turns, bytes)| (turns as usize, bytes as usize)))
-    }
-
-    pub async fn charge_delegation(
-        &self,
-        parent: &str,
-        initial: (usize, usize),
-        input_bytes: usize,
-    ) -> Result<(usize, usize)> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "INSERT INTO agent_delegation_budgets(parent_run_id,turns,bytes)
-             VALUES (?,?,?) ON CONFLICT DO NOTHING",
-        )
-        .bind(parent)
-        .bind(i64::try_from(initial.0)?)
-        .bind(i64::try_from(initial.1)?)
-        .execute(&mut *tx)
-        .await?;
-        let row: Option<(i64, i64)> = sqlx::query_as(
-            "UPDATE agent_delegation_budgets SET turns=turns-1,bytes=bytes-?1
-             WHERE parent_run_id=?2 AND turns>0 AND bytes>=?1 RETURNING turns,bytes",
-        )
-        .bind(i64::try_from(input_bytes)?)
-        .bind(parent)
-        .fetch_optional(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        let (turns, bytes) = row.ok_or_else(|| {
-            anyhow::anyhow!("Shared subagent model turn or input byte budget exhausted.")
-        })?;
-        Ok((turns as usize, bytes as usize))
     }
 
     pub async fn interrupted_delegation_parents(&self) -> Result<Vec<AgentRunRecord>> {

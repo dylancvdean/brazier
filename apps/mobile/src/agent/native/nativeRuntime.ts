@@ -69,7 +69,7 @@ import { extractTextToolCalls, ThinkStreamSplitter } from './streamParser'
 export const COMPACTION_KEEP_TAIL = 6
 
 const DEFAULT_CONTEXT_WINDOW = 8_192
-const AUTO_COMPACT_THRESHOLD_RATIO = 0.82
+const AUTO_COMPACT_THRESHOLD_RATIO = 0.75
 const OVERFLOW_TAIL_TOOL_MAX_CHARS = 16_384
 
 const BASE_DESCRIPTOR = {

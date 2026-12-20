@@ -1039,6 +1039,13 @@ impl Desktop {
                 && let Some(view) = view.upgrade()
             {
                 view.update(cx, |view, cx| {
+                    // Tab is bound to focus traversal before key-down dispatch.
+                    if event.keystroke.key == "tab"
+                        && !event.keystroke.modifiers.modified()
+                        && view.agent_key_down(&event.keystroke, window, cx)
+                    {
+                        return;
+                    }
                     view.complete_chat_command(&event.keystroke, window, cx)
                 });
             }
@@ -6814,8 +6821,8 @@ impl Render for Desktop {
             .line_height(relative(1.35))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .capture_key_down(cx.listener(|view, event, window, cx| {
-                if !view.agent_key_down(event, window, cx) {
+            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if !view.agent_key_down(&event.keystroke, window, cx) {
                     view.key_down(event, window, cx);
                 }
             }))

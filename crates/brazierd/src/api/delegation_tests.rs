@@ -1,19 +1,24 @@
 #[tokio::test]
 async fn background_agent_continues_in_the_same_session_after_wait() {
-    exercise_background_agent(false, false).await;
+    exercise_background_agent(false, false, false).await;
 }
 
 #[tokio::test]
 async fn timed_out_wait_preserves_child_for_explicit_stop() {
-    exercise_background_agent(true, false).await;
+    exercise_background_agent(true, false, false).await;
 }
 
 #[tokio::test]
 async fn parent_reconciles_background_results_before_publishing_final_answer() {
-    exercise_background_agent(false, true).await;
+    exercise_background_agent(false, true, false).await;
 }
 
-async fn exercise_background_agent(cancel: bool, auto_join: bool) {
+#[tokio::test]
+async fn stalled_child_returns_partial_report_and_accepts_followup() {
+    exercise_background_agent(false, false, true).await;
+}
+
+async fn exercise_background_agent(cancel: bool, auto_join: bool, stall: bool) {
     let dir = tempdir().unwrap();
     let state = test_state(dir.path()).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -34,6 +39,8 @@ async fn exercise_background_agent(cancel: bool, auto_join: bool) {
                 }
                 if has_text("Recheck detail 417") && has_text("First finding") {
                     json!({"content":"Rechecked finding"})
+                } else if stall && !has_text("Tool use paused") && !has_text("417 again") && !has_text("417 independently") {
+                    json!({"tool_calls":[{"index":0,"id":format!("repeat-{}",messages.len()),"type":"function","function":{"name":"unavailable_tool","arguments":"{}"}}]})
                 } else {
                     json!({"content":"First finding"})
                 }
@@ -75,6 +82,10 @@ async fn exercise_background_agent(cancel: bool, auto_join: bool) {
                         json!({"agent_id":id,"message":"Recheck detail 417"}),
                     ),
                     4 => call("wait_agent", json!({"agent_ids":[id],"timeout_ms":3000})),
+                    5 if !cancel => call(
+                        "spawn_subagent",
+                        json!({"prompts":["Investigate detail 417 again","Investigate detail 417 independently"],"names":["Second","Third"]}),
+                    ),
                     _ => json!({"content":"Delegation finished"}),
                 }
             };
@@ -156,7 +167,7 @@ async fn exercise_background_agent(cancel: bool, auto_join: bool) {
     );
     let events = state.db.agent_run_events("parent-run", 0).await.unwrap();
     let saved = state.db.delegations("parent-run").await.unwrap();
-    assert_eq!(saved[0]["name"], "Investigator");
+    assert!(saved.iter().any(|row| row["name"] == "Investigator"));
     assert!(
         events
             .iter()
@@ -177,7 +188,7 @@ async fn exercise_background_agent(cancel: bool, auto_join: bool) {
         assert!(!stream.contains("Premature draft"), "{stream}");
         return;
     }
-    assert_eq!(outputs.len(), 5, "{stream}");
+    assert_eq!(outputs.len(), if cancel { 5 } else { 6 }, "{stream}");
     let output = |idx: usize| {
         serde_json::from_str::<Value>(outputs[idx].as_str().unwrap_or_default())
             .unwrap_or_else(|_| panic!("invalid tool result {idx}: {stream}"))
@@ -190,9 +201,9 @@ async fn exercise_background_agent(cancel: bool, auto_join: bool) {
         .iter()
         .filter(|event| event["type"] == "subagent-started")
         .collect::<Vec<_>>();
-    assert_eq!(started.len(), if cancel { 1 } else { 2 }, "{stream}");
+    assert_eq!(started.len(), if cancel { 1 } else { 4 }, "{stream}");
     let session_id = started[0]["childSessionId"].as_str().unwrap();
-    for start in &started {
+    for start in started.iter().take(2) {
         assert_eq!(start["childSessionId"], session_id);
         let run = state
             .db
@@ -212,12 +223,21 @@ async fn exercise_background_agent(cancel: bool, auto_join: bool) {
             "{stream}"
         );
     } else {
+        let second_batch = output(5);
+        assert_eq!(saved.len(), 3);
+        assert_eq!(second_batch["reports"].as_array().unwrap().len(), 2);
+        for report in second_batch["reports"].as_array().unwrap() {
+            assert_eq!(report["status"], "completed");
+            assert_ne!(report["agentId"], id);
+        }
         assert_ne!(started[0]["childRunId"], started[1]["childRunId"]);
-        assert_eq!(
-            output(2)["reports"][0]["summary"],
-            "First finding",
-            "{stream}"
-        );
+        let first = output(2);
+        if stall {
+            assert_eq!(first["reports"][0]["status"], "partial", "{first}");
+            assert!(first["reports"][0]["summary"].as_str().unwrap().contains("First finding"));
+        } else {
+            assert_eq!(first["reports"][0]["summary"], "First finding", "{stream}");
+        }
         assert_eq!(
             output(4)["reports"][0]["summary"],
             "Rechecked finding",
@@ -582,9 +602,6 @@ async fn restart_fixture(point: CrashPoint) {
         "parentSessionId":parent,"parentRunId":run.id,"childSessionId":child,"toolCallId":"job","status":"queued","actor":"owner","user":ADMIN,
         "recoveryState":if point==CrashPoint::Applying{"applying"}else{"queued"}
     })).await.unwrap();
-    db.charge_delegation(&run.id, (5, 1000000), 40)
-        .await
-        .unwrap();
     if point != CrashPoint::Queued {
         let cr = db
             .create_delegated_run(&run.id, child, ADMIN, "restart-child")
@@ -665,10 +682,6 @@ async fn restart_fixture(point: CrashPoint) {
             "{final_input}"
         );
         assert_eq!(db.list_agent_runs(child).await.unwrap().len(), 1);
-        assert_eq!(
-            db.delegation_budget(&run.id).await.unwrap().unwrap().0,
-            4 - expected
-        );
         let app = router(restarted.clone());
         let (_, detail) = get_request(&app, &format!("{session_path}/{parent}")).await;
         assert_eq!(
@@ -864,4 +877,54 @@ async fn exercise_writers(use_shell: bool, git: bool) {
         .await
         .unwrap();
     assert!(!std::path::Path::new(child.workspace_path.as_deref().unwrap()).exists());
+}
+
+#[tokio::test]
+async fn goal_continues_until_verified_and_preserves_blocked_objectives() {
+    let dir = tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let inference = Router::new().route("/v1/chat/completions", post(|Json(request): Json<Value>| async move {
+        let messages = &request["messages"];
+        let body = messages.to_string();
+        let content = if messages[0]["content"] == crate::agent_harness::goal::REVIEW {
+            if body.contains("Need permission") { "BLOCKED" }
+            else if body.contains("2 + 2 = 4") { "VERIFIED" }
+            else { "CONTINUE" }
+        } else if body.contains("Active goal: Wait for permission") {
+            "Need permission"
+        } else if body.contains("Goal verification found unfinished work") {
+            "2 + 2 = 4"
+        } else { "I will check" };
+        let chunk = json!({"choices":[{"index":0,"delta":{"content":content},"finish_reason":"stop"}]});
+        ([(header::CONTENT_TYPE, "text/event-stream")],format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+    }));
+    let mock = tokio::spawn(async move { axum::serve(listener, inference).await.unwrap() });
+    remote::upsert(&state.data_dir, remote::StoredConnection {
+        id:"test".into(), label:"Test".into(), base_url:format!("http://{address}"),
+        api_key:None, enabled:true, llama_cpp_compatible:false, certificate_sha256:None,
+    }).await.unwrap();
+    let app = router(state.clone());
+    let (_, session) = json_request(&app,"POST","/api/v1/agent/sessions",json!({"model":"remote:test/qwen3"})).await;
+    let id = session["id"].as_str().unwrap();
+    let runs = format!("/api/v1/agent/sessions/{id}/runs");
+    for (run,text,expected) in [
+        ("calc","/goal Add two and two","2 + 2 = 4"),
+        ("done","/goal","No active goal"),
+        ("blocked","/goal Wait for permission","Goal paused"),
+        ("status","/goal","Active goal: Wait for permission"),
+        ("clear","/goal clear","Goal cleared"),
+        ("empty","/goal","No active goal"),
+    ] {
+        let (status,result) = json_request(&app,"POST",&runs,json!({"runId":run,"text":text})).await;
+        assert_eq!(status,StatusCode::ACCEPTED,"{result}");
+        tokio::time::timeout(Duration::from_secs(8), async {
+            app.clone().oneshot(Request::builder().uri(format!("{runs}/{run}/events")).body(Body::empty()).unwrap()).await.unwrap().into_body().collect().await.unwrap()
+        }).await.unwrap();
+        let messages = state.db.agent_messages(id).await.unwrap();
+        let last = &messages.last().unwrap().payload;
+        assert!(last["text"].as_str().unwrap().contains(expected), "{run}: {last}");
+    }
+    mock.abort();
 }

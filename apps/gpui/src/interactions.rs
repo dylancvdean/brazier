@@ -5915,3 +5915,27 @@ async fn narrow_agent_header_keeps_status_between_sidebars(cx: &mut TestAppConte
         }).await;
     }
 }
+
+#[gpui_kit::test]
+async fn goal_completion_sends_the_main_agent_objective(cx: &mut TestAppContext) {
+    let mut requests = in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("session".into());
+            v.fields.agent.read(cx).focus_handle(cx).focus(w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.input("/go", cx);
+        w.press("tab", cx);
+        w.input(" Run the tests", cx);
+        assert_eq!(
+            view.read(cx).fields.agent.read(cx).value().as_ref(),
+            "/goal Run the tests"
+        );
+        w.press("enter", cx);
+    })
+    .await;
+    assert!(
+        matches!(requests.try_recv(), Ok(Job::Work(Command::Run(_,p,_))) if p=="/goal Run the tests")
+    );
+}

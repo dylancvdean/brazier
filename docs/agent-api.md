@@ -64,6 +64,30 @@ Manual compaction requires Agent and Inference scopes. Follow the returned
 run's SSE stream for `compacted` and its terminal event. It does not add a
 user prompt or assistant reply, and is not resumable.
 
+Automatic compaction starts when the transcript has at least nine messages
+and estimated input reaches 75% of the known context window. The estimate
+includes the system prompt, tool definitions and message content at roughly
+four bytes per token. Prefill events can update the context size. Compaction
+keeps roughly six recent messages together with their tool calls, summarizes
+earlier work and records a factual digest. A context overflow before streamed
+output can trigger one retry with oversized tool outputs clipped.
+
+### Main agent goals
+
+Send `/goal <objective>` as the run text to set or replace a session goal.
+The objective can contain up to 4 KiB of text.
+Use `/goal` to inspect it and `/goal clear` to remove it. An active goal
+survives compaction verbatim. Subagent prompts cannot set the parent's goal.
+
+Before finishing, the main model checks its proposed reply against the goal
+and recent evidence in a separate request without tools. It continues if
+work remains and clears the goal on a verified result. A blocker, an
+inconclusive check or repeated attempts to finish without further actions
+pause work and retain the goal for the next user message. Cancellation stops
+the run. These checks do not grant new permissions.
+
+### Tool images
+
 Tool-returned images are sent to the model after the complete tool-result
 block. Computer Use retains the last three screenshots in the active run.
 These images are not added to the durable transcript or SSE stream and are
@@ -142,7 +166,7 @@ Assign distinct files to concurrent writers.
 
 | Tool | Behavior |
 | --- | --- |
-| `spawn_subagent` | Supply one `prompt` or 1–8 distinct nonempty strings in `prompts`. By default the caller waits for the batch. Set `background: true` to receive `agents[].agent_id` immediately. |
+| `spawn_subagent` | Supply one `prompt` or 1–128 distinct nonempty strings in `prompts`. By default the caller waits for the batch. Set `background: true` to receive `agents[].agent_id` immediately. |
 | `list_agents` | Show each child's ID, task, role, model, status and pending message count. |
 | `send_message` | Queue a `message` for `agent_id`. A busy child reads messages between tool rounds. A message left after completion starts another run in the same child session. |
 | `wait_agent` | Wait for all children or a subset in `agent_ids`. The default timeout is 30 seconds. Set `timeout_ms` from 1 to 300000. A timeout returns available reports and leaves work running. |
@@ -154,7 +178,7 @@ then the profile's `research_model` for researchers, then `subagent_model`,
 then the parent model. Configure the research model to use a smaller model
 for investigations.
 
-The concurrency ceiling is `max_subagents` (default 2, range 1–8).
+The concurrency ceiling is `max_subagents` (default 2, range 1–128).
 With a single llama.cpp slot, same-model agents take turns generating while
 tools and approval waits overlap. Enable Parallel subagents in the model’s
 Agent settings for simultaneous generation. This reserves extra KV memory
@@ -163,9 +187,15 @@ Every slot on one local llama.cpp server has the same context capacity.
 Each child has its own transcript and compaction budget. Compatible streams
 can share a server on distinct slots. A different local GGUF model waits for
 active streams to finish and uses slot zero. Switching models can incur a reload.
-Children share a budget of 32 model calls and 4 MiB of input per configured
-worker across batches and follow-ups. Tool responses expose `remainingBudget`.
-Output tokens and monetary cost are outside this budget.
+Workers release their slots after each task. Later batches and follow-ups
+can reuse those slots throughout the run. There is no shared turn or input
+byte limit. Explicit tool-round limits still apply to individual runs.
+
+When a child stalls on repeated calls, repeated responses with unchanged
+results or six consecutive failed tool rounds, it gets a final tool-free
+turn to report partial progress. A `partial` report keeps the child available
+for `send_message` during the parent run. An isolated writer resumes in its
+existing checkout and only merges on successful completion.
 
 Reports include status, summary, observed file changes, commands, recognized
 verification commands and failures. `conflicts` lists overlapping reported
