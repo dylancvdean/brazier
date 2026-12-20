@@ -1602,8 +1602,12 @@ impl Desktop {
         } else {
             engine_label(&readiness.engine)
         };
-        let subtitle = if !readiness.voice_enabled {
-            "Realtime voice is disabled. Enable it in Voice settings or Advanced."
+        let voice_loading = self.loading_page == Some(Page::Voice)
+            && self.panel.as_object().is_none_or(|map| map.is_empty());
+        let subtitle = if voice_loading {
+            "Checking voice runtime and model availability…"
+        } else if !readiness.voice_enabled {
+            "Realtime voice is disabled. Enable it in Voice settings."
         } else if live && self.voice.native_tools {
             "Full-duplex voice via a native-tool duplex model. Use headphones to avoid echo."
         } else if live {
@@ -1780,13 +1784,13 @@ impl Desktop {
                     v.start_ready_voice(cx);
                 }));
             header = header.child(start_btn);
+        } else if voice_loading {
+            header = header.child(crate::ember::loading("Checking voice…", cx));
         } else {
             header = header.child(
                 control("voice-open-advanced", "Open Voice Settings", true, cx).on_click(
                     cx.listener(|v, _, _, cx| {
-                        v.start(Job::Work(A::Visit(Page::Preferences(
-                            settings::Section::Voice,
-                        ))));
+                        v.navigate(Page::Preferences(settings::Section::Voice));
                         cx.notify();
                     }),
                 ),

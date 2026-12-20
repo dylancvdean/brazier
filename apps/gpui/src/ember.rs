@@ -1003,7 +1003,18 @@ pub fn page_title(title: &'static str) -> Div {
 pub fn model_name(id: &str) -> String {
     let mut name = id.rsplit('/').next().unwrap_or(id);
     if let Some((prefix, rest)) = name.split_once(':') {
-        if matches!(prefix, "gguf" | "mlx" | "mlx-vlm") {
+        if matches!(
+            prefix,
+            "gguf"
+                | "mlx"
+                | "mlx-vlm"
+                | "sdcpp-image"
+                | "sdcpp-video"
+                | "whisper"
+                | "streaming-asr"
+                | "vllm-omni"
+                | "fish-mlx"
+        ) {
             name = rest;
         } else if matches!(
             prefix.strip_suffix("-ext"),

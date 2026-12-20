@@ -1,5 +1,5 @@
 pub(crate) mod chat_hook;
-mod input_guard;
+pub(crate) mod input_guard;
 pub(super) mod requests;
 
 use crate::panels::{entries, form};
@@ -810,7 +810,7 @@ impl Desktop {
                     task(
                         "configure-desktop-permissions",
                         "Configure desktop permissions",
-                        A::Visit(Page::Computer),
+                        A::Visit(Page::Preferences(crate::settings::Section::Computer)),
                         cx,
                     )
                     .disabled(self.busy),
@@ -1165,84 +1165,34 @@ impl Desktop {
                         }
                     },
                 ));
-        if local {
-            let screen_ok = permissions["screen_capture"] == "granted";
-            let input_ok = permissions["input_injection"] == "granted";
-            let platform = text(&permissions["platform"]);
-            let display_server = text(&permissions["display_server"]);
-            let settings_hint = text(&permissions["settings_hint"]);
-            let ready = desktop_permissions_ready(permissions);
-            let missing = has_missing_os_permissions(permissions);
-            let title = if !ready {
-                "Desktop permissions required"
+        if local && !desktop_permissions_ready(permissions) {
+            let message = if has_missing_os_permissions(permissions) {
+                "Screen capture or input injection permission is missing. Grant permissions in Computer Use settings before running a desktop task."
             } else {
-                "OS permissions and desktop safety"
+                "Desktop permissions are required before a desktop task can run. Configure them in Computer Use settings."
             };
-            let mut card = section_card(cx)
-                .child(section_title(title))
-                .when(!platform.is_empty() || !display_server.is_empty(), |d| {
-                    d.child(caption(
-                        [platform.clone(), display_server.clone()]
-                            .into_iter()
-                            .filter(|v| !v.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" · "),
-                        cx,
-                    ))
-                })
-                .child(toolbar()
-                    .child(pill(format!("Screen capture · {}", text(&permissions["screen_capture"])), screen_ok, cx))
-                    .child(pill(format!("Input injection · {}", text(&permissions["input_injection"])), input_ok, cx)));
-            if !settings_hint.is_empty() {
-                card = card.child(hint(settings_hint.clone(), cx));
-            }
-            if permissions["detail"].is_string() {
-                card = card.child(caption(text(&permissions["detail"]), cx));
-            }
-            if !ready {
-                card = card.child(crate::ember::notice_kind(
-                    if missing {
-                        "Grant screen capture and input injection permission in your system settings before starting desktop control."
-                    } else {
-                        "Desktop control needs both screen capture and input injection permission before a desktop task can run."
-                    },
-                    crate::ember::NoticeKind::Warning,
-                    cx,
-                ).mx_0());
-            }
-            if platform == "macos" {
-                card = card.child(mac_settings_links(cx));
-            } else if platform == "linux" && !settings_hint.is_empty() {
-                card = card.child(hint(
-                    format!("Linux setup: {settings_hint} Wayland portal prompts appear on Request OS permissions; X11 needs no extra grant."),
-                    cx,
-                ));
-            }
-            body = body.child(card
-                .child(toolbar()
-                    .flex_wrap()
-                    .child(task("permissions", "Request OS permissions", A::Permissions, cx).disabled(self.busy))
-                    .child(task("check-permissions", "Check again", A::Visit(Page::Computer), cx).disabled(self.busy))
-                    .child(task("revoke-desktop", "Revoke desktop access", A::RevokeDesktop, cx).disabled(self.busy)))
-                .child(hint("Desktop screenshots show your whole screen. Hide sensitive windows. Esc stops control independently of the app. Each run or Continued run is limited to 12 steps or 10 minutes.", cx)));
-        }
-        let guard = &data["input_guard"];
-        if guard["supported"] == true {
-            let (status, setup) = match (guard["installed"] == true, guard["ready"] == true, guard["current"] == true) {
-                (false, _, _) => ("Not installed", Some("Install")),
-                (true, false, _) => ("Needs repair", Some("Repair")),
-                (true, true, false) => ("Update available", Some("Update")),
-                (true, true, true) => ("Ready", None),
-            };
-            body = body.child(section_card(cx)
-                .child(section_title("Keyboard safety fallback (Input Guard)"))
-                .child(caption("Used when the Wayland portal cannot register the emergency shortcut. It recognizes only Ctrl+Shift+Esc while Computer Use is active.", cx))
-                .child(toolbar().child(pill(status, setup.is_none(), cx))
-                    .when_some(guard["version"].as_str(), |d, version| d.child(caption(format!("Version {version}"), cx))))
-                .child(caption(text(&guard["detail"]), cx))
-                .child(toolbar()
-                    .when_some(setup, |d, label| d.child(task("setup-input-guard", label, A::SetupInputGuard, cx)))
-                    .child(task("check-input-guard", "Check status", A::Visit(Page::Computer), cx))));
+            body = body.child(
+                section_card(cx)
+                    .child(
+                        crate::ember::notice_kind(
+                            message,
+                            crate::ember::NoticeKind::Warning,
+                            cx,
+                        )
+                        .mx_0(),
+                    )
+                    .child(
+                        toolbar().flex_wrap().child(
+                            task(
+                                "open-computer-permissions-settings",
+                                "Open Computer Use settings",
+                                A::Visit(Page::Preferences(crate::settings::Section::Computer)),
+                                cx,
+                            )
+                            .disabled(self.busy),
+                        ),
+                    ),
+            );
         }
         let mut sessions = section_card(cx).child(section_title("Saved sessions"));
         let session_items = entries(&data["sessions"]);

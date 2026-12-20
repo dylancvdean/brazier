@@ -149,6 +149,24 @@ pub fn platform_asset_tag() -> Option<&'static str> {
     }
 }
 
+/// Managed prebuilt acceleration targets published upstream for this host.
+pub fn managed_targets_for_platform() -> &'static [RuntimeTarget] {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => &[RuntimeTarget::Metal],
+        ("linux", "x86_64") => &[
+            RuntimeTarget::Cpu,
+            RuntimeTarget::Rocm,
+            RuntimeTarget::Vulkan,
+        ],
+        ("windows", "x86_64") => &[
+            RuntimeTarget::Cpu,
+            RuntimeTarget::Cuda,
+            RuntimeTarget::Vulkan,
+        ],
+        _ => &[],
+    }
+}
+
 /// Restrict an acceleration target to what this platform's managed releases
 /// actually publish, falling back to the platform's baseline flavor.
 ///

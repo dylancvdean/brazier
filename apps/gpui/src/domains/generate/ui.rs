@@ -231,6 +231,9 @@ impl Desktop {
             )
             .child(crate::ember::section_label("Generation History", cx));
         if rows.is_empty() {
+            if self.loading_page == Some(Page::Generate) {
+                return list.child(crate::ember::loading("Loading generations…", cx));
+            }
             return list.child(caption("Your creations will appear here.", cx));
         }
         let mut found = false;
@@ -1752,6 +1755,7 @@ impl Desktop {
             return;
         };
         self.image_loading.insert(hash.to_owned());
+        let generation = self.connection_generation;
         let hash_owned = hash.to_owned();
         let loading_hash = hash.to_owned();
         let requested_mime = mime.map(str::to_owned);
@@ -1792,6 +1796,9 @@ impl Desktop {
         cx.spawn(async move |view, cx| {
             let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = view.update(cx, |v, cx| {
+                if v.connection_generation != generation {
+                    return;
+                }
                 match result {
                     Ok((hash, image)) => {
                         v.image_loading.remove(&hash);

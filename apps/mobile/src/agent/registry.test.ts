@@ -4,10 +4,12 @@ import { normalizeRuntimeId } from './registry'
 
 describe('normalizeRuntimeId', () => {
   it('keeps live catalog ids and falls back for unknown ones', () => {
-    expect(normalizeRuntimeId('simple')).toBe('simple')
-    expect(normalizeRuntimeId('powerful')).toBe('powerful')
-    expect(normalizeRuntimeId('')).toBe('simple')
-    expect(normalizeRuntimeId(null)).toBe('simple')
-    expect(normalizeRuntimeId('omp')).toBe('simple')
+    expect(normalizeRuntimeId('light')).toBe('light')
+    expect(normalizeRuntimeId('heavy')).toBe('heavy')
+    expect(normalizeRuntimeId('simple')).toBe('light')
+    expect(normalizeRuntimeId('powerful')).toBe('heavy')
+    expect(normalizeRuntimeId('')).toBe('light')
+    expect(normalizeRuntimeId(null)).toBe('light')
+    expect(normalizeRuntimeId('omp')).toBe('light')
   })
 })

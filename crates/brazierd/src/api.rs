@@ -1080,19 +1080,29 @@ async fn voice_enabled(state: &AppState) -> bool {
         .unwrap_or(cfg!(feature = "voice"))
 }
 
-async fn require_auth(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
-    if !voice_enabled(&state).await
-        && request.uri().path().starts_with("/api/v1/voice/sessions")
-        && request.method() != axum::http::Method::DELETE
-    {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": { "message": "Voice is disabled. Enable it in Settings → Advanced." } })),
-        )
-            .into_response();
+async fn voice_disabled_response(state: &AppState, is_voice_session_req: bool) -> Option<Response> {
+    if is_voice_session_req && !voice_enabled(state).await {
+        return Some(
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": { "message": "Voice is disabled. Enable it in Settings → Voice." } })),
+            )
+                .into_response(),
+        );
     }
+    None
+}
+
+async fn require_auth(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
+    let is_voice_session_req = request.uri().path().starts_with("/api/v1/voice/sessions")
+        && request.method() != axum::http::Method::DELETE;
     let requirement = match auth_requirement(request.uri().path()) {
-        Some(AuthRequirement::Public) => return next.run(request).await,
+        Some(AuthRequirement::Public) => {
+            if let Some(response) = voice_disabled_response(&state, is_voice_session_req).await {
+                return response;
+            }
+            return next.run(request).await;
+        }
         Some(requirement) => requirement,
         None => {
             tracing::error!(path = %request.uri().path(), "protected route has no auth scope");
@@ -1113,6 +1123,9 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
             request.headers(),
         );
     if state.api_keys.is_empty() || direct_no_key {
+        if let Some(response) = voice_disabled_response(&state, is_voice_session_req).await {
+            return response;
+        }
         request
             .extensions_mut()
             .insert(AuthContext::owner("authentication disabled"));
@@ -1184,6 +1197,13 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
         )
             .into_response();
     };
+    let requirement = if request.uri().path() == "/api/v1/models/loaded"
+        && request.method() == axum::http::Method::GET
+    {
+        AuthRequirement::Scoped(crate::client_auth::ClientScope::Inference)
+    } else {
+        requirement
+    };
     if let AuthRequirement::Scoped(scope) = requirement
         && !context.has_scope(scope)
     {
@@ -1203,6 +1223,9 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
             })),
         )
             .into_response();
+    }
+    if let Some(response) = voice_disabled_response(&state, is_voice_session_req).await {
+        return response;
     }
     if request.uri().path().starts_with("/api/v1/computer") && !context.computer_use {
         return (
@@ -2539,11 +2562,6 @@ async fn capabilities(
     let access = host_access_json(&state, &auth, &user).await;
     let models = state.runtime.models().await.map_err(ApiError::internal)?;
     let settings = state.runtime.settings().await;
-    let features_pipeline = media::detect_pipeline_features(
-        &state.data_dir,
-        settings.whisper_binary.as_deref(),
-        settings.whisper_model.as_deref(),
-    );
     let any_native_audio = models.iter().any(|model| {
         model
             .capabilities
@@ -2551,38 +2569,64 @@ async fn capabilities(
             .as_deref()
             .is_some_and(|mode| mode == "native")
     });
-    let streaming_asr_available = streaming_asr::detect_available(
-        &state.data_dir,
-        settings.streaming_asr_python.as_deref(),
-        settings.streaming_asr_model.as_deref(),
-    );
-    let sdcpp_binary = sdcpp::resolve_binary(&state.data_dir, settings.sdcpp_binary.as_deref());
-    let image_gen_available = sdcpp_binary.is_some()
-        && settings
-            .default_image_gen_model
-            .as_deref()
-            .is_some_and(|id| sdcpp::path_for_model_id(&state.data_dir, id).is_ok());
-    let video_gen_available = sdcpp_binary.is_some()
-        && settings
-            .default_video_gen_model
-            .as_deref()
-            .is_some_and(|id| sdcpp::path_for_model_id(&state.data_dir, id).is_ok());
     let voice_is_enabled = settings.voice_enabled.unwrap_or(cfg!(feature = "voice"));
-    let voice_python = voice::resolve_python_for_model(
-        &state.data_dir,
-        settings.voice_python.as_deref(),
-        settings.default_voice_model.as_deref(),
-    );
-    let voice_backend = voice_python.as_deref().and_then(voice::detect_backend);
-    let voice_model = voice_backend.and_then(|backend| {
-        voice::resolve_model_path_for_backend(
-            &state.data_dir,
-            settings.default_voice_model.as_deref(),
-            backend,
+    let data_dir = state.data_dir.clone();
+    let probe_settings = settings.clone();
+    let (
+        features_pipeline,
+        streaming_asr_available,
+        image_gen_available,
+        video_gen_available,
+        voice_backend,
+        realtime_voice_available,
+    ) = tokio::task::spawn_blocking(move || {
+        let features_pipeline = media::detect_pipeline_features(
+            &data_dir,
+            probe_settings.whisper_binary.as_deref(),
+            probe_settings.whisper_model.as_deref(),
+        );
+        let streaming_asr_available = streaming_asr::detect_available(
+            &data_dir,
+            probe_settings.streaming_asr_python.as_deref(),
+            probe_settings.streaming_asr_model.as_deref(),
+        );
+        let sdcpp_binary = sdcpp::resolve_binary(&data_dir, probe_settings.sdcpp_binary.as_deref());
+        let image_gen_available = sdcpp_binary.is_some()
+            && probe_settings
+                .default_image_gen_model
+                .as_deref()
+                .is_some_and(|id| sdcpp::path_for_model_id(&data_dir, id).is_ok());
+        let video_gen_available = sdcpp_binary.is_some()
+            && probe_settings
+                .default_video_gen_model
+                .as_deref()
+                .is_some_and(|id| sdcpp::path_for_model_id(&data_dir, id).is_ok());
+        let voice_python = voice::resolve_python_for_model(
+            &data_dir,
+            probe_settings.voice_python.as_deref(),
+            probe_settings.default_voice_model.as_deref(),
+        );
+        let voice_backend = voice_python.as_deref().and_then(voice::detect_backend);
+        let voice_model = voice_backend.and_then(|backend| {
+            voice::resolve_model_path_for_backend(
+                &data_dir,
+                probe_settings.default_voice_model.as_deref(),
+                backend,
+            )
+        });
+        let realtime_voice_available = voice_is_enabled
+            && voice::realtime_voice_available_for_backend(voice_backend, voice_model.as_deref());
+        (
+            features_pipeline,
+            streaming_asr_available,
+            image_gen_available,
+            video_gen_available,
+            voice_backend,
+            realtime_voice_available,
         )
-    });
-    let realtime_voice_available = voice_is_enabled
-        && voice::realtime_voice_available(voice_python.as_deref(), voice_model.as_deref());
+    })
+    .await
+    .map_err(|error| ApiError::internal(anyhow::anyhow!("capability probe failed: {error}")))?;
     let voice_engine = voice_backend
         .map(voice::VoiceBackend::engine_name)
         .unwrap_or(voice::ENGINE_VLLM_OMNI);
@@ -4039,6 +4083,9 @@ async fn search_hugging_face(
             "usable_model_memory_bytes": hardware.usable_model_memory_bytes,
             "vram_bytes": hardware.vram_bytes,
             "gpu_offload_memory_bytes": hardware.gpu_offload_memory_bytes,
+            "gpu": hardware.gpu,
+            "amd_apu": hardware.amd_apu,
+            "intel_igpu": hardware.intel_igpu,
             "os": hardware.os,
             "architecture": hardware.architecture,
         },
@@ -4115,6 +4162,9 @@ async fn list_hub_files(
             "usable_model_memory_bytes": hardware.usable_model_memory_bytes,
             "vram_bytes": hardware.vram_bytes,
             "gpu_offload_memory_bytes": hardware.gpu_offload_memory_bytes,
+            "gpu": hardware.gpu,
+            "amd_apu": hardware.amd_apu,
+            "intel_igpu": hardware.intel_igpu,
             "os": hardware.os,
             "architecture": hardware.architecture,
         },
@@ -4196,14 +4246,16 @@ async fn list_download_jobs(State(state): State<AppState>) -> ApiResult<Json<Val
         .await
         .map_err(ApiError::internal)?;
     let mut data = json!(jobs);
-    for (job, row) in jobs.iter().zip(data.as_array_mut().unwrap()) {
-        // Only expose the grouping ID. The persisted request is private.
-        if job.kind == "gguf"
-            && let Some(payload) = &job.payload
-            && let Ok(request) = serde_json::from_str::<download::DownloadRequest>(payload)
-            && let Some(group) = request.download_group
-        {
-            row["download_group"] = json!(group);
+    if let Some(rows) = data.as_array_mut() {
+        for (job, row) in jobs.iter().zip(rows) {
+            // Only expose the grouping ID. The persisted request is private.
+            if job.kind == "gguf"
+                && let Some(payload) = &job.payload
+                && let Ok(request) = serde_json::from_str::<download::DownloadRequest>(payload)
+                && let Some(group) = request.download_group
+            {
+                row["download_group"] = json!(group);
+            }
         }
     }
     Ok(Json(json!({ "data": data })))
@@ -4469,12 +4521,32 @@ async fn setup_toolchain(Json(request): Json<ToolchainSetupRequest>) -> ApiResul
     })))
 }
 
-async fn runtime_settings(State(state): State<AppState>) -> Json<Value> {
-    let mut settings = state.runtime.settings().await;
+fn runtime_settings_response(mut settings: crate::runtime_settings::RuntimeSettings) -> Value {
     if settings.voice_enabled.is_none() {
         settings.voice_enabled = Some(cfg!(feature = "voice"));
     }
-    Json(json!(settings))
+    let saved_key = settings
+        .brave_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
+    settings.brave_api_key = None;
+    let mut value = json!(settings);
+    value["key_saved"] = json!(saved_key.is_some());
+    if let Some(key) = &saved_key
+        && let Some((start, _)) = key.char_indices().rev().nth(3)
+        && start > 0
+    {
+        value["brave_key_suffix"] = json!(&key[start..]);
+    }
+    value["factory_chat_prompt"] = json!(brazier_protocol::prompts::DEFAULT_CHAT);
+    value
+}
+
+async fn runtime_settings(State(state): State<AppState>) -> Json<Value> {
+    let settings = state.runtime.settings().await;
+    Json(runtime_settings_response(settings))
 }
 
 /// Clear the saved Brave Search API key without replacing any other runtime
@@ -4553,7 +4625,7 @@ async fn load_enabled_power_tools(state: &AppState) -> ApiResult<Vec<String>> {
         .application_preference(AGENT_PREFERENCE_KEY)
         .await
         .map_err(ApiError::internal)?;
-    // Nothing configured yet: Powerful mode starts with every power tool on.
+    // Nothing configured yet: Heavy mode starts with every power tool on.
     // An explicit list (even an empty one) is respected as-is.
     let names = match stored {
         None => crate::agent_tools::power_tool_names(),
@@ -4613,12 +4685,15 @@ async fn update_agent_preference(
     State(state): State<AppState>,
     Json(preference): Json<UpdateAgentPreference>,
 ) -> ApiResult<Json<Value>> {
-    let runtime_id = preference.default_runtime_id.trim().to_owned();
-    if runtime_id.is_empty() {
+    let raw_runtime_id = preference.default_runtime_id.trim();
+    if raw_runtime_id.is_empty() {
         return Err(ApiError::bad_request(
-            "default_runtime_id is required. Available: simple, powerful",
+            "default_runtime_id is required. Available: light, heavy",
         ));
     }
+    let runtime_id = crate::agent_types::normalize_agent_runtime_id(raw_runtime_id)
+        .unwrap_or(raw_runtime_id)
+        .to_owned();
     let catalog = agent_runtime_catalog();
     let entry = catalog
         .iter()
@@ -4679,8 +4754,8 @@ async fn update_agent_preference(
 fn agent_runtime_catalog() -> Vec<Value> {
     vec![
         json!({
-            "id": crate::agent_types::AGENT_RUNTIME_SIMPLE,
-            "name": "Simple",
+            "id": crate::agent_types::AGENT_RUNTIME_LIGHT,
+            "name": "Light",
             "adapter_api_version": 1,
             "available": true,
             "trust": "broker",
@@ -4693,8 +4768,8 @@ fn agent_runtime_catalog() -> Vec<Value> {
             }
         }),
         json!({
-            "id": crate::agent_types::AGENT_RUNTIME_POWERFUL,
-            "name": "Powerful",
+            "id": crate::agent_types::AGENT_RUNTIME_HEAVY,
+            "name": "Heavy",
             "adapter_api_version": 1,
             "available": true,
             "trust": "broker",
@@ -4713,17 +4788,23 @@ fn resolve_agent_runtime_id(requested: Option<String>, default_id: &str) -> Stri
     requested
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+        .map(|value| {
+            crate::agent_types::normalize_agent_runtime_id(&value)
+                .map(str::to_owned)
+                .unwrap_or(value)
+        })
         .unwrap_or_else(|| default_id.to_owned())
 }
 
-/// Present a stored runtime id. Unknown catalog entries become Simple so a
+/// Present a stored runtime id. Legacy ids normalize (`simple` → `light`,
+/// `powerful` → `heavy`), and unknown catalog entries become Light so a
 /// deleted mode cannot fail every tool call on restore.
 fn present_agent_runtime_id(runtime_id: &str) -> String {
     let trimmed = runtime_id.trim();
     let id = if trimmed.is_empty() {
         crate::agent_types::DEFAULT_AGENT_RUNTIME_ID
     } else {
-        trimmed
+        crate::agent_types::normalize_agent_runtime_id(trimmed).unwrap_or(trimmed)
     };
     let available = agent_runtime_catalog().iter().any(|entry| {
         entry["id"].as_str() == Some(id) && entry["available"].as_bool() != Some(false)
@@ -4749,7 +4830,7 @@ fn validate_agent_runtime_id(runtime_id: &str) -> ApiResult<Value> {
         .find(|entry| entry["id"].as_str() == Some(runtime_id))
         .ok_or_else(|| {
             ApiError::bad_request(format!(
-                "unknown agent runtime `{runtime_id}`. Available: simple, powerful"
+                "unknown agent runtime `{runtime_id}`. Available: light, heavy"
             ))
         })?;
     if entry["available"].as_bool() == Some(false) {
@@ -5804,20 +5885,35 @@ async fn parse_fara_output(Json(body): Json<ParseFaraRequest>) -> ApiResult<Json
 
 async fn update_runtime_settings(
     State(state): State<AppState>,
-    Json(settings): Json<crate::runtime_settings::RuntimeSettings>,
+    Json(mut settings): Json<crate::runtime_settings::RuntimeSettings>,
 ) -> ApiResult<Json<Value>> {
+    // GET never returns plaintext `brave_api_key`; preserve the saved key when
+    // omitted/null, clear it when explicitly sent as empty, or update it when non-empty.
+    match settings.brave_api_key.as_deref().map(str::trim) {
+        None => {
+            settings.brave_api_key = state.runtime.settings().await.brave_api_key;
+        }
+        Some("") => {
+            settings.brave_api_key = None;
+        }
+        Some(key) => {
+            settings.brave_api_key = Some(key.to_owned());
+        }
+    }
     let settings = state
         .runtime
         .update_settings(settings)
         .await
         .map_err(ApiError::bad_request)?;
+    voice::invalidate_probe_cache();
+    streaming_asr::invalidate_probe_cache();
     if !settings.voice_enabled.unwrap_or(cfg!(feature = "voice")) {
         let voice_state = state.runtime.voice_state().await;
         if let Some(active) = voice_state.sessions.active_session().await {
             let _ = voice_state.sessions.end_session(&active.id).await;
         }
     }
-    Ok(Json(json!(settings)))
+    Ok(Json(runtime_settings_response(settings)))
 }
 
 async fn list_tools(State(state): State<AppState>) -> Json<Value> {
@@ -7176,7 +7272,11 @@ async fn start_recommendation_setup(
             .map(|_| 10 * 1024 * 1024 * 1024_u64)
             .unwrap_or(0),
     );
-    let available = available_disk_bytes(&state.data_dir).map_err(ApiError::bad_request)?;
+    let data_dir = state.data_dir.clone();
+    let available = tokio::task::spawn_blocking(move || available_disk_bytes(&data_dir))
+        .await
+        .map_err(|error| ApiError::internal(anyhow::anyhow!("disk-space check failed: {error}")))?
+        .map_err(ApiError::bad_request)?;
     if available < required_bytes {
         return Err(ApiError::bad_request(format!(
             "Not enough free disk space: this setup needs {} but only {} is available.",
@@ -7876,9 +7976,12 @@ struct PrepareModelRequest {
     mode: Option<String>,
 }
 
-async fn unload_model(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+async fn unload_model(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let _turn = state.gpu_queue.enter(&auth.user_id).await;
     state.runtime.unload_chat_model().await;
-    state.invalidate_runtimes_cache().await;
     Ok(Json(json!({ "status": "unloaded" })))
 }
 
@@ -8314,34 +8417,42 @@ async fn managed_sdcpp_status(
     let channel = state.runtime.settings().await.sdcpp_release_channel;
     let cached = sdcpp::cached_release_tag(&state.http, query.force, channel);
     let (latest_tag, latest_pending, pointer_unresolved) = managed_release_status(cached);
-    let target_specs = [
-        ("cpu", RuntimeTarget::Cpu),
-        ("cuda", RuntimeTarget::Cuda),
-        ("rocm", RuntimeTarget::Rocm),
-        ("vulkan", RuntimeTarget::Vulkan),
-    ];
-    let targets: Vec<Value> = target_specs
-        .iter()
-        .map(|(id, target)| {
-            let installed = sdcpp::managed_is_installed(&state.data_dir, *target);
-            let installed_version = sdcpp::managed_installed_version(&state.data_dir, *target);
-            let update_available = llama::managed_update_available(
-                installed_version.as_deref(),
-                latest_tag.as_deref(),
-                pointer_unresolved,
-            );
-            json!({
-                "target": id,
-                "installed": installed,
-                "installed_version": installed_version,
-                "latest_version": latest_tag,
-                "update_available": update_available,
+    let supported_targets = sdcpp::managed_targets_for_platform();
+    let targets: Vec<Value> = if supported_targets.is_empty() {
+        vec![json!({
+            "target": RuntimeTarget::Cpu.as_str(),
+            "installed": sdcpp::managed_is_installed(&state.data_dir, RuntimeTarget::Cpu),
+            "installed_version": sdcpp::managed_installed_version(&state.data_dir, RuntimeTarget::Cpu),
+            "latest_version": latest_tag,
+            "update_available": false,
+            "managed_supported": false,
+        })]
+    } else {
+        supported_targets
+            .iter()
+            .map(|&target| {
+                let installed = sdcpp::managed_is_installed(&state.data_dir, target);
+                let installed_version = sdcpp::managed_installed_version(&state.data_dir, target);
+                let update_available = llama::managed_update_available(
+                    installed_version.as_deref(),
+                    latest_tag.as_deref(),
+                    pointer_unresolved,
+                );
+                json!({
+                    "target": target.as_str(),
+                    "installed": installed,
+                    "installed_version": installed_version,
+                    "latest_version": latest_tag,
+                    "update_available": update_available,
+                    "managed_supported": true,
+                })
             })
-        })
-        .collect();
+            .collect()
+    };
     Ok(Json(json!({
         "latest_version": latest_tag,
         "latest_pending": latest_pending,
+        "managed_supported": !supported_targets.is_empty(),
         "targets": targets,
     })))
 }
@@ -9289,17 +9400,8 @@ async fn create_voice_session(
     let selected_model_id = request
         .model_id
         .as_deref()
-        .or(settings.default_voice_model.as_deref());
-    let python = voice::resolve_python_for_model(
-        &state.data_dir,
-        settings.voice_python.as_deref(),
-        selected_model_id,
-    )
-    .ok_or_else(|| {
-        ApiError::bad_request(
-            "No voice runtime is installed. Build vLLM-Omni or Fish MLX from Manage → Runtimes.",
-        )
-    })?;
+        .or(settings.default_voice_model.as_deref())
+        .map(ToOwned::to_owned);
     let supports_duplex = request
         .supported_protocols
         .iter()
@@ -9309,12 +9411,31 @@ async fn create_voice_session(
             "Realtime voice requires a voice client that supports the openai-realtime-duplex protocol.",
         ));
     }
-    let detected_backend = voice::detect_backend(&python);
+    let data_dir = state.data_dir.clone();
+    let voice_python_override = settings.voice_python.clone();
+    let selected_for_probe = selected_model_id.clone();
+    let (python, detected_backend) = tokio::task::spawn_blocking(move || {
+        let python = voice::resolve_python_for_model(
+            &data_dir,
+            voice_python_override.as_deref(),
+            selected_for_probe.as_deref(),
+        );
+        let backend = python.as_deref().and_then(voice::detect_backend);
+        (python, backend)
+    })
+    .await
+    .map_err(|error| ApiError::internal(anyhow::anyhow!("voice probe failed: {error}")))?;
+    let python = python.ok_or_else(|| {
+        ApiError::bad_request(
+            "No voice runtime is installed. Build vLLM-Omni or Fish MLX from Manage → Runtimes.",
+        )
+    })?;
     if detected_backend.is_none() {
         return Err(ApiError::bad_request(
             "The selected voice runtime does not provide vLLM-Omni or Fish MLX.",
         ));
     }
+    let selected_model_id = selected_model_id.as_deref();
     let model_path = detected_backend.and_then(|backend| {
         voice::resolve_model_path_for_backend(&state.data_dir, selected_model_id, backend)
     });
@@ -9539,6 +9660,22 @@ async fn stream_voice_session(
     extensions: axum::http::Extensions,
     upgrade: axum::extract::WebSocketUpgrade,
 ) -> ApiResult<Response> {
+    let has_ticket = headers
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|value| value.to_str().ok())
+        .into_iter()
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|protocol| protocol.starts_with("brazier.voice."));
+    if !has_ticket {
+        return Err(ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            message: "The voice stream ticket is invalid.".to_owned(),
+            code: None,
+            details: None,
+            fork_hints: None,
+        });
+    }
     let voice_state = state.runtime.voice_state().await;
     let session = voice_state
         .sessions
@@ -11363,18 +11500,39 @@ async fn download_streaming_asr_model(
 
 /// Every stable-diffusion.cpp bundle on offer, with what is already installed.
 async fn sdcpp_catalog(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    let mut data = Vec::new();
-    for entry in sdcpp_catalog::catalog(&state.data_dir) {
-        let mut value = bundle_json(&entry.bundle, entry.origin, &state.data_dir);
-        // Fold the durable acceptance state into the bundle's consent
-        // requirement, since `bundle_json` itself cannot touch the DB.
+    let data_dir = state.data_dir.clone();
+    let entries = tokio::task::spawn_blocking(move || {
+        sdcpp_catalog::catalog(&data_dir)
+            .into_iter()
+            .map(|entry| {
+                let value = bundle_json(&entry.bundle, entry.origin, &data_dir);
+                let requirement = entry
+                    .bundle
+                    .license_requirement()
+                    .map(|req| (req.id.to_owned(), req.version.to_owned()));
+                (value, requirement)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|error| ApiError::internal(anyhow::anyhow!("sdcpp catalog failed: {error}")))?;
+    let mut consent_cache: std::collections::HashMap<(String, String), bool> =
+        std::collections::HashMap::new();
+    let mut data = Vec::with_capacity(entries.len());
+    for (mut value, requirement) in entries {
         if let Some(consent) = value.get_mut("consent").and_then(Value::as_object_mut)
-            && let Some(requirement) = entry.bundle.license_requirement()
+            && let Some((id, version)) = requirement
         {
-            let accepted =
-                crate::license_store::has_consent(&state.db, &requirement.id, &requirement.version)
+            let accepted = if let Some(&cached) = consent_cache.get(&(id.clone(), version.clone()))
+            {
+                cached
+            } else {
+                let accepted = crate::license_store::has_consent(&state.db, &id, &version)
                     .await
                     .unwrap_or(false);
+                consent_cache.insert((id, version), accepted);
+                accepted
+            };
             consent.insert("accepted".into(), Value::Bool(accepted));
         }
         data.push(value);
@@ -12937,17 +13095,17 @@ fn validate_agent_enabled_tools(data_dir: &std::path::Path, enabled: &[String]) 
     }
 }
 
-/// Whether Simple mode offers a tool: the standard core (pi tools, permission
+/// Whether Light mode offers a tool: the standard core (pi tools, permission
 /// requests and delegation), and the MCP tools the operator enabled.
-fn is_simple_mode_tool(name: &str) -> bool {
-    crate::agent_tools::SIMPLE_TOOLS.contains(&name)
+fn is_light_mode_tool(name: &str) -> bool {
+    crate::agent_tools::LIGHT_TOOLS.contains(&name)
         || crate::agent_tools::OPT_IN_TOOLS.contains(&name)
         || crate::agent_policy::is_mcp_tool_name(name)
 }
 
-/// The tool names a session gets by default for a given mode. `simple` is the
+/// The tool names a session gets by default for a given mode. `light` is the
 /// standard core (pi's tools, `request_permission` and `spawn_subagent`).
-/// `powerful` is a superset: the same core, every other Brazier tool, and the
+/// `heavy` is a superset: the same core, every other Brazier tool, and the
 /// power tools the operator enabled.
 fn default_enabled_tools(
     runtime_id: &str,
@@ -12958,10 +13116,10 @@ fn default_enabled_tools(
         .into_iter()
         .filter(|name| !crate::agent_tools::OPT_IN_TOOLS.contains(&name.as_str()))
         .collect();
-    if runtime_id != crate::agent_types::AGENT_RUNTIME_POWERFUL {
+    if runtime_id != crate::agent_types::AGENT_RUNTIME_HEAVY {
         return available
             .into_iter()
-            .filter(|name| is_simple_mode_tool(name))
+            .filter(|name| is_light_mode_tool(name))
             .collect();
     }
     let power: std::collections::HashSet<String> =
@@ -12978,10 +13136,10 @@ fn default_enabled_tools(
     tools
 }
 
-/// `simple` mode exposes only the standard core, even through an explicit
-/// per-session tool list. `powerful` accepts any known tool. A tool the
+/// `light` mode exposes only the standard core, even through an explicit
+/// per-session tool list. `heavy` accepts any known tool. A tool the
 /// session already has (`grandfathered`) stays allowed, so a session created
-/// before Simple mode was narrowed can still be edited.
+/// before Light mode was narrowed can still be edited.
 fn validate_agent_tools_for_runtime(
     runtime_id: &str,
     enabled: &[String],
@@ -12989,22 +13147,22 @@ fn validate_agent_tools_for_runtime(
     data_dir: &std::path::Path,
 ) -> ApiResult<()> {
     validate_agent_enabled_tools(data_dir, enabled)?;
-    if runtime_id == crate::agent_types::AGENT_RUNTIME_POWERFUL {
+    if runtime_id == crate::agent_types::AGENT_RUNTIME_HEAVY {
         return Ok(());
     }
-    let beyond_simple: Vec<&str> = enabled
+    let beyond_light: Vec<&str> = enabled
         .iter()
         .map(String::as_str)
-        .filter(|name| !is_simple_mode_tool(name) && !grandfathered.iter().any(|kept| kept == name))
+        .filter(|name| !is_light_mode_tool(name) && !grandfathered.iter().any(|kept| kept == name))
         .collect();
-    if beyond_simple.is_empty() {
+    if beyond_light.is_empty() {
         Ok(())
     } else {
         Err(ApiError::bad_request(format!(
-            "`simple` mode offers only the core tools ({}); it does not expose {}. Switch to \
-             Powerful mode to use them.",
-            crate::agent_tools::SIMPLE_TOOLS.join(", "),
-            beyond_simple.join(", ")
+            "`light` mode offers only the core tools ({}); it does not expose {}. Switch to \
+             Heavy mode to use them.",
+            crate::agent_tools::LIGHT_TOOLS.join(", "),
+            beyond_light.join(", ")
         )))
     }
 }
@@ -13087,12 +13245,12 @@ async fn create_agent_session(
     // A client that names no mode cannot know which tools the default mode
     // offers: an older mobile app, or a subagent inheriting its parent's
     // selection. Its list is narrowed to the mode rather than refused. Naming
-    // `simple` and asking for more is still an error.
+    // `light` and asking for more is still an error.
     if !named_runtime
-        && runtime_id != crate::agent_types::AGENT_RUNTIME_POWERFUL
+        && runtime_id != crate::agent_types::AGENT_RUNTIME_HEAVY
         && let Some(enabled) = request.enabled_tools.as_mut()
     {
-        enabled.retain(|name| is_simple_mode_tool(name));
+        enabled.retain(|name| is_light_mode_tool(name));
     }
     let elevated = matches!(
         request.permission_mode,
@@ -13108,8 +13266,8 @@ async fn create_agent_session(
         request.confirm_elevated_permissions,
         client_is_loopback(&client),
     )?;
-    // The mode decides the default tool set: `simple` gets the base tools,
-    // `powerful` adds the power tools the operator enabled in Manage → Agent.
+    // The mode decides the default tool set: `light` gets the base tools,
+    // `heavy` adds the power tools the operator enabled in Manage → Agent.
     // An explicit per-session list still wins, but must respect the mode.
     let enabled_power_tools = load_enabled_power_tools(&state).await?;
     match request.enabled_tools.as_deref() {
@@ -13156,11 +13314,21 @@ async fn get_agent_session(
     let session = authorized_agent_session(&state, &auth, &id).await?;
     // Keep the child's own delegations separate from its siblings. A
     // session reference alone does not grant access to the parent.
-    let team = if let Some(parent) = session.runtime_metadata.as_ref()
+    let team = if let Some(parent) = session
+        .runtime_metadata
+        .as_ref()
         .and_then(|metadata| metadata["parent_session_id"].as_str())
-        && authorized_agent_session(&state, &auth, parent).await.is_ok()
+        && authorized_agent_session(&state, &auth, parent)
+            .await
+            .is_ok()
     {
-        Some(state.db.session_delegations(parent).await.map_err(ApiError::internal)?)
+        Some(
+            state
+                .db
+                .session_delegations(parent)
+                .await
+                .map_err(ApiError::internal)?,
+        )
     } else {
         None
     };
@@ -13594,7 +13762,7 @@ async fn agent_system_prompt(
         Some(tools) => tools,
         None => {
             let enabled_power_tools = match session.runtime_id.as_str() {
-                crate::agent_types::AGENT_RUNTIME_POWERFUL => {
+                crate::agent_types::AGENT_RUNTIME_HEAVY => {
                     load_enabled_power_tools(&state).await.unwrap_or_default()
                 }
                 _ => Vec::new(),
@@ -13674,7 +13842,7 @@ fn workspace_prompt_preview_session(
         title: "Prompt preview".to_owned(),
         workspace_path: Some(workspace_path),
         model: "preview".to_owned(),
-        runtime_id: crate::agent_types::AGENT_RUNTIME_SIMPLE.to_owned(),
+        runtime_id: crate::agent_types::AGENT_RUNTIME_LIGHT.to_owned(),
         permission_mode: crate::agent_types::AgentPermissionMode::Ask,
         permission_settings: crate::agent_types::AgentPermissionSettings::default(),
         enabled_tools: None,
@@ -16475,7 +16643,7 @@ mod tests {
             "POST",
             "/api/v1/agent/sessions",
             json!({
-                "model":"remote:test/qwen3", "runtime_id":"powerful",
+                "model":"remote:test/qwen3", "runtime_id":"heavy",
                 "enabled_tools":["spawn_subagent","read"],
             }),
         )
@@ -20574,15 +20742,15 @@ mod tests {
                 .contains(&json!("skip-permissions"))
         );
         let runtimes = capabilities["runtimes"].as_array().unwrap();
-        assert!(runtimes.iter().any(|entry| entry["id"] == "simple"));
-        assert!(runtimes.iter().any(|entry| entry["id"] == "powerful"));
-        assert_eq!(capabilities["default_runtime_id"], "simple");
-        let simple = runtimes
+        assert!(runtimes.iter().any(|entry| entry["id"] == "light"));
+        assert!(runtimes.iter().any(|entry| entry["id"] == "heavy"));
+        assert_eq!(capabilities["default_runtime_id"], "light");
+        let light = runtimes
             .iter()
-            .find(|entry| entry["id"] == "simple")
+            .find(|entry| entry["id"] == "light")
             .unwrap();
-        assert_eq!(simple["available"], true);
-        assert_eq!(simple["trust"], "broker");
+        assert_eq!(light["available"], true);
+        assert_eq!(light["trust"], "broker");
     }
 
     #[tokio::test]
@@ -20591,8 +20759,8 @@ mod tests {
         let app = router(test_state(dir.path()).await);
         let (status, initial) = get_request(&app, "/api/v1/preferences/agent").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(initial["default_runtime_id"], "simple");
-        // Nothing configured yet: Powerful mode defaults to every power tool on.
+        assert_eq!(initial["default_runtime_id"], "light");
+        // Nothing configured yet: Heavy mode defaults to every power tool on.
         let all_power_tools: Vec<String> = crate::agent_tools::power_tool_names();
         assert_eq!(
             initial["power_tools"],
@@ -20603,11 +20771,11 @@ mod tests {
             &app,
             "PUT",
             "/api/v1/preferences/agent",
-            json!({ "default_runtime_id": "powerful", "power_tools": ["web_search", "nope"], "default_agent_prompt": "Custom {preamble}" }),
+            json!({ "default_runtime_id": "heavy", "power_tools": ["web_search", "nope"], "default_agent_prompt": "Custom {preamble}" }),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["default_runtime_id"], "powerful");
+        assert_eq!(body["default_runtime_id"], "heavy");
         // Unknown power tools are dropped, known ones survive.
         assert_eq!(body["power_tools"], json!(["web_search"]));
         let (_, saved) = get_request(&app, "/api/v1/preferences/agent").await;
@@ -20656,7 +20824,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn power_tools_default_on_for_powerful_sessions_only() {
+    async fn power_tools_default_on_for_heavy_sessions_only() {
         let dir = tempdir().unwrap();
         let workspace = tempdir().unwrap();
         let app = router(test_state(dir.path()).await);
@@ -20664,69 +20832,66 @@ mod tests {
             &app,
             "PUT",
             "/api/v1/preferences/agent",
-            json!({ "default_runtime_id": "powerful", "power_tools": ["web_search"] }),
+            json!({ "default_runtime_id": "heavy", "power_tools": ["web_search"] }),
         )
         .await;
 
-        let (_, simple_session) = json_request(
+        let (_, light_session) = json_request(
             &app,
             "POST",
             "/api/v1/agent/sessions",
             json!({
                 "workspace_path": workspace.path().display().to_string(),
                 "model": "gguf:test",
-                "runtime_id": "simple"
+                "runtime_id": "light"
             }),
         )
         .await;
-        let simple_tools = simple_session["enabled_tools"]
+        let light_tools = light_session["enabled_tools"]
             .as_array()
             .expect("stored tool list");
-        // Simple mode is the pi-shaped core and nothing else.
-        let expected: Vec<Value> = crate::agent_tools::SIMPLE_TOOLS
+        // Light mode is the pi-shaped core and nothing else.
+        let expected: Vec<Value> = crate::agent_tools::LIGHT_TOOLS
             .iter()
             .map(|name| json!(name))
             .collect();
-        assert_eq!(simple_tools, &expected);
+        assert_eq!(light_tools, &expected);
         assert!(
-            !simple_tools.iter().any(|entry| entry == "web_search"),
-            "simple mode must not expose power tools"
+            !light_tools.iter().any(|entry| entry == "web_search"),
+            "light mode must not expose power tools"
         );
         assert!(
-            simple_tools.iter().any(|entry| entry == "spawn_subagent"),
-            "simple mode must expose delegation"
+            light_tools.iter().any(|entry| entry == "spawn_subagent"),
+            "light mode must expose delegation"
         );
 
-        let (_, powerful_session) = json_request(
+        let (_, heavy_session) = json_request(
             &app,
             "POST",
             "/api/v1/agent/sessions",
             json!({
                 "workspace_path": workspace.path().display().to_string(),
                 "model": "gguf:test",
-                "runtime_id": "powerful"
+                "runtime_id": "heavy"
             }),
         )
         .await;
-        let powerful_tools = powerful_session["enabled_tools"]
+        let heavy_tools = heavy_session["enabled_tools"]
             .as_array()
             .expect("stored tool list");
-        assert!(powerful_tools.iter().any(|entry| entry == "web_search"));
-        // Powerful mode is a superset of Simple mode.
-        for name in simple_tools {
-            assert!(
-                powerful_tools.contains(name),
-                "{name} missing from powerful"
-            );
+        assert!(heavy_tools.iter().any(|entry| entry == "web_search"));
+        // Heavy mode is a superset of Light mode.
+        for name in light_tools {
+            assert!(heavy_tools.contains(name), "{name} missing from heavy");
         }
-        assert!(powerful_tools.iter().any(|entry| entry == "git_status"));
-        assert!(powerful_tools.iter().any(|entry| entry == "spawn_subagent"));
+        assert!(heavy_tools.iter().any(|entry| entry == "git_status"));
+        assert!(heavy_tools.iter().any(|entry| entry == "spawn_subagent"));
         assert!(
-            !powerful_tools.iter().any(|entry| entry == "web_fetch"),
+            !heavy_tools.iter().any(|entry| entry == "web_fetch"),
             "only the enabled power tools are on by default"
         );
 
-        // Explicitly asking for a power tool on a simple session is refused.
+        // Explicitly asking for a power tool on a light session is refused.
         let (status, body) = json_request(
             &app,
             "POST",
@@ -20734,7 +20899,7 @@ mod tests {
             json!({
                 "workspace_path": workspace.path().display().to_string(),
                 "model": "gguf:test",
-                "runtime_id": "simple",
+                "runtime_id": "light",
                 "enabled_tools": ["bash", "web_search"]
             }),
         )
@@ -20746,7 +20911,7 @@ mod tests {
             &app,
             "PUT",
             "/api/v1/preferences/agent",
-            json!({ "default_runtime_id": "simple" }),
+            json!({ "default_runtime_id": "light" }),
         )
         .await;
         let (status, narrowed) = json_request(
@@ -20761,7 +20926,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{narrowed}");
-        assert_eq!(narrowed["runtime_id"], "simple");
+        assert_eq!(narrowed["runtime_id"], "light");
         assert_eq!(narrowed["enabled_tools"], json!(["bash", "read"]));
         // So is any Brazier tool outside the pi-shaped core.
         let (status, body) = json_request(
@@ -20771,7 +20936,7 @@ mod tests {
             json!({
                 "workspace_path": workspace.path().display().to_string(),
                 "model": "gguf:test",
-                "runtime_id": "simple",
+                "runtime_id": "light",
                 "enabled_tools": ["bash", "git_status"]
             }),
         )
@@ -21237,7 +21402,7 @@ done
             json!({
                 "workspace_path": workspace.path().display().to_string(),
                 "model": "gguf:test",
-                "runtime_id": "powerful"
+                "runtime_id": "heavy"
             }),
         )
         .await;

@@ -1365,6 +1365,85 @@ impl Database {
                 .await?;
             tx.commit().await?;
         }
+        if version < 27 {
+            let mut tx = self.pool.begin().await?;
+            for (table, column, sql) in [
+                (
+                    "messages",
+                    "parent_id",
+                    "CREATE INDEX IF NOT EXISTS messages_parent_id ON messages(parent_id)",
+                ),
+                (
+                    "memories",
+                    "source_conversation_id",
+                    "CREATE INDEX IF NOT EXISTS memories_source_conversation_id ON memories(source_conversation_id)",
+                ),
+                (
+                    "agent_artifacts",
+                    "session_id",
+                    "CREATE INDEX IF NOT EXISTS agent_artifacts_session_id ON agent_artifacts(session_id)",
+                ),
+                (
+                    "message_attachments",
+                    "sha256",
+                    "CREATE INDEX IF NOT EXISTS message_attachments_sha256 ON message_attachments(sha256)",
+                ),
+            ] {
+                let has_column: i64 = sqlx::query_scalar(&format!(
+                    "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?"
+                ))
+                .bind(column)
+                .fetch_one(&mut *tx)
+                .await?;
+                if has_column > 0 {
+                    sqlx::query(sql).execute(&mut *tx).await?;
+                }
+            }
+            let has_sessions: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'agent_sessions'",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if has_sessions > 0 {
+                sqlx::query(
+                    "UPDATE agent_sessions SET runtime_id = 'light' WHERE runtime_id = 'simple'",
+                )
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE agent_sessions SET runtime_id = 'heavy' WHERE runtime_id = 'powerful'",
+                )
+                .execute(&mut *tx)
+                .await?;
+            }
+            let has_prefs: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'application_preferences'",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if has_prefs > 0 {
+                sqlx::query(
+                    "UPDATE application_preferences
+                     SET value_json = json_set(value_json, '$.default_runtime_id', 'light')
+                     WHERE key = 'agent'
+                       AND json_extract(value_json, '$.default_runtime_id') = 'simple'",
+                )
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE application_preferences
+                     SET value_json = json_set(value_json, '$.default_runtime_id', 'heavy')
+                     WHERE key = 'agent'
+                       AND json_extract(value_json, '$.default_runtime_id') = 'powerful'",
+                )
+                .execute(&mut *tx)
+                .await?;
+            }
+            sqlx::query("INSERT OR IGNORE INTO schema_migrations(version) VALUES (27)")
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
 
         Ok(())
     }
@@ -2646,13 +2725,13 @@ mod tests {
         assert_eq!(
             ids,
             vec![
-                ("s1".to_owned(), "simple".to_owned()),
-                ("s2".to_owned(), "simple".to_owned())
+                ("s1".to_owned(), "light".to_owned()),
+                ("s2".to_owned(), "light".to_owned())
             ]
         );
         assert_eq!(
             db.application_preference("agent").await.unwrap(),
-            Some(json!({ "default_runtime_id": "simple" }))
+            Some(json!({ "default_runtime_id": "light" }))
         );
     }
 

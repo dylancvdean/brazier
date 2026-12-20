@@ -231,7 +231,7 @@ impl Job {
     pub fn operation_key(&self) -> String {
         use crate::workspace::Action as A;
         match self {
-            Job::Work(A::Visit(page)) => format!("visit:{}", page.label()),
+            Job::Work(A::Visit(page)) => format!("visit:{page:?}"),
             Job::Work(A::Download(kind, id)) => format!("download:{kind}:{id}"),
             Job::Work(A::Transfer(src, dst)) => format!("transfer:{src}:{dst}"),
             Job::Work(A::Generate(kind, ..)) => format!("generate:{kind}"),
@@ -254,7 +254,7 @@ impl Job {
 fn action_key(action: &crate::workspace::Action) -> String {
     use crate::workspace::Action as A;
     match action {
-        A::Visit(page) => format!("visit:{}", page.label()),
+        A::Visit(page) => format!("visit:{page:?}"),
         A::Generate(kind, ..) => format!("generate:{kind}"),
         A::Voice(_) => "voice".into(),
         A::Dictate(_) | A::Transcribe(_) => "dictate".into(),

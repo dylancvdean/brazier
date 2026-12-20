@@ -394,17 +394,52 @@ pub fn resolve_python_for_model(
     None
 }
 
-fn python_has_module(python: &Path, module: &str) -> bool {
-    if !python.is_file() {
+type ProbeEntry = (std::time::Instant, Option<std::time::SystemTime>, bool);
+type PythonProbeMap = std::collections::HashMap<(PathBuf, &'static str), ProbeEntry>;
+
+fn python_probe_cache() -> &'static std::sync::Mutex<PythonProbeMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<PythonProbeMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+const PYTHON_PROBE_TTL: Duration = Duration::from_secs(30);
+
+/// Clear cached Python backend probe results (e.g. after installing or removing
+/// a runtime or changing runtime settings).
+pub fn invalidate_probe_cache() {
+    if let Ok(mut cache) = python_probe_cache().lock() {
+        cache.clear();
+    }
+}
+
+fn python_has_module(python: &Path, module: &'static str) -> bool {
+    let Ok(meta) = std::fs::metadata(python) else {
+        return false;
+    };
+    if !meta.is_file() {
         return false;
     }
-    crate::runtime_process::std_command(python)
+    let mtime = meta.modified().ok();
+    let key = (python.to_path_buf(), module);
+    if let Ok(cache) = python_probe_cache().lock()
+        && let Some((checked_at, cached_mtime, result)) = cache.get(&key)
+        && checked_at.elapsed() < PYTHON_PROBE_TTL
+        && *cached_mtime == mtime
+    {
+        return *result;
+    }
+    let result = crate::runtime_process::std_command(python)
         .args(["-c", &format!("import {module}")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|status| status.success())
+        .is_ok_and(|status| status.success());
+    if let Ok(mut cache) = python_probe_cache().lock() {
+        cache.insert(key, (std::time::Instant::now(), mtime, result));
+    }
+    result
 }
 
 /// Detect whether a Python env provides vLLM-Omni or Fish-MLX.
@@ -423,20 +458,27 @@ pub fn python_appears_runnable(python: &Path) -> bool {
     detect_backend(python).is_some()
 }
 
+/// Check realtime voice availability from an already-detected backend, avoiding
+/// redundant interpreter probes.
+pub fn realtime_voice_available_for_backend(
+    backend: Option<VoiceBackend>,
+    model: Option<&Path>,
+) -> bool {
+    match backend {
+        Some(VoiceBackend::VllmOmni) => model.is_none_or(Path::is_dir),
+        Some(VoiceBackend::FishMlx) => model.is_some_and(Path::is_dir),
+        None => false,
+    }
+}
+
 /// Whether realtime speech-to-speech looks usable with the given (already
 /// resolved) Python interpreter and, optionally, a local model snapshot.
 ///
 /// vLLM-Omni can fetch its default checkpoint on first launch; Fish MLX
 /// requires a downloaded local snapshot.
 pub fn realtime_voice_available(python: Option<&Path>, model: Option<&Path>) -> bool {
-    let Some(python) = python else {
-        return false;
-    };
-    match detect_backend(python) {
-        Some(VoiceBackend::VllmOmni) => model.is_none_or(Path::is_dir),
-        Some(VoiceBackend::FishMlx) => model.is_some_and(Path::is_dir),
-        None => false,
-    }
+    let backend = python.and_then(detect_backend);
+    realtime_voice_available_for_backend(backend, model)
 }
 
 // ---------------------------------------------------------------------------

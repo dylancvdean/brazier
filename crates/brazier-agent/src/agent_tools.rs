@@ -46,13 +46,13 @@ pub fn definitions_with(flag: &PackFlag) -> Value {
                 } else {
                     "sandbox"
                 },
-                // Power tools are the optional "Powerful" mode surface. Simple
+                // Power tools are the optional "Heavy" mode surface. Light
                 // mode never exposes them; the Manage → Agent page toggles them.
                 "power_tool": POWER_TOOLS.contains(&name),
                 // The pi-shaped core.
                 "pi_tool": PI_TOOLS.contains(&name),
-                // Offered in Simple mode. Everything else needs Powerful mode.
-                "simple_tool": SIMPLE_TOOLS.contains(&name),
+                // Offered in Light mode. Everything else needs Heavy mode.
+                "light_tool": LIGHT_TOOLS.contains(&name),
                 // Never on by default; the user enables it per session.
                 "opt_in": OPT_IN_TOOLS.contains(&name),
                 // Returns screenshots, so only a model with image input can use it.
@@ -173,9 +173,9 @@ pub const PI_LS_DEFAULT_LIMIT: usize = 500;
 /// tuned on pi sees the interface it was tuned on. Order is pi's.
 pub const PI_TOOLS: &[&str] = &["read", "bash", "edit", "write", "grep", "find", "ls"];
 
-/// Everything Simple mode offers: the pi core, the sandbox permission tool,
+/// Everything Light mode offers: the pi core, the sandbox permission tool,
 /// and delegation so a task can split independent work without switching modes.
-pub const SIMPLE_TOOLS: &[&str] = &[
+pub const LIGHT_TOOLS: &[&str] = &[
     "read",
     "bash",
     "edit",
@@ -1044,7 +1044,7 @@ fn brazier_definitions() -> Vec<RawDefinition> {
                 vec!["query"],
             ),
         ),
-        // Power tools (Powerful mode). They run as host actions under the
+        // Power tools (Heavy mode). They run as host actions under the
         // policy broker, so each call is approval-gated.
         (
             "web_search",
@@ -1124,7 +1124,7 @@ fn brazier_definitions() -> Vec<RawDefinition> {
 /// Tools a session has only after the user turns them on, in either mode.
 pub const OPT_IN_TOOLS: &[&str] = &[crate::agent_computer::TOOL_NAME];
 
-/// Names of the optional "Powerful" mode tools. Simple mode never exposes them.
+/// Names of the optional "Heavy" mode tools. Light mode never exposes them.
 pub const POWER_TOOLS: &[&str] = &[
     "fs_read_many",
     "fs_tree",
@@ -1526,7 +1526,7 @@ mod tests {
             title: "task".to_owned(),
             workspace_path: Some("/ws".to_owned()),
             model: "gguf:test".to_owned(),
-            runtime_id: brazier_protocol::agent_types::AGENT_RUNTIME_SIMPLE.to_owned(),
+            runtime_id: brazier_protocol::agent_types::AGENT_RUNTIME_LIGHT.to_owned(),
             permission_mode: mode,
             permission_settings: AgentPermissionSettings::default(),
             enabled_tools: None,
@@ -1637,11 +1637,11 @@ mod tests {
                 .unwrap()
         };
         for name in SUBAGENT_CONTROLS {
-            assert_eq!(entry(name)["simple_tool"], false);
+            assert_eq!(entry(name)["light_tool"], false);
             assert_eq!(entry(name)["executes"], false);
             assert!(prompt_snippet(name).is_some());
         }
-        assert_eq!(entry("spawn_subagent")["simple_tool"], true);
+        assert_eq!(entry("spawn_subagent")["light_tool"], true);
         let spawn = &entry("spawn_subagent")["input_schema"]["properties"];
         assert_eq!(spawn["background"]["default"], false);
         assert_eq!(
@@ -1802,8 +1802,8 @@ mod tests {
         }
     }
 
-    fn simple_names() -> Vec<String> {
-        SIMPLE_TOOLS.iter().map(|name| (*name).to_owned()).collect()
+    fn light_names() -> Vec<String> {
+        LIGHT_TOOLS.iter().map(|name| (*name).to_owned()).collect()
     }
 
     #[test]
@@ -1811,7 +1811,7 @@ mod tests {
         let prompt = system_prompt(
             &session(AgentPermissionMode::Ask),
             &seatbelt(),
-            &simple_names(),
+            &light_names(),
         );
         assert!(prompt.starts_with(
             "You are a coding assistant running inside Brazier, a coding agent harness. Help \
@@ -1854,7 +1854,7 @@ mod tests {
         record.workspace_path = Some(workspace.display().to_string());
 
         std::fs::write(workspace.join("CLAUDE.md"), "Claude rules.\n").unwrap();
-        let prompt = system_prompt(&record, &seatbelt(), &simple_names());
+        let prompt = system_prompt(&record, &seatbelt(), &light_names());
         let path = std::fs::canonicalize(&workspace).unwrap().join("CLAUDE.md");
         assert!(prompt.contains(&format!(
             "<project_context>\nProject-specific instructions and guidelines:\n\n\
@@ -1865,7 +1865,7 @@ mod tests {
 
         // AGENTS.md wins over CLAUDE.md, as in pi.
         std::fs::write(workspace.join("AGENTS.md"), "\u{feff}Agent rules.").unwrap();
-        let prompt = system_prompt(&record, &seatbelt(), &simple_names());
+        let prompt = system_prompt(&record, &seatbelt(), &light_names());
         assert!(prompt.contains("\nAgent rules.\n</project_instructions>"));
         assert!(!prompt.contains("Claude rules."));
 
@@ -1877,7 +1877,7 @@ mod tests {
             std::fs::write(&outside, "Outside secret.").unwrap();
             std::fs::remove_file(workspace.join("AGENTS.md")).unwrap();
             std::os::unix::fs::symlink(&outside, workspace.join("AGENTS.md")).unwrap();
-            let prompt = system_prompt(&record, &seatbelt(), &simple_names());
+            let prompt = system_prompt(&record, &seatbelt(), &light_names());
             assert!(!prompt.contains("Outside secret."));
             assert!(prompt.contains("Claude rules."));
             std::fs::remove_file(&outside).unwrap();
@@ -1908,7 +1908,7 @@ mod tests {
         let components = system_prompt_components(
             &session(AgentPermissionMode::Ask),
             &seatbelt(),
-            &simple_names(),
+            &light_names(),
         );
         assert_eq!(components.len(), COMMON.len() + AGENT.len());
         for (name, _) in COMMON.iter().chain(AGENT) {
@@ -2002,21 +2002,21 @@ mod tests {
     }
 
     #[test]
-    fn simple_mode_is_the_pi_tools_plus_permission_requests_and_delegation() {
+    fn light_mode_is_the_pi_tools_plus_permission_requests_and_delegation() {
         let names = tool_names();
-        for name in SIMPLE_TOOLS {
+        for name in LIGHT_TOOLS {
             assert!(
                 names.iter().any(|known| known == name),
                 "{name} is not offered"
             );
             assert!(!POWER_TOOLS.contains(name), "{name} is a power tool");
         }
-        let extra: Vec<&&str> = SIMPLE_TOOLS
+        let extra: Vec<&&str> = LIGHT_TOOLS
             .iter()
             .filter(|name| !PI_TOOLS.contains(name))
             .collect();
         assert_eq!(extra, vec![&"request_permission", &"spawn_subagent"]);
-        // Every tool has a `<tools>` line, so Powerful mode's prompt lists its
+        // Every tool has a `<tools>` line, so Heavy mode's prompt lists its
         // whole superset.
         for name in &names {
             assert!(

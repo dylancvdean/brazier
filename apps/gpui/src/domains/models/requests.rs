@@ -106,7 +106,9 @@ async fn hub_files_data(api: &Daemon, repo: &str, engine: &str) -> Result<Value>
         hub_trust(api, repo)
     );
     let mut data = files?;
-    data["hardware"] = hardware.unwrap_or(Value::Null);
+    if let Ok(hw) = hardware {
+        data["hardware"] = hw;
+    }
     data["trust"] = trust.unwrap_or(Value::Null);
     data["engine"] = json!(engine);
     Ok(data)

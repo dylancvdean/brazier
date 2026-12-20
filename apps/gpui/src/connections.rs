@@ -1189,22 +1189,21 @@ impl Desktop {
             .when(!computer_name.is_empty(), |d| {
                 d.child(caption(format!("Computer name · {computer_name}"), cx))
             });
-        body = body.child(heading("Users"));
-        if items(&self.panel["users"]).any(|u| u["role"] == "member") {
-            body = body.child(notice(&text(&self.panel["warning"]), cx));
+        let mut users_card = section_card(cx).child(heading("Users"));
+        let host_warning = text(&self.panel["warning"]);
+        if items(&self.panel["users"]).any(|u| u["role"] == "member") && !host_warning.is_empty() {
+            users_card = users_card.child(notice(&host_warning, cx));
         }
-        let agent_warning = {
-            let warning = text(&self.panel["warning"]);
-            if warning.is_empty() {
-                "Enabling Agent access lets this member's paired devices edit files and run commands on this host. Only enable it for someone you trust.".to_owned()
-            } else {
-                warning
-            }
+        let agent_warning = if host_warning.is_empty() {
+            "Enabling Agent access lets this member's paired devices edit files and run commands on this host. Only enable it for someone you trust.".to_owned()
+        } else {
+            host_warning
         };
-        body = body.child(caption(
+        users_card = users_card.child(caption(
             "Remote computer and agent access: paired devices for a member can only reach this host's files, commands and desktop when you explicitly allow Agent access or Computer use. Removing a user deletes all of their data on this host.",
             cx,
         ));
+        let mut body = users_card;
         for (i, u) in items(&self.panel["users"]).enumerate() {
             let id = text(&u["id"]);
             let member = u["role"] == "member";
@@ -1435,18 +1434,27 @@ impl Desktop {
                 }
             }
         }
-        body.child(
+        let users_section = body.child(
             row()
                 .gap_2()
-                .child(div().flex_1().child(crate::ember::field(&c.new_user, cx)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(crate::ember::field(&c.new_user, cx)),
+                )
                 .child(
                     task("add-user", "Add User", Command::AddUser(user.clone()), cx)
                         .disabled(self.busy || user.is_empty()),
                 ),
-        )
-        .child(self.device_list(&self.panel, Page::Users, cx))
-        .child(identity)
-        .when(access.is_object(), |d| d.child(access_summary(&access, cx)))
+        );
+        column()
+            .w_full()
+            .gap(px(space::MD))
+            .child(identity)
+            .when(access.is_object(), |d| d.child(access_summary(&access, cx)))
+            .child(users_section)
+            .child(self.device_list(&self.panel, Page::Users, cx))
     }
 }
 

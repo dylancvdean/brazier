@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum Page {
     #[default]
     Chat,
@@ -89,7 +89,7 @@ impl Page {
 
 #[derive(Clone)]
 pub struct AgentSettings {
-    pub powerful: bool,
+    pub heavy: bool,
     pub permission_mode: &'static str,
     pub worktree: Option<bool>,
     pub enabled_tools: Option<Vec<String>>,
@@ -98,7 +98,7 @@ pub struct AgentSettings {
 impl Default for AgentSettings {
     fn default() -> Self {
         Self {
-            powerful: false,
+            heavy: false,
             permission_mode: "ask",
             worktree: None,
             enabled_tools: None,

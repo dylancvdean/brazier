@@ -357,6 +357,7 @@ impl Desktop {
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .capture_key_down(cx.listener(move |v, event: &KeyDownEvent, w, cx| {
                             let key = &event.keystroke;
                             if key.key == "enter"

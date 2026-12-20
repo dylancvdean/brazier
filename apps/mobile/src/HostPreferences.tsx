@@ -110,7 +110,7 @@ export function HostPreferences({ client, initial, onSaved, onClose }: {
               </ScrollView>
             </> : <TextInput style={[styles.input, kind === 'prompt' && styles.invite]} accessibilityLabel={label} editable={!busy}
               autoCapitalize="none" autoCorrect={false} multiline={kind === 'prompt'} secureTextEntry={kind === 'secret'}
-              placeholder={kind === 'secret' && values[key] ? 'Saved · leave blank to keep' : 'Default'}
+              placeholder={kind === 'secret' && (values[key] || (key === 'brave_api_key' && values.key_saved === true)) ? 'Saved · leave blank to keep' : 'Default'}
               value={String(value ?? '')} onChangeText={set} />}
           </View>;
         }) : null}

@@ -68,7 +68,7 @@ pub async fn run() -> Result<()> {
     let start = Instant::now();
     let sessions = "/api/v1/agent/sessions";
     let created=checked(api.request(Method::POST,sessions).json(&json!({
-        "title":"Package smoke","workspace_path":null,"model":"smoke:no-model","runtime_id":"simple","permission_mode":"sandbox-only"
+        "title":"Package smoke","workspace_path":null,"model":"smoke:no-model","runtime_id":"light","permission_mode":"sandbox-only"
     }))).await?.json::<Value>().await?;
     let id = created["id"].as_str().context("Missing session id")?;
     let opened = api.list(&format!("{sessions}/{id}/messages")).await;

@@ -406,9 +406,19 @@ pub struct CreateAgentSession {
 }
 
 /// Stock agent modes the daemon advertises.
-pub const AGENT_RUNTIME_SIMPLE: &str = "simple";
-pub const AGENT_RUNTIME_POWERFUL: &str = "powerful";
-pub const DEFAULT_AGENT_RUNTIME_ID: &str = AGENT_RUNTIME_SIMPLE;
+pub const AGENT_RUNTIME_LIGHT: &str = "light";
+pub const AGENT_RUNTIME_HEAVY: &str = "heavy";
+pub const DEFAULT_AGENT_RUNTIME_ID: &str = AGENT_RUNTIME_LIGHT;
+
+/// Normalize a current or legacy agent mode identifier (`simple` → `light`,
+/// `powerful` → `heavy`).
+pub fn normalize_agent_runtime_id(runtime_id: &str) -> Option<&'static str> {
+    match runtime_id.trim() {
+        AGENT_RUNTIME_LIGHT | "simple" => Some(AGENT_RUNTIME_LIGHT),
+        AGENT_RUNTIME_HEAVY | "powerful" => Some(AGENT_RUNTIME_HEAVY),
+        _ => None,
+    }
+}
 
 /// Partial session update. Absent fields keep their stored value.
 #[derive(Debug, Clone, Default, Deserialize)]

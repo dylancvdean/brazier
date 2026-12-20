@@ -13,7 +13,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use workspace::preferences::Change;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Engine,
     Chat,
@@ -74,6 +74,12 @@ pub struct Form {
     record: Option<automations::Record>,
     utc_offset: i32,
     pub(crate) pending_save: bool,
+}
+
+impl Form {
+    pub(crate) fn has_source(&self) -> bool {
+        self.original.as_object().is_some_and(|map| !map.is_empty())
+    }
 }
 
 fn display(value: &Value) -> String {
@@ -721,6 +727,19 @@ impl Desktop {
                     .when(
                         matches!(key, "default_chat_prompt" | "default_agent_prompt"),
                         |d| {
+                            let default_prompt = if key == "default_agent_prompt" {
+                                text(&form.original["factory_agent_prompt"])
+                            } else {
+                                let from_host = text(&form.original["factory_chat_prompt"]);
+                                if from_host.is_empty() {
+                                    brazier_protocol::prompts::DEFAULT_CHAT.to_owned()
+                                } else {
+                                    from_host
+                                }
+                            };
+                            let current_prompt = form.areas[key].read(cx).value().to_string();
+                            let at_default =
+                                default_prompt.is_empty() || current_prompt == default_prompt;
                             d.child(Self::prompt_options(
                                 self.busy,
                                 &form.areas[key],
@@ -729,15 +748,14 @@ impl Desktop {
                             ))
                             .child(
                                 control("restore-system-prompt", "Restore default", false, cx)
-                                    .disabled(self.busy)
+                                    .disabled(self.busy || at_default)
                                     .on_click(cx.listener(move |v, _, w, cx| {
-                                        let default = if key == "default_agent_prompt" {
-                                            text(&v.settings.original["factory_agent_prompt"])
-                                        } else {
-                                            brazier_protocol::prompts::DEFAULT_CHAT.to_owned()
-                                        };
+                                        if default_prompt.is_empty() {
+                                            return;
+                                        }
+                                        let value = default_prompt.clone();
                                         v.settings.areas[key]
-                                            .update(cx, |area, cx| area.set_value(default, w, cx));
+                                            .update(cx, |area, cx| area.set_value(value, w, cx));
                                         cx.notify();
                                     })),
                             )
@@ -1110,7 +1128,7 @@ impl Desktop {
                         content = content.child(divided(row, &mut first, cx));
                     }
                     div().child(caption(
-                        "Defaults for new Powerful tasks. Each task can change its own set in the Session tools menu.",
+                        "Defaults for new Heavy tasks. Each task can change its own set in the Session tools menu.",
                         cx,
                     ))
                 }
@@ -1568,7 +1586,7 @@ impl Desktop {
                 )
                 .child(task(
                     "computer",
-                    "Permissions and sessions",
+                    "View sessions",
                     Command::Visit(Page::Computer),
                     cx,
                 ))
@@ -1992,7 +2010,6 @@ impl Desktop {
             row()
                 .flex_wrap()
                 .gap(px(space::SM))
-                .flex_wrap()
                 .child(task(
                     "computer-setup-check",
                     "Check again",
@@ -2074,7 +2091,7 @@ impl Desktop {
             card = card.child(crate::domains::computer::mac_settings_links(cx));
         } else if platform == "linux" {
             card = card.child(hint(
-                "Linux: X11 needs no extra grant in the logged-in session. Wayland uses the desktop portal and may need the Input Guard keyboard safety fallback on the Computer Use page.",
+                "Linux: X11 needs no extra grant in the logged-in session. Wayland uses the desktop portal and may need the Input Guard keyboard safety fallback below.",
                 cx,
             ));
         }
@@ -2085,36 +2102,110 @@ impl Desktop {
                 cx,
             ));
         }
-        card.child(
-            row()
-                .flex_wrap()
-                .gap(px(space::SM))
-                .when(local_control, |t| {
-                    t.child(
+        card = card
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(space::SM))
+                    .when(local_control, |t| {
+                        t.child(
+                            task(
+                                "settings-request-computer-permissions",
+                                "Request OS permissions",
+                                Command::RequestComputerOsPermissions,
+                                cx,
+                            )
+                            .disabled(self.busy),
+                        )
+                    })
+                    .child(
                         task(
-                            "settings-request-computer-permissions",
-                            "Request OS permissions",
-                            Command::RequestComputerOsPermissions,
+                            "settings-check-computer-permissions",
+                            "Check again",
+                            Command::Visit(Page::Preferences(Section::Computer)),
                             cx,
                         )
                         .disabled(self.busy),
                     )
-                })
-                .child(
-                    task(
-                        "settings-check-computer-permissions",
-                        "Check again",
-                        Command::Visit(Page::Preferences(Section::Computer)),
+                    .when(local_control, |t| {
+                        t.child(
+                            task(
+                                "settings-revoke-desktop",
+                                "Revoke desktop access",
+                                Command::RevokeDesktop,
+                                cx,
+                            )
+                            .disabled(self.busy),
+                        )
+                    })
+                    .child(task(
+                        "settings-open-computer",
+                        "Open Computer Use",
+                        Command::Visit(Page::Computer),
                         cx,
-                    )
-                    .disabled(self.busy),
-                )
-                .child(task(
-                    "settings-open-computer",
-                    "Open Computer Use",
-                    Command::Visit(Page::Computer),
+                    )),
+            )
+            .child(hint(
+                "Desktop screenshots show your whole screen. Hide sensitive windows. Esc stops control independently of the app. Each run or Continued run is limited to 12 steps or 10 minutes.",
+                cx,
+            ));
+        let guard = &self.panel["input_guard"];
+        if guard["supported"] == true {
+            let (status, setup_label) = match (
+                guard["installed"] == true,
+                guard["ready"] == true,
+                guard["current"] == true,
+            ) {
+                (false, _, _) => ("Not installed", Some("Install")),
+                (true, false, _) => ("Needs repair", Some("Repair")),
+                (true, true, false) => ("Update available", Some("Update")),
+                (true, true, true) => ("Ready", None),
+            };
+            card = card
+                .child(card_heading("Keyboard safety fallback (Input Guard)"))
+                .child(caption(
+                    "Used when the Wayland portal cannot register the emergency shortcut. It recognizes only Ctrl+Shift+Esc while Computer Use is active.",
                     cx,
-                )),
-        )
+                ))
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap(px(space::SM))
+                        .child(crate::ember::badge(
+                            status,
+                            if setup_label.is_none() {
+                                crate::ember::Tone::Success
+                            } else {
+                                crate::ember::Tone::Warning
+                            },
+                            cx,
+                        ))
+                        .when_some(guard["version"].as_str(), |d, version| {
+                            d.child(caption(format!("Version {version}"), cx))
+                        }),
+                )
+                .child(caption(text(&guard["detail"]), cx))
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap(px(space::SM))
+                        .when_some(setup_label, |d, label| {
+                            d.child(
+                                task("setup-input-guard", label, Command::SetupInputGuard, cx)
+                                    .disabled(self.busy),
+                            )
+                        })
+                        .child(
+                            task(
+                                "check-input-guard",
+                                "Check status",
+                                Command::Visit(Page::Preferences(Section::Computer)),
+                                cx,
+                            )
+                            .disabled(self.busy),
+                        ),
+                );
+        }
+        card
     }
 }

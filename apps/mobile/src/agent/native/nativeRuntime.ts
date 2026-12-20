@@ -84,10 +84,10 @@ const BASE_DESCRIPTOR = {
 } as const
 
 function descriptorFor(runtimeId: string): AgentRuntimeDescriptor {
-  if (runtimeId === 'powerful') {
-    return { id: 'powerful', name: 'Powerful', ...BASE_DESCRIPTOR }
+  if (runtimeId === 'heavy' || runtimeId === 'powerful') {
+    return { id: 'heavy', name: 'Heavy', ...BASE_DESCRIPTOR }
   }
-  return { id: 'simple', name: 'Simple', ...BASE_DESCRIPTOR }
+  return { id: 'light', name: 'Light', ...BASE_DESCRIPTOR }
 }
 
 /** True when a tool can safely execute concurrently alongside adjacent read-only calls. */
@@ -1471,7 +1471,7 @@ export class NativeAgentRuntime implements AgentRuntime {
   private sharedSlotChain = Promise.resolve()
   private sandbox?: SandboxDescription
 
-  constructor(broker: BrokerClient, runtimeId = 'simple') {
+  constructor(broker: BrokerClient, runtimeId = 'light') {
     this.broker = broker
     this.descriptor = descriptorFor(runtimeId)
   }
@@ -1615,13 +1615,13 @@ export class NativeAgentRuntime implements AgentRuntime {
 
     const catalog = await this.broker.tools()
     const parentToolNames = parentState.enabledTools ?? catalog.map((tool) => tool.name)
-    // A child is a new session in the parent's mode. A Simple parent from
-    // before that mode was narrowed may hold tools a new Simple session cannot.
+    // A child is a new session in the parent's mode. A Light parent from
+    // before that mode was narrowed may hold tools a new Light session cannot.
     // A daemon from before the narrowing marks no core and refuses nothing.
     const narrowed =
-      this.descriptor.id !== 'powerful' && catalog.some((tool) => tool.simpleTool === true)
+      this.descriptor.id !== 'heavy' && catalog.some((tool) => tool.lightTool === true)
     const offered = (tool: AgentToolDefinition): boolean =>
-      !narrowed || tool.simpleTool === true || tool.name.startsWith('mcp/')
+      !narrowed || tool.lightTool === true || tool.name.startsWith('mcp/')
     const childTools = catalog.filter(
       (tool) => childEnabledTools(parentToolNames).includes(tool.name) && offered(tool)
     )

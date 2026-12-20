@@ -4734,7 +4734,7 @@ fn agent_sidebar_search_matches_metadata() {
         "id": "s1",
         "title": "Fix authentication",
         "workspace_path": "/repo/web",
-        "runtime_id": "powerful",
+        "runtime_id": "heavy",
         "last_run_status": "failed",
         "runtime_metadata": {"worktree": {"branch": "fix-login", "source_path": "/repo/web"}}
     });
@@ -4744,7 +4744,7 @@ fn agent_sidebar_search_matches_metadata() {
     ));
     assert!(crate::panels::agent_session_matches(
         &session,
-        "powerful web fix-login"
+        "heavy web fix-login"
     ));
     assert!(!crate::panels::agent_session_matches(&session, "billing"));
     let other = json!({"title": "Write tests", "last_run_status": "completed"});
@@ -4777,7 +4777,8 @@ async fn delegation_tree_stays_open_across_child_and_parent_visits(cx: &mut Test
                 assert_eq!(v.agent_subagents.len(), 2);
             }
         });
-    }).await;
+    })
+    .await;
 }
 
 #[gpui_kit::test]

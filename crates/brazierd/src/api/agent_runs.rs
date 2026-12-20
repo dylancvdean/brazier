@@ -407,8 +407,12 @@ async fn events(
                 continue;
             }
             for row in rows {
-                let kind = row["type"].as_str().expect("durable event type");
-                after = row["sequence"].as_i64().expect("durable event sequence");
+                let (Some(kind), Some(seq)) = (row["type"].as_str(), row["sequence"].as_i64())
+                else {
+                    tracing::warn!(%run_id, "skipping malformed durable agent event");
+                    continue;
+                };
+                after = seq;
                 yield Ok(Event::default().id(after.to_string()).event(kind).data(row.to_string()));
             }
         }
@@ -1155,11 +1159,17 @@ impl Runner<'_> {
                     break;
                 }
                 for event in events {
-                    after = event["sequence"].as_i64().expect("durable event sequence");
+                    let (Some(kind), Some(seq)) =
+                        (event["type"].as_str(), event["sequence"].as_i64())
+                    else {
+                        tracing::warn!(run_id = %self.run.id, "skipping malformed durable agent event on resume");
+                        continue;
+                    };
+                    after = seq;
                     self.summary
                         .get_mut()
-                        .expect("run summary lock")
-                        .observe(event["type"].as_str().expect("durable event type"), &event);
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .observe(kind, &event);
                 }
             }
         }

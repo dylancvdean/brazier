@@ -28,8 +28,8 @@ pub struct ToolSpec {
 /// refused before it reaches an executor.
 #[rustfmt::skip]
 pub const TOOL_SPECS: &[ToolSpec] = &[
-    // The pi-shaped core: the whole Simple mode surface, and the base of
-    // Powerful mode. Names and arguments follow pi's coding agent.
+    // The pi-shaped core: the whole Light mode surface, and the base of
+    // Heavy mode. Names and arguments follow pi's coding agent.
     ToolSpec { name: "read", risk: ToolRiskLevel::Read, executes: false, needs_workspace: true },
     ToolSpec { name: "bash", risk: ToolRiskLevel::Execute, executes: true, needs_workspace: true },
     ToolSpec { name: "edit", risk: ToolRiskLevel::Write, executes: false, needs_workspace: true },
@@ -88,7 +88,7 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec { name: "knowledge_read", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
     ToolSpec { name: "knowledge_query", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
     ToolSpec { name: "knowledge_entity", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
-    // Power tools: the optional "Powerful" mode surface. They run as host
+    // Power tools: the optional "Heavy" mode surface. They run as host
     // actions (see `is_host_tool`), so approvals gate them.
     ToolSpec { name: "web_search", risk: ToolRiskLevel::Execute, executes: true, needs_workspace: false },
     ToolSpec { name: "web_fetch", risk: ToolRiskLevel::Execute, executes: true, needs_workspace: false },
@@ -118,12 +118,12 @@ pub fn is_mcp_tool_name(name: &str) -> bool {
         .is_some_and(|(server, tool)| !server.is_empty() && !tool.is_empty())
 }
 
-/// The optional "Powerful" mode tools that reach the network.
+/// The optional "Heavy" mode tools that reach the network.
 pub fn is_network_tool(name: &str) -> bool {
     matches!(name, "web_search" | "web_fetch")
 }
 
-/// The optional "Powerful" mode tools that run as host actions: web tools need
+/// The optional "Heavy" mode tools that run as host actions: web tools need
 /// real egress, and the language server must see the user's toolchain installs
 /// (Bubblewrap hides `$HOME`, so a sandboxed run cannot reach them). Approvals
 /// gate each call and sandbox-only mode refuses them.
@@ -877,15 +877,33 @@ pub fn normalize(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !normalized.pop() {
+            Component::ParentDir => match normalized.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    normalized.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir | Component::CurDir) => {
                     normalized.push("..");
                 }
-            }
+            },
             other => normalized.push(other.as_os_str()),
         }
     }
     normalized
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn fold_path_for_containment(path: &Path) -> PathBuf {
+    let mut folded = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => {
+                folded.push(part.to_string_lossy().to_lowercase());
+            }
+            other => folded.push(other.as_os_str()),
+        }
+    }
+    folded
 }
 
 /// True when `path` is `root` or sits under it. Both sides are normalized
@@ -893,7 +911,16 @@ pub fn normalize(path: &Path) -> PathBuf {
 pub fn is_inside(path: &Path, root: &Path) -> bool {
     let path = normalize(path);
     let root = normalize(root);
-    path == root || path.starts_with(&root)
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let path = fold_path_for_containment(&path);
+        let root = fold_path_for_containment(&root);
+        path == root || path.starts_with(&root)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        path == root || path.starts_with(&root)
+    }
 }
 
 #[cfg(test)]
@@ -1708,8 +1735,22 @@ mod tests {
             resolve_path(Some(Path::new("/ws")), "../secret"),
             PathBuf::from("/secret")
         );
+        assert_eq!(
+            normalize(Path::new("../../etc/passwd")),
+            PathBuf::from("../../etc/passwd")
+        );
+        assert_eq!(
+            normalize(Path::new("../../../a/../b")),
+            PathBuf::from("../../../b")
+        );
+        assert_eq!(normalize(Path::new("/../../etc")), PathBuf::from("/etc"));
         assert!(is_inside(Path::new("/ws/a/b"), Path::new("/ws")));
         assert!(is_inside(Path::new("/ws"), Path::new("/ws")));
         assert!(!is_inside(Path::new("/wsx/a"), Path::new("/ws")));
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        assert!(is_inside(
+            Path::new("/Users/me/.SSH/id_rsa"),
+            Path::new("/Users/me/.ssh")
+        ));
     }
 }

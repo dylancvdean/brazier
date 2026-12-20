@@ -100,7 +100,7 @@ export type AgentCapabilitiesResponse = {
 
 export type AgentPreferenceResponse = {
   default_runtime_id: string
-  /** Power tools enabled for Powerful mode, by name. */
+  /** Power tools enabled for Heavy mode, by name. */
   power_tools?: string[]
 }
 
@@ -462,6 +462,7 @@ export class BrokerClient {
         needs_workspace: boolean
         default_environment: AgentEnvironment
         power_tool?: boolean
+        light_tool?: boolean
         simple_tool?: boolean
         opt_in?: boolean
       }>
@@ -476,7 +477,7 @@ export class BrokerClient {
       needsWorkspace: entry.needs_workspace,
       defaultEnvironment: entry.default_environment,
       powerTool: entry.power_tool ?? false,
-      simpleTool: entry.simple_tool ?? false,
+      lightTool: entry.light_tool ?? entry.simple_tool ?? false,
       optIn: entry.opt_in ?? false
     }))
   }

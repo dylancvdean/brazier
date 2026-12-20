@@ -614,8 +614,8 @@ impl Runner<'_> {
             .filter_map(Value::as_str)
             .filter(|name| {
                 !is_control(name)
-                    && (parent.runtime_id == crate::agent_types::AGENT_RUNTIME_POWERFUL
-                        || is_simple_mode_tool(name))
+                    && (parent.runtime_id == crate::agent_types::AGENT_RUNTIME_HEAVY
+                        || is_light_mode_tool(name))
             })
             .filter(|name| !batch.role.read_only() || read_only_tool(name));
         let tools = subagent::child_tools(names);

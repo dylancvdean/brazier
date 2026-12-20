@@ -80,6 +80,8 @@ pub struct AppState {
 impl AppState {
     pub async fn invalidate_runtimes_cache(&self) {
         *self.runtimes_cache.lock().await = None;
+        voice::invalidate_probe_cache();
+        streaming_asr::invalidate_probe_cache();
     }
 
     pub async fn invalidate_models_cache(&self) {

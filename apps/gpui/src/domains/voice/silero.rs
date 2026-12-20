@@ -604,4 +604,164 @@ mod tests {
         assert!(diagnostics.max_queue_lag_ms >= diagnostics.p95_queue_lag_ms);
         assert_eq!(MODEL_SHA256.len(), 64);
     }
+
+    #[test]
+    fn synthetic_noise_corpus_meets_qualification_budgets() {
+        use sha2::{Digest as _, Sha256};
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let corpus_bytes =
+            std::fs::read(root.join("qualification/voice/synthetic-noise-corpus.json"))
+                .expect("read synthetic noise corpus");
+        let corpus: serde_json::Value =
+            serde_json::from_slice(&corpus_bytes).expect("parse synthetic noise corpus");
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("qualification/beta-manifest.json"))
+                .expect("read beta manifest"),
+        )
+        .expect("parse beta manifest");
+
+        let model_sha256 = hex::encode(Sha256::digest(MODEL_BYTES));
+        assert_eq!(
+            model_sha256, MODEL_SHA256,
+            "bundled Silero VAD v5 SHA-256 mismatch"
+        );
+        let corpus_sha256 = hex::encode(Sha256::digest(&corpus_bytes));
+
+        let sample_rate = corpus["sample_rate"].as_u64().unwrap_or(16_000) as usize;
+        let window_samples = corpus["window_samples"].as_u64().unwrap_or(512) as usize;
+        let window_ms = (window_samples as f64 / sample_rate as f64) * 1_000.0;
+        let model = SileroVadModel::shared().expect("bundled Silero VAD model loads");
+
+        let mut inference_times = Vec::new();
+        let mut queue_lags = Vec::new();
+        let mut scene_results = Vec::new();
+        let mut false_sustained = 0usize;
+        let mut noise_seconds = 0.0f64;
+
+        for scene in corpus["scenes"].as_array().expect("corpus scenes array") {
+            let id = scene["id"].as_str().unwrap_or("unknown");
+            let kind = scene["kind"].as_str().unwrap_or("silence");
+            let duration_seconds = scene["duration_seconds"].as_f64().unwrap_or(20.0);
+            let amplitude = scene["amplitude"].as_f64().unwrap_or(0.0);
+            let frequency_hz = scene["frequency_hz"].as_f64().unwrap_or(60.0);
+            let interval_ms = scene["interval_ms"].as_f64().unwrap_or(180.0);
+            let mut rng_state = scene["seed"].as_u64().unwrap_or(1) as u32;
+            let mut next_rand = || -> f64 {
+                rng_state ^= rng_state << 13;
+                rng_state ^= rng_state >> 17;
+                rng_state ^= rng_state << 5;
+                f64::from(rng_state) / f64::from(u32::MAX)
+            };
+
+            let frames = ((duration_seconds * sample_rate as f64) / window_samples as f64).ceil()
+                as usize;
+            let mut state: VadState = [0.0; STATE_LEN];
+            let mut speech_run_ms = 0.0f64;
+            let mut interruption_latched = false;
+            let mut scene_false_sustained = 0usize;
+            let mut simulated_queue_lag_ms = 0.0f64;
+            let mut max_probability = 0.0f32;
+
+            for frame_index in 0..frames {
+                let mut frame = vec![0.0f32; window_samples];
+                for (index, sample) in frame.iter_mut().enumerate() {
+                    let sample_index = frame_index * window_samples + index;
+                    let seconds = sample_index as f64 / sample_rate as f64;
+                    let value = match kind {
+                        "white-noise" => (next_rand() * 2.0 - 1.0) * amplitude,
+                        "hum" => {
+                            (seconds * std::f64::consts::TAU * frequency_hz).sin() * amplitude
+                        }
+                        "impulses" => {
+                            let interval = ((interval_ms / 1_000.0) * sample_rate as f64)
+                                .round()
+                                .max(1.0) as usize;
+                            let phase = sample_index % interval;
+                            if phase < 80 {
+                                (next_rand() * 2.0 - 1.0)
+                                    * amplitude
+                                    * (-(phase as f64) / 12.0).exp()
+                            } else {
+                                0.0
+                            }
+                        }
+                        "harmonic-noise" => {
+                            let carrier = (seconds * std::f64::consts::TAU * 180.0).sin()
+                                + 0.5 * (seconds * std::f64::consts::TAU * 360.0).sin()
+                                + 0.25 * (seconds * std::f64::consts::TAU * 720.0).sin();
+                            let env_sin = (seconds * std::f64::consts::PI * 3.0).sin();
+                            let envelope = 0.4 + 0.6 * env_sin * env_sin;
+                            (carrier * envelope + (next_rand() * 2.0 - 1.0) * 0.2) * amplitude
+                        }
+                        _ => 0.0,
+                    };
+                    *sample = value as f32;
+                }
+                let started = Instant::now();
+                let probability = model
+                    .process(&mut state, &frame)
+                    .expect("Silero VAD inference succeeds");
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
+                inference_times.push(elapsed_ms);
+                simulated_queue_lag_ms = (simulated_queue_lag_ms + elapsed_ms - window_ms).max(0.0);
+                queue_lags.push(simulated_queue_lag_ms);
+                max_probability = max_probability.max(probability);
+                if probability >= 0.5 {
+                    speech_run_ms += window_ms;
+                } else {
+                    speech_run_ms = 0.0;
+                    interruption_latched = false;
+                }
+                if speech_run_ms >= 300.0 && !interruption_latched {
+                    scene_false_sustained += 1;
+                    interruption_latched = true;
+                }
+            }
+            false_sustained += scene_false_sustained;
+            noise_seconds += duration_seconds;
+            scene_results.push(serde_json::json!({
+                "id": id,
+                "false_sustained_interruptions": scene_false_sustained,
+                "max_speech_probability": max_probability,
+            }));
+        }
+
+        let rate = false_sustained as f64 / (noise_seconds / 60.0).max(f64::EPSILON);
+        let p95_ms = percentile(&inference_times, 0.95);
+        let lag_p95_ms = percentile(&queue_lags, 0.95);
+        let report = serde_json::json!({
+            "schema_version": 1,
+            "kind": "voice-corpus",
+            "corpus_sha256": corpus_sha256,
+            "model": "silero_vad_v5.onnx",
+            "model_sha256": model_sha256,
+            "metrics": {
+                "false_sustained_interruptions_per_noise_minute": rate,
+                "vad_window_p95_ms": p95_ms,
+                "vad_queue_lag_p95_ms": lag_p95_ms,
+            },
+            "scenes": scene_results,
+        });
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+
+        let budgets = &manifest["voice_budgets"];
+        assert!(
+            rate <= budgets["false_sustained_interruptions_per_noise_minute_max"]
+                .as_f64()
+                .unwrap(),
+            "false sustained interruptions/min {rate} exceeded budget"
+        );
+        assert!(
+            p95_ms <= budgets["vad_window_p95_ms_max"].as_f64().unwrap(),
+            "VAD p95 inference {p95_ms} ms exceeded budget"
+        );
+        assert!(
+            lag_p95_ms <= budgets["vad_queue_lag_p95_ms_max"].as_f64().unwrap(),
+            "VAD p95 queue lag {lag_p95_ms} ms exceeded budget"
+        );
+    }
 }

@@ -23,12 +23,23 @@ impl Section {
 fn redact_brave_key(data: &mut Value, section: Section) {
     let secret = data["brave_api_key"].take();
     let key = secret.as_str().unwrap_or_default().trim();
-    data["key_saved"] = json!(!key.is_empty());
-    if section == Web
-        && let Some((start, _)) = key.char_indices().rev().nth(3)
-        && start > 0
-    {
-        data["brave_key_suffix"] = json!(&key[start..]);
+    if !key.is_empty() {
+        data["key_saved"] = json!(true);
+        if section == Web
+            && let Some((start, _)) = key.char_indices().rev().nth(3)
+            && start > 0
+        {
+            data["brave_key_suffix"] = json!(&key[start..]);
+        } else if section != Web {
+            data["brave_key_suffix"] = Value::Null;
+        }
+    } else {
+        if !data["key_saved"].is_boolean() {
+            data["key_saved"] = json!(false);
+        }
+        if section != Web {
+            data["brave_key_suffix"] = Value::Null;
+        }
     }
 }
 
@@ -94,6 +105,15 @@ pub(crate) async fn load(api: &Daemon, section: Section) -> Result<Value> {
                     .await
                     .unwrap_or_default()
             );
+            if api.has_local_control()
+                && cfg!(target_os = "linux")
+                && (data["setup"]["os_permissions"]["display_server"] == "wayland"
+                    || data["setup"]["os_permissions"]["platform"] == "wayland")
+                && let Ok(guard) =
+                    serde_json::to_value(crate::domains::computer::input_guard::status().await)
+            {
+                data["input_guard"] = guard;
+            }
         }
         Mcp => data["catalog"] = get(api, "/api/v1/tools").await.unwrap_or_default()["data"].take(),
         Agent => {
@@ -138,10 +158,24 @@ fn merge(mut current: Value, original: &Value, patch: &Value) -> Result<Value> {
 pub(crate) async fn save(api: &Daemon, change: Change) -> Result<(Section, String)> {
     use Change::*;
     let section = match change {
-        Settings(section, original, patch) => {
+        Settings(section, original, mut patch) => {
             let (path, body) = if section == Automations {
                 ("/api/v1/automations/settings", patch)
             } else {
+                if section == Web
+                    && patch
+                        .as_object()
+                        .is_some_and(|map| map.get("brave_api_key") == Some(&Value::Null))
+                {
+                    checked(api.request(Method::DELETE, "/api/v1/runtime/settings/brave-key"))
+                        .await?;
+                    if let Some(map) = patch.as_object_mut() {
+                        map.remove("brave_api_key");
+                    }
+                    if patch.as_object().is_some_and(|map| map.is_empty()) {
+                        return Ok((section, "Settings saved".into()));
+                    }
+                }
                 let latest = get(api, section.path()).await?;
                 (section.path(), merge(latest, &original, &patch)?)
             };
@@ -457,7 +491,7 @@ mod daemon_tests {
             (Engine, "threads", json!(3)),
             (Web, "web_safesearch", json!("strict")),
             (Computer, "action_settle_delay_ms", json!(317)),
-            (Agent, "default_runtime_id", json!("powerful")),
+            (Agent, "default_runtime_id", json!("heavy")),
             (Automations, "idle_only", json!(true)),
         ] {
             let data = load(&api, section).await?;

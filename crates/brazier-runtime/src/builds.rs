@@ -142,7 +142,14 @@ pub fn target_flags(target: RuntimeTarget) -> Vec<String> {
         RuntimeTarget::Sycl => {
             vec!["-DGGML_SYCL=ON".into(), "-DGGML_SYCL_TARGET=INTEL".into()]
         }
-        RuntimeTarget::Auto | RuntimeTarget::Cpu => Vec::new(),
+        RuntimeTarget::Cpu => {
+            if cfg!(target_os = "macos") {
+                vec!["-DGGML_METAL=OFF".into()]
+            } else {
+                Vec::new()
+            }
+        }
+        RuntimeTarget::Auto => Vec::new(),
     }
 }
 
@@ -1280,9 +1287,16 @@ mod tests {
                 "-DGGML_SYCL_TARGET=INTEL".to_owned()
             ]
         );
-        // Non-accelerated targets stay flag-free.
+        // Non-accelerated targets stay flag-free except macOS CPU, which explicitly disables Metal.
         assert!(target_flags(RuntimeTarget::Auto).is_empty());
-        assert!(target_flags(RuntimeTarget::Cpu).is_empty());
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                target_flags(RuntimeTarget::Cpu),
+                vec!["-DGGML_METAL=OFF".to_owned()]
+            );
+        } else {
+            assert!(target_flags(RuntimeTarget::Cpu).is_empty());
+        }
     }
 
     #[test]

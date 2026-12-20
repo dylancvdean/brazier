@@ -24,7 +24,9 @@ export type AgentSessionDetail = {
 };
 export type AgentTool = {
   name: string; label: string; description: string; risk: string; needs_workspace: boolean; power_tool?: boolean;
-  /** The pi-shaped core: all a Simple session offers, besides MCP tools. */
+  /** The pi-shaped core: all a Light session offers, besides MCP tools. */
+  light_tool?: boolean;
+  /** Legacy alias returned by older daemons before Simple was renamed to Light. */
   simple_tool?: boolean;
 };
 export type AgentCapabilities = {
@@ -89,17 +91,18 @@ export function permissionModesFor(capabilities: AgentCapabilities | null): Agen
 
 /**
  * Tools a session can toggle: what its mode offers, plus anything the host already enabled for it.
- * Simple mode offers the core and MCP tools; Powerful offers everything but the power tools, which
- * only the host turns on. An older host marks no core, so every mode gets the Powerful rule there.
+ * Light mode offers the core and MCP tools; Heavy offers everything but the power tools, which
+ * only the host turns on. An older host marks no core, so every mode gets the Heavy rule there.
  */
 export function selectableTools(
   catalog: readonly AgentTool[], enabled: readonly string[] | null | undefined, runtimeId?: string,
 ): AgentTool[] {
-  const simple = runtimeId === 'simple' && catalog.some((tool) => tool.simple_tool);
+  const isLightTool = (tool: AgentTool) => tool.light_tool === true || tool.simple_tool === true;
+  const light = (runtimeId === 'light' || runtimeId === 'simple') && catalog.some(isLightTool);
   // The host grants these together with spawn_subagent.
   return catalog.filter((tool) => !['list_agents', 'wait_agent', 'send_message', 'stop_agent'].includes(tool.name)
     && (enabled?.includes(tool.name)
-      || (simple ? tool.simple_tool === true || tool.name.startsWith('mcp/') : !tool.power_tool)));
+      || (light ? isLightTool(tool) || tool.name.startsWith('mcp/') : !tool.power_tool)));
 }
 
 /** Daemon refusals a paired device cannot fix by itself, said in terms of what to do on the host. */

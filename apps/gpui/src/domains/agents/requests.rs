@@ -187,7 +187,7 @@ pub(crate) async fn execute(
             } else {
                 prompt.chars().take(64).collect()
             };
-            let body = json!({"title":title,"workspace_path":(!folder.is_empty()).then_some(folder),"model":model,"runtime_id":if settings.powerful{"powerful"}else{"simple"},"permission_mode":settings.permission_mode,"confine_to_worktree":worktree,"enabled_tools":settings.enabled_tools});
+            let body = json!({"title":title,"workspace_path":(!folder.is_empty()).then_some(folder),"model":model,"runtime_id":if settings.heavy{"heavy"}else{"light"},"permission_mode":settings.permission_mode,"confine_to_worktree":worktree,"enabled_tools":settings.enabled_tools});
             let created = checked(super::editor::permission_request(api, Method::POST, AGENTS, body)?)
                 .await?
                 .json::<Value>()

@@ -64,11 +64,11 @@ pub(crate) async fn execute(
             let _ = api.local_request(COMPUTER)?;
             input_guard::setup().await?;
             *notice = "Keyboard safety fallback installed and ready".into();
-            Page::Computer
+            Page::Preferences(crate::settings::Section::Computer)
         }
         Permissions => {
             checked(api.local_request("/api/v1/computer/permissions")?).await?;
-            Page::Computer
+            Page::Preferences(crate::settings::Section::Computer)
         }
         RequestComputerOsPermissions => {
             checked(api.local_request("/api/v1/computer/permissions")?).await?;

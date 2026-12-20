@@ -43,17 +43,51 @@ pub fn resolve_python(data_dir: &Path, override_path: Option<&str>) -> Option<Pa
     None
 }
 
+type ProbeEntry = (std::time::Instant, Option<std::time::SystemTime>, bool);
+type AsrProbeMap = std::collections::HashMap<PathBuf, ProbeEntry>;
+
+fn asr_probe_cache() -> &'static std::sync::Mutex<AsrProbeMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<AsrProbeMap>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+const ASR_PROBE_TTL: Duration = Duration::from_secs(30);
+
+pub fn invalidate_probe_cache() {
+    if let Ok(mut cache) = asr_probe_cache().lock() {
+        cache.clear();
+    }
+}
+
 pub fn python_appears_runnable(python: &Path) -> bool {
-    if !python.is_file() {
+    let Ok(meta) = std::fs::metadata(python) else {
+        return false;
+    };
+    if !meta.is_file() {
         return false;
     }
-    crate::runtime_process::std_command(python)
+    let mtime = meta.modified().ok();
+    if let Ok(cache) = asr_probe_cache().lock()
+        && let Some((checked_at, cached_mtime, result)) = cache.get(python)
+        && checked_at.elapsed() < ASR_PROBE_TTL
+        && *cached_mtime == mtime
+    {
+        return *result;
+    }
+    let result = crate::runtime_process::std_command(python)
         .args(["-c", "import brazier_streaming_asr, transformers"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|status| status.success())
+        .is_ok_and(|status| status.success());
+    if let Ok(mut cache) = asr_probe_cache().lock() {
+        cache.insert(
+            python.to_path_buf(),
+            (std::time::Instant::now(), mtime, result),
+        );
+    }
+    result
 }
 
 pub fn model_id_for_repo(repo_id: &str) -> anyhow::Result<String> {

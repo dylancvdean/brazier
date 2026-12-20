@@ -638,7 +638,7 @@ fn detect_uncached() -> HardwareInfo {
         RuntimeTarget::Cpu,
         "CPU",
         true,
-        true,
+        !cfg!(all(target_os = "macos", target_arch = "aarch64")),
         "Compatible fallback using system memory",
     )];
     if cfg!(target_os = "linux") || nvidia {
@@ -678,7 +678,7 @@ fn detect_uncached() -> HardwareInfo {
             RuntimeTarget::Vulkan,
             "Vulkan",
             vulkan,
-            linux_managed_accelerated,
+            linux_managed_accelerated || cfg!(all(target_os = "windows", target_arch = "x86_64")),
             if vulkan {
                 "Vulkan loader detected"
             } else {
@@ -687,22 +687,28 @@ fn detect_uncached() -> HardwareInfo {
         ));
     }
     // llama.cpp publishes a oneAPI SYCL prebuilt for Intel GPUs on x86_64
-    // Linux and Windows. It is only offered on hosts that report an Intel GPU;
-    // anything else would install a build that cannot reach a device.
-    targets.push(target(
-        RuntimeTarget::Sycl,
-        "Intel SYCL",
-        intel.is_some(),
-        cfg!(any(
-            all(target_os = "linux", target_arch = "x86_64"),
-            all(target_os = "windows", target_arch = "x86_64")
-        )),
-        if intel.is_some() {
-            "Intel GPU detected — oneAPI SYCL backend for Intel integrated and Arc GPUs"
-        } else {
-            "No Intel GPU detected"
-        },
-    ));
+    // Linux and Windows. Only surface it on platforms that can run it or where
+    // an Intel GPU is actually present.
+    if cfg!(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64")
+    )) || intel.is_some()
+    {
+        targets.push(target(
+            RuntimeTarget::Sycl,
+            "Intel SYCL",
+            intel.is_some(),
+            cfg!(any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_os = "windows", target_arch = "x86_64")
+            )),
+            if intel.is_some() {
+                "Intel GPU detected — oneAPI SYCL backend for Intel integrated and Arc GPUs"
+            } else {
+                "No Intel GPU detected"
+            },
+        ));
+    }
     let system_memory = memory_bytes();
     let gpu_offload_memory = vram.or_else(|| {
         if amd_apu {

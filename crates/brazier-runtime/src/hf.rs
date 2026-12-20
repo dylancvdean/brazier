@@ -303,15 +303,78 @@ fn compatible(tags: &[String], engine: &str) -> bool {
 }
 
 // Hub search often omits weight metadata for GGUF repositories. Only use
-// standalone parameter labels, never the quantization or context length.
+// standalone parameter labels (including MoE `8x7B` and `M`-scale models),
+// never the quantization or context length.
 fn parameter_label(id: &str) -> Option<u64> {
-    id.rsplit('/')
-        .next()?
-        .split(['-', '_', ' '])
-        .find_map(|part| {
-            let n = part.strip_suffix(['B', 'b'])?.parse::<f64>().ok()?;
-            (n > 0.0 && n < 100_000.0).then(|| (n * 1e9).round() as u64)
+    let name = id.rsplit('/').next()?;
+    let stem = name
+        .strip_suffix(".gguf")
+        .or_else(|| name.strip_suffix(".GGUF"))
+        .unwrap_or(name);
+    stem.split(['-', '_', ' ']).find_map(|part| {
+        let lower = part.to_ascii_lowercase();
+        let (experts, rest) = if let Some((count, tail)) = lower.split_once('x') {
+            if let Ok(experts) = count.parse::<u64>()
+                && (1..=64).contains(&experts)
+            {
+                (experts as f64, tail)
+            } else {
+                (1.0, lower.as_str())
+            }
+        } else {
+            (1.0, lower.as_str())
+        };
+        if let Some(num) = rest.strip_suffix('b') {
+            let n = num.parse::<f64>().ok()?;
+            return (n > 0.0 && n < 100_000.0).then(|| (experts * n * 1e9).round() as u64);
+        }
+        if let Some(num) = rest.strip_suffix('m') {
+            let n = num.parse::<f64>().ok()?;
+            return (10.0..100_000.0)
+                .contains(&n)
+                .then(|| (experts * n * 1e6).round() as u64);
+        }
+        None
+    })
+}
+
+fn representative_gguf_sibling_bytes(value: &Value) -> Option<u64> {
+    let siblings = value.get("siblings")?.as_array()?;
+    let mut ggufs: Vec<(&str, u64)> = siblings
+        .iter()
+        .filter_map(|sibling| {
+            let name = sibling.get("rfilename").and_then(Value::as_str)?;
+            if !name.to_ascii_lowercase().ends_with(".gguf") {
+                return None;
+            }
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("mmproj") {
+                return None;
+            }
+            let size = sibling
+                .get("size")
+                .and_then(Value::as_u64)
+                .or_else(|| sibling.pointer("/lfs/size").and_then(Value::as_u64))?;
+            (size > 0).then_some((name, size))
         })
+        .collect();
+    if ggufs.is_empty() {
+        return None;
+    }
+    if let Some((_, size)) = ggufs
+        .iter()
+        .find(|(name, _)| name.to_ascii_lowercase().contains("q4_k_m"))
+    {
+        return Some(*size);
+    }
+    if let Some((_, size)) = ggufs
+        .iter()
+        .find(|(name, _)| name.to_ascii_lowercase().contains("q4"))
+    {
+        return Some(*size);
+    }
+    ggufs.sort_by_key(|(_, size)| *size);
+    Some(ggufs[ggufs.len() / 2].1)
 }
 
 pub async fn search(
@@ -326,9 +389,20 @@ pub async fn search(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     let mut request = hf_auth::apply_auth(
-        client
-            .get("https://huggingface.co/api/models")
-            .query(&[("limit", limit.to_string()), ("full", "true".to_owned())]),
+        client.get("https://huggingface.co/api/models").query(&[
+            ("limit", limit.to_string()),
+            ("expand[]", "author".to_owned()),
+            ("expand[]", "tags".to_owned()),
+            ("expand[]", "downloads".to_owned()),
+            ("expand[]", "likes".to_owned()),
+            ("expand[]", "lastModified".to_owned()),
+            ("expand[]", "gated".to_owned()),
+            ("expand[]", "pipeline_tag".to_owned()),
+            ("expand[]", "safetensors".to_owned()),
+            ("expand[]", "gguf".to_owned()),
+            ("expand[]", "usedStorage".to_owned()),
+            ("expand[]", "siblings".to_owned()),
+        ]),
         data_dir,
     );
     if let Some(q) = trimmed_q {
@@ -390,19 +464,27 @@ pub async fn search(
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter_map(|sibling| sibling.get("size").and_then(Value::as_u64))
+                .filter_map(|sibling| {
+                    sibling
+                        .get("size")
+                        .and_then(Value::as_u64)
+                        .or_else(|| sibling.pointer("/lfs/size").and_then(Value::as_u64))
+                })
                 .sum();
             let size_bytes = value
                 .get("usedStorage")
                 .and_then(Value::as_u64)
                 .filter(|size| *size > 0)
                 .or_else(|| (sibling_bytes > 0).then_some(sibling_bytes));
-            // A GGUF repo often contains many alternatives. Estimate one
-            // Q4 variant at ~0.625 bytes/parameter including block overhead.
-            let estimated_memory_bytes = if tags.iter().any(|tag| tag == "gguf") {
+            // A GGUF repo often contains many alternatives. Prefer an explicit
+            // Q4/representative GGUF sibling size or estimate one Q4 variant at
+            // ~0.625 bytes/parameter including block overhead.
+            let estimated_memory_bytes = if tags.iter().any(|tag| tag.eq_ignore_ascii_case("gguf"))
+            {
                 parameter_count
                     .and_then(|count| count.checked_mul(5))
                     .map(|n| n / 8)
+                    .or_else(|| representative_gguf_sibling_bytes(&value))
             } else {
                 size_bytes.or_else(|| parameter_count.and_then(|count| count.checked_mul(2)))
             };
@@ -571,7 +653,10 @@ fn repo_files_from_tree(values: Vec<Value>) -> impl Iterator<Item = RepoFile> {
         if kind != "file" {
             return None;
         }
-        let size = value.get("size").and_then(Value::as_u64);
+        let size = value
+            .get("size")
+            .and_then(Value::as_u64)
+            .or_else(|| value.pointer("/lfs/size").and_then(Value::as_u64));
         let sha256 = lfs_sha256(&value);
         Some(RepoFile { path, size, sha256 })
     })
@@ -1077,6 +1162,12 @@ mod tests {
     fn estimates_only_standalone_parameter_labels() {
         assert_eq!(parameter_label("org/Model-1.5B-GGUF"), Some(1_500_000_000));
         assert_eq!(parameter_label("org/Model-32b-128K"), Some(32_000_000_000));
+        assert_eq!(parameter_label("org/Model-500M-GGUF"), Some(500_000_000));
+        assert_eq!(
+            parameter_label("org/Mixtral-8x7B-GGUF"),
+            Some(56_000_000_000)
+        );
+        assert_eq!(parameter_label("org/Model-7B.gguf"), Some(7_000_000_000));
         assert_eq!(parameter_label("org/Model-Q4_K_M-128K"), None);
     }
 

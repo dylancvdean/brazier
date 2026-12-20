@@ -22,7 +22,7 @@ import { useTheme } from './theme.ts';
 import { DrawerHeader, DrawerLink, SelectionMark, Glyph, Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, Reasoning, ToolBar, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
 import { runStatusLabel } from './errors.ts';
 
-type Draft = { runtime?: 'simple' | 'powerful'; model: string; workspace: string; mode: AgentPermissionMode; tools: string[] | null };
+type Draft = { runtime?: 'light' | 'heavy' | 'simple' | 'powerful'; model: string; workspace: string; mode: AgentPermissionMode; tools: string[] | null };
 
 const folderName = (path: string) => path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path;
 
@@ -833,15 +833,19 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
     <Sheet title={`Tools · ${enabledCount} of ${offered.length} on`} visible={sheet === 'tools'} onClose={() => setSheet(null)}>
       <ScrollView>
         <View style={[styles.row, { paddingHorizontal: 18, paddingBottom: 8 }]}>
-          {!active && (['simple', 'powerful'] as const).map(id =>
-            capabilities?.runtimes?.some(r => r.id === id && r.available) ?
-              <Action key={id} label={id === 'simple' ? 'Simple' : 'Powerful'} quiet={runtime !== id}
-                disabled={!!busy} onPress={() => setDraft(current => ({ ...current, runtime: id,
-                  tools: current.tools?.filter(name => selectableTools(catalog, null, id).some(t => t.name === name)) ?? null }))} />
-              : null)}
-          {capabilities?.runtimes?.some(r => r.id === 'powerful' && r.available) ?
-            <Text style={styles.listMeta}>{active && runtime === 'simple' ? 'Start a new Powerful task to use subagents.'
-              : 'Powerful tasks can delegate work with spawn_subagent.'}</Text> : null}
+          {!active && (['light', 'heavy'] as const).map(id => {
+            const matchId = capabilities?.runtimes?.find(r => r.available && (
+              id === 'light' ? (r.id === 'light' || r.id === 'simple') : (r.id === 'heavy' || r.id === 'powerful')
+            ))?.id as Draft['runtime'] | undefined;
+            return matchId ?
+              <Action key={id} label={id === 'light' ? 'Light' : 'Heavy'} quiet={runtime !== matchId && runtime !== id}
+                disabled={!!busy} onPress={() => setDraft(current => ({ ...current, runtime: matchId,
+                  tools: current.tools?.filter(name => selectableTools(catalog, null, matchId).some(t => t.name === name)) ?? null }))} />
+              : null;
+          })}
+          {capabilities?.runtimes?.some(r => (r.id === 'heavy' || r.id === 'powerful') && r.available) ?
+            <Text style={styles.listMeta}>{active && (runtime === 'light' || runtime === 'simple') ? 'Start a new Heavy task to use Git and extra host tools.'
+              : 'Heavy tasks add Git and host-enabled extra tools.'}</Text> : null}
           <Action label="All" quiet disabled={!!busy} onPress={() => void setTools(offered.map((tool) => tool.name))} />
           <Action label="None" quiet disabled={!!busy} onPress={() => void setTools([])} />
         </View>

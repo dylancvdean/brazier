@@ -19,9 +19,9 @@ export const groups: Group[] = [
     ['drop_reasoning_between_turns', 'Omit previous reasoning from context', 'flag'],
     ['max_tool_rounds', 'Tool rounds per response', 'number', 1],
   ] },
-  { title: 'Agent', path: '/api/v1/preferences/agent', hint: 'Workspace prompts take precedence. Powerful sessions can run commands and change files.', fields: [
+  { title: 'Agent', path: '/api/v1/preferences/agent', hint: 'Workspace prompts take precedence. Light uses core tools and delegation; Heavy adds Git and extra host tools.', fields: [
     ['default_agent_prompt', 'Default system prompt', 'prompt'],
-    ['default_runtime_id', 'New agent sessions', ['simple', 'powerful']],
+    ['default_runtime_id', 'New agent sessions', ['light', 'heavy']],
   ] },
   { title: 'Voice & transcription', hint: 'Dictation works independently of live voice. Disabling voice ends active calls on this host.', fields: [
     ['voice_enabled', 'Enable realtime voice mode', 'flag'],

@@ -197,7 +197,7 @@ impl Desktop {
                 .child(caption("Only for clients that cannot use HTTPS. API keys are sent unencrypted.", cx)
                     .text_color(cx.theme().danger)))
             .when(paired && (!enabled || localhost), |card| card.child(caption(
-                format!("Paired devices keep this computer reachable from your network over HTTPS on port {}. After you revoke the last one in Connections, Brazier returns to local-only at next launch.", access["port"]),
+                format!("Paired devices keep this computer reachable from your network over HTTPS on port {}. After you revoke the last one in Users and devices, Brazier returns to local-only at next launch.", access["port"]),
                 cx,
             )))
             .when(!editable, |card| card.child(caption(
@@ -461,10 +461,16 @@ impl Desktop {
             let revoked = !d["revoked_at"].is_null();
             let mut detail = Vec::new();
             if let Some(created) = d["created_at"].as_str().filter(|s| !s.is_empty()) {
-                detail.push(format!("created {created}"));
+                detail.push(format!(
+                    "created {}",
+                    crate::foundation::humanize_timestamp(created)
+                ));
             }
             if let Some(used) = d["last_used_at"].as_str().filter(|s| !s.is_empty()) {
-                detail.push(format!("last used {used}"));
+                detail.push(format!(
+                    "last used {}",
+                    crate::foundation::humanize_timestamp(used)
+                ));
             }
             if revoked {
                 detail.push("Revoked".into());
@@ -506,7 +512,7 @@ impl Desktop {
                 } else {
                     let key = format!("server-key-{id}");
                     line.child(
-                        control(("revoke-device", i), "Revoke…", false, cx)
+                        control(("revoke-api-key", i), "Revoke…", false, cx)
                             .disabled(self.busy)
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 v.connections.confirm = Some(key.clone());

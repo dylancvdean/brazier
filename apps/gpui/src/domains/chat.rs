@@ -1078,6 +1078,7 @@ impl Desktop {
         div()
             .max_w_full()
             .min_w_0()
+            .when(picker == Picker::Models, |d| d.w_full())
             .child(button)
             .on_children_prepainted(move |children, _, _| {
                 if let Some(child) = children.first() {
@@ -1177,6 +1178,8 @@ impl Desktop {
         let bar = row()
             .gap_2()
             .w_full()
+            .min_w_0()
+            .items_center()
             .child(
                 icon_button("file", Glyph::Paperclip, "Attach files")
                     .disabled(!self.can_attach())
@@ -1220,25 +1223,6 @@ impl Desktop {
                         })),
                 ),
             )
-            .child(
-                self.composer_trigger(
-                    Picker::Settings,
-                    icon_button("settings", Glyph::SlidersHorizontal, "Chat settings")
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|v, _, w, cx| {
-                            v.open_chat_settings(w, cx);
-                        })),
-                ),
-            )
-            .child(self.model_slot(cx))
-            .child(
-                icon_button("dictate", Glyph::Mic, "Dictate")
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        v.start(Job::Work(Command::Dictate(TranscriptTarget::Chat)));
-                        cx.notify()
-                    })),
-            )
             .when_some(self.thinking_choices(), |bar, levels| {
                 let current = if matches!(levels, ThinkingChoices::Budget) {
                     (self.options.reasoning, self.options.reasoning_budget, None)
@@ -1270,6 +1254,7 @@ impl Desktop {
                 bar.child(
                     crate::ember::button("thinking")
                         .ghost()
+                        .h(px(CONTROL_HEIGHT))
                         .child(Icon::new(Glyph::Brain).small())
                         .child(if current.0.is_none() && current.2.is_none() {
                             "Thinking".to_owned()
@@ -1298,6 +1283,25 @@ impl Desktop {
                         }),
                 )
             })
+            .child(
+                self.composer_trigger(
+                    Picker::Settings,
+                    icon_button("settings", Glyph::SlidersHorizontal, "Chat settings")
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.open_chat_settings(w, cx);
+                        })),
+                ),
+            )
+            .child(self.model_slot(cx))
+            .child(
+                icon_button("dictate", Glyph::Mic, "Dictate")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.start(Job::Work(Command::Dictate(TranscriptTarget::Chat)));
+                        cx.notify()
+                    })),
+            )
             .when(self.can_interrupt_chat(cx), |bar| bar.child(
                 icon_button("interrupt-chat", Glyph::Zap, "Interrupt")
                     .tooltip("Stop the current reply and send this now (Ctrl/⌘+Enter)")
@@ -1593,7 +1597,7 @@ impl Desktop {
             .min_w_0()
             .max_w_full()
             .px(px(space::SM))
-            .h(px(CONTROL_HEIGHT + 4.))
+            .h(px(CONTROL_HEIGHT))
             .rounded(px(radius::CONTROL))
             .cursor_pointer()
             .disabled(disabled)

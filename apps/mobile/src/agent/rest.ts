@@ -11,7 +11,7 @@ type Init = { signal?: AbortSignal; method?: string; body?: string; headers?: Re
 export type AgentFetch = (url: string, init: Init) => Promise<Pick<Response, 'ok' | 'status' | 'json'> & { body?: ReadableStream<Uint8Array> | null }>;
 
 export type SessionDraft = {
-  runtime_id?: 'simple' | 'powerful';
+  runtime_id?: 'light' | 'heavy' | 'simple' | 'powerful';
   title: string; workspace_path: string; model: string; permission_mode: AgentPermissionMode;
   enabled_tools?: string[];
 };
@@ -54,7 +54,7 @@ export function agentApi(fetch: AgentFetch, credential: Credential) {
     // Computer use is not offered from a phone.
     tools: async () => (await call<{ data: (AgentTool & { opt_in?: boolean })[] }>('/api/v1/agent/tools'))
       .data.filter((tool) => tool.opt_in !== true),
-    /** Only the sessions this device started: the host hides everyone else's from a paired key. */
+    /** Sessions visible to this paired user (excluding delegated subagent sessions). */
     sessions: async () => (await call<{ data: AgentSessionSummary[] }>('/api/v1/agent/sessions')).data
       .filter(session => session.runtime_metadata?.kind !== 'subagent'),
     manageChild: (session: string, run: string, child: string, action:

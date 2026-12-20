@@ -961,22 +961,47 @@ pub fn seatbelt_profile(request: &SandboxRequest<'_>) -> String {
     profile
 }
 
+fn cached_probe<F>(
+    cache: &'static std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, bool>>>,
+    binary: &Path,
+    probe: F,
+) -> bool
+where
+    F: FnOnce(&Path) -> bool,
+{
+    let map = cache.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = map.lock()
+        && let Some(&result) = guard.get(binary)
+    {
+        return result;
+    }
+    let result = probe(binary);
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(binary.to_path_buf(), result);
+    }
+    result
+}
+
 /// Secure workspace pinning requires Bubblewrap's native descriptor mount
 /// options. Older versions close or reuse inherited descriptors while
 /// resolving `/proc/self/fd/*`, which can mount the wrong directory or make
 /// every command fail after the startup probe claimed the backend was usable.
 fn bubblewrap_supports_secure_fd_binds(bwrap: &Path) -> bool {
-    let Ok(output) = std::process::Command::new(bwrap).arg("--help").output() else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    [stdout.as_ref(), stderr.as_ref()]
-        .iter()
-        .any(|help| bubblewrap_help_supports_secure_fd_binds(help))
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, bool>>> =
+        std::sync::OnceLock::new();
+    cached_probe(&CACHE, bwrap, |bwrap| {
+        let Ok(output) = std::process::Command::new(bwrap).arg("--help").output() else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        [stdout.as_ref(), stderr.as_ref()]
+            .iter()
+            .any(|help| bubblewrap_help_supports_secure_fd_binds(help))
+    })
 }
 
 fn bubblewrap_help_supports_secure_fd_binds(help: &str) -> bool {
@@ -1051,27 +1076,37 @@ fn bubblewrap_fd_probe(_bwrap: &Path, _extra: &[&str]) -> bool {
 /// isolated backend would make every command abort while the UI claimed the
 /// sandbox was healthy.
 fn seatbelt_is_usable(sandbox_exec: &Path) -> bool {
-    std::process::Command::new(sandbox_exec)
-        .args([
-            "-p",
-            "(version 1)\n(deny default)\n(allow process*)\n(allow file-read*)\n",
-            "/usr/bin/true",
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, bool>>> =
+        std::sync::OnceLock::new();
+    cached_probe(&CACHE, sandbox_exec, |sandbox_exec| {
+        std::process::Command::new(sandbox_exec)
+            .args([
+                "-p",
+                "(version 1)\n(deny default)\n(allow process*)\n(allow file-read*)\n",
+                "/usr/bin/true",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    })
 }
 
 /// Probe whether Bubblewrap can enter a user namespace on this host at all.
 fn bubblewrap_is_usable(bwrap: &Path) -> bool {
-    bubblewrap_fd_probe(bwrap, &[])
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, bool>>> =
+        std::sync::OnceLock::new();
+    cached_probe(&CACHE, bwrap, |bwrap| bubblewrap_fd_probe(bwrap, &[]))
 }
 
 /// Probe whether Bubblewrap can create a network namespace on this host.
 fn bubblewrap_supports_unshare_net(bwrap: &Path) -> bool {
-    bubblewrap_fd_probe(bwrap, &["--unshare-net"])
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, bool>>> =
+        std::sync::OnceLock::new();
+    cached_probe(&CACHE, bwrap, |bwrap| {
+        bubblewrap_fd_probe(bwrap, &["--unshare-net"])
+    })
 }
 
 /// Generate Bubblewrap arguments. Workspaces are rejected when they overlap a
@@ -1107,13 +1142,24 @@ pub fn bubblewrap_args(request: &SandboxRequest<'_>, unshare_net: bool) -> Vec<S
     }
 
     // Custom --data-dir outside $HOME would otherwise stay readable via the
-    // root ro-bind. Scratch is mounted at a fixed path below rather than
+    // root ro-bind. Mask both literal and canonical paths in case `--data-dir`
+    // traverses a symlink. Scratch is mounted at a fixed path below rather than
     // uncovering a child of this protected directory.
     if let Some(data_dir) = request.data_dir {
-        let hide = home_directory().is_none_or(|home| !data_dir.starts_with(&home));
-        if hide {
-            args.push("--tmpfs".into());
-            args.push(data_dir.display().to_string());
+        let home = home_directory();
+        let canonical = std::fs::canonicalize(data_dir).ok();
+        let mut to_hide = vec![data_dir.to_path_buf()];
+        if let Some(real) = canonical
+            && real != data_dir
+        {
+            to_hide.push(real);
+        }
+        for path in to_hide {
+            let hide = home.as_ref().is_none_or(|home| !path.starts_with(home));
+            if hide {
+                args.push("--tmpfs".into());
+                args.push(path.display().to_string());
+            }
         }
     }
 

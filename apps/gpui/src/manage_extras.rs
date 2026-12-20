@@ -1513,7 +1513,9 @@ impl Desktop {
                     crate::domains::models::requests::hub_trust(&client, &fetch_repo),
                 );
                 let mut data = files?;
-                data["hardware"] = hardware.unwrap_or(Value::Null);
+                if let Ok(hw) = hardware {
+                    data["hardware"] = hw;
+                }
                 data["trust"] = trust.unwrap_or(Value::Null);
                 data["engine"] = json!(engine);
                 anyhow::Ok(data)

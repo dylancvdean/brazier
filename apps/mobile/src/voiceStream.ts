@@ -75,7 +75,14 @@ export function voiceStream(options: Options) {
   let partial = '';
   function message(raw: string) {
     if (stopped) return;
-    const event = JSON.parse(raw);
+    let event: Record<string, any>;
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return;
+      event = parsed as Record<string, any>;
+    } catch {
+      return;
+    }
     const type = String(event.type);
     if (type === 'error') options.fail(event.error?.message || 'Voice server error.');
     else if (type === 'sessionLimitApproaching') {

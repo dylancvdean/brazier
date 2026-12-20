@@ -3490,7 +3490,7 @@ async fn code_symbols(
 }
 
 // ---------------------------------------------------------------------------
-// Power tools (Powerful mode): web search, web fetch, and LSP diagnostics.
+// Power tools (Heavy mode): web search, web fetch, and LSP diagnostics.
 // ---------------------------------------------------------------------------
 
 const WEB_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -4101,7 +4101,7 @@ mod tests {
         }
 
         /// A session that auto-approves host actions, so host-routed tools
-        /// (the Powerful mode tools) run end to end in tests.
+        /// (the Heavy mode tools) run end to end in tests.
         async fn new_host(mode: AgentPermissionMode) -> Self {
             Self::new_with(mode, true).await
         }
@@ -4117,7 +4117,7 @@ mod tests {
                     title: Some("test".to_owned()),
                     workspace_path: Some(workspace.path().display().to_string()),
                     model: "gguf:test".to_owned(),
-                    runtime_id: Some("simple".to_owned()),
+                    runtime_id: Some("light".to_owned()),
                     permission_mode: Some(mode),
                     permission_settings: Some(AgentPermissionSettings {
                         auto_approve_sandboxed_actions: true,

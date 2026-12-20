@@ -294,6 +294,7 @@ impl Desktop {
                         )
                         .child(
                             crate::ember::group(cx)
+                                .flex_wrap()
                                 .child(
                                     crate::ember::segment(
                                         "sort-name",
@@ -422,15 +423,18 @@ impl Desktop {
                     "Size unknown".to_owned()
                 };
                 let label = column()
+                    .w_full()
                     .flex_1()
                     .min_w_0()
                     .gap(px(2.))
                     .child(
                         row()
+                            .w_full()
                             .gap_2()
                             .min_w_0()
                             .child(
                                 crate::observed(crate::ember::middle_ellipsis(("model-name", i), name, cx)
+                                    .w_full()
                                     .flex_1()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::MEDIUM)
@@ -482,7 +486,7 @@ impl Desktop {
                             })
                             .child(
                                 div()
-                                    .flex_shrink_0()
+                                    .min_w_0()
                                     .text_color(cx.theme().muted_foreground)
                                     .text_size(px(11.))
                                     .child(if engine_label.is_empty() {
@@ -520,16 +524,23 @@ impl Desktop {
                 let click_id = id.clone();
                 line = if chat_model(m) {
                     line.child(
-                        crate::ember::button(("model", i))
-                            .ghost()
-                            .cursor_pointer()
-                            .px_1()
-                            .h_auto()
-                            .py_1()
+                        div()
+                            .id(("model", i))
+                            .w_full()
                             .flex_1()
                             .min_w_0()
-                            .accessibility_label(id.clone())
-                            .tooltip(id.clone())
+                            .cursor_pointer()
+                            .rounded(px(radius::CONTROL))
+                            .px_1()
+                            .py_1()
+                            .hover(|s| s.bg(cx.theme().muted.opacity(0.5)))
+                            .tooltip({
+                                let id = id.clone();
+                                move |w, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(id.clone())
+                                        .build(w, cx)
+                                }
+                            })
                             .child(label)
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 if !v.busy {
@@ -560,7 +571,13 @@ impl Desktop {
                     content
                 };
                 let identity_line = line;
-                let mut line = row().w_full().min_w_0().gap_2().items_center().pl(px(24.));
+                let mut line = row()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .pl(px(24.));
                 let deleting = self.manage.deleting_model.as_deref() == Some(id.as_str());
                 let del_id = id.clone();
                 let copy_id = id.clone();
@@ -704,11 +721,13 @@ impl Desktop {
         }
         column()
             .id(self.page.label())
+            .w_full()
+            .min_w_0()
             .items_center()
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p_6()
+            .p_4()
             .child(panel)
     }
 
@@ -2606,6 +2625,15 @@ impl Desktop {
                 let install_state = self.manage.runtime_installs.get(&key);
                 let running = install_state.is_some_and(|state| state.running);
                 let force = update || installed;
+                let target_name = match target_id.as_str() {
+                    "cpu" => "CPU".to_owned(),
+                    "cuda" => "NVIDIA CUDA".to_owned(),
+                    "rocm" => "AMD ROCm".to_owned(),
+                    "vulkan" => "Vulkan".to_owned(),
+                    "sycl" => "Intel SYCL".to_owned(),
+                    "metal" => "Metal".to_owned(),
+                    other => other.to_owned(),
+                };
                 let label = if running {
                     install_state
                         .map(|state| {
@@ -2617,20 +2645,11 @@ impl Desktop {
                         })
                         .unwrap_or_else(|| "Installing…".to_owned())
                 } else if update {
-                    format!("Update {target_id}")
+                    format!("Update {target_name}")
                 } else if installed {
-                    format!("Reinstall {target_id}")
+                    format!("Reinstall {target_name}")
                 } else {
-                    format!("Install {target_id}")
-                };
-                let target_name = match target_id.as_str() {
-                    "cpu" => "CPU".to_owned(),
-                    "cuda" => "NVIDIA CUDA".to_owned(),
-                    "rocm" => "AMD ROCm".to_owned(),
-                    "vulkan" => "Vulkan".to_owned(),
-                    "sycl" => "Intel SYCL".to_owned(),
-                    "metal" => "Metal".to_owned(),
-                    other => other.to_owned(),
+                    format!("Install {target_name}")
                 };
                 let target_id_for_click = target_id.clone();
                 let mut target_card = card(cx, 8.)

@@ -69,6 +69,11 @@ fn write(data_dir: &Path, entries: &[GenerationEntry]) -> anyhow::Result<()> {
     let path = log_path(data_dir);
     let partial = path.with_extension("json.part");
     std::fs::write(&partial, serde_json::to_vec(entries)?).context("write generation log")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o600));
+    }
     std::fs::rename(&partial, &path).context("replace generation log")
 }
 

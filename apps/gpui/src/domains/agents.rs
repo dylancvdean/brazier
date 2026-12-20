@@ -2329,6 +2329,8 @@ impl Desktop {
             && (!self.fields.agent.read(cx).value().trim().is_empty() || has_images);
         let mut actions = row()
             .w_full()
+            .min_w_0()
+            .items_center()
             .gap_2()
             .child(
                 icon_button("attach-agent-images", Glyph::Paperclip, "Attach images or WAV")
@@ -2344,13 +2346,13 @@ impl Desktop {
             .child(self.agent_model_settings(cx))
             .child(self.model_slot(cx))
             .child(
-            icon_button("dictate-task", Glyph::Mic, "Dictate follow-up").on_click(cx.listener(
-                |v, _, _, cx| {
-                    v.start(Job::Work(A::Dictate(TranscriptTarget::Agent)));
-                    cx.notify()
-                },
-            )),
-        );
+                icon_button("dictate-task", Glyph::Mic, "Dictate follow-up")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.start(Job::Work(A::Dictate(TranscriptTarget::Agent)));
+                        cx.notify()
+                    })),
+            );
         if active.is_some_and(session::interrupted_run) {
             actions = actions.child(caption("Resume or discard the interrupted run first.", cx));
         } else if active.is_some() {
@@ -2377,7 +2379,10 @@ impl Desktop {
         let composer = cx.weak_entity();
         let mut box_div = section_card(cx)
             .w_full().max_w(px(WORKSPACE_WIDTH))
-            .gap(px(space::SM)).border_color(cx.theme().input).p(px(space::MD));
+            .gap(px(space::SM)).border_color(cx.theme().input).p(px(space::MD))
+            .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
+                v.attach_agent_paths(paths.paths().iter().cloned(), cx);
+            }));
         if let Some(attachments) = self.agent_attachments(cx) {
             box_div = box_div.child(
                 column()
@@ -2438,15 +2443,19 @@ impl Desktop {
         let settings = &self.fields.agent_settings;
         let options_locked = self.busy || self.agent_options_pending();
         let mut mode = crate::ember::group(cx);
-        for (powerful, label) in [(false, "Default"), (true, "Powerful")] {
+        for (heavy, label) in [(false, "Light"), (true, "Heavy")] {
             mode = mode.child(
-                crate::ember::segment(("runtime", powerful as usize), label, settings.powerful == powerful, cx)
-                    .tooltip(if powerful { "Powerful runtime" } else { "Default runtime" })
+                crate::ember::segment(("runtime", heavy as usize), label, settings.heavy == heavy, cx)
+                    .tooltip(if heavy {
+                        "Heavy mode · adds Git and enabled extra tools"
+                    } else {
+                        "Light mode · core tools and delegation"
+                    })
                     .disabled(options_locked)
                     .on_click(cx.listener(move |v, _, _, cx| {
                         let s = &mut v.fields.agent_settings;
-                        if s.powerful != powerful {
-                            s.powerful = powerful;
+                        if s.heavy != heavy {
+                            s.heavy = heavy;
                             s.enabled_tools = None;
                             v.agent_editor = Editor::default();
                         }
@@ -2696,6 +2705,8 @@ impl Desktop {
                 self.agent_compose_box(
                             row()
                                 .w_full()
+                                .min_w_0()
+                                .items_center()
                                 .gap_2()
                                 .child(
                                     icon_button("attach-agent-images", Glyph::Paperclip, "Attach images or WAV")
@@ -2708,6 +2719,7 @@ impl Desktop {
                                 .child(self.model_slot(cx))
                                 .child(
                                     icon_button("dictate-task", Glyph::Mic, "Dictate task")
+                                        .disabled(self.busy)
                                         .on_click(cx.listener(|v, _, _, cx| {
                                             v.start(Job::Work(A::Dictate(TranscriptTarget::Agent)));
                                             cx.notify()

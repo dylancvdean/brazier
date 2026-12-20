@@ -101,10 +101,10 @@ export type AgentToolDefinition = {
   executes: boolean
   needsWorkspace: boolean
   defaultEnvironment: AgentEnvironment
-  /** Optional "Powerful" mode surface. Simple mode never exposes these. */
+  /** Optional "Heavy" mode surface. Light mode never exposes these. */
   powerTool?: boolean
-  /** The pi-shaped core, plus `request_permission`: all Simple mode offers. */
-  simpleTool?: boolean
+  /** The pi-shaped core, plus `request_permission`: all Light mode offers. */
+  lightTool?: boolean
   /** Off until the user turns it on for a session, in either mode. */
   optIn?: boolean
 }

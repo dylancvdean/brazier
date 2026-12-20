@@ -358,7 +358,7 @@ impl Desktop {
                     .map(|input| !input.read(cx).value().trim().is_empty())
                     .unwrap_or(false)
                     || self.settings.clear_key;
-                if base_url.starts_with("http://") {
+                if base_url.to_ascii_lowercase().starts_with("http://") {
                     card = card.child(
                         caption(
                             if api_key_typed {
@@ -505,7 +505,7 @@ impl Desktop {
                 .ok()
                 .flatten();
             let base_url = text(&server["base_url"]);
-            let plain_http = !mcp && base_url.starts_with("http://");
+            let plain_http = !mcp && base_url.to_ascii_lowercase().starts_with("http://");
             let tools = entries(&server["tools"]);
             let tools_open = self.settings.server_tools_open.as_deref() == Some(id.as_str());
             let mut card = settings_card(cx)
@@ -655,7 +655,7 @@ impl Desktop {
                             }
                         })),
                 );
-            body = body.child(card.child(buttons.flex_wrap()));
+            body = body.child(card.child(buttons));
         }
         if mcp {
             let mut tools = settings_card(cx)

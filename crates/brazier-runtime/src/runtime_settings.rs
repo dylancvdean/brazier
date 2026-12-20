@@ -61,6 +61,14 @@ pub enum GenerationMemoryPolicy {
     Exclusive,
 }
 
+fn serialize_clean_f32<S: serde::Serializer>(
+    value: &f32,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let rounded = ((*value as f64) * 1_000_000.0).round() / 1_000_000.0;
+    serializer.serialize_f64(rounded)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct RuntimeSettings {
@@ -79,7 +87,9 @@ pub struct RuntimeSettings {
     pub kv_cache_type_k: String,
     pub kv_cache_type_v: String,
     pub jinja: bool,
+    #[serde(serialize_with = "serialize_clean_f32")]
     pub temperature: f32,
+    #[serde(serialize_with = "serialize_clean_f32")]
     pub top_p: f32,
     pub max_tokens: Option<u32>,
     pub enable_reasoning: bool,

@@ -111,7 +111,7 @@ async fn exercise_background_agent(cancel: bool, auto_join: bool) {
         "POST",
         "/api/v1/agent/sessions",
         json!({
-            "model":"remote:test/qwen3","runtime_id":"powerful",
+            "model":"remote:test/qwen3","runtime_id":"heavy",
             "enabled_tools":["spawn_subagent","read"]
         }),
     )
@@ -321,7 +321,7 @@ async fn exercise_delegation_failure(approval: bool, stop_child: bool) {
     let app = router(state.clone());
     let (status, session) = json_request(&app,"POST","/api/v1/agent/sessions",json!({
         "workspace_path":workspace.path().display().to_string(),
-        "model":"remote:test/qwen3","runtime_id":"powerful",
+        "model":"remote:test/qwen3","runtime_id":"heavy",
         "enabled_tools":["spawn_subagent","list_agents","wait_agent","send_message","stop_agent","read","write"]
     })).await;
     assert_eq!(status, StatusCode::OK, "{session}");
@@ -523,14 +523,14 @@ async fn restart_fixture(point: CrashPoint) {
         &app,
         "POST",
         session_path,
-        json!({"model":model,"runtime_id":"powerful","enabled_tools":["spawn_subagent","read"]}),
+        json!({"model":model,"runtime_id":"heavy","enabled_tools":["spawn_subagent","read"]}),
     )
     .await;
     let (_, c) = json_request(
         &app,
         "POST",
         session_path,
-        json!({"model":model,"runtime_id":"powerful","enabled_tools":["read"]}),
+        json!({"model":model,"runtime_id":"heavy","enabled_tools":["read"]}),
     )
     .await;
     let parent = p["id"].as_str().unwrap();
@@ -786,7 +786,7 @@ async fn exercise_writers(use_shell: bool, git: bool) {
         "POST",
         "/api/v1/agent/sessions",
         json!({
-            "model":"remote:writers/qwen3","runtime_id":"powerful","workspace_path":repo,
+            "model":"remote:writers/qwen3","runtime_id":"heavy","workspace_path":repo,
             "permission_mode":"sandbox-only","enabled_tools":["spawn_subagent","bash"]
         }),
     )

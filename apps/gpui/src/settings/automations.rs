@@ -1317,7 +1317,7 @@ impl Desktop {
                     )
                     .child(caption(context, cx)),
             );
-            editor = editor.child(self.settings_fields(fields, cx));
+            editor = editor.child(settings_card(cx).child(self.settings_fields(fields, cx)));
             if matches!(record, Record::Job) {
                 editor = editor.child(self.job_schedule_controls(cx));
             }
@@ -1341,8 +1341,8 @@ impl Desktop {
         }
         let fields = schema::fields(Automations);
         let patch = form.patch(fields, cx);
-        let dirty = !matches!(&patch,Ok(p) if *p==json!({}));
-        let mut tabs = row().flex_wrap().gap_1();
+        let dirty = !matches!(&patch, Ok(p) if *p == json!({}));
+        let mut tabs = crate::ember::group(cx).flex_wrap();
         for (i, name) in [
             "Limits",
             "Zots & Goals",
@@ -1368,7 +1368,9 @@ impl Desktop {
         body = body.child(tabs).child(caption(
             format!(
                 "{} active  ·  {} runs today  ·  {} tokens",
-                usage["active_runs"], usage["runs_today"], usage["tokens_today"]
+                usage["active_runs"].as_u64().unwrap_or(0),
+                usage["runs_today"].as_u64().unwrap_or(0),
+                usage["tokens_today"].as_u64().unwrap_or(0)
             ),
             cx,
         ));

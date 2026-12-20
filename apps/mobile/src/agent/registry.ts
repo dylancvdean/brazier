@@ -1,8 +1,8 @@
 /**
  * Runtime registry.
  *
- * Agent modes are selected the way model providers are: by id. `simple` exposes
- * the standard broker-sandboxed tool set; `powerful` adds the operator-enabled
+ * Agent modes are selected the way model providers are: by id. `light` exposes
+ * the standard broker-sandboxed tool set; `heavy` adds the operator-enabled
  * power-tool surface. Both run on Brazier's first-party native agent harness.
  */
 
@@ -13,17 +13,18 @@ import { NativeAgentRuntime } from './native/nativeRuntime'
 export type AgentRuntimeFactory = (broker: BrokerClient, id: string) => AgentRuntime
 
 const FACTORIES = new Map<string, AgentRuntimeFactory>([
-  ['simple', (broker, id) => new NativeAgentRuntime(broker, id)],
-  ['powerful', (broker, id) => new NativeAgentRuntime(broker, id)]
+  ['light', (broker, id) => new NativeAgentRuntime(broker, id)],
+  ['heavy', (broker, id) => new NativeAgentRuntime(broker, id)]
 ])
 
-export const DEFAULT_RUNTIME_ID = 'simple'
+export const DEFAULT_RUNTIME_ID = 'light'
 
-/** Unknown or deleted modes become Simple so restoring a task cannot fail. */
+/** Legacy ids normalize (`simple` → `light`, `powerful` → `heavy`); unknown or deleted modes become Light. */
 export function normalizeRuntimeId(id: string | null | undefined): string {
   const trimmed = (id ?? '').trim()
-  if (!trimmed || !FACTORIES.has(trimmed)) return DEFAULT_RUNTIME_ID
-  return trimmed
+  const mapped = trimmed === 'simple' ? 'light' : trimmed === 'powerful' ? 'heavy' : trimmed
+  if (!mapped || !FACTORIES.has(mapped)) return DEFAULT_RUNTIME_ID
+  return mapped
 }
 
 export function registerRuntime(id: string, factory: AgentRuntimeFactory): void {

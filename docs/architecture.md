@@ -33,11 +33,10 @@ and errors will be recorded as immutable run snapshots.
 SQLite stores metadata in WAL mode. Large attachments and models belong in
 content-addressed stores under the application data directory. Credentials and
 Hugging Face tokens belong in the operating-system credential store, never in
-SQLite or renderer storage. Application preferences that must span renderer
-origins also live in SQLite; onboarding completion, for example, is shared by
-the development HTTP renderer and packaged `file://` renderer. Migration 10
-treats an already-existing database as an onboarded installation so cross-origin
-upgrades do not replay the welcome flow.
+SQLite or client storage. Application preferences that span clients (such as
+onboarding completion) also live in SQLite. Migration 10 treats an
+already-existing database as an onboarded installation so upgrades do not
+replay the welcome flow.
 
 ## APIs
 
@@ -78,8 +77,8 @@ collapse them into a single Audio badge meaning.
    `POST /v1/audio/transcriptions` with `stream=true` for complete files. Live
    capture creates `/v1/audio/transcriptions/sessions/{id}`, uploads signed
    16-bit PCM on its authenticated `audio` request, and reads partials from an
-   independent authenticated `events` SSE request. The two channels avoid the
-   browser's half-duplex streaming-upload response constraint. This remains
+   independent authenticated `events` SSE request. The two channels avoid
+   half-duplex streaming-upload response constraints. This remains
    distinct from chat attachment hydration.
 
    The worker process is resident: it loads the model once, then accepts file
@@ -247,8 +246,8 @@ inference connection by ID while execution stays on the session's daemon.
 Agent runtimes are selected by `runtime_id`. Two modes share the built-in native
 harness (`default simple`):
 
-- **Simple** (`simple`) includes file access, shell, search, permission requests and [delegation](agent-api.md#delegation).
-- **Powerful** (`powerful`) adds Git tools and the operator-enabled power tools
+- **Light** (`light`) includes file access, shell, search, permission requests and [delegation](agent-api.md#delegation).
+- **Heavy** (`heavy`) adds Git tools and the operator-enabled power tools
   (workspace search/tree, multi-file reads, code symbols, git history/blame,
   project checks, web search, web fetch, LSP diagnostics) toggled under
   Manage → Agent.

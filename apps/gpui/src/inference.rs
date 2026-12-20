@@ -809,23 +809,33 @@ impl Desktop {
             .find(|entry| entry["id"] == model)
             .map(|entry| entry["capabilities"].clone())
             .unwrap_or_default();
-        self.chat_settings = ChatSettingsState {
-            request,
-            source: Value::Null,
-            form: None,
-            residency: Value::Null,
-            context_presets: model_context_presets(&model, &capabilities),
-            context_slider: None,
-            temperature_slider: None,
-            top_p_slider: None,
-            saving: false,
-            feedback: None,
-            error: api
+        let keep_form = self.chat_settings.loaded && self.chat_settings.form.is_some();
+        if !keep_form {
+            self.chat_settings = ChatSettingsState {
+                request,
+                source: Value::Null,
+                form: None,
+                residency: Value::Null,
+                context_presets: model_context_presets(&model, &capabilities),
+                context_slider: None,
+                temperature_slider: None,
+                top_p_slider: None,
+                saving: false,
+                feedback: None,
+                error: api
+                    .is_none()
+                    .then(|| "Connect to a host to edit host defaults.".into()),
+                pending_patch: None,
+                loaded: false,
+            };
+        } else {
+            self.chat_settings.request = request;
+            self.chat_settings.context_presets = model_context_presets(&model, &capabilities);
+            self.chat_settings.error = api
                 .is_none()
-                .then(|| "Connect to a host to edit host defaults.".into()),
-            pending_patch: None,
-            loaded: false,
-        };
+                .then(|| "Connect to a host to edit host defaults.".into());
+            self.chat_settings.feedback = None;
+        }
         if self.picker.is_none() {
             self.picker_return = window.focused(cx);
         }
@@ -1091,7 +1101,20 @@ impl Desktop {
         }
         let Some(form) = &state.form else {
             return body.when(state.error.is_none(), |d| {
-                d.child(crate::ember::loading("Loading host defaults…", cx))
+                d.child(
+                    row()
+                        .gap_2()
+                        .items_center()
+                        .flex_wrap()
+                        .child(crate::ember::loading("Loading host defaults…", cx))
+                        .child(
+                            control("reload-chat-settings", "Reload", false, cx)
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|v, _, window, cx| {
+                                    v.open_chat_settings(window, cx);
+                                })),
+                        ),
+                )
             });
         };
         let disabled = state.saving || self.busy;

@@ -2141,7 +2141,10 @@ impl Desktop {
             return;
         }
         if matches!(kind, "subagent-queued" | "subagent-started")
-            && !self.agent_subagents.iter().any(|child| child["parentRunId"] == event["parentRunId"])
+            && !self
+                .agent_subagents
+                .iter()
+                .any(|child| child["parentRunId"] == event["parentRunId"])
         {
             self.agent_team_open = true;
         }
@@ -3806,7 +3809,7 @@ impl Desktop {
             }
             JobKind::Navigate => {
                 if let Some(page) = &self.loading_page
-                    && key == format!("visit:{}", page.label())
+                    && key == format!("visit:{page:?}")
                 {
                     self.loading_page = None;
                 }
@@ -5250,7 +5253,8 @@ impl Desktop {
                 }
                 if let Page::Preferences(section) = page {
                     let same_page = self.page == page;
-                    let dirty = same_page && self.settings.dirty(section, cx);
+                    let dirty =
+                        same_page && self.settings.has_source() && self.settings.dirty(section, cx);
                     let saved = !notice.is_empty();
                     let keep_draft = same_page && dirty && !saved;
                     if keep_draft {
@@ -5283,11 +5287,11 @@ impl Desktop {
                 }
                 if page == Page::Agents {
                     if let Some(runtime) = data["default_runtime_id"].as_str() {
-                        let powerful = runtime == "powerful";
-                        if self.fields.agent_settings.powerful != powerful {
+                        let heavy = matches!(runtime, "heavy" | "powerful");
+                        if self.fields.agent_settings.heavy != heavy {
                             self.fields.agent_settings.enabled_tools = None;
                         }
-                        self.fields.agent_settings.powerful = powerful;
+                        self.fields.agent_settings.heavy = heavy;
                     }
                     self.agent_sessions = data
                         .get_mut("data")
@@ -6318,19 +6322,25 @@ impl Render for Desktop {
             .filter(|p| instant_page(p) && **p != self.page)
             .cloned()
         {
-            self.panel = self
+            let cached = self
                 .page_cache
                 .iter()
                 .find(|(key, _)| key == &page)
-                .map(|(_, data)| data.clone())
-                .unwrap_or_else(|| serde_json::json!({}));
-            if page == Page::Generate {
-                self.enter_generate(window, cx);
+                .map(|(_, data)| data.clone());
+            // Only open Preferences(Voice) early when a cached snapshot exists;
+            // rendering with `{}` would flash "Not installed" and empty toggles.
+            if matches!(page, Page::Preferences(_)) && cached.is_none() {
+                // Wait for the fast cached capabilities response to land via Event::Panel.
+            } else {
+                self.panel = cached.unwrap_or_else(|| serde_json::json!({}));
+                if page == Page::Generate {
+                    self.enter_generate(window, cx);
+                }
+                if let Page::Preferences(section) = &page {
+                    self.settings = settings::Form::open(*section, &self.panel, window, cx);
+                }
+                self.page = page.clone();
             }
-            if let Page::Preferences(section) = &page {
-                self.settings = settings::Form::open(*section, &self.panel, window, cx);
-            }
-            self.page = page.clone();
         }
         let draft_value = self.draft.read(cx).value().to_string();
         self.draft_nonempty = !draft_value.trim().is_empty();

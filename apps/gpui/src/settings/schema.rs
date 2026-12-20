@@ -186,10 +186,10 @@ pub fn fields(section: Section) -> &'static [Field] {
             Choice(
                 "default_runtime_id",
                 "New agent sessions",
-                &[("simple", "Simple"), ("powerful", "Powerful")],
+                &[("light", "Light"), ("heavy", "Heavy")],
             ),
             Hint(
-                "Powerful sessions can run commands and change files. Only enable tools you trust.",
+                "Light uses core tools and delegation; Heavy adds Git and the extra tools enabled below.",
             ),
             Heading("Power tools"),
             PowerTools,
@@ -414,9 +414,9 @@ pub fn help(key: &str) -> Option<&'static str> {
         "default_chat_model" => {
             Some("Model used for new chats, agents and background work unless overridden.")
         }
-        "default_runtime_id" => {
-            Some("Default agent runtime. Powerful mode can run commands and change files.")
-        }
+        "default_runtime_id" => Some(
+            "Default agent mode. Light uses core tools and delegation; Heavy adds Git and enabled extra tools.",
+        ),
         "voice_enabled" => Some("Enable realtime voice mode and voice model recommendations."),
         "default_voice_model" => {
             Some("Voice model used when no model is selected in the Voice workspace.")

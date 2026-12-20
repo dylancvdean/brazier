@@ -298,10 +298,13 @@ impl Desktop {
     pub(super) fn open_agent_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let new = self.page == Page::Agents;
         let model_id = if new { self.model.clone() } else { text(&self.panel["session"]["model"]) };
-        let power = if new {
-            self.fields.agent_settings.powerful
+        let heavy = if new {
+            self.fields.agent_settings.heavy
         } else {
-            self.panel["session"]["runtime_id"] == "powerful"
+            matches!(
+                self.panel["session"]["runtime_id"].as_str(),
+                Some("heavy" | "powerful")
+            )
         };
         let vision = self.models.iter().any(|m| {
             m["id"] == model_id
@@ -315,7 +318,7 @@ impl Desktop {
         self.agent_editor.content = None;
         self.agent_request(window, cx, move |api| async move {
                 let catalog = api.list("/api/v1/agent/tools").await?;
-                let selection = if power && selection.is_none() {
+                let selection = if heavy && selection.is_none() {
                     let pref = crate::workspace::get(&api, crate::workspace::preferences::AGENT).await?;
                     let host_tools = entries(&pref["power_tools"]);
                     Some(catalog.iter().filter(|tool| tool["opt_in"] != true &&
@@ -324,7 +327,7 @@ impl Desktop {
                 } else {
                     selection
                 };
-                Ok(tool_selection(catalog, selection, power, vision))
+                Ok(tool_selection(catalog, selection, heavy, vision))
             },
             move |view, (tools, selected), _, _| {
                 view.agent_editor.content = Some(Content::Tools(tools, selected));
@@ -342,9 +345,14 @@ impl Desktop {
             .unwrap_or(("", "Permissions"));
         let skip = self.can_skip_agent_permissions();
         let sandbox = self.panel["sandbox"]["sandboxed_execution"] == true;
+        let disabled = if matches!(self.page, Page::Agent(_)) {
+            !self.can_change_agent_model()
+        } else {
+            self.busy
+        };
         row().child(crate::ember::select("permission-selector", current.1, Some(Glyph::ShieldAlert), cx)
             .tooltip(permission_help(current.0))
-            .disabled(!self.can_change_agent_model())
+            .disabled(disabled)
             .dropdown_menu(move |mut menu, _, _| {
                 for (value, label) in PERMISSIONS {
                     let weak = weak.clone();
@@ -764,13 +772,15 @@ fn tool_is_network(tool: &Value) -> bool {
         || name == "computer_use"
 }
 
-fn tool_selection(catalog: Vec<Value>, selection: Option<Vec<String>>, powerful: bool, vision: bool) -> (Vec<Value>, Vec<String>) {
-    let has_simple = catalog.iter().any(|tool| tool["simple_tool"] == true);
+fn tool_selection(catalog: Vec<Value>, selection: Option<Vec<String>>, heavy: bool, vision: bool) -> (Vec<Value>, Vec<String>) {
+    let has_light = catalog
+        .iter()
+        .any(|tool| tool["light_tool"] == true || tool["simple_tool"] == true);
     let tools: Vec<_> = catalog.into_iter().filter(|tool| {
         let name = text(&tool["name"]);
         (tool["needs_vision"] != true || vision)
-            && (powerful || if has_simple {
-                tool["simple_tool"] == true || tool["opt_in"] == true || name.starts_with("mcp/")
+            && (heavy || if has_light {
+                tool["light_tool"] == true || tool["simple_tool"] == true || tool["opt_in"] == true || name.starts_with("mcp/")
                     || selection.as_ref().is_some_and(|tools| tools.contains(&name))
             } else {
                 tool["power_tool"] != true

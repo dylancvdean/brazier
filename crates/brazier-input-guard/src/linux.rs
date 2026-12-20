@@ -242,6 +242,10 @@ fn read_events(path: &Path, keyboards: &mut HashMap<PathBuf, Keyboard>) -> Resul
             if error.kind() == ErrorKind::WouldBlock {
                 return Ok(false);
             }
+            if error.raw_os_error() == Some(libc::ENODEV) {
+                keyboards.remove(path);
+                return Ok(false);
+            }
             return Err(error).with_context(|| format!("read {}", path.display()));
         }
         if read == 0 {

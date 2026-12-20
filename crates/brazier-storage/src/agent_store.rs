@@ -263,7 +263,7 @@ impl Database {
         let runtime_id = request
             .runtime_id
             .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| "simple".to_owned());
+            .unwrap_or_else(|| "light".to_owned());
         if let Some(workspace) = request.workspace_path.as_deref() {
             self.remember_agent_workspace(user_id, workspace).await?;
         }
@@ -1080,7 +1080,7 @@ mod tests {
             title: Some("Test task".to_owned()),
             workspace_path: workspace.map(str::to_owned),
             model: "gguf:test".to_owned(),
-            runtime_id: Some("simple".to_owned()),
+            runtime_id: Some("light".to_owned()),
             permission_mode: None,
             permission_settings: None,
             enabled_tools: None,

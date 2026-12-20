@@ -2,7 +2,7 @@ use anyhow::Result;
 use serde::Serialize;
 
 #[derive(Default, Serialize)]
-pub(super) struct InputGuardStatus {
+pub(crate) struct InputGuardStatus {
     supported: bool,
     installed: bool,
     secure: bool,
@@ -13,7 +13,7 @@ pub(super) struct InputGuardStatus {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) async fn status() -> InputGuardStatus {
+pub(crate) async fn status() -> InputGuardStatus {
     InputGuardStatus {
         detail: "The privileged keyboard safety fallback is only used on Linux.".into(),
         ..Default::default()
