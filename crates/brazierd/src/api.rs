@@ -1004,10 +1004,7 @@ fn auth_requirement(path: &str) -> Option<AuthRequirement> {
     }
     if matches!(
         path,
-        "/api/v1/daemon/info"
-            | "/api/v1/daemon/ping"
-            | "/api/v1/models/prepare"
-            | "/api/v1/auth/session"
+        "/api/v1/daemon/info" | "/api/v1/daemon/ping" | "/api/v1/auth/session"
     ) {
         return Some(AuthRequirement::Authenticated);
     }
@@ -7976,10 +7973,26 @@ struct PrepareModelRequest {
     mode: Option<String>,
 }
 
+async fn check_model_change(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
+    if !headers
+        .get("x-brazier-confirm-interrupt")
+        .is_some_and(|value| value == "true")
+        && (state.gpu_queue.active_user().is_some()
+            || !state.agent_runs.active.lock().await.is_empty())
+    {
+        return Err(ApiError::conflict(
+            "Changing models will interrupt running tasks. Confirm to continue.",
+        ));
+    }
+    Ok(())
+}
+
 async fn unload_model(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Extension(auth): Extension<AuthContext>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    check_model_change(&state, &headers).await?;
     let _turn = state.gpu_queue.enter(&auth.user_id).await;
     state.runtime.unload_chat_model().await;
     Ok(Json(json!({ "status": "unloaded" })))
@@ -8055,22 +8068,11 @@ async fn prepare_model(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Query(query): Query<StreamQuery>,
+    headers: HeaderMap,
     Json(request): Json<PrepareModelRequest>,
 ) -> ApiResult<Response> {
     let agent_mode = request.mode.as_deref() == Some("agent");
-    let required = if agent_mode {
-        crate::client_auth::ClientScope::Agent
-    } else {
-        crate::client_auth::ClientScope::Inference
-    };
-    if !(auth.has_scope(required)
-        || !agent_mode && auth.has_scope(crate::client_auth::ClientScope::Management))
-    {
-        return Err(ApiError::forbidden(format!(
-            "This client does not have the {} scope.",
-            required.as_str()
-        )));
-    }
+    check_model_change(&state, &headers).await?;
     if !query.stream {
         let mut rx = prepare_in_turn(&state, &auth, &request.model_id, agent_mode).await?;
         while let Some(item) = rx.recv().await {
@@ -15164,6 +15166,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changing_models_requires_confirmation_during_another_clients_turn() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let permit = state.gpu_queue.enter("other").await;
+        let app = router(state.clone());
+        for (method, path) in [
+            ("POST", "/api/v1/models/prepare"),
+            ("DELETE", "/api/v1/models/loaded"),
+        ] {
+            let (status, body) = json_request(&app, method, path, json!({"model_id":"next"})).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert("x-brazier-confirm-interrupt", "true".parse().unwrap());
+        assert!(check_model_change(&state, &headers).await.is_ok());
+        drop(permit);
+        assert!(check_model_change(&state, &HeaderMap::new()).await.is_ok());
+    }
+
+    #[tokio::test]
     async fn registers_tool_generated_blob_before_indexing_its_message() {
         let dir = tempdir().unwrap();
         let state = test_state(dir.path()).await;
@@ -19749,7 +19771,7 @@ mod tests {
             client_key,
         )
         .await;
-        assert_ne!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         let (status, body) = request_with_api_key(
             &app,
             "POST",

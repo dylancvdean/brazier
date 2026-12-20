@@ -54,7 +54,7 @@ register_domains! {
         actions: [Action::Profile(..), Action::Build(_), Action::CancelBuild(_), Action::Bundle(_),
             Action::Recommended(..), Action::FindKnowledge(_), Action::InstallArchive(..),
             Action::Search(..), Action::Download(..), Action::Transfer(..), Action::Load(_),
-            Action::Unload, Action::Runtime(..), Action::Install(_), Action::ModelManage(_),
+            Action::ConfirmModel(_), Action::Unload, Action::Runtime(..), Action::Install(_), Action::ModelManage(_),
             #[cfg(voice_enabled)] Action::Snapshot(..)]
     },
     platform => {

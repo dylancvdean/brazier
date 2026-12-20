@@ -774,7 +774,7 @@ async fn exercise_writers(use_shell: bool, git: bool) {
                 }
             };
             let reason=if delta.get("tool_calls").is_some(){"tool_calls"}else{"stop"};
-            let chunk=json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+            let chunk=json!({"usage":{"completion_tokens":7,"prompt_tokens":42},"choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
             ([(header::CONTENT_TYPE,"text/event-stream")],format!("data: {chunk}\n\ndata: [DONE]\n\n"))
         }
     }));
@@ -844,6 +844,7 @@ async fn exercise_writers(use_shell: bool, git: bool) {
         assert_eq!(detail["delegations"], json!([]));
         let team = detail["team"].as_array().unwrap();
         assert_eq!(team.len(), 2);
+        assert!(team.iter().all(|member| member["usage"]["completionTokens"].as_u64().is_some_and(|n| n > 0)), "{team:?}");
         for row in &rows {
             assert!(team.iter().any(|member| member["childSessionId"] == row["childSessionId"]));
         }

@@ -491,6 +491,8 @@ impl Supervisor {
             }),
         )
         .await?;
+        let mut usage_sequence = 0;
+        let mut usage = Value::Null;
         let mut last_progress: Option<Value> = None;
         let completed = loop {
             let notify = self.state.agent_runs.changed.notified();
@@ -544,7 +546,40 @@ impl Supervisor {
                     })
                 })
                 .collect();
+            // Consume each durable turn once, including turns completed between polls.
+            loop {
+                let events = self
+                    .state
+                    .db
+                    .agent_run_events(&run.id, usage_sequence)
+                    .await
+                    .map_err(ApiError::internal)?;
+                if events.is_empty() {
+                    break;
+                }
+                let before = usage_sequence;
+                for event in events {
+                    usage_sequence =
+                        usage_sequence.max(event["sequence"].as_i64().unwrap_or_default());
+                    if event["type"] == "token-usage" {
+                        for field in ["promptTokens", "completionTokens"] {
+                            if let Some(count) = event[field].as_u64() {
+                                usage[field] = json!(
+                                    usage[field]
+                                        .as_u64()
+                                        .unwrap_or_default()
+                                        .saturating_add(count)
+                                );
+                            }
+                        }
+                    }
+                }
+                if before == usage_sequence {
+                    break;
+                }
+            }
             let progress = json!({
+                "usage": usage,
                 "parentSessionId": self.parent_run.session_id,
                 "parentRunId": self.parent_run.id,
                 "toolCallId": self.call_id,
@@ -562,7 +597,7 @@ impl Supervisor {
                 "approvals": approvals,
             });
             if last_progress.as_ref() != Some(&progress) {
-                self.patch(json!({"approvals":progress["approvals"],"toolActivity":progress["toolActivity"],
+                self.patch(json!({"usage": usage, "approvals":progress["approvals"],"toolActivity":progress["toolActivity"],
                     "toolCount":progress["toolCount"],"approvalId":current.approval_id})).await?;
                 self.emit_event("subagent-progress", progress.clone())
                     .await?;

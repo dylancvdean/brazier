@@ -180,6 +180,7 @@ pub enum Action {
     Runtime(String, bool),
     #[allow(dead_code)]
     Install(String),
+    ConfirmModel(Option<String>),
     Load(String),
     Unload,
     Memory(String),

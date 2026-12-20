@@ -5939,3 +5939,56 @@ async fn goal_completion_sends_the_main_agent_objective(cx: &mut TestAppContext)
         matches!(requests.try_recv(), Ok(Job::Work(Command::Run(_,p,_))) if p=="/goal Run the tests")
     );
 }
+
+#[gpui_kit::test]
+async fn agent_can_choose_remote_inference_on_this_computer(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let model = "remote:lab/gguf:example";
+        view.update(cx, |v, cx| {
+            v.page = Page::Agents;
+            v.host = "This computer".into();
+            v.models = vec![json!({"engine":"remote","name":"Lab · example","id":model})];
+            cx.notify();
+        });
+        w.click("agent-execution", cx);
+        assert!(view.read(cx).picker == Some(Picker::Hosts));
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).picker.is_none());
+        w.click("agent-inference", cx);
+        assert!(view.read(cx).picker == Some(Picker::Models));
+        w.click(("entry", 0usize), cx);
+        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::Load(id))) if id == model));
+        view.update(cx, |v, cx| {
+            finish_model_load(v, model, w, cx);
+            v.fields
+                .agent
+                .update(cx, |field, cx| field.set_value("Read the project", w, cx));
+            v.submit_agent(cx);
+        });
+        assert!(
+            matches!(requests.try_recv(), Ok(Job::Work(Command::CreateAgent(id,..))) if id == model)
+        );
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn model_conflict_requires_a_decision_and_denied_clients_cannot_load(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v,cx| {
+            v.hosts.access = json!({"can_manage":false});
+            v.start(Job::Work(Command::Load("next".into())));
+            assert!(requests.try_recv().is_err());
+            v.hosts.access = json!({"can_manage":true});
+            v.start(Job::Work(Command::Load("next".into())));
+            assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::Load(_)))));
+            v.receive(Event::OperationFinished(v.connection_generation, 1, crate::session::JobKind::Model, "work".into(),
+                Err(anyhow::anyhow!("409 Conflict · Changing models will interrupt running tasks. Confirm to continue."))), w,cx);
+            assert!(matches!(&v.pending_confirm,Some(super::ConfirmAction::ChangeModel(Some(id))) if id == "next"));
+            assert!(requests.try_recv().is_err());
+        });
+    }).await;
+}

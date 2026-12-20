@@ -617,6 +617,7 @@ pub(crate) async fn execute(
     notice: &mut String,
 ) -> Result<Option<Page>> {
     use Action::*;
+    let confirmed = matches!(action, ConfirmModel(_));
     let page = match action {
         ModelManage(edit) => match edit {
             Edit::Pirate(op, query) => {
@@ -875,9 +876,9 @@ pub(crate) async fn execute(
             .await?;
             Page::Downloads
         }
-        Load(id) => {
+        Load(id) | ConfirmModel(Some(id)) => {
             let mut body: Value = checked(
-                api.request(Method::POST, "/api/v1/models/prepare")
+                api.request(Method::POST, "/api/v1/models/prepare").header("x-brazier-confirm-interrupt", confirmed.to_string())
                     .json(&json!({"model_id":id,"mode":"chat"})),
             )
             .await?
@@ -888,8 +889,8 @@ pub(crate) async fn execute(
             events.unbounded_send(Event::ModelResidency(residency))?;
             return Ok(None);
         }
-        Unload => {
-            checked(api.request(Method::DELETE, "/api/v1/models/loaded")).await?;
+        Unload | ConfirmModel(None) => {
+            checked(api.request(Method::DELETE, "/api/v1/models/loaded").header("x-brazier-confirm-interrupt", confirmed.to_string())).await?;
             events.unbounded_send(Event::ModelResidency(json!({"model_id":null})))?;
             return Ok(None);
         }

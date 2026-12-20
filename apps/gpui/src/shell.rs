@@ -1877,7 +1877,11 @@ impl Desktop {
         }
         for model in self.picker_models() {
             let id = text(&model["id"]);
-            let name = domains::models::picker_name(&id);
+            let name = if id.starts_with("remote:") && model["name"].is_string() {
+                text(&model["name"])
+            } else {
+                domains::models::picker_name(&id)
+            };
             let base_detail = model_detail(model);
             let detail = if base_detail.is_empty() {
                 id.clone()
@@ -2589,6 +2593,7 @@ impl Desktop {
                     .is_some_and(|command| matches!(command, Command::Load(load) if load == id));
                 let mut model_button = crate::ember::button(("entry", i))
                     .custom(crate::ember::ghost_variant(selected, cx))
+                    .disabled(!self.can_manage() && self.residency["model_id"] != id.as_str())
                     .when(models, |b| b.h(px(58.)))
                     .when(!models, |b| b.h(px(52.)))
                     .cursor_pointer()
@@ -2704,6 +2709,7 @@ impl Desktop {
                 .as_ref()
                 .filter(|id| {
                     models
+                        && self.can_manage()
                         && !self.options.private
                         && self.residency["model_id"].as_str() == Some(id.as_str())
                 })

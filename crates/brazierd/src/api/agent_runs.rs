@@ -1469,6 +1469,13 @@ impl Runner<'_> {
                         )
                         .await?
                     }
+                    StreamEvent::GenerationStats {
+                        prompt_tokens,
+                        completion_tokens,
+                        ..
+                    } => {
+                        self.emit_event("token-usage", json!({"promptTokens":prompt_tokens,"completionTokens":completion_tokens})).await?;
+                    }
                     StreamEvent::PrefillProgress {
                         total,
                         cached,

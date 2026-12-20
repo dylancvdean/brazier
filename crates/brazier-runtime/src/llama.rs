@@ -967,6 +967,7 @@ pub fn parse_stream_chunk(data: &str) -> ChunkParse {
     }
     let usage = value
         .get("usage")
+        .or_else(|| value.pointer("/brazier/generation"))
         .and_then(serde_json::Value::as_object)
         .map(|usage| StreamUsage {
             cached_tokens: usage

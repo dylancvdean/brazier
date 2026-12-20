@@ -1159,7 +1159,7 @@ impl Desktop {
         row().flex_1().min_w_0().gap_1()
             .child(div().flex_1().min_w_0().overflow_hidden()
                 .child(self.composer_trigger(Picker::Models, self.model_button(cx).w_full())))
-            .when(self.residency["model_id"].as_str().is_some_and(|id| !id.is_empty()), |bar| bar.child(
+            .when(self.can_manage() && self.residency["model_id"].as_str().is_some_and(|id| !id.is_empty()), |bar| bar.child(
                 icon_button("eject-model", Glyph::Eject, format!("Unload {}", text(&self.residency["model_id"])))
                     .disabled(self.busy || self.model_operation.is_some() || self.streaming
                         || matches!(self.page, Page::Agent(_)) && !self.can_change_agent_model())
@@ -1608,7 +1608,7 @@ impl Desktop {
         } else {
             format!("{name}\n{model} · Loaded")
         };
-        let disabled = self.busy
+        let disabled = self.busy || !self.can_manage()
             || self.streaming || self.model_operation.is_some()
             || matches!(self.page, Page::Agent(_)) && !self.can_change_agent_model();
         let residency_dot = (!empty && !loading).then(|| {

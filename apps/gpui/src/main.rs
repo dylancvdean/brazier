@@ -1,4 +1,4 @@
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 mod background;
 mod chat_extras;
 mod configure;
@@ -63,6 +63,7 @@ enum PendingNav {
 }
 
 enum ConfirmAction {
+    ChangeModel(Option<String>),
     DeleteRuntime(String),
     DeleteModel {
         id: String,
@@ -2190,6 +2191,7 @@ impl Desktop {
                     "error",
                     "approvals",
                     "toolActivity",
+                    "usage",
                     "recoveryState",
                 ] {
                     existing[key] = Value::Null;
@@ -2976,6 +2978,30 @@ impl Desktop {
     fn confirm_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let action = self.pending_confirm.as_ref()?;
         match action {
+            ConfirmAction::ChangeModel(target) => {
+                let cancel = cx.weak_entity();
+                let confirm = cx.weak_entity();
+                let target = target.clone();
+                Some(ember::confirm_dialog(
+                    "change-model-confirm",
+                    "Interrupt running tasks?",
+                    "Changing the model will interrupt tasks running on this host, including tasks from other clients.",
+                    "Continue",
+                    true,
+                    false,
+                    &self.confirm_focus,
+                    move |window, cx| {
+                        let _ = cancel.update(cx, |v, cx| v.close_confirm(window, cx));
+                    },
+                    move |window, cx| {
+                        let _ = confirm.update(cx, |v, cx| {
+                            v.close_confirm(window, cx);
+                            v.start(Job::Work(Command::ConfirmModel(target.clone())));
+                        });
+                    },
+                    cx,
+                ))
+            }
             ConfirmAction::DeleteRuntime(id) => {
                 let cancel = cx.weak_entity();
                 let confirm = cx.weak_entity();
@@ -3325,6 +3351,10 @@ impl Desktop {
         if requested_kind == session::JobKind::Navigate {
             self.start_voice_from_chat = false;
         }
+        if requested_kind == session::JobKind::Model && !self.can_manage() {
+            self.notice = "Changing models requires management permission on this host.".into();
+            return;
+        }
         if requested_kind == session::JobKind::Model && self.model_operation.is_some() {
             return;
         }
@@ -3549,8 +3579,10 @@ impl Desktop {
         let exclusive = job.is_exclusive();
         let starts_generation = matches!(&job, Job::Work(Command::Generate(..)));
         let model_operation = match &job {
-            Job::Work(Command::Load(id)) => Some(Command::Load(id.clone())),
-            Job::Work(Command::Unload) => Some(Command::Unload),
+            Job::Work(Command::Load(id) | Command::ConfirmModel(Some(id))) => {
+                Some(Command::Load(id.clone()))
+            }
+            Job::Work(Command::Unload | Command::ConfirmModel(None)) => Some(Command::Unload),
             _ => None,
         };
         let job = match job {
@@ -3828,6 +3860,18 @@ impl Desktop {
                     .model_load_page
                     .take()
                     .unwrap_or_else(|| self.page.clone());
+                if error_text
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Changing models will interrupt running tasks."))
+                {
+                    let target = match self.model_operation.take() {
+                        Some(Command::Load(id)) => Some(id),
+                        Some(Command::Unload) => None,
+                        _ => return,
+                    };
+                    self.open_confirm(ConfirmAction::ChangeModel(target), window, cx);
+                    return;
+                }
                 if let Some(Command::Load(id)) = self.model_operation.take() {
                     if result.is_ok() {
                         self.model_error = None;
@@ -4837,6 +4881,8 @@ impl Desktop {
                 }
             }
             Event::Host(generation, host, profile, warning) => {
+                let agent_draft = (self.page == Page::Agents)
+                    .then(|| self.fields.agent.read(cx).value().to_string());
                 self.page_cache.clear();
                 self.connection_generation = generation;
                 self.queue_client = None;
@@ -5053,6 +5099,13 @@ impl Desktop {
                 self.file.update(cx, |s, cx| s.set_value("", window, cx));
                 self.panel = Value::Null;
                 self.receive(Event::Thread(String::new(), vec![]), window, cx);
+                if let Some(draft) = agent_draft {
+                    self.fields
+                        .agent
+                        .update(cx, |field, cx| field.set_value(draft, window, cx));
+                    self.page = Page::Agents;
+                    let _ = self.jobs.send(Job::Work(Command::Visit(Page::Agents)));
+                }
                 if let Some(warning) = warning {
                     self.notice = warning;
                 }

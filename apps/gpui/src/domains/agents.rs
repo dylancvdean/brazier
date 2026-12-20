@@ -1892,6 +1892,14 @@ impl Desktop {
             )
             .child(row().gap_2().flex_wrap()
                 .child(caption(role, cx))
+                .child(caption(match subagent["usage"]["completionTokens"].as_u64() {
+                    Some(output) => match subagent["usage"]["promptTokens"].as_u64() {
+                        Some(input) => format!("{input} in · {output} out"),
+                        None => format!("{output} output tokens"),
+                    },
+                    None if matches!(status.as_str(), "running" | "queued") => "Tokens pending".to_owned(),
+                    None => "Usage unavailable".to_owned(),
+                }, cx))
                 .when(expanded && !model.is_empty(), |r| r.child(caption(model_name(&model), cx)))
                 .child(div().flex_1())
                 .when(!files.is_empty(), |r| {
@@ -3185,9 +3193,23 @@ impl Desktop {
             .flex_shrink_0()
             .child(row().gap(px(space::SM))
                 .child(Icon::new(Glyph::Bot).small().text_color(cx.theme().primary))
-                .child(heading("New task"))
-                .child(div().flex_1())
-                .child(caption(self.host_name(), cx)))
+                .child(heading("New task")))
+            .child(option_row("Execution", crate::ember::button("agent-execution")
+                .label(format!("{} ▾", self.host_name()))
+                .disabled(options_locked)
+                .tooltip("Choose the host that owns the workspace and runs tools. Switching hosts resets the folder and attachments.")
+                .on_click(cx.listener(|v, _, w, cx| v.open_hosts(w, cx)))
+                .into_any_element()))
+            .child(option_row("Inference", crate::ember::button("agent-inference")
+                .label(format!("{} ▾", self.models.iter().find(|m| m["id"] == self.model)
+                    .map(|m| if self.model.starts_with("remote:") {
+                        text(&m["name"])
+                    } else { format!("{} · {}", self.host_name(), model_name(&self.model)) })
+                    .unwrap_or_else(|| "Choose a model".to_owned())))
+                .disabled(options_locked || !self.can_manage())
+                .tooltip("Use a model on the execution host or one of its configured remote connections.")
+                .on_click(cx.listener(|v, _, w, cx| v.show_picker(Picker::Models, w, cx)))
+                .into_any_element()))
             .when(unsandboxed, |d| {
                 d.child(
                     crate::ember::notice_kind(

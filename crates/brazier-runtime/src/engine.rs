@@ -232,18 +232,6 @@ struct Prepared {
     known_blobs: Vec<String>,
 }
 
-fn profile_for_model_load(
-    profile: Option<crate::model_settings::TextProfile>,
-    agent_mode: bool,
-) -> Option<crate::model_settings::TextProfile> {
-    if !agent_mode {
-        let mut profile = profile.unwrap_or_default();
-        profile.parallel_subagents = Some(false);
-        return Some(profile);
-    }
-    profile
-}
-
 /// Where a prepared request is sent, and what it authenticates with.
 struct Endpoint {
     base_url: String,
@@ -298,42 +286,37 @@ fn file_size(path: &std::path::Path) -> u64 {
 /// Hold the lease across preparation and generation, never across agent tool calls.
 #[derive(Default)]
 struct LlamaStreams {
-    profile: tokio::sync::RwLock<(String, bool)>,
-    slots: std::sync::Mutex<std::collections::HashMap<u32, Arc<Mutex<()>>>>,
-    scratch: Arc<Mutex<()>>,
+    profile: tokio::sync::RwLock<(String, Vec<Arc<Mutex<()>>>)>,
 }
 
+type SlotLease<'a> = (
+    tokio::sync::RwLockReadGuard<'a, (String, Vec<Arc<Mutex<()>>>)>,
+    tokio::sync::OwnedMutexGuard<()>,
+    u32,
+);
+
 impl LlamaStreams {
-    async fn acquire(
-        &self,
-        model: &str,
-        agent: bool,
-        slot: Option<u32>,
-    ) -> (
-        tokio::sync::RwLockReadGuard<'_, (String, bool)>,
-        tokio::sync::OwnedMutexGuard<()>,
-    ) {
-        let mutex = match slot {
-            Some(index) => self
-                .slots
-                .lock()
-                .expect("llama slot map lock")
-                .entry(index)
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone(),
-            None => Arc::clone(&self.scratch),
-        };
-        let slot = mutex.lock_owned().await;
+    async fn acquire(&self, model: &str, count: u32, preferred: Option<u32>) -> SlotLease<'_> {
+        let count = count.max(1) as usize;
         let profile = self.profile.read().await;
-        let profile = if profile.0 == model && profile.1 == agent {
+        let profile = if profile.0 == model && profile.1.len() == count {
             profile
         } else {
             drop(profile);
             let mut next = self.profile.write().await;
-            *next = (model.to_owned(), agent);
+            *next = (
+                model.to_owned(),
+                (0..count).map(|_| Arc::new(Mutex::new(()))).collect(),
+            );
             tokio::sync::RwLockWriteGuard::downgrade(next)
         };
-        (profile, slot)
+        // Poll the preferred KV cache first. Each Tokio mutex queues in FIFO
+        // order. Dropping the losing futures cancels their places in line.
+        let start = preferred.unwrap_or(0) as usize % count;
+        let locks =
+            (0..count).map(|i| Box::pin(profile.1[(start + i) % count].clone().lock_owned()));
+        let (lease, offset, _) = futures::future::select_all(locks).await;
+        (profile, lease, ((start + offset) % count) as u32)
     }
 }
 
@@ -2596,13 +2579,8 @@ impl Runtime {
         let profile = crate::model_settings::load(&self.data_dir)
             .text(&model_id)
             .cloned();
-        // llama.cpp's slots are a launch-time reservation. Ordinary chat and
-        // unspecified OpenAI-compatible requests get one slot; only Agent mode
-        // opts into the model profile's parent + subagent allowance.
-        let effective_profile = profile_for_model_load(
-            profile.clone(),
-            request.brazier_mode.as_deref() == Some("agent"),
-        );
+        // Chat and agent turns share the server's launch-time KV reservation.
+        let effective_profile = profile.clone();
         // Computer-use agents hold long screenshot trajectories, so they
         // default to the large context the recommendation tier chose for this
         // machine (Fara1.5 trains for 262k) unless a per-model setting says
@@ -3133,34 +3111,37 @@ impl Runtime {
         self.generate_stream_with_agent_broker(request, true).await
     }
 
+    async fn lease_slot(&self, request: &mut ChatCompletionRequest) -> Option<SlotLease<'_>> {
+        let count = if MlxKind::from_model_id(&request.model).is_some() {
+            1
+        } else if runtimes::engine_for_model_id(&request.model) == Some(runtimes::ENGINE) {
+            crate::model_settings::llama_parallel_slots(
+                crate::model_settings::load(&self.data_dir).text(&request.model),
+            )
+        } else {
+            return None;
+        };
+        let lease = self
+            .llama_streams
+            .acquire(&request.model, count, request.llama_slot)
+            .await;
+        request.llama_slot = Some(lease.2);
+        Some(lease)
+    }
+
     async fn generate_stream_with_agent_broker(
         self: &Arc<Self>,
         request: &ChatCompletionRequest,
         agent_broker_owns_tools: bool,
     ) -> anyhow::Result<tokio::sync::mpsc::Receiver<anyhow::Result<StreamEvent>>> {
         let runtime = Arc::clone(self);
-        let request = request.clone();
+        let mut request = request.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
-            let slot_index = if request.skip_profile_system_prompt && request.llama_slot.is_none() {
-                None
-            } else {
-                Some(request.llama_slot.unwrap_or(0))
-            };
-            let _lease = if runtimes::engine_for_model_id(&request.model) == Some(runtimes::ENGINE)
-                || MlxKind::from_model_id(&request.model).is_some()
-            {
-                tokio::select! {
-                    biased;
-                    _ = tx.closed() => return,
-                    lease = runtime.llama_streams.acquire(
-                        &request.model,
-                        request.brazier_mode.as_deref() == Some("agent"),
-                        slot_index,
-                    ) => Some(lease),
-                }
-            } else {
-                None
+            let _lease = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                lease = runtime.lease_slot(&mut request) => lease,
             };
             let prepared = tokio::select! {
                 biased;
@@ -3420,6 +3401,8 @@ impl Engine for Runtime {
     }
 
     async fn generate(&self, request: &ChatCompletionRequest) -> anyhow::Result<Generation> {
+        let mut request = request.clone();
+        let _lease = self.lease_slot(&mut request).await;
         let Prepared {
             backend,
             settings,
@@ -3428,7 +3411,7 @@ impl Engine for Runtime {
             images,
             documents,
             known_blobs,
-        } = self.prepare_generation(request, None, false).await?;
+        } = self.prepare_generation(&request, None, false).await?;
         let mut endpoint = self.backend_endpoint(&backend).await?;
         let tools_active = tool_registry::tools_enabled(
             &self.data_dir,
@@ -3940,7 +3923,7 @@ async fn stream_tool_rounds(
         if last_round && let Some(object) = body.as_object_mut() {
             object.remove("tools");
         }
-        if endpoint.dialect == llama::SamplerDialect::Mlx {
+        if agent_broker_owns_tools || endpoint.dialect == llama::SamplerDialect::Mlx {
             body["stream_options"] = serde_json::json!({ "include_usage": true });
         }
         let mut chunks = match llama::open_chat_stream(
@@ -4168,13 +4151,14 @@ async fn send_generation_end(
     completion_tokens: u64,
     first_token_at: Option<Instant>,
 ) {
-    if let Some(started) = first_token_at {
+    if first_token_at.is_some() || completion_tokens > 0 || prompt_tokens.is_some() {
         let _ = tx
             .send(Ok(StreamEvent::GenerationStats {
                 prompt_tokens,
                 cached_tokens,
                 completion_tokens,
-                decode_duration_ms: started.elapsed().as_millis() as u64,
+                decode_duration_ms: first_token_at
+                    .map_or(0, |started| started.elapsed().as_millis() as u64),
             }))
             .await;
     }
@@ -4280,39 +4264,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn llama_streams_share_only_compatible_distinct_slots() {
+    async fn llama_streams_share_slots_and_wait_at_capacity() {
         let streams = LlamaStreams::default();
-        let parent = streams.acquire("a", true, Some(0)).await;
-        let child = streams.acquire("a", true, Some(1)).await;
-        let high = streams.acquire("a", true, Some(64)).await;
-        let scratch = streams.acquire("a", true, None).await;
-        for (model, agent, slot) in [
-            ("a", true, Some(1)),
-            ("a", false, Some(2)),
-            ("b", true, Some(2)),
-        ] {
-            let mut pending = Box::pin(streams.acquire(model, agent, slot));
-            assert!(futures::poll!(&mut pending).is_pending());
-        }
-        drop((parent, child, high, scratch));
-        let _next = streams.acquire("b", true, Some(0)).await;
-    }
-
-    #[test]
-    fn chat_disables_agent_slots_without_changing_the_saved_profile() {
-        let configured = crate::model_settings::TextProfile {
-            parallel_subagents: Some(true),
-            max_subagents: Some(2),
-            context_size: Some(131_072),
-            ..Default::default()
-        };
-        let chat = profile_for_model_load(Some(configured.clone()), false).unwrap();
-        let agent = profile_for_model_load(Some(configured.clone()), true).unwrap();
-        assert_eq!(crate::model_settings::llama_parallel_slots(Some(&chat)), 1);
-        assert_eq!(crate::model_settings::llama_parallel_slots(Some(&agent)), 3);
-        assert_eq!(configured.parallel_subagents, Some(true));
-        assert_eq!(agent.mtp, configured.mtp);
-        assert_eq!(chat.mtp, configured.mtp);
+        let parent = streams.acquire("a", 2, Some(0)).await;
+        let chat = streams.acquire("a", 2, Some(0)).await;
+        assert_eq!((parent.2, chat.2), (0, 1));
+        let mut pending = Box::pin(streams.acquire("a", 2, Some(64)));
+        assert!(futures::poll!(&mut pending).is_pending());
+        drop(chat);
+        let child = pending.await;
+        assert_eq!(child.2, 1);
+        let mut other = Box::pin(streams.acquire("b", 1, None));
+        assert!(futures::poll!(&mut other).is_pending());
+        drop((parent, child));
+        assert_eq!(other.await.2, 0);
     }
 
     #[test]

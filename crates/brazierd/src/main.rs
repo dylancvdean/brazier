@@ -1,3 +1,4 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
