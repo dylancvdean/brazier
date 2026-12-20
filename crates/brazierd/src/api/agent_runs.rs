@@ -435,7 +435,7 @@ async fn events(
             "The event cursor cannot be negative.",
         ));
     }
-    let mut after = header_after.map_or(query_after, |header| header.max(query_after));
+    let mut after = header_after.unwrap_or(query_after);
     let stream = stream! {
         loop {
             let changed = state.agent_runs.changed.notified();
