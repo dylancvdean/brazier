@@ -106,7 +106,7 @@ fn numeric_field(key: &str) -> Option<crate::ember::NumericField> {
         "threads" => NumericField::integer("Threads", 1, 4096),
         "gpu_layers" => NumericField::integer("GPU layers", -1, 999),
         "batch_size" | "ubatch_size" => NumericField::integer("Batch size", 1, 8192),
-        "max_subagents" => NumericField::integer("Max subagents", 1, 8),
+        "max_subagents" => NumericField::integer("Max subagents", 1, 128),
         "main_gpu" => NumericField::integer("Main GPU", 0, 16),
         "n_cpu_moe" => NumericField::integer("MoE layers on CPU", 0, 999),
         "repeat_last_n" => NumericField::integer("Repetition window", -1, 1_000_000),
@@ -194,7 +194,7 @@ fn profile_field_help(key: &str) -> Option<String> {
         "mtp_draft_tokens" => {
             "Tokens the model predicts ahead per step. Blank adapts automatically to the active agent slot count."
         }
-        "max_subagents" => "Most concurrent subagents this model may coordinate (1–8).",
+        "max_subagents" => "Most concurrent subagents this model may coordinate (1–128).",
         "width" | "height" => "Generation size in pixels (64–8192).",
         "steps" => "Diffusion sampling steps (1–500). More steps cost more time.",
         "cfg_scale" => "Classifier-free guidance scale. Distilled models often use 1.",
@@ -3310,8 +3310,8 @@ mod tests {
     #[test]
     fn profile_numeric_fields_reject_out_of_range_values_with_helpful_ranges() {
         let workers = numeric_field("max_subagents").unwrap();
-        assert!(workers.parse("8").is_ok());
-        assert!(workers.parse("9").is_err());
+        assert!(workers.parse("128").is_ok());
+        assert!(workers.parse("129").is_err());
         let temperature = numeric_field("temperature").unwrap();
         assert_eq!(
             temperature.parse("2.5").unwrap_err(),

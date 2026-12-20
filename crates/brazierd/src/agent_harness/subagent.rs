@@ -83,7 +83,7 @@ pub(crate) fn limit(profile: Option<&TextProfile>) -> usize {
     profile
         .and_then(|profile| profile.max_subagents)
         .unwrap_or(crate::model_settings::DEFAULT_MAX_SUBAGENTS)
-        .clamp(1, 8) as usize
+        .clamp(1, crate::model_settings::MAX_SUBAGENTS_LIMIT) as usize
 }
 
 pub(crate) fn concurrency(
@@ -92,9 +92,14 @@ pub(crate) fn concurrency(
     model: &str,
     residency: &brazier_runtime::engine::ModelResidency,
 ) -> usize {
+    let max_limit = crate::model_settings::MAX_SUBAGENTS_LIMIT as usize;
     let cap = parent_limit
-        .min(profile.and_then(|p| p.max_subagents).unwrap_or(8) as usize)
-        .clamp(1, 8);
+        .min(
+            profile
+                .and_then(|p| p.max_subagents)
+                .unwrap_or(crate::model_settings::MAX_SUBAGENTS_LIMIT) as usize,
+        )
+        .clamp(1, max_limit);
     if brazier_runtime::remote::is_remote_model(model) {
         return cap;
     }
@@ -180,10 +185,13 @@ pub(crate) fn batch<'a>(
         Some(Value::Bool(value)) => *value,
         _ => return Err("Expected a boolean background flag."),
     };
+    let max_batch = crate::model_settings::MAX_SUBAGENTS_LIMIT as usize;
     let tasks = match (args.get("prompt"), args.get("prompts")) {
         (Some(task), None) => std::slice::from_ref(task),
-        (None, Some(Value::Array(tasks))) if (1..=8).contains(&tasks.len()) => tasks.as_slice(),
-        _ => return Err("Provide either one prompt or an array of 1 to 8 prompts."),
+        (None, Some(Value::Array(tasks))) if (1..=max_batch).contains(&tasks.len()) => {
+            tasks.as_slice()
+        }
+        _ => return Err("Provide either one prompt or an array of 1 to 128 prompts."),
     };
     let mut prompts = Vec::with_capacity(tasks.len());
     for task in tasks {
@@ -321,7 +329,7 @@ mod tests {
             json!({"prompts":["a",1]}),
             json!({"prompts":["a"," "]}),
             json!({"prompts":["a"," a"]}),
-            json!({"prompts":["a","b","c","d","e","f","g","h","i"]}),
+            json!({"prompts":(0..129).map(|i| format!("t{i}")).collect::<Vec<_>>()}),
             json!({"prompt":"a","name":" "}),
             json!({"prompt":"a","name":"x".repeat(33)}),
             json!({"prompt":"a","names":["x"]}),
@@ -419,13 +427,13 @@ mod tests {
         let arguments = json!({"prompts":[" a ","b"],"role":"researcher"});
         let profile = TextProfile {
             subagent_model: Some("gguf:child".into()),
-            max_subagents: Some(20),
+            max_subagents: Some(200),
             ..Default::default()
         };
         let parsed = batch(&arguments, Some(&profile), "gguf:parent").unwrap();
         assert_eq!(parsed.prompts, ["a", "b"]);
         assert_eq!(parsed.model, "gguf:child");
-        assert_eq!(limit(Some(&profile)), 8);
+        assert_eq!(limit(Some(&profile)), 128);
         let explicit = json!({"prompt":" fallback ","model":"gguf:override"});
         let parsed = batch(&explicit, Some(&profile), "gguf:parent").unwrap();
         assert_eq!(parsed.prompts, ["fallback"]);

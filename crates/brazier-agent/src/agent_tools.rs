@@ -895,7 +895,7 @@ fn brazier_definitions() -> Vec<RawDefinition> {
                         "description":"Short job title for a single prompt, e.g. Physics or Test Runner."
                     },
                     "names": {
-                        "type":"array", "minItems":1, "maxItems":8, "uniqueItems":true,
+                        "type":"array", "minItems":1, "maxItems":128, "uniqueItems":true,
                         "items":{"type":"string","minLength":1,"maxLength":32},
                         "description":"One distinct short job title per entry in prompts, in the same order."
                     },
@@ -910,7 +910,7 @@ fn brazier_definitions() -> Vec<RawDefinition> {
                         "description": "Independent tasks. Excess work queues until a concurrency slot opens.",
                         "items": { "type": "string" },
                         "minItems": 1,
-                        "maxItems": 8
+                        "maxItems": 128
                     },
                     "model": {
                         "type": "string",

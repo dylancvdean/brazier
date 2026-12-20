@@ -225,7 +225,8 @@ describe('subagent helpers', () => {
     expect(resolveMaxSubagents({})).toBe(2)
     expect(resolveMaxSubagents({ max_subagents: 4 })).toBe(4)
     expect(resolveMaxSubagents({ max_subagents: 0 })).toBe(1)
-    expect(resolveMaxSubagents({ max_subagents: 99 })).toBe(8)
+    expect(resolveMaxSubagents({ max_subagents: 99 })).toBe(99)
+    expect(resolveMaxSubagents({ max_subagents: 999 })).toBe(128)
   })
 
   it('derives llama parallel slot count from the profile toggle', () => {

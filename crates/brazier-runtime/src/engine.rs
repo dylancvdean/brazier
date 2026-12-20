@@ -299,8 +299,8 @@ fn file_size(path: &std::path::Path) -> u64 {
 #[derive(Default)]
 struct LlamaStreams {
     profile: tokio::sync::RwLock<(String, bool)>,
-    // Parent plus at most eight delegated workers.
-    slots: [Mutex<()>; 9],
+    slots: std::sync::Mutex<std::collections::HashMap<u32, Arc<Mutex<()>>>>,
+    scratch: Arc<Mutex<()>>,
 }
 
 impl LlamaStreams {
@@ -308,17 +308,22 @@ impl LlamaStreams {
         &self,
         model: &str,
         agent: bool,
-        slot: u32,
+        slot: Option<u32>,
     ) -> (
         tokio::sync::RwLockReadGuard<'_, (String, bool)>,
-        tokio::sync::MutexGuard<'_, ()>,
+        tokio::sync::OwnedMutexGuard<()>,
     ) {
-        let slot = self
-            .slots
-            .get(slot as usize)
-            .unwrap_or(&self.slots[0])
-            .lock()
-            .await;
+        let mutex = match slot {
+            Some(index) => self
+                .slots
+                .lock()
+                .expect("llama slot map lock")
+                .entry(index)
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone(),
+            None => Arc::clone(&self.scratch),
+        };
+        let slot = mutex.lock_owned().await;
         let profile = self.profile.read().await;
         let profile = if profile.0 == model && profile.1 == agent {
             profile
@@ -3138,9 +3143,9 @@ impl Runtime {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
             let slot_index = if request.skip_profile_system_prompt && request.llama_slot.is_none() {
-                8
+                None
             } else {
-                request.llama_slot.unwrap_or(0)
+                Some(request.llama_slot.unwrap_or(0))
             };
             let _lease = if runtimes::engine_for_model_id(&request.model) == Some(runtimes::ENGINE)
                 || MlxKind::from_model_id(&request.model).is_some()
@@ -4277,14 +4282,20 @@ mod tests {
     #[tokio::test]
     async fn llama_streams_share_only_compatible_distinct_slots() {
         let streams = LlamaStreams::default();
-        let parent = streams.acquire("a", true, 0).await;
-        let child = streams.acquire("a", true, 1).await;
-        for (model, agent, slot) in [("a", true, 1), ("a", false, 2), ("b", true, 2)] {
+        let parent = streams.acquire("a", true, Some(0)).await;
+        let child = streams.acquire("a", true, Some(1)).await;
+        let high = streams.acquire("a", true, Some(64)).await;
+        let scratch = streams.acquire("a", true, None).await;
+        for (model, agent, slot) in [
+            ("a", true, Some(1)),
+            ("a", false, Some(2)),
+            ("b", true, Some(2)),
+        ] {
             let mut pending = Box::pin(streams.acquire(model, agent, slot));
             assert!(futures::poll!(&mut pending).is_pending());
         }
-        drop((parent, child));
-        let _next = streams.acquire("b", true, 0).await;
+        drop((parent, child, high, scratch));
+        let _next = streams.acquire("b", true, Some(0)).await;
     }
 
     #[test]

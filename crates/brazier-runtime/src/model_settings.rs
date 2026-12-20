@@ -554,7 +554,12 @@ fn validate_text(profile: &TextProfile) -> anyhow::Result<()> {
             "{name} model id contains control characters"
         );
     }
-    ensure_range(profile.max_subagents, 1, 8, "max subagents")?;
+    ensure_range(
+        profile.max_subagents,
+        1,
+        MAX_SUBAGENTS_LIMIT,
+        "max subagents",
+    )?;
     ensure_range(profile.mtp_draft_tokens, 1, 6, "MTP draft tokens")?;
     ensure_one_of(
         profile.speculative_draft_type.as_ref(),
@@ -580,6 +585,9 @@ fn validate_text(profile: &TextProfile) -> anyhow::Result<()> {
 /// Default `max_subagents` when the profile leaves it unset.
 pub const DEFAULT_MAX_SUBAGENTS: u32 = 2;
 
+/// Upper bound on concurrent subagents per parent run.
+pub const MAX_SUBAGENTS_LIMIT: u32 = 128;
+
 /// llama-server `--parallel` slots for a text profile.
 ///
 /// On (default): `1 + max_subagents` so the parent plus concurrent children can
@@ -594,7 +602,7 @@ pub fn llama_parallel_slots(profile: Option<&TextProfile>) -> u32 {
     let max = profile
         .and_then(|profile| profile.max_subagents)
         .unwrap_or(DEFAULT_MAX_SUBAGENTS)
-        .clamp(1, 8);
+        .clamp(1, MAX_SUBAGENTS_LIMIT);
     1 + max
 }
 
@@ -1195,7 +1203,15 @@ mod tests {
         );
         assert!(
             ModelProfile::Text(TextProfile {
-                max_subagents: Some(9),
+                max_subagents: Some(128),
+                ..TextProfile::default()
+            })
+            .validate("gguf:acme/model.gguf")
+            .is_ok()
+        );
+        assert!(
+            ModelProfile::Text(TextProfile {
+                max_subagents: Some(129),
                 ..TextProfile::default()
             })
             .validate("gguf:acme/model.gguf")

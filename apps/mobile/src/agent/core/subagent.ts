@@ -115,10 +115,12 @@ export type SubagentRuntimeMetadata = {
   }
 }
 
+export const MAX_SUBAGENTS_LIMIT = 128
+
 export function resolveMaxSubagents(profile: SubagentProfileDefaults | null | undefined): number {
   const raw = profile?.max_subagents
   if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return Math.min(8, Math.max(1, Math.trunc(raw)))
+    return Math.min(MAX_SUBAGENTS_LIMIT, Math.max(1, Math.trunc(raw)))
   }
   return DEFAULT_MAX_SUBAGENTS
 }

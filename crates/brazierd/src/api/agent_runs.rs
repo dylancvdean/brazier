@@ -1573,7 +1573,7 @@ impl Runner<'_> {
                     (call, notice, exempt)
                 }).collect::<Vec<_>>();
                 let mut results = Vec::with_capacity(wave.len());
-                for group in checks.chunks(8) {
+                for group in checks.chunks(crate::model_settings::MAX_SUBAGENTS_LIMIT as usize) {
                     let mut batch = Vec::with_capacity(group.len());
                     for &(call, notice, _) in group {
                         batch.push(self.start_tool(call, &prepared_tools, notice));
