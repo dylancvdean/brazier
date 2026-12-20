@@ -98,6 +98,11 @@ pub(crate) fn concurrency(
     if brazier_runtime::remote::is_remote_model(model) {
         return cap;
     }
+    // LlamaStreams serializes slot zero per generation. Allow other jobs
+    // to run tools or wait for approvals between generations.
+    if residency.backend == "llama.cpp" && residency.parallel_slots == Some(1) {
+        return cap;
+    }
     if residency.warning.is_some()
         || matches!((residency.gpu_bytes, residency.gpu_capacity_bytes), (Some(used), Some(capacity)) if used >= capacity)
     {
@@ -362,6 +367,10 @@ mod tests {
         };
         assert_eq!(concurrency(4, None, "m", &residency), 1);
         assert_eq!(concurrency(4, Some(&profile), "m", &residency), 2);
+        residency.parallel_slots = Some(1);
+        assert_eq!(concurrency(2, None, "m", &residency), 2);
+        assert_eq!(concurrency(8, Some(&profile), "m", &residency), 4);
+        residency.parallel_slots = Some(3);
         residency.gpu_bytes = Some(100);
         assert_eq!(concurrency(4, Some(&profile), "m", &residency), 1);
         assert_eq!(

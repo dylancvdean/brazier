@@ -96,10 +96,12 @@ pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<De
                 .p(px(space::LG)).gap(px(space::MD)).flex_shrink_0();
             let chat = column().flex_1().min_w_0().h_full()
                 .child(view.agent_header(id, cx))
-                .child(view.workspace_scroll().child(view.agents_panel(timeline, cx)))
+                .child(column().relative().flex_1().min_h_0()
+                    .child(view.workspace_scroll().child(view.agents_panel(timeline.pb(px(52.)), cx)))
+                    .child(view.agent_team_toggle(cx)))
                 .child(view.agent_composer(cx));
             pane.child(row().size_full().min_h_0().child(chat)
-                .when(view.agent_team_open && !view.agent_subagents.is_empty(), |r| {
+                .when(view.agent_team_open, |r| {
                     r.child(view.agent_team(cx))
                 }))
         }
@@ -283,6 +285,9 @@ impl Desktop {
         row().justify_center().px(px(space::LG)).pt(px(space::LG)).flex_shrink_0().child(
             section_card(cx).w_full().max_w(px(WORKSPACE_WIDTH)).gap(px(space::SM))
                 .child(row().flex_wrap().gap(px(space::SM))
+                    .when_some(self.panel["session"]["runtime_metadata"]["parent_session_id"].as_str(), |r, parent| {
+                        r.when(!self.agent_team_open, |r| r.child(task("agent-parent-task", "Back to parent task", A::Visit(Page::Agent(parent.to_owned())), cx)))
+                    })
                     .child(
                         task("back", "New task", A::Visit(Page::Agents), cx)
                             .disabled(self.busy)
@@ -303,16 +308,6 @@ impl Desktop {
                             })),
                     ))
                     .child(div().flex_1())
-                    .when(!self.agent_subagents.is_empty(), |r| {
-                        let pending = self.agent_subagents.iter().filter(|c| c["status"] == "awaiting-approval").count();
-                        let label = if pending > 0 { format!("Subagents · {pending} pending") }
-                            else { format!("Subagents · {}", self.agent_subagents.len()) };
-                        r.child(control("toggle-team", label, self.agent_team_open, cx)
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.agent_team_open = !v.agent_team_open;
-                                cx.notify();
-                            })))
-                    })
                     .when(has_messages, |r| r.child(
                         task("compact-agent", "Compact context", A::CompactAgent(id.to_owned()), cx)
                             .disabled(self.busy || active)
@@ -792,14 +787,6 @@ impl Desktop {
         let rows = entries(&data["data"]);
         let outputs = entries(&data["tool_executions"]);
         if let Page::Agent(id) = &self.page {
-            if let Some(parent) = data["session"]["runtime_metadata"]["parent_session_id"].as_str() {
-                body = body.child(task(
-                    "agent-parent-task",
-                    "Back to parent task",
-                    A::Visit(Page::Agent(parent.to_owned())),
-                    cx,
-                ));
-            }
             if let Some(editor) = self.agent_editor_panel(cx) {
                 body = body.child(editor);
             }
@@ -1369,8 +1356,44 @@ impl Desktop {
         body
     }
 
+    fn agent_team_toggle(&self, cx: &Context<Self>) -> Div {
+        let open = self.agent_team_open;
+        let mut hint = if open { "Hide subagents" } else { "Show subagents" }.to_owned();
+        for (status, label) in [("awaiting-approval", "pending approval"), ("running", "running"), ("queued", "queued")] {
+            let count = self.agent_subagents.iter().filter(|child| child["status"] == status).count();
+            if count > 0 {
+                hint.push_str(&format!(" · {count} {label}"));
+            }
+        }
+        div().absolute().bottom(px(space::SM)).right(px(space::LG))
+            .bg(cx.theme().background).rounded(px(radius::CONTROL))
+            .child(icon_button("toggle-team", if open { Glyph::PanelRightClose } else { Glyph::PanelRightOpen }, hint)
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.agent_team_open = !view.agent_team_open;
+                    cx.notify();
+                })))
+    }
+
     fn agent_team(&self, cx: &Context<Self>) -> Div {
+        let Page::Agent(current) = &self.page else { return column() };
+        let root = self.panel["session"]["runtime_metadata"]["parent_session_id"]
+            .as_str().unwrap_or(current);
+        let main = task("team-main", if root == current { "Main agent · Current" } else { "Main agent" },
+            A::Visit(Page::Agent(root.to_owned())), cx)
+            .icon(Glyph::Bot).w_full().disabled(root == current)
+            .tooltip("Back to parent task");
         let mut body = column().gap_2().p_3();
+        if self.agent_subagents.iter().any(|child| {
+            child["sharedGeneration"] == true && child["status"] == "running"
+        }) {
+            body = body.child(caption(
+                "Agents share one generation slot. Tools can overlap. For simultaneous generation, enable Parallel subagents in model settings.",
+                cx,
+            ));
+        }
+        if self.agent_subagents.is_empty() {
+            body = body.child(caption("No subagents yet", cx));
+        }
         let mut groups = Vec::<(&str, Vec<usize>)>::new();
         for (index, child) in self.agent_subagents.iter().enumerate() {
             let run = child["parentRunId"].as_str().unwrap_or_default();
@@ -1380,7 +1403,15 @@ impl Desktop {
                 groups.push((run, vec![index]));
             }
         }
-        for (run, children) in groups {
+        let priority = |index: &usize| match self.agent_subagents[*index]["status"].as_str() {
+            Some("awaiting-approval") => 0,
+            Some("running" | "queued") => 1,
+            _ => 2,
+        };
+        groups.sort_by_key(|(_, children)| children.iter().map(priority).min());
+        let multiple_runs = groups.len() > 1;
+        for (run, mut children) in groups {
+            children.sort_by_key(priority);
             let title = if run.is_empty() {
                 "Delegated tasks".to_owned()
             } else {
@@ -1390,15 +1421,16 @@ impl Desktop {
             for index in children {
                 tree = tree.child(self.agent_subagent_card(index, &self.agent_subagents[index], cx));
             }
-            body = body.child(caption(title, cx)).child(tree);
+            body = body.when(multiple_runs, |d| d.child(caption(title, cx))).child(tree);
         }
         column().w(px(336.)).flex_shrink_0().h_full().border_l_1().border_color(cx.theme().border)
-            .child(row().p_3().justify_between().child("Subagents").child(
-                control("close-team", "Close", false, cx).on_click(cx.listener(|v, _, _, cx| {
+            .child(row().p_3().justify_between().child("Agent tree").child(
+                icon_button("close-team", Glyph::X, "Close agent tree").on_click(cx.listener(|v, _, _, cx| {
                     v.agent_team_open = false;
                     cx.notify();
                 }))
             ))
+            .child(div().px_3().child(main))
             .child(div().id("agent-team-scroll").flex_1().min_h_0().overflow_y_scroll().child(body))
     }
 
@@ -1434,7 +1466,9 @@ impl Desktop {
         let approvals = entries(&subagent["approvals"]);
         let tone = crate::ember::Tone::from_status(if status.is_empty() { "running" } else { &status });
         let toggle_key = key.clone();
+        let current = matches!(&self.page, Page::Agent(id) if id == &key);
         let mut card_div = card(cx, radius::GROUP)
+            .when(current, |d| d.border_color(cx.theme().primary))
             .p_2()
             .gap_2()
             .child(
@@ -1483,6 +1517,14 @@ impl Desktop {
                     r.child(caption(format!("{} pending approvals", approvals.len()), cx))
                 }),
             )
+            .when(!expanded && !prompt.is_empty(), |d| {
+                let mut preview = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+                if let Some((end, _)) = preview.char_indices().nth(110) {
+                    preview.truncate(end);
+                    preview.push('…');
+                }
+                d.child(div().text_size(px(type_scale::BODY)).child(preview))
+            })
             .when(expanded && !prompt.is_empty(), |d| {
                 d.child(caption("Assignment", cx))
                     .child(div().text_size(px(type_scale::BODY)).child(prompt))
@@ -1523,12 +1565,12 @@ impl Desktop {
                 );
             }
         }
-        if (expanded || needs_review || status == "awaiting-approval")
-            && let Some(child) = subagent["childSessionId"].as_str()
-        {
+        if current {
+            card_div = card_div.child(caption("Current task", cx));
+        } else if let Some(child) = subagent["childSessionId"].as_str() {
             card_div = card_div.child(task(
                 ("open-child-task", index),
-                if status == "awaiting-approval" { "Review approval" } else { "Open child task" },
+                if status == "awaiting-approval" { "Review approval" } else { "Open task" },
                 A::Visit(Page::Agent(child.to_owned())), cx,
             ));
         }

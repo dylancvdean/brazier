@@ -155,7 +155,10 @@ then the parent model. Configure the research model to use a smaller model
 for investigations.
 
 The concurrency ceiling is `max_subagents` (default 2, range 1–8).
-Local scheduling also considers available llama.cpp slots and memory warnings.
+With a single llama.cpp slot, same-model agents take turns generating while
+tools and approval waits overlap. Enable Parallel subagents in the model’s
+Agent settings for simultaneous generation. This reserves extra KV memory
+and disables built-in MTP in Agent mode. Memory warnings can limit batching.
 Every slot on one local llama.cpp server has the same context capacity.
 Each child has its own transcript and compaction budget. Compatible streams
 can share a server on distinct slots. A different local GGUF model waits for
@@ -178,7 +181,9 @@ refs, configuration, hooks and index. It has no parent remotes or earlier
 history. Preparing the copy costs disk space and time proportional to
 the snapshots. The normal sandbox and approvals still apply. Read-only roles inspect
 the parent workspace. For a non-Git workspace or repository subdirectory,
-the daemon serializes writers and parent mutations for that workspace.
+the daemon serializes individual mutating tools across the parent and children.
+Assign disjoint files to writers. Reads and model turns can overlap, so a
+multi-step edit is not atomic across tool calls.
 
 The daemon compares changed paths with the original snapshot, checks the
 whole binary patch, and applies it under a workspace lock. An overlapping

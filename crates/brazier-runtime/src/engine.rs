@@ -238,6 +238,11 @@ fn profile_for_model_load(
 ) -> Option<crate::model_settings::TextProfile> {
     if !agent_mode && let Some(profile) = profile.as_mut() {
         profile.parallel_subagents = Some(false);
+    } else if let Some(profile) = profile.as_mut()
+        && profile.parallel_subagents == Some(true)
+    {
+        // Parallel batching takes precedence over single-slot MTP in Agent mode.
+        profile.mtp = Some(false);
     }
     profile
 }
@@ -4274,6 +4279,8 @@ mod tests {
         assert_eq!(crate::model_settings::llama_parallel_slots(Some(&chat)), 1);
         assert_eq!(crate::model_settings::llama_parallel_slots(Some(&agent)), 3);
         assert_eq!(configured.parallel_subagents, Some(true));
+        assert_eq!(agent.mtp, Some(false));
+        assert_eq!(chat.mtp, configured.mtp);
     }
 
     #[test]

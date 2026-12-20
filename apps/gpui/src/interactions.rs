@@ -4753,6 +4753,34 @@ fn agent_sidebar_search_matches_metadata() {
 }
 
 #[gpui_kit::test]
+async fn delegation_tree_stays_open_across_child_and_parent_visits(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("parent".into());
+            v.agent_team_open = true;
+            for id in ["first", "second", "parent"] {
+                let page = Page::Agent(id.into());
+                v.loading_page = Some(page.clone());
+                let data = json!({
+                    "session": {"id": id, "runtime_metadata": {
+                        "parent_session_id": (id != "parent").then_some("parent")
+                    }},
+                    "delegations": [
+                        {"parentRunId":"run","childSessionId":"first","status":"running"},
+                        {"parentRunId":"run","childSessionId":"second","status":"completed"}
+                    ],
+                    "runs": [], "data": []
+                });
+                v.receive(Event::Panel(page.clone(), data, String::new()), w, cx);
+                assert!(v.page == page);
+                assert!(v.agent_team_open);
+                assert_eq!(v.agent_subagents.len(), 2);
+            }
+        });
+    }).await;
+}
+
+#[gpui_kit::test]
 async fn delegation_tree_survives_replay_and_reopens_completed_conflicts(cx: &mut TestAppContext) {
     in_workspace(cx, |view, _requests, _w, cx| {
         view.update(cx, |v, cx| {
@@ -4827,6 +4855,8 @@ async fn agent_subagent_review_and_summary_events_update_live_state(cx: &mut Tes
                 cx,
             );
             assert_eq!(v.agent_subagents.len(), 1);
+            assert!(v.agent_team_open);
+            v.agent_team_open = false;
             v.apply_agent_event(
                 "session",
                 "run",
@@ -4839,6 +4869,7 @@ async fn agent_subagent_review_and_summary_events_update_live_state(cx: &mut Tes
                 }),
                 cx,
             );
+            assert!(!v.agent_team_open);
             let child = &v.agent_subagents[0];
             assert_eq!(child["toolCount"], 2);
             assert_eq!(child["approvals"][0]["summary"], "Run tests");

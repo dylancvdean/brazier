@@ -252,6 +252,7 @@ struct Supervisor {
     role: subagent::Role,
     mailbox: Mailbox,
     slots: Arc<Semaphore>,
+    shared_generation: bool,
     model_slots: Arc<ModelSlots>,
     budget: Arc<subagent::Budget>,
 }
@@ -338,7 +339,7 @@ impl Supervisor {
         let auth = current_auth(&self.state, &self.auth).await?;
         require_inference(&auth)?;
         let previous = self.previous_run(&saved).await?;
-        let (writer, _serialized) = self.workspace(&saved, previous.is_some()).await?;
+        let writer = self.workspace(&saved, previous.is_some()).await?;
         if let Some(run) = &previous
             && run.status != "interrupted"
         {
@@ -402,7 +403,7 @@ impl Supervisor {
             (run, ChildRun(cancel))
         };
         let (run, cancel_on_drop) = child_run;
-        self.patch(json!({"recoveryState":if writer.is_some() {"running"} else if _serialized.is_some() {"serialized"} else {"running"}, "task":prompt,"report":null,"summary":null,"error":null})).await?;
+        self.patch(json!({"recoveryState":"running", "sharedGeneration":self.shared_generation, "task":prompt,"report":null,"summary":null,"error":null})).await?;
         self.emit_event(
             "subagent-started",
             json!({
@@ -415,7 +416,8 @@ impl Supervisor {
                 "model": model,
                 "prompt": prompt,
                 "task": prompt,
-                "status": "running","role":self.role.name(),"worktreePath":writer.as_ref().map(|w|&w.path),
+                "sharedGeneration":self.shared_generation,
+                "status": "running","recoveryState":"running","role":self.role.name(),"worktreePath":writer.as_ref().map(|w|&w.path),
             }),
         )
         .await?;
@@ -718,9 +720,12 @@ impl Runner<'_> {
             && residency
                 .parallel_slots
                 .is_some_and(|slots| slots as usize > limit);
-        // Residency describes the currently loaded server. A different model
-        // may load with fewer slots (including single-slot MTP).
-        let limit = if residency.backend == "llama.cpp" && !dedicated {
+        // Only the current server's slot count is known. A different
+        // model may load with fewer slots than its configured maximum.
+        let shared = residency.backend == "llama.cpp"
+            && model == self.run.model
+            && residency.parallel_slots == Some(1);
+        let limit = if residency.backend == "llama.cpp" && !dedicated && !shared {
             1
         } else {
             limit
@@ -763,6 +768,7 @@ impl Runner<'_> {
             role,
             mailbox: mailbox.clone(),
             slots: self.team.slots.clone(),
+            shared_generation: shared,
             model_slots: model_slots.clone(),
             budget: self.team.budget.clone(),
         };
@@ -976,7 +982,12 @@ mod tests {
         assert_eq!((*a, *b), (1, 2));
         drop(a);
         assert_eq!(*slots.acquire().await, 1);
-        assert_eq!(*ModelSlots::new(1, false).acquire().await, 0);
+        let shared = ModelSlots::new(2, false);
+        let first = shared.acquire().await;
+        let second = tokio::time::timeout(Duration::from_secs(1), shared.acquire())
+            .await
+            .unwrap();
+        assert_eq!((*first, *second), (0, 0));
     }
 
     #[test]

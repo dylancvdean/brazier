@@ -13154,6 +13154,16 @@ async fn get_agent_session(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let session = authorized_agent_session(&state, &auth, &id).await?;
+    // Keep the child's own delegations separate from its siblings. A
+    // session reference alone does not grant access to the parent.
+    let team = if let Some(parent) = session.runtime_metadata.as_ref()
+        .and_then(|metadata| metadata["parent_session_id"].as_str())
+        && authorized_agent_session(&state, &auth, parent).await.is_ok()
+    {
+        Some(state.db.session_delegations(parent).await.map_err(ApiError::internal)?)
+    } else {
+        None
+    };
     let delegations = state
         .db
         .session_delegations(&id)
@@ -13182,6 +13192,7 @@ async fn get_agent_session(
     Ok(Json(json!({
         "session": session,
         "delegations":delegations,
+        "team":team,
         "messages": messages,
         "tool_executions": executions,
         "pending_approvals": pending,

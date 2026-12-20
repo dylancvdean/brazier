@@ -185,6 +185,7 @@ fn profile_field_help(key: &str) -> Option<String> {
         "drop_reasoning_between_turns" => {
             "Omit earlier thinking from multi-turn context to save tokens."
         }
+        "parallel_subagents" => "Reserve a generation slot per subagent in Agent mode. Uses more KV memory and disables built-in MTP. Otherwise agents share one slot.",
         "max_subagents" => "Most concurrent subagents this model may coordinate (1–8).",
         "width" | "height" => "Generation size in pixels (64–8192).",
         "steps" => "Diffusion sampling steps (1–500). More steps cost more time.",

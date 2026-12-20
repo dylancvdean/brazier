@@ -2140,6 +2140,11 @@ impl Desktop {
         if key.is_empty() {
             return;
         }
+        if matches!(kind, "subagent-queued" | "subagent-started")
+            && !self.agent_subagents.iter().any(|child| child["parentRunId"] == event["parentRunId"])
+        {
+            self.agent_team_open = true;
+        }
         let child = if let Some(existing) = self.agent_subagents.iter_mut().find(|entry| {
             entry["childSessionId"]
                 .as_str()

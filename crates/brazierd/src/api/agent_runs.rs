@@ -1712,8 +1712,7 @@ impl Runner<'_> {
             computer: Some(&self.state.computer_broker),
         };
         let (sender, mut output) = mpsc::unbounded_channel();
-        let _workspace = if self.delegation.is_none()
-            && !delegation::read_only_tool(&request.tool)
+        let _workspace = if !delegation::read_only_tool(&request.tool)
             && let Some(path) = session.workspace_path.as_deref()
         {
             Some(

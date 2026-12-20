@@ -681,42 +681,49 @@ async fn restart_fixture(point: CrashPoint) {
 
 #[tokio::test]
 async fn delegated_writers_isolate_dirty_files_and_preserve_conflicts() {
-    exercise_writer_conflict(false).await;
+    exercise_writers(false, true).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn delegated_writers_merge_sandboxed_shell_changes() {
-    exercise_writer_conflict(true).await;
+    exercise_writers(true, true).await;
 }
 
-async fn exercise_writer_conflict(use_shell: bool) {
+#[tokio::test]
+async fn delegated_writers_overlap_in_a_non_git_workspace() {
+    exercise_writers(false, false).await;
+}
+
+async fn exercise_writers(use_shell: bool, git: bool) {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let repo = workspace.path().join("repo");
     std::fs::create_dir(&repo).unwrap();
-    for args in [
-        &["init"][..],
-        &[
-            "-c",
-            "user.email=test@example.com",
-            "-c",
-            "user.name=Test",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "base",
-        ],
-    ] {
-        assert!(
-            std::process::Command::new("git")
-                .args(args)
-                .current_dir(&repo)
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
+    if git {
+        for args in [
+            &["init"][..],
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=Test",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&repo)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
     }
     std::fs::write(repo.join("dirty"), "keep").unwrap();
     let state = test_state(dir.path()).await;
@@ -737,7 +744,9 @@ async fn exercise_writer_conflict(use_shell: bool) {
                 call("spawn_subagent",json!({"prompts":["First","Second"]}))
             }else{
                 barrier.wait().await;
-                if use_shell {
+                if !git {
+                    json!({"content":"Finished"})
+                } else if use_shell {
                     call("bash",json!({"command":format!("printf %s {child} > shared.txt")}))
                 } else {
                     // libtest cannot act as the Windows daemon's AppContainer launcher.
@@ -809,6 +818,27 @@ async fn exercise_writer_conflict(use_shell: bool) {
         "completed",
         "{rows:?}"
     );
+    if !git {
+        let child = rows[0]["childSessionId"].as_str().unwrap();
+        let (status, detail) = json_request(
+            &app,
+            "GET",
+            &format!("/api/v1/agent/sessions/{child}"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["delegations"], json!([]));
+        let team = detail["team"].as_array().unwrap();
+        assert_eq!(team.len(), 2);
+        for row in &rows {
+            assert!(team.iter().any(|member| member["childSessionId"] == row["childSessionId"]));
+        }
+        // Both requests reached the barrier before either child finished.
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r["status"] == "completed"), "{rows:?}");
+        return;
+    }
     let merged = rows
         .iter()
         .find(|r| r["recoveryState"] == "merged")

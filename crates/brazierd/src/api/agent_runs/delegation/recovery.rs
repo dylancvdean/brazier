@@ -38,14 +38,11 @@ impl Supervisor {
         &self,
         row: &Value,
         resuming: bool,
-    ) -> ApiResult<(
-        Option<WorktreeInfo>,
-        Option<tokio::sync::OwnedMutexGuard<()>>,
-    )> {
+    ) -> ApiResult<Option<WorktreeInfo>> {
         let Some(source) = self.source.as_deref().filter(|_| !self.role.read_only()) else {
-            return Ok((None, None));
+            return Ok(None);
         };
-        let guard = self
+        let _guard = self
             .state
             .agent_runs
             .workspace_lock(source)
@@ -78,7 +75,7 @@ impl Supervisor {
                     "Cannot reuse a missing writer checkout.",
                 ));
             }
-            return Ok((None, Some(guard)));
+            return Ok(None);
         };
         if !resuming {
             validate_workspace_path(&self.state, &writer.path)?;
@@ -93,7 +90,7 @@ impl Supervisor {
                 "Writer workspace changed before recovery.",
             ));
         }
-        Ok((Some(writer), None))
+        Ok(Some(writer))
     }
 
     pub(super) async fn integrate(
