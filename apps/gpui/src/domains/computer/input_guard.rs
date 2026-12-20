@@ -26,7 +26,9 @@ pub(super) async fn setup() -> Result<InputGuardStatus> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) use linux::{setup, status};
+pub(super) use linux::setup;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::status;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -61,7 +63,7 @@ mod linux {
         }
     }
 
-    pub(in crate::domains::computer) async fn status() -> InputGuardStatus {
+    pub(crate) async fn status() -> InputGuardStatus {
         let mut status = InputGuardStatus { supported: true, ..Default::default() };
         let metadata = match std::fs::symlink_metadata(INSTALLED_PATH) {
             Ok(metadata) => metadata,
