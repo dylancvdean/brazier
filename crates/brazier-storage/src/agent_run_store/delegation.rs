@@ -26,13 +26,18 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_, Sqlite>) -> Result<()> {
 }
 
 impl Database {
-    /// Public session history excludes private actor IDs, authorization inputs
+    /// Latest state per child across parent turns. Excludes private actor IDs, authorization inputs
     /// and undelivered messages. Read all runs in a single snapshot.
     pub async fn session_delegations(&self, session: &str) -> Result<Vec<Value>> {
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT json_remove(d.state,'$.actor','$.user','$.writer','$.source','$.allPaths','$.patchPaths')
              FROM agent_runs r JOIN agent_delegations d ON r.id=d.parent_run_id
-             WHERE r.session_id=? ORDER BY d.rowid",
+             WHERE r.session_id=? AND NOT EXISTS (
+                 SELECT 1 FROM agent_delegations newer
+                 JOIN agent_runs nr ON nr.id=newer.parent_run_id
+                 WHERE newer.child_session_id=d.child_session_id
+                   AND nr.session_id=r.session_id AND newer.rowid>d.rowid
+             ) ORDER BY d.rowid",
         ).bind(session).fetch_all(&self.pool).await?;
         rows.into_iter()
             .map(|row| Ok(serde_json::from_str(&row)?))

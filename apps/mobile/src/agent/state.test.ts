@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  subagentName, agentErrorText, applyEvent, argsPreview, canSendFollowup, emptyView, permissionModesFor, runWasInterrupted, selectableTools, unsentPrompt, summaryLine,
+  subagentName, agentErrorText, applyEvent, argsPreview, canSendFollowup, followupState, emptyView, permissionModesFor, runWasInterrupted, selectableTools, unsentPrompt, summaryLine,
   transcriptRows, viewFromDetail, type AgentApproval, type AgentEvent, type AgentView,
 } from './state.ts';
 
@@ -13,6 +13,13 @@ test('interrupt waits for cancellation and never drains the queue after an exter
   assert.equal(canSendFollowup('cancelled', true), true);
   assert.equal(canSendFollowup('completed', true), true);
   assert.equal(canSendFollowup('completed', false), true);
+});
+
+test('a replacement clears stale cancellation errors only when the queue can advance', () => {
+  assert.deepEqual(followupState('cancelled', true, 1, 'Stopped'), { proceed: true, error: '' });
+  assert.deepEqual(followupState('cancelled', false, 1), { proceed: false, error: 'Task stopped.' });
+  assert.equal(followupState('cancelled', true, 0).error, 'Task stopped.');
+  assert.equal(followupState('failed', true, 1, 'Failed').error, 'Failed');
 });
 
 let sequence = 0;

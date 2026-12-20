@@ -4403,12 +4403,17 @@ impl Desktop {
                     && let Some((_, s, run, task)) = &self.agent_stream
                     && s == &id
                     && !task.is_finished()
-                    && panels::entries(&data["runs"])
-                        .iter()
-                        .any(|r| r["id"] == *run && session::active_run(r))
                 {
-                    self.restore_agent_delegations(&data);
-                    return;
+                    // A snapshot requested before the replacement was accepted
+                    // cannot terminate its stream or restore the cancelled run.
+                    let runs = panels::entries(&data["runs"]);
+                    let Some(current) = runs.iter().find(|r| r["id"] == *run) else {
+                        return;
+                    };
+                    if session::active_run(current) {
+                        self.restore_agent_delegations(&data);
+                        return;
+                    }
                 }
                 if let Some(mut session) = data.get("session").cloned()
                     && session.is_object()
@@ -6195,14 +6200,30 @@ impl Desktop {
                 match result {
                     Ok(None) => {}
                     Ok(Some(record)) => {
-                        if let Some(queue) = self.followups.get_mut(&id) {
-                            queue.retain(|(token, _)| *token != run);
-                        }
+                        let prompt = self.followups.get_mut(&id).and_then(|queue| {
+                            let at = queue.iter().position(|(token, _)| *token == run)?;
+                            queue.remove(at).map(|(_, prompt)| prompt)
+                        });
                         if self.page == Page::Agent(id.clone())
                             && let Some(runs) = self.panel["runs"].as_array_mut()
                             && !runs.iter().any(|r| r["id"] == record["id"])
                         {
-                            runs.push(record);
+                            let live = session::active_run(&record);
+                            let next = text(&record["id"]);
+                            runs.insert(0, record);
+                            if live {
+                                self.agent_outcomes.remove(&id);
+                                self.set_agent_session_status(&id, "running");
+                                if let Some(prompt) = prompt {
+                                    if let Some(messages) = self.panel["data"].as_array_mut() {
+                                        messages.push(json!({"id":format!("pending-{run}"),
+                                            "role":"user","payload":{"content":prompt}}));
+                                    }
+                                    self.coordinate_agent_started(&id, &next, &prompt);
+                                }
+                                self.follow_agent_run(&id, &next, cx);
+                                self.agent_scroll_to_bottom();
+                            }
                         }
                     }
                     Err(err) => {

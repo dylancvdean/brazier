@@ -154,13 +154,15 @@ export function Action({ label, onPress, disabled, quiet = false, danger = false
 }
 
 /** Messages waiting for the running reply to end; tapping one takes it out of the queue. */
-export function Queued({ messages, onRemove }: { messages: string[]; onRemove: (index: number) => void }) {
+export function Queued({ messages, onRemove, onSendNow }: { onSendNow?: (index: number) => void; messages: string[]; onRemove: (index: number) => void }) {
   const styles = useStyles();
-  return <>{messages.map((text, index) => <Pressable key={index} accessibilityRole="button"
+  return <>{messages.map((text, index) => <View key={index}><Pressable accessibilityRole="button"
     accessibilityLabel={`Queued message: ${text}. Remove`} style={{ gap: 4 }} onPress={() => onRemove(index)}>
     <View style={[styles.userBubble, styles.disabled]}><Text style={styles.body}>{text}</Text></View>
     <Text style={[styles.listMeta, { alignSelf: 'flex-end' }]}>Queued · tap to remove</Text>
-  </Pressable>)}</>;
+  </Pressable>
+    {onSendNow && <Action quiet label="Send now" onPress={() => onSendNow(index)} />}
+  </View>)}</>;
 }
 
 /** A model's reasoning, folded to one line until it is opened. */

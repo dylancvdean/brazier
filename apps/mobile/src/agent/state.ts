@@ -153,6 +153,16 @@ export function canSendFollowup(status: string, stopping: boolean): boolean {
   return status === 'completed' || (status === 'cancelled' && stopping);
 }
 
+/** Stream completion and foreground resync must agree on queue ownership. */
+export function followupState(status: string, stopping: boolean, queued: number, error?: string | null) {
+  const proceed = canSendFollowup(status, stopping);
+  const replacing = proceed && queued > 0;
+  return {
+    proceed,
+    error: replacing ? '' : (error ? agentErrorText(error) : '') || (status === 'cancelled' ? 'Task stopped.' : ''),
+  };
+}
+
 /** What the "Continue" button sends after a run that did not finish. */
 export const CONTINUE_PROMPT = 'Continue from where you stopped.';
 

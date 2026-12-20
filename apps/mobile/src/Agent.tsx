@@ -12,7 +12,7 @@ import {
 import { AgentController } from './agent/controller.ts';
 import { agentApi } from './agent/rest.ts';
 import {
-  agentErrorText, applyEvent, argsPreview, canSendFollowup, emptyView, locationLine, PERMISSION_LABELS, permissionModesFor,
+  agentErrorText, applyEvent, argsPreview, followupState, emptyView, locationLine, PERMISSION_LABELS, permissionModesFor,
   CONTINUE_PROMPT, runIsActive, runWasInterrupted, selectableTools, summaryLine, unsentPrompt, transcriptRows, viewFromDetail,
   type AgentApproval, type AgentCapabilities, type AgentPermissionMode, type AgentSessionSummary, type AgentTool,
   type Delegation, type AgentSessionDetail, type AgentView, type TimelineEntry,
@@ -381,11 +381,10 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
           followRun(session, nextLive.id);
           return;
         }
-        const proceed = canSendFollowup(record.status, !!watchRef.current?.stopping);
-        const stopped = record.status === 'cancelled' && !(proceed && queue.current.length);
-        if (!proceed) unsend();
+        const terminal = followupState(record.status, !!watchRef.current?.stopping, queue.current.length, record.error);
+        if (!terminal.proceed) unsend();
         setView(current => ({ ...viewFromDetail(detail), delegations: detail.delegations ?? current.delegations, summary: current.summary,
-          error: (record.error ? agentErrorText(record.error) : '') || current.error || (stopped ? 'Task stopped.' : '') }));
+          error: terminal.error }));
         if (!visibleRef.current && record.status !== 'cancelled') {
           onBackgroundCompleteRef.current?.({
             title: record.status === 'failed' ? 'Agent task failed' : 'Agent task finished',
@@ -488,14 +487,13 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
         : undefined;
       const latestRecord = watchedRecord ?? allRuns[0];
       if (watchedRecord) {
-        const proceed = canSendFollowup(watchedRecord.status, !!priorWatch?.stopping);
-        if (!proceed) unsend();
-        const stopped = watchedRecord.status === 'cancelled' && !(proceed && queue.current.length);
+        const terminal = followupState(watchedRecord.status, !!priorWatch?.stopping, queue.current.length, watchedRecord.error);
+        if (!terminal.proceed) unsend();
         setView(current => ({
           ...viewFromDetail(detail),
           delegations: detail.delegations ?? current.delegations,
           summary: current.summary,
-          error: (watchedRecord.error ? agentErrorText(watchedRecord.error) : '') || (stopped ? 'Task stopped.' : ''),
+          error: terminal.error,
         }));
       } else {
         setView({
@@ -548,7 +546,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
   const enabled = active ? active.enabled_tools ?? null : draft.tools;
   const isOn = (name: string) => enabled ? enabled.includes(name) : true;
   const enabledCount = offered.filter((tool) => isOn(tool.name)).length;
-  const locked = view.running || !!busy;
+  const locked = view.running || !!watch || !!busy;
   // Host-owned runs outlive this screen, so switching tasks or starting a new task stays unlocked.
   const navLocked = !!busy || (view.running && !watch);
   // Tasks sent while the agent is working; they run in order once it is done.
@@ -857,13 +855,14 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     if (read && prompt && activeId.current === id) void send(prompt);
   }
 
-  async function stop(interrupt = false) {
-    if (!active) return;
+  async function stop(interrupt = false, index?: number) {
+    if (!active || watch?.stopping) return;
     if (interrupt) {
-      if (!watch || watch.stopping || !text.trim()) return;
+      const prompt = index === undefined ? text.trim() : queue.current[index];
+      if (!watch || !prompt) return;
       setError('');
-      setQueue([text.trim(), ...queue.current]);
-      setText('');
+      setQueue([prompt, ...queue.current.filter((_, at) => at !== index)]);
+      if (index === undefined) setText('');
       Keyboard.dismiss();
     } else unsend();
     try {
@@ -877,7 +876,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
       } else await controller.cancel(active.id);
     } catch (cause) {
       if (watch) {
-        if (watch.session !== activeId.current) return;
+        if (watch.session !== activeId.current || watchRef.current?.run !== watch.run) return;
         setWatch(current => current ? { ...current, stopping: false } : current);
         unsend();
       }
@@ -1007,7 +1006,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
             : 'This task was interrupted before it finished.'}</Text>
           <Action label="Continue" quiet onPress={() => void resume()} />
         </View> : null}
-        <Queued messages={queued} onRemove={(index) => setQueue(queued.filter((_, at) => at !== index))} />
+        <Queued messages={queued} onSendNow={watch && !watch.stopping ? index => void stop(true, index) : undefined} onRemove={(index) => setQueue(queued.filter((_, at) => at !== index))} />
       </ScrollView>
       {!atBottom ? <View pointerEvents="box-none" style={{ position: 'absolute', left: 0, right: 0, bottom: 10, alignItems: 'center' }}>
         <Pressable accessibilityRole="button" accessibilityLabel="Go to bottom" onPress={() => {

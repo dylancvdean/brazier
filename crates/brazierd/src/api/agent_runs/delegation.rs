@@ -933,11 +933,112 @@ impl Runner<'_> {
         self.reports(&jobs)
     }
 
-    async fn control(&self, call: &Call) -> ApiResult<Value> {
+    // A new parent turn owns a fresh inbox. Never replay a previous task,
+    // pending guidance, or a report when reattaching a historical child.
+    async fn restart_child(
+        &self,
+        parent: &AgentSessionRecord,
+        id: &Value,
+        message: &str,
+        call: &Call,
+    ) -> ApiResult<()> {
+        let history = self
+            .state
+            .db
+            .session_delegations(&parent.id)
+            .await
+            .map_err(ApiError::internal)?;
+        let prior = history
+            .iter()
+            .rev()
+            .find(|r| r["childSessionId"] == *id && id.is_string())
+            .ok_or_else(|| ApiError::bad_request("Unknown child ID for this session."))?;
+        let run = prior["parentRunId"].as_str().unwrap_or_default();
+        if run == self.run.id
+            || !matches!(
+                prior["status"].as_str(),
+                Some("completed" | "failed" | "cancelled" | "partial")
+            )
+        {
+            return Err(ApiError::conflict("Child is not available for restart."));
+        }
+        let row = self
+            .state
+            .db
+            .delegations(run)
+            .await
+            .map_err(ApiError::internal)?
+            .into_iter()
+            .find(|r| r["agent_id"] == *id)
+            .ok_or_else(|| ApiError::conflict("Child no longer available."))?;
+        recovery::validate_child(self.state, &self.auth, parent, &row).await?;
+        let child = authorized_agent_session(self.state, &self.auth, id.as_str().unwrap()).await?;
+        let mut settings = parent.permission_settings;
+        settings.auto_approve_host_actions = false;
+        let mode = match parent.permission_mode {
+            AgentPermissionMode::SkipPermissions => AgentPermissionMode::Ask,
+            mode => mode,
+        };
+        if child.runtime_id != parent.runtime_id
+            || child.permission_mode != mode
+            || json!(child.permission_settings) != json!(settings)
+            || parent.enabled_tools.as_ref().is_some_and(|tools| {
+                child
+                    .enabled_tools
+                    .as_ref()
+                    .is_none_or(|old| old.iter().any(|t| !tools.contains(t)))
+            })
+        {
+            return Err(ApiError::conflict(
+                "Child permissions changed. Spawn a new child.",
+            ));
+        }
+        let role = recovery::role(&row)?;
+        let saved = json!({"name":row["name"],"initialTask":message,"task":message,"role":role.name(),"model":child.model,
+            "status":"queued","recoveryState":"queued","toolCallId":call.id,"parentRunId":self.run.id,
+            "parentSessionId":parent.id,"childSessionId":child.id,"source":parent.workspace_path,
+            "actor":self.auth.decision_actor_id(),"user":self.auth.user_id,"batchSize":1,"writer":row["writer"],"worktreePath":row["worktreePath"]});
+        self.state
+            .db
+            .patch_delegation(&self.run.id, &child.id, saved.clone())
+            .await
+            .map_err(ApiError::internal)?;
+        self.emit_event("subagent-queued", json!({
+            "childSessionId":child.id,"parentRunId":self.run.id,"parentSessionId":parent.id,
+            "toolCallId":call.id,"name":row["name"],"task":message,"role":role.name(),"model":child.model,
+            "status":"queued","recoveryState":"queued"
+        })).await?;
+        self.register_child(&self.auth, child, role, saved, false)
+            .await;
+        Ok(())
+    }
+
+    async fn control(&self, parent: &AgentSessionRecord, call: &Call) -> ApiResult<Value> {
         let args = &call.arguments;
         let mut jobs = self.team.jobs();
         match call.name.as_str() {
-            "list_agents" => Ok(describe(&jobs)),
+            "list_agents" => {
+                let mut agents = jobs.iter().map(|j| j.describe()).collect::<Vec<_>>();
+                let mut seen = jobs.iter().map(|j| j.id.clone()).collect::<HashSet<_>>();
+                for row in self
+                    .state
+                    .db
+                    .session_delegations(&parent.id)
+                    .await
+                    .map_err(ApiError::internal)?
+                    .into_iter()
+                    .rev()
+                {
+                    if let Some(id) = row["childSessionId"].as_str()
+                        && seen.insert(id.to_owned())
+                    {
+                        agents.push(json!({"agent_id":id,"name":row["name"],"model":row["model"],"role":row["role"],
+                            "task":row["task"].as_str().unwrap_or_default().chars().take(100).collect::<String>(),
+                            "status":row["status"],"historical":true,"recoveryState":row["recoveryState"]}));
+                    }
+                }
+                Ok(json!({"agents":agents}))
+            }
             "wait_agent" => {
                 if let Some(ids) = args.get("agent_ids") {
                     let ids = ids
@@ -983,7 +1084,6 @@ impl Runner<'_> {
                 Ok(result)
             }
             "send_message" => {
-                let job = find_job(&jobs, &args["agent_id"])?;
                 let message = args["message"]
                     .as_str()
                     .map(str::trim)
@@ -991,6 +1091,11 @@ impl Runner<'_> {
                     .ok_or_else(|| {
                         ApiError::bad_request("Provide a nonempty message up to 64 KiB.")
                     })?;
+                let Ok(job) = find_job(&jobs, &args["agent_id"]) else {
+                    self.restart_child(parent, &args["agent_id"], message, call)
+                        .await?;
+                    return Ok(json!({"agent_id":args["agent_id"],"queued":true}));
+                };
                 let _inbox = job.inbox.lock().await;
                 job.enqueue(self.state, &self.run.id, message).await?;
                 Ok(json!({"agent_id":job.id,"queued":true}))
@@ -1026,7 +1131,7 @@ impl Runner<'_> {
         let result = if call.name == subagent::TOOL {
             self.spawn_batch(auth, parent, call).await
         } else {
-            self.control(call).await
+            self.control(parent, call).await
         };
         fields["durationMs"] = json!(start.elapsed().as_millis() as u64);
         let value = match result {

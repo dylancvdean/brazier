@@ -922,7 +922,7 @@ fn brazier_definitions() -> Vec<RawDefinition> {
         ),
         (
             "send_message",
-            "Guide a child from this run or give a completed child a follow-up task with its existing context.",
+            "Guide a child or restart an eligible historical child in this session with a new task and its existing context.",
             object_with_reason(
                 json!({
                     "agent_id":{"type":"string","minLength":1},
@@ -944,7 +944,7 @@ fn brazier_definitions() -> Vec<RawDefinition> {
         ),
         (
             "list_agents",
-            "List child IDs and status for this run.",
+            "List child IDs and status for this session. Use send_message before waiting on a historical child.",
             object(json!({}), vec![]),
         ),
         (

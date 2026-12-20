@@ -33,7 +33,7 @@ async fn exercise_background_agent(cancel: bool, auto_join: bool, stall: bool) {
                     .any(|m| m["content"].as_str().is_some_and(|s| s.contains(text)))
             };
             let delta = if has_text("Investigate detail 417") && !has_text("Delegate task 417") {
-                if cancel {
+                if cancel && !has_text("Fresh instructions") && !has_text("Restart investigator") {
                     // Keep the child in inference until cancellation, regardless of machine speed.
                     std::future::pending::<()>().await;
                 }
@@ -61,32 +61,46 @@ async fn exercise_background_agent(cancel: bool, auto_join: bool, stall: bool) {
                     .and_then(|text| serde_json::from_str::<Value>(text).ok())
                     .unwrap_or_default();
                 let id = &spawn["agents"][0]["agent_id"];
-                match results.len() {
-                    0 => call(
-                        "spawn_subagent",
-                        json!({"prompt":"Investigate detail 417","name":"Investigator","background":true}),
-                    ),
-                    _ if !id.is_string() => json!({"content":"Missing child ID"}),
-                    1 if auto_join && has_text("First finding") => {
-                        json!({"content":"Delegation finished"})
+                if has_text("Restart investigator") {
+                    let count = messages.iter().rev()
+                        .take_while(|m| !m["content"].as_str().unwrap_or_default().contains("Restart investigator"))
+                        .filter(|m| m["role"] == "tool").count();
+                    match count {
+                        0 => call("list_agents", json!({})),
+                        1 => {
+                            let list: Value = serde_json::from_str(results.last().unwrap()["content"].as_str().unwrap()).unwrap();
+                            call("send_message", json!({"agent_id":list["agents"][0]["agent_id"],"message":"Fresh instructions"}))
+                        }
+                        _ => json!({"content":"Restart complete"}),
                     }
-                    1 if auto_join => json!({"content":"Premature draft"}),
-                    1 => call("list_agents", json!({})),
-                    2 => call(
-                        "wait_agent",
-                        json!({"agent_ids":[id],"timeout_ms":if cancel { 10 } else { 3000 }}),
-                    ),
-                    3 if cancel => call("stop_agent", json!({"agent_id":id})),
-                    3 => call(
-                        "send_message",
-                        json!({"agent_id":id,"message":"Recheck detail 417"}),
-                    ),
-                    4 => call("wait_agent", json!({"agent_ids":[id],"timeout_ms":3000})),
-                    5 if !cancel => call(
-                        "spawn_subagent",
-                        json!({"prompts":["Investigate detail 417 again","Investigate detail 417 independently"],"names":["Second","Third"]}),
-                    ),
-                    _ => json!({"content":"Delegation finished"}),
+                } else {
+                    match results.len() {
+                        0 => call(
+                            "spawn_subagent",
+                            json!({"prompt":"Investigate detail 417","name":"Investigator","background":true}),
+                        ),
+                        _ if !id.is_string() => json!({"content":"Missing child ID"}),
+                        1 if auto_join && has_text("First finding") => {
+                            json!({"content":"Delegation finished"})
+                        }
+                        1 if auto_join => json!({"content":"Premature draft"}),
+                        1 => call("list_agents", json!({})),
+                        2 => call(
+                            "wait_agent",
+                            json!({"agent_ids":[id],"timeout_ms":if cancel { 10 } else { 3000 }}),
+                        ),
+                        3 if cancel => call("stop_agent", json!({"agent_id":id})),
+                        3 => call(
+                            "send_message",
+                            json!({"agent_id":id,"message":"Recheck detail 417"}),
+                        ),
+                        4 => call("wait_agent", json!({"agent_ids":[id],"timeout_ms":3000})),
+                        5 if !cancel => call(
+                            "spawn_subagent",
+                            json!({"prompts":["Investigate detail 417 again","Investigate detail 417 independently"],"names":["Second","Third"]}),
+                        ),
+                        _ => json!({"content":"Delegation finished"}),
+                    }
                 }
             };
             let reason = if delta.get("tool_calls").is_some() {
@@ -143,7 +157,7 @@ async fn exercise_background_agent(cancel: bool, auto_join: bool, stall: bool) {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{result}");
     let stream = tokio::time::timeout(Duration::from_secs(12), async {
-        app.oneshot(
+        app.clone().oneshot(
             Request::builder()
                 .uri(format!("{runs}/parent-run/events"))
                 .body(Body::empty())
@@ -159,6 +173,29 @@ async fn exercise_background_agent(cancel: bool, auto_join: bool, stall: bool) {
     })
     .await
     .unwrap();
+    if cancel {
+        let (status, _) = json_request(&app, "POST", &runs,
+            json!({"runId":"restart-run","text":"Restart investigator"})).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let events = state.db.agent_run_events("restart-run", 0).await.unwrap();
+                if events.iter().any(|e| e["type"] == "run-completed" || e["type"] == "run-failed") {
+                    let old = state.db.delegations("parent-run").await.unwrap();
+                    let new = state.db.delegations("restart-run").await.unwrap();
+                    assert_eq!(new.len(), 1, "{events:?}");
+                    assert_eq!(new[0]["agent_id"], old[0]["agent_id"]);
+                    let roster = state.db.session_delegations(session["id"].as_str().unwrap()).await.unwrap();
+                    assert_eq!(roster.len(), 1);
+                    assert_eq!(roster[0]["parentRunId"], "restart-run");
+                    assert_eq!(new[0]["task"], "Fresh instructions");
+                    assert_eq!(new[0]["status"], "completed", "{events:?}");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap_or_else(|_| panic!("Restart timed out"));
+    }
     mock.abort();
     let stream = std::str::from_utf8(&stream).unwrap();
     assert!(

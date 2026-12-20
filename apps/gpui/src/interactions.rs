@@ -1775,6 +1775,18 @@ async fn enter_queues_without_interrupting_an_active_agent(cx: &mut TestAppConte
         assert_eq!(view.read(cx).followups["session"][0].1, "follow up");
         assert!(view.read(cx).fields.agent.read(cx).value().is_empty());
         assert!(requests.try_recv().is_err());
+
+        w.input("urgent", cx);
+        w.press("enter", cx);
+        w.input("unsent draft", cx);
+        w.render_frame(cx);
+        w.click(("send-queued", 1usize), cx);
+        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::CancelRun(id, run)))
+            if id == "session" && run == "run"));
+        let queue = &view.read(cx).followups["session"];
+        assert_eq!(queue[0].1, "urgent");
+        assert_eq!(queue[1].1, "follow up");
+        assert_eq!(view.read(cx).fields.agent.read(cx).value().as_ref(), "unsent draft");
     })
     .await;
 }

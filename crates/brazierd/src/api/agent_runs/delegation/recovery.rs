@@ -203,7 +203,7 @@ pub(super) fn read_report(row: &Value) -> ApiResult<ChildReport> {
     Ok(report)
 }
 
-fn role(row: &Value) -> ApiResult<subagent::Role> {
+pub(super) fn role(row: &Value) -> ApiResult<subagent::Role> {
     match row["role"].as_str() {
         Some("researcher") => Ok(subagent::Role::Researcher),
         Some("reviewer") => Ok(subagent::Role::Reviewer),
@@ -320,7 +320,7 @@ impl Runner<'_> {
                                 self.reports(&jobs)
                             }
                         }
-                        "wait_agent" | "list_agents" => self.control(&call).await?,
+                        "wait_agent" | "list_agents" => self.control(&parent, &call).await?,
                         _ => continue,
                     };
                     self.commit_tool(
@@ -338,7 +338,7 @@ impl Runner<'_> {
     }
 }
 
-async fn validate_child(
+pub(super) async fn validate_child(
     state: &AppState,
     auth: &AuthContext,
     parent: &AgentSessionRecord,

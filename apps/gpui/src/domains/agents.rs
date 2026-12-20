@@ -1567,6 +1567,9 @@ impl Desktop {
                         ));
                 }
                 let k = id.clone();
+                let live_run = entries(&self.panel["runs"]).iter()
+                    .find(|run| session::active_run(run))
+                    .map(|run| text(&run["id"]));
                 body = body.child(section_card(cx).gap(px(space::SM))
                         .child(caption(format!("{} queued · {}", q.len(), if self.agent_options_pending() {
                             "Waiting for session settings"
@@ -1575,7 +1578,27 @@ impl Desktop {
                         } else {
                             "Sends when the session is available"
                         }), cx))
-                        .children(q.iter().map(|(_, text)| div().text_size(px(type_scale::BODY)).child(text.clone())))
+                        .children(q.iter().enumerate().map(|(index, (token, prompt))| {
+                            let token = *token;
+                            let session = id.clone();
+                            div().child(prompt.clone()).when_some(live_run.clone(), |row, run| {
+                                row.child(control(("send-queued", index), "Send now", false, cx)
+                                    .disabled(self.busy || self.queued_in_flight.contains_key(id) || self.paused_queues.contains(id))
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        if v.busy || v.queued_in_flight.contains_key(&session)
+                                            || v.paused_queues.contains(&session)
+                                            || !entries(&v.panel["runs"]).iter().any(|r| r["id"] == run && session::active_run(r)) {
+                                            return;
+                                        }
+                                        let Some(queue) = v.followups.get_mut(&session) else { return };
+                                        let Some(at) = queue.iter().position(|(key, _)| *key == token) else { return };
+                                        let next = queue.remove(at).unwrap();
+                                        queue.push_front(next);
+                                        v.start(Job::Work(A::CancelRun(session.clone(), run.clone())));
+                                        cx.notify();
+                                    })))
+                            })
+                        }))
                         .child(control("clear-queue", "Clear queue", false, cx).on_click(
                             cx.listener(move |v, _, _, cx| {
                                 if v.busy || v.queued_in_flight.contains_key(&k) {
