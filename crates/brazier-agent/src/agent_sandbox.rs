@@ -512,7 +512,7 @@ fn which(program: &str) -> Option<PathBuf> {
 /// PATH. On macOS this uses the active developer directory (the same
 /// `/var/db/xcode_select_link` that `xcode-select` manages) and prefers its
 /// real toolchain binaries over `/usr/bin`'s xcrun shims.
-fn toolchain_paths() -> Vec<PathBuf> {
+pub(crate) fn toolchain_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     #[cfg(target_os = "macos")]
     {

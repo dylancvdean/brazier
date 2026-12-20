@@ -3630,7 +3630,7 @@ async fn web_fetch_pdf(
     Ok(ToolOutcome::text(text))
 }
 
-const LSP_DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(12);
+const LSP_DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(30);
 const LSP_MAX_DIAGNOSTICS: usize = 200;
 
 /// Which language server to run for a file extension:
@@ -3645,8 +3645,8 @@ fn lsp_server_for(
         }
         "py" => Some(("pylsp", &[][..], "python")),
         "rs" => Some(("rust-analyzer", &[][..], "rust")),
-        "c" | "h" => Some(("clangd", &[][..], "c")),
-        "cpp" | "hpp" | "cc" | "cxx" => Some(("clangd", &[][..], "cpp")),
+        "c" | "h" => Some(("clangd", &["--background-index=false"][..], "c")),
+        "cpp" | "hpp" | "cc" | "cxx" => Some(("clangd", &["--background-index=false"][..], "cpp")),
         "go" => Some(("gopls", &[][..], "go")),
         "json" => Some(("vscode-json-languageserver", &["--stdio"][..], "json")),
         "yaml" | "yml" => Some(("yaml-language-server", &["--stdio"][..], "yaml")),
@@ -3655,10 +3655,53 @@ fn lsp_server_for(
 }
 
 fn find_on_path(program: &str) -> Option<PathBuf> {
+    if let Some(found) = crate::agent_sandbox::toolchain_paths()
+        .into_iter()
+        .map(|directory| directory.join(program))
+        .find(|candidate| candidate.is_file())
+    {
+        return Some(found);
+    }
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
         .map(|directory| directory.join(program))
         .find(|candidate| candidate.is_file())
+}
+
+fn percent_encode_uri_path(path: &str) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    let bytes = path.as_bytes();
+    for (index, &byte) in bytes.iter().enumerate() {
+        let is_windows_drive_colon = byte == b':' && index == 1 && bytes[0].is_ascii_alphabetic();
+        if byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/')
+            || is_windows_drive_colon
+        {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn percent_decode_uri_path(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let Ok(value) = u8::from_str_radix(&path[index + 1..index + 3], 16)
+        {
+            out.push(value);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn path_uri(root: &Path, path: &Path) -> String {
@@ -3668,11 +3711,47 @@ fn path_uri(root: &Path, path: &Path) -> String {
         root.join(path)
     };
     let normalized = absolute.to_string_lossy().replace('\\', "/");
-    if normalized.starts_with('/') {
-        format!("file://{normalized}")
+    let encoded = percent_encode_uri_path(&normalized);
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
     } else {
-        format!("file:///{normalized}")
+        format!("file:///{encoded}")
     }
+}
+
+fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri
+        .strip_prefix("file://localhost")
+        .or_else(|| uri.strip_prefix("file://"))?;
+    let decoded = percent_decode_uri_path(rest);
+    #[cfg(windows)]
+    let decoded = {
+        let trimmed = decoded.strip_prefix('/').unwrap_or(&decoded);
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let mut normalized = String::with_capacity(trimmed.len());
+            normalized.push((bytes[0] as char).to_ascii_uppercase());
+            normalized.push_str(&trimmed[1..]);
+            normalized
+        } else {
+            decoded
+        }
+    };
+    Some(PathBuf::from(decoded))
+}
+
+fn lsp_uris_match(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    let (Some(left_path), Some(right_path)) = (file_uri_to_path(left), file_uri_to_path(right))
+    else {
+        return false;
+    };
+    if left_path == right_path {
+        return true;
+    }
+    agent_policy::canonical_ancestor(&left_path) == agent_policy::canonical_ancestor(&right_path)
 }
 
 async fn lsp_send_frame<W>(writer: &mut W, message: &Value) -> anyhow::Result<()>
@@ -3892,7 +3971,7 @@ where
             if params
                 .and_then(|params| params.get("uri"))
                 .and_then(Value::as_str)
-                .is_some_and(|frame_uri| frame_uri == uri)
+                .is_some_and(|frame_uri| lsp_uris_match(frame_uri, uri))
                 && let Some(items) = params
                     .and_then(|params| params.get("diagnostics"))
                     .and_then(Value::as_array)
@@ -5331,6 +5410,24 @@ startxref
         assert_eq!(lsp_server_for("cpp").map(|entry| entry.0), Some("clangd"));
         assert_eq!(lsp_server_for("go").map(|entry| entry.0), Some("gopls"));
         assert_eq!(lsp_server_for("rb"), None);
+    }
+
+    #[test]
+    fn lsp_path_uri_encodes_and_matches_normalized_uris() {
+        let uri = path_uri(Path::new("/tmp/a+b c"), Path::new("broken.c"));
+        assert_eq!(uri, "file:///tmp/a%2Bb%20c/broken.c");
+        assert!(lsp_uris_match(&uri, "file:///tmp/a+b c/broken.c"));
+        assert!(lsp_uris_match(&uri, "file:///tmp/a%2bb%20c/broken.c"));
+        assert!(!lsp_uris_match(&uri, "file:///tmp/a+b c/other.c"));
+
+        let dir = TempDir::new().expect("dir");
+        let file = dir.path().join("broken.c");
+        std::fs::write(&file, "int main() { return 0; }\n").expect("write file");
+        let canonical = std::fs::canonicalize(&file).expect("canonicalize");
+        assert!(lsp_uris_match(
+            &path_uri(dir.path(), &file),
+            &path_uri(dir.path(), &canonical),
+        ));
     }
 
     #[tokio::test]
