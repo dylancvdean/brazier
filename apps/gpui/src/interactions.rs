@@ -5992,3 +5992,50 @@ async fn model_conflict_requires_a_decision_and_denied_clients_cannot_load(
         });
     }).await;
 }
+
+#[gpui_kit::test]
+async fn compacted_subagent_keeps_old_executions_out_of_live_actions(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v,cx| {
+            v.page = Page::Agent("child".into());
+            v.panel = json!({
+                "session":{"id":"child","runtime_metadata":{"parent_session_id":"parent"}},
+                "runs":[{"id":"run","status":"running"}],
+                "data":[
+                    {"role":"system","payload":{"activeGoal":null,"text":format!("Earlier in this session (90 messages compacted):\nCommands run: {}", "long command ; ".repeat(300))}},
+                    {"role":"assistant","payload":{"text":"Continuing","toolCalls":[{"id":"current","name":"read"}]}}
+                ],
+                "tool_executions":[
+                    {"run_id":"run","tool_call_id":"old","tool":"bash","status":"completed"},
+                    {"run_id":"run","tool_call_id":"current","tool":"read","status":"completed"}
+                ]
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("agent-actions",0usize)).is_some());
+        assert!(w.try_find(("agent-actions",1usize)).is_none());
+        w.click(("agent-compaction",0usize),cx);
+        assert!(view.read(cx).details.contains("compaction:child:0"));
+    }).await;
+}
+
+#[gpui_kit::test]
+async fn slow_agent_snapshot_cannot_replace_live_events(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("remote".into());
+            let snapshot = json!({"session":{"id":"remote"},"runs":[{"id":"run","status":"running"}],"data":[]});
+            v.panel = snapshot.clone();
+            let task = v.runtime.spawn(std::future::pending::<()>());
+            v.agent_stream = Some((0,"remote".into(),"run".into(),task.abort_handle()));
+            v.apply_agent_event("remote","run",json!({"sequence":5,"type":"message-committed","message":{"role":"assistant","text":"First"}}),cx);
+            v.apply_agent_event("remote","run",json!({"sequence":6,"type":"text-delta","channel":"text","delta":"Next"}),cx);
+            v.receive(Event::AgentSnapshot("remote".into(),snapshot),w,cx);
+            assert_eq!(v.panel["data"][0]["payload"]["text"],"First");
+            assert_eq!(v.agent_live_text,"Next");
+            assert_eq!(v.agent_stream_cursor,6);
+            v.abort_agent_stream();
+        });
+    }).await;
+}

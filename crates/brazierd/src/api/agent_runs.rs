@@ -1028,21 +1028,21 @@ impl Runner<'_> {
         if session.permission_mode != AgentPermissionMode::ApproveForMe {
             return Ok(ApprovalReviewOutcome::NeedsUser);
         }
-        let mut escalation = review::ineligible(approval).map(str::to_owned);
-        if escalation.is_none()
-            && session.compaction.as_ref().is_some_and(|compaction| {
-                compaction["instructionsCompacted"].as_bool() == Some(true)
-                    || compaction["removedMessages"]
-                        .as_u64()
-                        .is_none_or(|count| count != 0)
-            })
+        let compacted = session.compaction.as_ref().is_some_and(|compaction| {
+            compaction["instructionsCompacted"].as_bool() == Some(true)
+                || compaction["removedMessages"]
+                    .as_u64()
+                    .is_none_or(|count| count != 0)
+        });
+        if let Some(reason) = review::ineligible(approval)
+            .or(compacted
+                .then_some("Instructions were compacted. Please review this action directly."))
         {
-            escalation = Some(
-                "Some user instructions may have been compacted. Please review this action directly."
-                    .into(),
-            );
+            self.review_event(call, approval, "escalated", Some(reason), RunUpdate::Event)
+                .await?;
+            return Ok(ApprovalReviewOutcome::NeedsUser);
         }
-        if escalation.is_none() {
+        let reason = {
             let transcript = self
                 .state
                 .db
@@ -1120,13 +1120,11 @@ impl Runner<'_> {
                             )
                             .await;
                     }
-                    escalation = Some(verdict.reason);
+                    verdict.reason
                 }
-                ReviewWait::Completed(Err(reason)) => escalation = Some(reason),
+                ReviewWait::Completed(Err(reason)) => reason,
             }
-        }
-        let reason =
-            escalation.unwrap_or_else(|| "The review could not approve this action.".into());
+        };
         self.decline_reviewed_approval(call, approval, &reason)
             .await
     }

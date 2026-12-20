@@ -680,11 +680,8 @@ impl Desktop {
             );
         }
         let mode_reviews = self.panel["session"]["permission_mode"] == "approve-for-me"
-            && approval["environment"] != "host"
-            && approval["risk"] != "destructive"
-            && approval["sandbox"]["isolated"] != false
-            && approval["elevation"]["requested_host_execution"] != true
-            && approval["elevation"]["requested_network_access"] != true;
+            && !computer
+            && approval["risk"] != "destructive";
         if let Some(review) = review {
             let phase = text(&review["phase"]);
             let reason = review["reason"]
@@ -1058,22 +1055,31 @@ impl Desktop {
                     }
                     flush_pending_tools(&mut pending_group, &mut agent_items, &mut action_index);
                     body = flush_agent(body, &mut agent_items);
-                    body = body.child(
-                        row()
-                            .w_full()
-                            .justify_center()
-                            .gap_2()
-                            .py_2()
-                            .child(Icon::new(Glyph::Box).small().text_color(cx.theme().muted_foreground))
-                            .child(caption(
-                                if content.is_empty() {
-                                    "Context compacted".to_owned()
-                                } else {
-                                    content
-                                },
-                                cx,
-                            )),
-                    );
+                    let compacted = msg["payload"].get("activeGoal").is_some()
+                        || content.contains("messages compacted):")
+                        || content.is_empty();
+                    if compacted {
+                        let key = format!("compaction:{id}:{mi}");
+                        let expanded = self.details.contains(&key);
+                        body = body.child(column().w_full().min_w_0().gap_1()
+                            .child(crate::ember::button(("agent-compaction", mi))
+                                .ghost().small()
+                                .icon(if expanded { Glyph::ChevronDown } else { Glyph::ChevronRight })
+                                .label("Context compacted")
+                                .aria_expanded(expanded)
+                                .disabled(content.is_empty())
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    if !v.details.remove(&key) { v.details.insert(key.clone()); }
+                                    cx.notify();
+                                })))
+                            .when(expanded, |d| d.child(div().w_full().min_w_0()
+                                .overflow_hidden().text_size(px(type_scale::LABEL))
+                                .text_color(cx.theme().muted_foreground).child(content))));
+                    } else {
+                        body = body.child(div().w_full().min_w_0().overflow_hidden()
+                            .text_size(px(type_scale::LABEL)).text_color(cx.theme().muted_foreground)
+                            .child(content));
+                    }
                     continue;
                 }
                 if role == "tool" {
@@ -1502,63 +1508,16 @@ impl Desktop {
                     );
                 }
             }
-            let latest_run_id = entries(&data["runs"])
-                .first()
-                .and_then(|r| r["id"].as_str());
-            let remaining: Vec<usize> = outputs
-                .iter()
-                .enumerate()
-                .filter_map(|(index, output)| {
-                    if placed_outputs.contains(&index) {
-                        return None;
-                    }
-                    // Never dump already-rendered tool calls or stale historical/compacted
-                    // executions at the bottom of the transcript.
-                    if output["tool_call_id"]
-                        .as_str()
-                        .is_some_and(|cid| rendered_calls.contains(cid))
-                    {
-                        return None;
-                    }
-                    if !rows.is_empty()
-                        && !output_running(output)
-                        && latest_run_id.is_some_and(|rid| output["run_id"].as_str() != Some(rid))
-                    {
-                        return None;
-                    }
-                    if !rows.is_empty()
-                        && !output_running(output)
-                        && output["tool_call_id"].as_str().is_some_and(|cid| !cid.is_empty())
-                        && !active
-                    {
-                        return None;
-                    }
-                    Some(index)
-                })
-                .collect();
-            if !remaining.is_empty() {
-                let key = format!("actions:{id}:outputs");
-                let expanded = self.details.contains(&key);
-                let mut children = Vec::<Div>::new();
-                let mut running = false;
-                for &index in &remaining {
-                    let output = &outputs[index];
-                    running |= output_running(output);
-                    if expanded {
-                        children.push(self.agent_tool_card(index, output, "", cx));
-                    }
+            // The ledger outlives compacted messages. Only surface unplaced
+            // in-flight executions while waiting for their transcript events.
+            for (index, output) in outputs.iter().enumerate() {
+                if active && output_running(output) && !placed_outputs.contains(&index)
+                    && !output["tool_call_id"].as_str().is_some_and(|cid| rendered_calls.contains(cid))
+                    && entries(&data["runs"]).iter().any(|run| session::occupied_run(run)
+                        && (output["run_id"].is_null() || output["run_id"] == run["id"]))
+                {
+                    agent_items.push(self.agent_tool_card(index, output, "", cx).into_any_element());
                 }
-                agent_items.push(
-                    self.agent_action_group(
-                        action_index,
-                        &key,
-                        remaining.len(),
-                        running,
-                        children,
-                        cx,
-                    )
-                    .into_any_element(),
-                );
             }
             if active {
                 agent_items.push(

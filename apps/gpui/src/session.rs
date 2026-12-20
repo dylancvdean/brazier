@@ -551,12 +551,31 @@ impl AgentReplay {
     }
 }
 
+// Deliver already-generated text together without crossing reasoning,
+// approval or tool boundaries. Live deltas still go straight to the UI.
+fn merge_agent_replay(events: &mut Vec<Value>, event: Value) {
+    if event["type"] == "text-delta"
+        && let Some(last) = events.last_mut()
+        && last["type"] == "text-delta"
+        && last["channel"] == event["channel"]
+        && let Some(delta) = event["delta"].as_str()
+        && let Value::String(content) = &mut last["delta"]
+    {
+        content.push_str(delta);
+        last["sequence"] = event["sequence"].clone();
+        return;
+    }
+    events.push(event);
+}
+
 fn agent_terminal(kind: &str) -> bool {
     matches!(kind, "run-completed" | "run-failed" | "run-cancelled")
 }
 
 pub fn follow_agent_stream(
     client: &QueueClient,
+    after: i64,
+    through: i64,
     host: u64,
     session: String,
     run: String,
@@ -566,7 +585,11 @@ pub fn follow_agent_stream(
     client
         .runtime
         .spawn(async move {
-            let mut replay = AgentReplay::default();
+            let mut replay = AgentReplay {
+                after,
+                interruption: None,
+            };
+            let mut catchup = Vec::new();
             loop {
                 let path = match crate::workspace::segment(&session).and_then(|s| {
                     crate::workspace::segment(&run)
@@ -588,24 +611,38 @@ pub fn follow_agent_stream(
                 let mut buffer = StreamLines::default();
                 let mut data = String::new();
 
-                while let Some(chunk) = response.chunk().await.ok().flatten() {
+                // Daemons send a heartbeat every ten seconds. Resume from the
+                // last complete event when a remote connection silently stalls.
+                while let Ok(Ok(Some(chunk))) =
+                    tokio::time::timeout(std::time::Duration::from_secs(30), response.chunk()).await
+                {
                     buffer.push(&chunk);
                     while let Some(line) = buffer.next_line() {
                         let Some(value) = replay.line(&mut data, &line) else {
                             continue;
                         };
-                        let terminal = agent_terminal(&text(&value["type"]));
-                        if events
-                            .unbounded_send(Event::AgentEvent(
-                                host,
-                                session.clone(),
-                                run.clone(),
-                                value,
-                            ))
-                            .is_err()
-                            || terminal
-                        {
-                            return;
+                        if replay.after <= through {
+                            merge_agent_replay(&mut catchup, value);
+                            if replay.after < through {
+                                continue;
+                            }
+                        } else {
+                            catchup.push(value);
+                        }
+                        for event in catchup.drain(..) {
+                            let terminal = agent_terminal(&text(&event["type"]));
+                            if events
+                                .unbounded_send(Event::AgentEvent(
+                                    host,
+                                    session.clone(),
+                                    run.clone(),
+                                    event,
+                                ))
+                                .is_err()
+                                || terminal
+                            {
+                                return;
+                            }
                         }
                     }
                 }
@@ -2746,10 +2783,37 @@ mod tests {
             .unwrap();
         let client = QueueClient::fixture(0, runtime.handle().clone());
         let (events, _) = futures::channel::mpsc::unbounded();
-        let agent = follow_agent_stream(&client, 0, "session".into(), "run".into(), events.clone());
+        let agent = follow_agent_stream(
+            &client,
+            0,
+            0,
+            0,
+            "session".into(),
+            "run".into(),
+            events.clone(),
+        );
         let computer = follow_computer_stream(&client, 0, "session".into(), events);
         agent.abort();
         computer.abort();
+    }
+
+    #[test]
+    fn reconnect_combines_only_adjacent_deltas_from_the_same_channel() {
+        let mut events = Vec::new();
+        for (seq, channel, delta) in [
+            (41, "reasoning", "one"),
+            (42, "reasoning", " two"),
+            (43, "text", "answer"),
+        ] {
+            merge_agent_replay(
+                &mut events,
+                json!({"type":"text-delta","sequence":seq,"channel":channel,"delta":delta}),
+            );
+        }
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["delta"], "one two");
+        assert_eq!(events[0]["sequence"], 42);
+        assert_eq!(events[1]["delta"], "answer");
     }
 
     #[test]

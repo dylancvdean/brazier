@@ -451,24 +451,18 @@ pub fn decide(request: &PolicyRequest<'_>) -> PolicyDecision {
                 summary,
             }
         }
-        // Approve-for-me lets non-destructive sandboxed reads and writes inside
-        // the workspace proceed without a review round-trip; commands, network
-        // access, destructive actions, and host actions still require approval
-        // and are checked by the model reviewer when eligible.
+        // Only trust the effective environment after path checks and sandbox
+        // probing. Explicit permission requests still need a decision.
         AgentPermissionMode::ApproveForMe => {
             if !host_action
                 && !wants_network
-                && (!needs_prompt_by_risk
-                    || (spec.risk == ToolRiskLevel::Write && !escapes_workspace))
+                && spec.risk != ToolRiskLevel::Destructive
+                && request.tool != "request_permission"
             {
                 return PolicyDecision::Allow {
                     environment,
                     profile,
-                    rationale: if spec.risk == ToolRiskLevel::Write {
-                        "Sandboxed workspace write allowed in approve-for-me mode.".to_owned()
-                    } else {
-                        "Sandboxed read inside the workspace.".to_owned()
-                    },
+                    rationale: "Sandboxed action allowed in approve-for-me mode.".to_owned(),
                 };
             }
             PolicyDecision::RequireApproval {
@@ -978,6 +972,32 @@ mod tests {
             session_grants: grants,
             reason: None,
             data_dir,
+        }
+    }
+
+    #[test]
+    fn approve_for_me_does_not_trust_extensions_to_the_offline_workspace() {
+        let backend = SandboxBackend::unavailable("probe failed");
+        for (tool, args) in [
+            ("bash", json!({"command":"echo hi"})),
+            ("write", json!({"path":"../outside","content":"x"})),
+            ("fs_delete", json!({"path":"old"})),
+            ("web_fetch", json!({"url":"https://example.org"})),
+            ("request_permission", json!({"host_execution":true})),
+        ] {
+            let mut req = base(
+                tool,
+                &args,
+                Path::new("/ws"),
+                &backend,
+                Path::new("/data"),
+                &[],
+            );
+            req.permission_mode = AgentPermissionMode::ApproveForMe;
+            assert!(
+                matches!(decide(&req), PolicyDecision::RequireApproval { .. }),
+                "{tool}"
+            );
         }
     }
 

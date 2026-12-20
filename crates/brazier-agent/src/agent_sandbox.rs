@@ -256,11 +256,10 @@ impl SandboxBackend {
                 }
                 let unshare_net = bubblewrap_supports_unshare_net(&program);
                 let detail = if unshare_net {
-                    "Bubblewrap mounts the host read-only, hides the home directory, and \
-                     binds the workspace read-write."
+                    "Bubblewrap exposes system tools, scratch and the selected workspace."
                         .to_owned()
                 } else {
-                    "Bubblewrap mounts the host read-only and hides the home directory, but \
+                    "Bubblewrap limits host mounts, but \
                      network namespace isolation is unavailable on this host (loopback setup \
                      denied)."
                         .to_owned()
@@ -426,7 +425,13 @@ impl SandboxBackend {
             }
             (SandboxBackendKind::Bubblewrap, Some(bwrap)) => {
                 let mut env = env;
+                validate_bubblewrap_roots(request)?;
                 let cwd = sandbox_workspace_path(request);
+                env.insert("HOME".into(), "/tmp/brazier-scratch".into());
+                env.insert(
+                    "PATH".into(),
+                    "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".into(),
+                );
                 env.insert("PWD".to_owned(), cwd.display().to_string());
                 env.insert(
                     "XDG_CONFIG_HOME".to_owned(),
@@ -435,10 +440,12 @@ impl SandboxBackend {
                 env.insert("TMPDIR".to_owned(), "/tmp/brazier-scratch".to_owned());
                 env.insert("TEMP".to_owned(), "/tmp/brazier-scratch".to_owned());
                 env.insert("TMP".to_owned(), "/tmp/brazier-scratch".to_owned());
-                let mut wrapped: Vec<OsString> = bubblewrap_args(request, self.unshare_net)
-                    .into_iter()
-                    .map(OsString::from)
-                    .collect();
+                let git = linked_git_directories(request.workspace, request.data_dir);
+                let mut wrapped: Vec<OsString> =
+                    bubblewrap_args_with_git(request, self.unshare_net, &git)
+                        .into_iter()
+                        .map(OsString::from)
+                        .collect();
                 wrapped.push(OsString::from("--"));
                 wrapped.push(OsString::from(program));
                 wrapped.extend(args.iter().map(OsString::from));
@@ -447,10 +454,13 @@ impl SandboxBackend {
                     args: wrapped,
                     env,
                     description,
-                    pinned_directories: vec![
+                    pinned_directories: [
                         request.workspace.to_path_buf(),
                         request.scratch.to_path_buf(),
-                    ],
+                    ]
+                    .into_iter()
+                    .chain(git)
+                    .collect(),
                 })
             }
             #[cfg(windows)]
@@ -612,6 +622,13 @@ fn filtered_env_from(
     env.insert("TERM".to_owned(), "dumb".to_owned());
     env.insert("BRAZIER_AGENT".to_owned(), "1".to_owned());
     for (key, value) in extra {
+        #[cfg(windows)]
+        if matches!(
+            key.to_ascii_uppercase().as_str(),
+            "HOME" | "USERPROFILE" | "SYSTEMROOT" | "WINDIR" | "APPDATA" | "LOCALAPPDATA"
+        ) {
+            bail!("cannot override launcher environment {key}");
+        }
         if key.to_ascii_uppercase().starts_with("BRAZIER_") || is_secret_env(key) {
             bail!("refusing to inject secret-looking env var `{key}`");
         }
@@ -690,14 +707,20 @@ pub fn data_dir_paths(data_dir: &Path) -> Vec<PathBuf> {
 }
 
 fn home_secret_paths() -> Vec<PathBuf> {
-    home_directory()
-        .map(|home| {
+    let homes = home_directory().into_iter();
+    #[cfg(windows)]
+    let homes = homes.chain(
+        std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute()),
+    );
+    homes
+        .flat_map(|home| {
             SECRET_HOME_PATHS
                 .iter()
-                .map(|relative| home.join(relative))
-                .collect()
+                .map(move |relative| home.join(relative))
         })
-        .unwrap_or_default()
+        .collect()
 }
 
 fn push_with_canonical(paths: &mut Vec<PathBuf>, entries: impl IntoIterator<Item = PathBuf>) {
@@ -1018,7 +1041,7 @@ fn bubblewrap_fd_probe(bwrap: &Path, extra: &[&str]) -> bool {
         unix::process::CommandExt as _,
     };
 
-    let Ok(directory) = std::fs::File::open("/") else {
+    let Ok(directory) = std::fs::File::open("/usr/bin") else {
         return false;
     };
     // Use the real high descriptor in the Bubblewrap argument rather than
@@ -1035,10 +1058,8 @@ fn bubblewrap_fd_probe(bwrap: &Path, extra: &[&str]) -> bool {
     command
         .arg("--die-with-parent")
         .args(extra)
+        .args(runtime_mounts(false))
         .args([
-            "--ro-bind",
-            "/",
-            "/",
             "--dev",
             "/dev",
             "--tmpfs",
@@ -1048,7 +1069,7 @@ fn bubblewrap_fd_probe(bwrap: &Path, extra: &[&str]) -> bool {
             "--ro-bind-fd",
         ])
         .arg(descriptor.as_raw_fd().to_string())
-        .args(["/tmp/brazier-fd-probe", "--", "true"])
+        .args(["/tmp/brazier-fd-probe", "--", "/usr/bin/true"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     unsafe {
@@ -1109,18 +1130,105 @@ fn bubblewrap_supports_unshare_net(bwrap: &Path) -> bool {
     })
 }
 
+// Start with Bubblewrap's empty filesystem. Keep the probe and launcher in
+// sync so missing loaders or unusable mounts fail the capability check.
+fn runtime_paths(network: bool) -> Vec<&'static str> {
+    let mut paths = vec![
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/usr/bin",
+        "/usr/sbin",
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/libexec",
+        "/usr/include",
+        "/usr/share",
+        "/usr/local/bin",
+        "/usr/local/lib",
+        "/usr/local/share",
+        "/usr/local/include",
+        "/etc/ld.so.cache",
+        "/etc/alternatives",
+        "/etc/localtime",
+    ];
+    if network {
+        paths.extend([
+            "/etc/hosts",
+            "/etc/resolv.conf",
+            "/etc/nsswitch.conf",
+            "/etc/ssl/certs",
+            "/etc/pki/tls/certs",
+        ]);
+    }
+    paths
+}
+
+fn validate_bubblewrap_roots(request: &SandboxRequest<'_>) -> anyhow::Result<()> {
+    use crate::agent_policy::canonical_ancestor;
+    let canonical = |paths: Vec<PathBuf>| {
+        paths
+            .iter()
+            .map(|p| canonical_ancestor(p))
+            .collect::<Vec<_>>()
+    };
+    let protected = canonical(secret_paths(request.data_dir));
+    let overlaps = |root: &Path, secrets: &[PathBuf]| {
+        let root = canonical_ancestor(root);
+        secrets
+            .iter()
+            .any(|secret| root.starts_with(secret) || secret.starts_with(&root))
+    };
+    anyhow::ensure!(
+        !overlaps(request.workspace, &protected),
+        "workspace overlaps protected data"
+    );
+    anyhow::ensure!(
+        !overlaps(
+            request.scratch,
+            &canonical(credential_paths(request.data_dir))
+        ),
+        "scratch overlaps credentials"
+    );
+    for path in runtime_paths(request.profile.allows_network()) {
+        anyhow::ensure!(
+            !overlaps(Path::new(path), &protected),
+            "runtime mount {path} overlaps protected data"
+        );
+    }
+    Ok(())
+}
+
+fn runtime_mounts(network: bool) -> Vec<String> {
+    runtime_paths(network)
+        .into_iter()
+        .flat_map(|path| ["--ro-bind-try", path, path])
+        .map(String::from)
+        .collect()
+}
+
 /// Generate Bubblewrap arguments. Workspaces are rejected when they overlap a
 /// protected path, so their later bind cannot uncover a credential mask.
 pub fn bubblewrap_args(request: &SandboxRequest<'_>, unshare_net: bool) -> Vec<String> {
+    bubblewrap_args_with_git(
+        request,
+        unshare_net,
+        &linked_git_directories(request.workspace, request.data_dir),
+    )
+}
+
+fn bubblewrap_args_with_git(
+    request: &SandboxRequest<'_>,
+    unshare_net: bool,
+    git: &[PathBuf],
+) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "--die-with-parent".into(),
         "--new-session".into(),
         "--unshare-ipc".into(),
         "--unshare-uts".into(),
         "--unshare-pid".into(),
-        "--ro-bind".into(),
-        "/".into(),
-        "/".into(),
         "--proc".into(),
         "/proc".into(),
         "--dev".into(),
@@ -1134,42 +1242,16 @@ pub fn bubblewrap_args(request: &SandboxRequest<'_>, unshare_net: bool) -> Vec<S
         "/run".into(),
     ];
 
-    if let Some(home) = home_directory() {
-        // A tmpfs over $HOME hides ssh keys, cloud credentials, and browser
-        // profiles in one move.
-        args.push("--tmpfs".into());
-        args.push(home.display().to_string());
-    }
-
-    // Custom --data-dir outside $HOME would otherwise stay readable via the
-    // root ro-bind. Mask both literal and canonical paths in case `--data-dir`
-    // traverses a symlink. Scratch is mounted at a fixed path below rather than
-    // uncovering a child of this protected directory.
-    if let Some(data_dir) = request.data_dir {
-        let home = home_directory();
-        let canonical = std::fs::canonicalize(data_dir).ok();
-        let mut to_hide = vec![data_dir.to_path_buf()];
-        if let Some(real) = canonical
-            && real != data_dir
-        {
-            to_hide.push(real);
-        }
-        for path in to_hide {
-            let hide = home.as_ref().is_none_or(|home| !path.starts_with(home));
-            if hide {
-                args.push("--tmpfs".into());
-                args.push(path.display().to_string());
-            }
-        }
-    }
+    args.extend(runtime_mounts(request.profile.allows_network()));
 
     // Bound at their real paths because the worktree's `.git` file names them
     // absolutely. Read-only: hooks and config there run on the host.
-    for directory in linked_git_directories(request.workspace, request.data_dir) {
-        let directory = directory.display().to_string();
-        args.push("--ro-bind".into());
-        args.push(directory.clone());
-        args.push(directory);
+    for (index, directory) in git.iter().enumerate() {
+        args.extend([
+            "--ro-bind-fd".into(),
+            (5 + index).to_string(),
+            directory.display().to_string(),
+        ]);
     }
 
     args.extend([
@@ -1447,6 +1529,15 @@ mod tests {
             vec![source.join(".git")]
         );
         assert!(linked_git_directories(&source, None).is_empty());
+        let args = bubblewrap_args(
+            &request(SandboxProfile::Workspace, &worktree, &root.join("scratch")),
+            true,
+        );
+        let git = source.join(".git").display().to_string();
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ro-bind-fd", "5", git.as_str()])
+        );
         // Protected paths are never granted, even for a genuine worktree.
         assert!(linked_git_directories(&worktree, Some(&root)).is_empty());
 
@@ -1493,6 +1584,20 @@ mod tests {
         assert!(linked_git_directories(&worktree, None).is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn bubblewrap_rejects_protected_mounts() {
+        for data in ["/usr/share/brazier", "/tmp/ws/secrets"] {
+            let req = request_with_data_dir(
+                SandboxProfile::Workspace,
+                Path::new("/tmp/ws"),
+                Path::new("/tmp/scratch"),
+                Some(Path::new(data)),
+            );
+            assert!(validate_bubblewrap_roots(&req).is_err());
+        }
+    }
+
     #[test]
     fn bubblewrap_hides_a_custom_data_dir_outside_home() {
         let workspace = PathBuf::from("/tmp/ws");
@@ -1508,15 +1613,8 @@ mod tests {
             true,
         );
         let joined = args.join(" ");
-        assert!(joined.contains("--tmpfs /var/lib/brazier"));
-        let data_tmpfs = joined.find("--tmpfs /var/lib/brazier").expect("data tmpfs");
-        let scratch_bind = joined
-            .find("--bind-fd 4 /tmp/brazier-scratch")
-            .expect("scratch bind");
-        assert!(
-            scratch_bind > data_tmpfs,
-            "scratch must be re-bound after hiding data_dir"
-        );
+        assert!(!joined.contains("/var/lib/brazier"));
+        assert!(joined.contains("--bind-fd 4 /tmp/brazier-scratch"));
     }
 
     #[test]
@@ -1533,7 +1631,7 @@ mod tests {
     }
 
     #[test]
-    fn bubblewrap_binds_workspace_after_hiding_home() {
+    fn bubblewrap_exposes_only_selected_runtime_and_workspace() {
         let workspace = PathBuf::from("/tmp/ws");
         let scratch = PathBuf::from("/tmp/scratch");
         let args = bubblewrap_args(
@@ -1541,20 +1639,27 @@ mod tests {
             true,
         );
         let joined = args.join(" ");
-        assert!(joined.contains("--ro-bind / /"));
+        assert!(!joined.contains("--ro-bind / /"));
+        assert!(joined.contains("--ro-bind-try /usr/bin /usr/bin"));
+        assert!(!joined.contains("/etc/resolv.conf"));
+        for mount in args
+            .windows(3)
+            .filter(|w| w[0] == "--ro-bind" || w[0] == "--ro-bind-try")
+        {
+            assert!(!matches!(
+                mount[1].as_str(),
+                "/" | "/etc" | "/home" | "/usr" | "/var" | "/run"
+            ));
+        }
+        let online = bubblewrap_args(
+            &request(SandboxProfile::WorkspaceNetwork, &workspace, &scratch),
+            true,
+        );
+        assert!(online.iter().any(|arg| arg == "/etc/resolv.conf"));
+        assert!(!online.iter().any(|arg| arg == "--unshare-net"));
         assert!(joined.contains("--unshare-net"));
         assert!(joined.contains("--bind-fd 3 /tmp/brazier-workspace"));
         assert!(joined.contains("--tmpfs /run"));
-        if let Some(home) = home_directory() {
-            let tmpfs_home = format!("--tmpfs {}", home.display());
-            let home_index = joined.find(&tmpfs_home).expect("home tmpfs");
-            let bind_index = joined.find("--bind-fd 3").expect("workspace bind");
-            assert!(
-                bind_index > home_index,
-                "workspace must survive the home tmpfs"
-            );
-        }
-
         let without_net = bubblewrap_args(
             &request(SandboxProfile::Workspace, &workspace, &scratch),
             false,

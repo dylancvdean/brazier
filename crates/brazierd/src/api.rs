@@ -13339,9 +13339,9 @@ async fn get_agent_session(
         .session_delegations(&id)
         .await
         .map_err(ApiError::internal)?;
-    let messages = state
+    let (messages, replay) = state
         .db
-        .agent_messages(&id)
+        .agent_transcript(&id)
         .await
         .map_err(ApiError::internal)?;
     let executions = state
@@ -13363,6 +13363,7 @@ async fn get_agent_session(
         "session": session,
         "delegations":delegations,
         "team":team,
+        "replay":replay,
         "messages": messages,
         "tool_executions": executions,
         "pending_approvals": pending,
@@ -15924,7 +15925,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn approve_for_me_reviews_and_runs_without_waiting_on_a_person() {
+    async fn approve_for_me_runs_sandboxed_commands_without_review() {
         let dir = tempdir().unwrap();
         let workspace = tempdir().unwrap();
         let state = test_state(dir.path()).await;
@@ -15943,14 +15944,7 @@ mod tests {
                             .as_str()
                             .is_some_and(|text| text.contains("You review actions that an AI coding agent"))
                 });
-                if review {
-                    assert_eq!(request["max_tokens"], 1024);
-                    let chunk = json!({"choices":[{"index":0,"delta":{"content":"{\"decision\":\"approve\",\"reason\":\"The user asked to write a file.\"}"},"finish_reason":"stop"}]});
-                    return (
-                        [(header::CONTENT_TYPE, "text/event-stream")],
-                        format!("data: {chunk}\n\ndata: [DONE]\n\n"),
-                    );
-                }
+                assert!(!review, "sandboxed commands should not reach the reviewer");
                 let delta = if messages.iter().any(|message| message["role"] == "tool") {
                     json!({"content":"The file was written."})
                 } else {
@@ -16032,15 +16026,7 @@ mod tests {
         .await;
         let executions = executions["data"].as_array().unwrap();
         assert_eq!(executions.len(), 1, "{executions:?}");
-        let approval_id = executions[0]["approval_id"].as_str().unwrap();
-        let approval = state.db.approval(approval_id).await.unwrap();
-        assert_eq!(approval.status.as_str(), "consumed");
-        assert!(
-            approval
-                .note
-                .as_deref()
-                .is_some_and(|note| note.contains("Approved for you by model review"))
-        );
+        assert!(executions[0]["approval_id"].is_null());
         mock.abort();
     }
 
@@ -16049,9 +16035,9 @@ mod tests {
         let dir = tempdir().unwrap();
         let workspace = tempdir().unwrap();
         let state = test_state(dir.path()).await;
-        if !state.agent_broker.capabilities().isolated {
-            return;
-        }
+        let inner = workspace.path().join("inside");
+        std::fs::create_dir(&inner).unwrap();
+        std::fs::write(workspace.path().join("user-wins.txt"), "fixture-data").unwrap();
         let review_started = Arc::new(tokio::sync::Notify::new());
         let release_review = Arc::new(tokio::sync::Notify::new());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -16077,12 +16063,13 @@ mod tests {
                             release_review.notified().await;
                             json!({"choices":[{"index":0,"delta":{"content":"{\"decision\":\"approve\",\"reason\":\"In scope.\"}"},"finish_reason":"stop"}]})
                         } else {
-                            let delta = if messages.iter().any(|message| message["role"] == "tool") {
-                                json!({"content":"The file was written."})
+                            let delta = if let Some(result) = messages.iter().find(|message| message["role"] == "tool") {
+                                assert!(result["content"].as_str().unwrap().contains("fixture-data"));
+                                json!({"content":"The file was read."})
                             } else {
                                 json!({"tool_calls":[{
                                     "index":0,"id":"call-bash","type":"function",
-                                    "function":{"name":"bash","arguments":"{\"command\":\"printf ok > user-wins.txt\"}"}
+                                    "function":{"name":"read","arguments":json!({"path":"../user-wins.txt"}).to_string()}
                                 }]})
                             };
                             let reason = if delta.get("tool_calls").is_some() { "tool_calls" } else { "stop" };
@@ -16117,7 +16104,7 @@ mod tests {
             "POST",
             "/api/v1/agent/sessions",
             json!({
-                "workspace_path": workspace.path().display().to_string(),
+                "workspace_path": inner.display().to_string(),
                 "model": remote::model_id("test", "dummy"),
                 "permission_mode": "approve-for-me"
             }),
@@ -16130,7 +16117,7 @@ mod tests {
             &app,
             "POST",
             &runs,
-            json!({"runId":"user-wins","text":"Write user-wins.txt"}),
+            json!({"runId":"user-wins","text":"Read ../user-wins.txt"}),
         )
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{started}");
@@ -16192,10 +16179,7 @@ mod tests {
         .await
         .expect("user decision releases the run promptly");
         assert_eq!(completed["status"], "completed");
-        assert_eq!(
-            std::fs::read_to_string(workspace.path().join("user-wins.txt")).unwrap(),
-            "ok"
-        );
+        assert_eq!(pending[0]["environment"], "host");
         let events = state.db.agent_run_events("user-wins", 0).await.unwrap();
         let reviewed = events
             .iter()
@@ -16219,9 +16203,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let workspace = tempdir().unwrap();
         let state = test_state(dir.path()).await;
-        if !state.agent_broker.capabilities().isolated {
-            return;
-        }
+        let inner = workspace.path().join("inside");
+        std::fs::create_dir(&inner).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let inference = Router::new().route(
@@ -16247,7 +16230,7 @@ mod tests {
                 } else {
                     json!({"tool_calls":[{
                         "index":0,"id":"call-bash","type":"function",
-                        "function":{"name":"bash","arguments":"{\"command\":\"printf no > declined.txt\"}"}
+                        "function":{"name":"write","arguments":json!({"path":"../declined.txt","content":"ok"}).to_string()}
                     }]})
                 };
                 let reason = if delta.get("tool_calls").is_some() { "tool_calls" } else { "stop" };
@@ -16279,7 +16262,7 @@ mod tests {
             "POST",
             "/api/v1/agent/sessions",
             json!({
-                "workspace_path": workspace.path().display().to_string(),
+                "workspace_path": inner.display().to_string(),
                 "model": remote::model_id("test", "dummy"),
                 "permission_mode": "approve-for-me"
             }),

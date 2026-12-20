@@ -1299,10 +1299,9 @@ pub fn system_prompt_components(
              the same call."
         }
         AgentPermissionMode::ApproveForMe => {
-            "Sandboxed reads and file edits inside the workspace run automatically. Command \
-             execution, network access, destructive actions, and anything outside the workspace \
-             need approval. A reviewer checks eligible requests (including sandboxed network \
-             commands and web search/fetch) against the user's instructions and may approve \
+            "Offline sandboxed commands and workspace edits run automatically. Network and host \
+             requests need approval. Destructive tools and computer use require the user. A \
+             reviewer checks eligible actions against the user's instructions and may approve \
              non-destructive actions; the user can still approve or deny any action while the \
              reviewer is checking. If the reviewer declines an action, or it cannot be reviewed, \
              the call comes back refused instead of waiting for the user. A refusal is final for \

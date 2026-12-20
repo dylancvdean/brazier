@@ -512,12 +512,40 @@ impl Database {
         &self,
         session_id: &str,
     ) -> anyhow::Result<Vec<AgentMessageRecord>> {
+        let mut connection = self.pool.acquire().await?;
+        Self::read_agent_messages(&mut connection, session_id).await
+    }
+
+    /// Read the replay boundary and messages in the same SQLite snapshot.
+    /// Only events after the last persisted message or compaction belong to
+    /// the live part of the transcript.
+    pub async fn agent_transcript(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<(Vec<AgentMessageRecord>, Option<Value>)> {
+        let mut tx = self.pool.begin().await?;
+        let cursor: Option<(String,i64,i64)> = sqlx::query_as(
+            "SELECT r.id, r.next_sequence, COALESCE((
+                SELECT e.sequence FROM agent_run_events e WHERE e.run_id=r.id
+                AND json_extract(e.payload,'$.type') IN ('message-committed','compacted')
+                ORDER BY e.sequence DESC LIMIT 1
+             ),0) FROM agent_runs r WHERE r.session_id=? AND r.status IN ('running','awaiting-approval')"
+        ).bind(session_id).fetch_optional(&mut *tx).await?;
+        let messages = Self::read_agent_messages(&mut tx, session_id).await?;
+        tx.commit().await?;
+        Ok((messages, cursor.map(|(run,through,after)| serde_json::json!({"run":run,"after":after,"through":through}))))
+    }
+
+    async fn read_agent_messages(
+        connection: &mut sqlx::SqliteConnection,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<AgentMessageRecord>> {
         let rows = sqlx::query(
             r#"SELECT id, session_id, seq, role, payload_json, created_at
                FROM agent_messages WHERE session_id = ? ORDER BY seq"#,
         )
         .bind(session_id)
-        .fetch_all(&self.pool)
+        .fetch_all(connection)
         .await?;
         rows.into_iter()
             .map(|row| {
@@ -1215,6 +1243,18 @@ mod tests {
         );
         writer.commit().await.unwrap();
         compact.await.unwrap();
+        db.append_agent_run_event(
+            &run,
+            "text-delta",
+            json!({"delta":"partial"}),
+            None,
+            crate::agent_run_store::RunUpdate::Event,
+        )
+        .await
+        .unwrap();
+        let (messages, replay) = db.agent_transcript(&session.id).await.unwrap();
+        assert_eq!(messages[0].payload["text"], "Earlier request");
+        assert_eq!(replay, Some(json!({"run":"compact","after":2,"through":3})));
         assert_eq!(
             db.agent_run_events(&run.id, 1).await.unwrap()[0]["type"],
             "compacted"

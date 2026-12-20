@@ -45,7 +45,7 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
                 }
             }
             json!({
-                "data":detail["messages"], "session":detail["session"], "sandbox":detail["sandbox"],
+                "replay":detail["replay"], "data":detail["messages"], "session":detail["session"], "sandbox":detail["sandbox"],
                 "tool_executions":detail["tool_executions"], "runs":runs, "approvals":approvals,
                 "delegations":detail.get("team").filter(|team| team.is_array()).unwrap_or(&detail["delegations"]),
                 "pending_approvals":detail["pending_approvals"], "grants":detail["grants"]

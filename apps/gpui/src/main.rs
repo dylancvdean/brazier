@@ -1165,6 +1165,7 @@ impl Desktop {
                             }
                             Page::Chat
                                 if !view.options.private
+                                    && !view.streaming_here()
                                     && !view.chat.is_empty()
                                     && (view.watching || tick.is_multiple_of(5)) =>
                             {
@@ -1173,9 +1174,9 @@ impl Desktop {
                             Page::Agents if tick.is_multiple_of(3) => Poll::Agents,
                             Page::Agent(id)
                                 if tick.is_multiple_of(5)
-                                    || view.panel["runs"].as_array().is_some_and(|runs| {
+                                    || (!view.agent_running_live(id) && view.panel["runs"].as_array().is_some_and(|runs| {
                                         runs.iter().any(session::active_run)
-                                    })
+                                    }))
                                     || (tick.is_multiple_of(2)
                                         && view.panel["session"]["runtime_metadata"]
                                             ["parent_session_id"]
@@ -2108,7 +2109,16 @@ impl Desktop {
             return;
         };
         let host = self.connection_generation;
-        self.agent_stream_cursor = 0;
+        let replay = &self.panel["replay"];
+        let (after, through) = if replay["run"] == run {
+            (
+                replay["after"].as_i64().unwrap_or_default(),
+                replay["through"].as_i64().unwrap_or_default(),
+            )
+        } else {
+            (0, 0)
+        };
+        self.agent_stream_cursor = after;
         self.agent_live_text.clear();
         self.agent_live_reasoning.clear();
         self.agent_progress = None;
@@ -2120,6 +2130,8 @@ impl Desktop {
         self.agent_summary_collapsed = true;
         let abort = session::follow_agent_stream(
             client,
+            after,
+            through,
             host,
             session.to_owned(),
             run.to_owned(),
@@ -2147,8 +2159,7 @@ impl Desktop {
 
     fn restore_agent_delegations(&mut self, data: &Value) {
         for child in panels::entries(&data["delegations"]) {
-            // Active runs replay from sequence zero. Keep newer live activity
-            // when a slower background session refresh arrives.
+            // Preserve live activity when a slower refresh arrives.
             if self.agent_stream.as_ref().is_some_and(|(_, _, run, _)| {
                 child["parentRunId"] == *run
                     && panels::entries(&data["runs"])
@@ -2378,6 +2389,16 @@ impl Desktop {
                 if let Some(msg) = event.get("message").filter(|m| m.is_object()) {
                     if let Some(list) = self.panel["data"].as_array_mut() {
                         let role = msg["role"].as_str().unwrap_or_default();
+                        if role == "user"
+                            && list.last().is_some_and(|last| {
+                                last["id"]
+                                    .as_str()
+                                    .is_some_and(|id| id.starts_with("pending-"))
+                                    && last["payload"]["content"] == msg["text"]
+                            })
+                        {
+                            list.pop();
+                        }
                         let duplicate = list.last().is_some_and(|last| {
                             last["role"] == role
                                 && last["payload"]["text"] == msg["text"]
@@ -2397,6 +2418,13 @@ impl Desktop {
                 }
             }
             "compacted" => {
+                if let Some(kept) = event["keptMessages"].as_array() {
+                    self.panel["data"] = Value::Array(
+                        kept.iter()
+                            .map(|payload| json!({"role":payload["role"], "payload":payload}))
+                            .collect(),
+                    );
+                }
                 self.agent_live_text.clear();
                 self.agent_live_reasoning.clear();
                 self.agent_live_blocks.clear();
@@ -2642,7 +2670,7 @@ impl Desktop {
             }
             _ => {}
         }
-        if follow || kind == "run-started" || kind == "run-resumed" {
+        if follow {
             self.agent_scroll_to_bottom();
         }
         cx.notify();
@@ -4369,6 +4397,19 @@ impl Desktop {
                 }
             }
             Event::AgentSnapshot(id, data) => {
+                // The event stream owns the partial reply. A slow snapshot can
+                // otherwise replace newer text or show a reply twice at commit.
+                if self.page == Page::Agent(id.clone())
+                    && let Some((_, s, run, task)) = &self.agent_stream
+                    && s == &id
+                    && !task.is_finished()
+                    && panels::entries(&data["runs"])
+                        .iter()
+                        .any(|r| r["id"] == *run && session::active_run(r))
+                {
+                    self.restore_agent_delegations(&data);
+                    return;
+                }
                 if let Some(mut session) = data.get("session").cloned()
                     && session.is_object()
                 {
@@ -4416,6 +4457,10 @@ impl Desktop {
                         .is_some_and(|(_, s, _, _)| *s == id)
                     {
                         self.abort_agent_stream();
+                        self.agent_live_text.clear();
+                        self.agent_live_reasoning.clear();
+                        self.agent_live_blocks.clear();
+                        self.agent_progress = None;
                     }
                 }
                 cx.notify();
@@ -4578,7 +4623,7 @@ impl Desktop {
                 cx.notify();
             }
             Event::Snapshot(id, messages, active) => {
-                if id == self.chat && !self.options.private {
+                if id == self.chat && !self.options.private && !self.streaming_here() {
                     if self.messages != messages {
                         let follow = self.follow_stream || self.is_near_bottom();
                         self.messages = messages;
@@ -4712,7 +4757,8 @@ impl Desktop {
                 self.fields.agent_settings.enabled_tools = None;
                 self.fields.agent_settings.worktree = None;
                 self.page = Page::Agent(id);
-                self.panel = serde_json::json!({"data":[],"runs":[]});
+                self.panel =
+                    serde_json::json!({"data":[],"runs":[],"approvals":{},"tool_executions":[]});
                 cx.notify();
             }
             Event::ZotCreated(id) => self.zot_created(id, window, cx),

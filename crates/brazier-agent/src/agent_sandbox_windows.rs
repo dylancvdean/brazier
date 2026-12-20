@@ -10,7 +10,10 @@
 use std::{
     ffi::{OsStr, OsString, c_void},
     mem,
-    os::windows::{ffi::OsStrExt as _, fs::MetadataExt as _},
+    os::windows::{
+        ffi::{OsStrExt as _, OsStringExt as _},
+        fs::MetadataExt as _,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr,
@@ -216,7 +219,18 @@ fn run_isolated(
         "AppContainer working directory is outside the workspace"
     );
     let executable = resolve_executable(program)?;
-    let toolchain_roots = user_toolchain_read_roots(&executable, args, &workspace, &scratch);
+    // Never grant a broad tree and try to repair credential permissions later.
+    let protected = crate::agent_sandbox::secret_paths(data_dir);
+    ensure_safe_grant(&workspace, &protected)?;
+    ensure_safe_grant(&scratch, &crate::agent_sandbox::credential_paths(data_dir))?;
+    if let Some(data) = data_dir {
+        anyhow::ensure!(
+            !crate::agent_policy::canonical_ancestor(data).starts_with(&scratch),
+            "scratch contains daemon data"
+        );
+    }
+    let mut toolchain_roots = user_toolchain_read_roots(&executable, args, &workspace, &scratch);
+    toolchain_roots.retain(|root| ensure_safe_grant(root, &protected).is_ok());
     let mut allowed_reparse_targets = vec![workspace.clone(), scratch.clone()];
     allowed_reparse_targets.extend(toolchain_roots.iter().cloned());
     validate_reparse_tree(&workspace, &allowed_reparse_targets)?;
@@ -231,52 +245,31 @@ fn run_isolated(
     )?;
     let scratch_grant = AclGrant::tree(&scratch, &container.sid_string, true)?;
     let toolchain_grants = grant_toolchain_roots(&toolchain_roots, &container.sid_string)?;
-    let mut granted_roots = vec![workspace.clone(), scratch.clone()];
-    granted_roots.extend(toolchain_roots.iter().cloned());
-    let secret_denials = deny_scoped_secrets(&granted_roots, data_dir, &container.sid_string)?;
+    let mut grants = vec![workspace_grant, scratch_grant];
+    grants.extend(toolchain_grants);
 
     let exit_code = create_appcontainer_process(&container, &capabilities, &executable, args, &cwd);
 
     // Keep ACL grants and the profile alive until every process in the job has
     // exited or has been killed by closing the job handle.
-    drop(secret_denials);
-    drop(toolchain_grants);
-    drop(scratch_grant);
-    drop(workspace_grant);
+    for grant in grants.iter_mut().rev() {
+        grant.revoke()?;
+    }
     exit_code
 }
 
-/// Override workspace, scratch, and toolchain grants for credential paths
-/// nested below them. Credentials outside granted trees remain inaccessible
-/// through the AppContainer boundary without changing their host ACLs.
-fn deny_scoped_secrets(
-    granted_roots: &[PathBuf],
-    data_dir: Option<&Path>,
-    sid: &str,
-) -> anyhow::Result<Vec<AclDeny>> {
-    let mut paths = Vec::new();
-    for path in crate::agent_sandbox::secret_paths(data_dir) {
-        if !inside_any(&path, granted_roots) {
-            continue;
-        }
-        match path.try_exists() {
-            Ok(false) => continue,
-            Ok(true) => {}
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("inspect credential path {}", path.display()));
-            }
-        }
-        let path = std::fs::canonicalize(&path)
-            .with_context(|| format!("canonicalize credential path {}", path.display()))?;
-        if inside_any(&path, granted_roots) && !paths.contains(&path) {
-            paths.push(path);
-        }
+fn ensure_safe_grant(root: &Path, protected: &[PathBuf]) -> anyhow::Result<()> {
+    anyhow::ensure!(root.parent().is_some(), "cannot grant an entire drive");
+    for path in protected {
+        let path = crate::agent_policy::canonical_ancestor(path);
+        anyhow::ensure!(
+            !crate::agent_policy::is_inside(root, &path)
+                && !crate::agent_policy::is_inside(&path, root),
+            "AppContainer grant overlaps protected data at {}",
+            path.display()
+        );
     }
-    paths
-        .into_iter()
-        .map(|path| AclDeny::apply(&path, sid))
-        .collect()
+    Ok(())
 }
 
 fn inside_any(path: &Path, roots: &[PathBuf]) -> bool {
@@ -372,7 +365,17 @@ fn user_toolchain_read_roots(
             crate::agent_sandbox::HOME_TOOLCHAIN_PATHS
                 .iter()
                 .filter(|relative| toolchain_path_is_requested(relative, &invocation))
-                .map(|relative| home.join(relative)),
+                .flat_map(|relative| {
+                    if *relative == ".cargo" {
+                        vec![
+                            home.join(".cargo/bin"),
+                            home.join(".cargo/git"),
+                            home.join(".cargo/registry"),
+                        ]
+                    } else {
+                        vec![home.join(relative)]
+                    }
+                }),
         );
     }
 
@@ -518,157 +521,77 @@ fn grant_toolchain_roots(roots: &[PathBuf], sid: &str) -> anyhow::Result<Vec<Acl
     Ok(grants)
 }
 
+// Only add an inheritable ACE at the root. Protected children retain their
+// inheritance settings. Each launcher has its own SID, even on shared trees.
 struct AclGrant {
     path: PathBuf,
     sid: String,
-    recursive: bool,
+    active: bool,
+}
+
+fn icacls(path: &Path, operation: &str, principal: &str) -> anyhow::Result<()> {
+    let mut buf = [0u16; 32768];
+    let len = unsafe {
+        windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+        )
+    } as usize;
+    anyhow::ensure!(len > 0 && len < buf.len(), "cannot locate System32");
+    let exe = PathBuf::from(OsString::from_wide(&buf[..len])).join("icacls.exe");
+    let output = Command::new(exe)
+        .arg(path)
+        .args([operation, principal, "/L", "/Q"])
+        .output()
+        .with_context(|| format!("start icacls for {}", path.display()))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "icacls {operation} failed for {}: {} {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
 }
 
 impl AclGrant {
     fn tree(path: &Path, sid: &str, writable: bool) -> anyhow::Result<Self> {
-        let permission = if writable {
-            "(OI)(CI)(M)"
-        } else {
-            "(OI)(CI)(RX)"
-        };
-        Self::apply(path, sid, permission, true)
+        Self::apply(
+            path,
+            sid,
+            if writable {
+                "(OI)(CI)(M)"
+            } else {
+                "(OI)(CI)(RX)"
+            },
+        )
     }
-
     fn traverse(path: &Path, sid: &str) -> anyhow::Result<Self> {
-        Self::apply(path, sid, "(X)", false)
+        Self::apply(path, sid, "(X)")
     }
-
-    fn apply(path: &Path, sid: &str, permission: &str, recursive: bool) -> anyhow::Result<Self> {
-        let principal = format!("*{sid}:{permission}");
-        let mut command = Command::new("icacls.exe");
-        command.arg(path).args(["/grant", &principal]);
-        if recursive {
-            command.arg("/T");
-        }
-        let output = command
-            .args(["/L", "/Q"])
-            .output()
-            .with_context(|| format!("start icacls for {}", path.display()))?;
+    fn apply(path: &Path, sid: &str, permission: &str) -> anyhow::Result<Self> {
         let grant = Self {
-            path: path.to_path_buf(),
-            sid: sid.to_owned(),
-            recursive,
+            path: path.to_owned(),
+            sid: format!("*{sid}"),
+            active: true,
         };
-        if !output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            drop(grant); // Remove any ACEs applied before icacls failed.
-            bail!(
-                "icacls refused AppContainer access to {}: stdout={} stderr={}",
-                path.display(),
-                stdout,
-                stderr
-            );
-        }
+        icacls(path, "/grant", &format!("{}:{permission}", grant.sid))?;
         Ok(grant)
     }
+    fn revoke(&mut self) -> anyhow::Result<()> {
+        if self.active {
+            icacls(&self.path, "/remove:g", &self.sid)?;
+            self.active = false;
+        }
+        Ok(())
+    }
 }
-
 impl Drop for AclGrant {
     fn drop(&mut self) {
-        let principal = format!("*{}", self.sid);
-        let mut command = Command::new("icacls.exe");
-        command.arg(&self.path).args(["/remove:g", &principal]);
-        if self.recursive {
-            command.arg("/T");
+        if let Err(error) = self.revoke() {
+            eprintln!("AppContainer ACL cleanup failed: {error:#}");
         }
-        let _ = command
-            .args(["/C", "/L", "/Q"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
     }
-}
-
-struct AclDeny {
-    path: PathBuf,
-    sid: String,
-    recursive: bool,
-}
-
-impl AclDeny {
-    fn apply(path: &Path, sid: &str) -> anyhow::Result<Self> {
-        let recursive = path.is_dir();
-        let principal = format!("*{sid}");
-        let denial = Self {
-            path: path.to_path_buf(),
-            sid: sid.to_owned(),
-            recursive,
-        };
-        // Workspace Modify is inherited as FILE_DELETE_CHILD on this
-        // directory, so `cmd.exe` `>` can replace a file that itself denies
-        // DELETE. `/remove:g` cannot strip inherited ACEs; disable
-        // inheritance so those grants become explicit, remove them, then
-        // deny. icacls `/T` with (OI)(CI) is invalid on files, and `/deny
-        // (N)` is rejected, so stamp (F) on children without container flags.
-        let result = (|| {
-            icacls(path, recursive, &["/inheritance:d"], false)?;
-            icacls(path, recursive, &["/remove:g", &principal], true)?;
-            if recursive {
-                icacls(
-                    path,
-                    false,
-                    &["/deny", &format!("{principal}:(OI)(CI)(F)")],
-                    false,
-                )?;
-                icacls(path, true, &["/deny", &format!("{principal}:(F)")], false)?;
-            } else {
-                icacls(path, false, &["/deny", &format!("{principal}:(F)")], false)?;
-            }
-            anyhow::Ok(())
-        })();
-        if let Err(error) = result {
-            drop(denial);
-            return Err(error).with_context(|| {
-                format!("icacls could not mask credential path {}", path.display())
-            });
-        }
-        Ok(denial)
-    }
-}
-
-impl Drop for AclDeny {
-    fn drop(&mut self) {
-        let principal = format!("*{}", self.sid);
-        let _ = icacls(&self.path, self.recursive, &["/remove:d", &principal], true);
-        let _ = icacls(&self.path, self.recursive, &["/inheritance:e"], true);
-    }
-}
-
-fn icacls(
-    path: &Path,
-    recursive: bool,
-    extra: &[&str],
-    continue_on_error: bool,
-) -> anyhow::Result<()> {
-    let mut command = Command::new("icacls.exe");
-    command.arg(win32_process_path(path));
-    command.args(extra);
-    if recursive {
-        command.arg("/T");
-    }
-    if continue_on_error {
-        command.arg("/C");
-    }
-    let output = command
-        .args(["/L", "/Q"])
-        .output()
-        .with_context(|| format!("start icacls for {}", path.display()))?;
-    if continue_on_error || output.status.success() {
-        return Ok(());
-    }
-    bail!(
-        "icacls {} failed: stdout={} stderr={}",
-        extra.join(" "),
-        String::from_utf8_lossy(&output.stdout).trim(),
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
 }
 
 struct Capabilities {
@@ -1636,6 +1559,47 @@ mod tests {
     }
 
     #[test]
+    fn grant_cleanup_preserves_protected_children_and_concurrent_grants() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        let child = root.join("protected");
+        std::fs::create_dir_all(&child).unwrap();
+        assert!(
+            Command::new("icacls.exe")
+                .arg(&child)
+                .arg("/inheritance:d")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let snapshot = || {
+            let file = temp.path().join("acl.txt");
+            assert!(
+                Command::new("icacls.exe")
+                    .arg(&root)
+                    .arg("/save")
+                    .arg(&file)
+                    .arg("/T")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            std::fs::read(file).unwrap()
+        };
+        let original = snapshot();
+        let caps = Capabilities::new(false).unwrap();
+        let first = AppContainerProfile::create(&caps).unwrap();
+        let second = AppContainerProfile::create(&caps).unwrap();
+        let mut grant = AclGrant::tree(&root, &first.sid_string, true).unwrap();
+        let during = snapshot();
+        assert_ne!(original, during);
+        drop(AclGrant::tree(&root, &second.sid_string, false).unwrap());
+        assert_eq!(snapshot(), during);
+        grant.revoke().unwrap();
+        assert_eq!(snapshot(), original);
+    }
+
+    #[test]
     fn credential_directory_inside_workspace_remains_unreadable_and_immutable() {
         let root = tempfile::tempdir().expect("temp root");
         let workspace = root.path().join("workspace");
@@ -1667,8 +1631,8 @@ mod tests {
                 OsString::from(command),
             ],
         )
-        .expect("run credential-boundary AppContainer");
-        assert_eq!(code, 0);
+        .expect_err("reject protected trees before granting access");
+        assert!(code.to_string().contains("overlaps protected data"));
         assert_eq!(
             std::fs::read_to_string(&secret).unwrap(),
             "do-not-leak",
@@ -1681,7 +1645,7 @@ mod tests {
                 .unwrap_or_default()
                 .contains("do-not-leak")
         );
-        assert!(marker.is_file());
+        assert!(!marker.exists());
     }
 
     #[test]

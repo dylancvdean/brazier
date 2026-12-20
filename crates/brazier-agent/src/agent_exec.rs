@@ -4750,6 +4750,68 @@ startxref
         false
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_bubblewrap_exposes_runtime_without_host_files_or_loopback() {
+        let harness = Harness::new(AgentPermissionMode::ApproveForMe).await;
+        if !require_usable_sandbox(&harness.broker) {
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "CI must exercise Bubblewrap"
+            );
+            return;
+        }
+        assert!(std::path::Path::new("/etc/passwd").exists());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let command = format!(
+            r#"test ! -e /etc/passwd && git --version && printf ok > marker && python3 -I -c 'import socket; s=socket.socket(); s.settimeout(2); assert s.connect_ex(("127.0.0.1",{port})) != 0'"#
+        );
+        let response = harness.call("bash", json!({"command":command})).await;
+        assert_eq!(response.exit_code, Some(0), "{response:?}");
+        assert_eq!(
+            std::fs::read_to_string(harness.workspace.path().join("marker")).unwrap(),
+            "ok"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn offline_seatbelt_allows_workspace_writes_but_blocks_outside_writes_and_loopback() {
+        let harness = Harness::new(AgentPermissionMode::ApproveForMe).await;
+        if !require_usable_sandbox(&harness.broker) {
+            return;
+        }
+        let outside = TempDir::new().unwrap();
+        let target = outside.path().join("sentinel");
+        std::fs::write(&target, "unchanged").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let probe = format!("/usr/bin/nc -z -w 1 127.0.0.1 {port}");
+        assert!(
+            std::process::Command::new("/bin/sh")
+                .args(["-c", &probe])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let path = target.display().to_string().replace('\'', "'\\''");
+        let command = format!(
+            "printf ok > marker || exit 10; (printf changed > '{path}') && exit 11; {probe} && exit 12; exit 0"
+        );
+        let response = harness.call("bash", json!({"command":command})).await;
+        assert_eq!(response.exit_code, Some(0), "{response:?}");
+        assert_eq!(
+            std::fs::read_to_string(harness.workspace.path().join("marker")).unwrap(),
+            "ok"
+        );
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "unchanged");
+        let network = harness
+            .call("bash", json!({"command":"echo hi","network":true}))
+            .await;
+        assert!(network.approval.is_some());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn shell_run_captures_output_and_exit_code() {
