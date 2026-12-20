@@ -233,16 +233,13 @@ struct Prepared {
 }
 
 fn profile_for_model_load(
-    mut profile: Option<crate::model_settings::TextProfile>,
+    profile: Option<crate::model_settings::TextProfile>,
     agent_mode: bool,
 ) -> Option<crate::model_settings::TextProfile> {
-    if !agent_mode && let Some(profile) = profile.as_mut() {
+    if !agent_mode {
+        let mut profile = profile.unwrap_or_default();
         profile.parallel_subagents = Some(false);
-    } else if let Some(profile) = profile.as_mut()
-        && profile.parallel_subagents == Some(true)
-    {
-        // Parallel batching takes precedence over single-slot MTP in Agent mode.
-        profile.mtp = Some(false);
+        return Some(profile);
     }
     profile
 }
@@ -732,7 +729,12 @@ impl Runtime {
     pub async fn loaded_model_residency(&self, model_id: &str) -> ModelResidency {
         if runtimes::engine_for_model_id(model_id) == Some(runtimes::ENGINE) {
             let guard = self.llama.lock().await;
-            return match guard.server.as_ref() {
+            return match guard.server.as_ref().filter(|_| {
+                guard
+                    .last_model_id
+                    .as_deref()
+                    .is_none_or(|id| id == model_id)
+            }) {
                 Some(server) => {
                     let report = &server.memory_report;
                     let weights_on_gpu = match (report.offloaded_layers, report.total_layers) {
@@ -850,7 +852,12 @@ impl Runtime {
 
         if MlxKind::from_model_id(model_id).is_some() {
             let guard = self.mlx.lock().await;
-            return if let Some(server) = guard.server.as_ref() {
+            return if let Some(server) = guard.server.as_ref().filter(|_| {
+                guard
+                    .last_model_id
+                    .as_deref()
+                    .is_none_or(|id| id == model_id)
+            }) {
                 let model_path = std::path::Path::new(&server.model_ref);
                 let model_bytes = if model_path.exists() {
                     sdcpp::path_disk_bytes(model_path)
@@ -3130,21 +3137,31 @@ impl Runtime {
         let request = request.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
+            let slot_index = if request.skip_profile_system_prompt && request.llama_slot.is_none() {
+                8
+            } else {
+                request.llama_slot.unwrap_or(0)
+            };
             let _lease = if runtimes::engine_for_model_id(&request.model) == Some(runtimes::ENGINE)
+                || MlxKind::from_model_id(&request.model).is_some()
             {
                 tokio::select! {
                     biased;
                     _ = tx.closed() => return,
-                    lease = runtime.llama_streams.acquire(&request.model,
+                    lease = runtime.llama_streams.acquire(
+                        &request.model,
                         request.brazier_mode.as_deref() == Some("agent"),
-                        request.llama_slot.unwrap_or(0)) => Some(lease),
+                        slot_index,
+                    ) => Some(lease),
                 }
             } else {
                 None
             };
-            let prepared = runtime
-                .prepare_with_recovery(&request, Some(tx.clone()), false)
-                .await;
+            let prepared = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                result = runtime.prepare_with_recovery(&request, Some(tx.clone()), false) => result,
+            };
             let Prepared {
                 backend,
                 settings,
@@ -3173,24 +3190,28 @@ impl Runtime {
                 &request,
                 crate::harmony::is_harmony_model(&request.model),
             );
-            if let Err(error) = stream_tool_rounds(
-                &runtime,
-                &backend,
-                endpoint,
-                request,
-                settings,
-                profile,
-                tools_active,
-                local_generation,
-                agent_broker_owns_tools,
-                images,
-                documents,
-                known_blobs,
-                &tx,
-            )
-            .await
-            {
-                let _ = tx.send(Err(error)).await;
+            tokio::select! {
+                biased;
+                _ = tx.closed() => {}
+                result = stream_tool_rounds(
+                    &runtime,
+                    &backend,
+                    endpoint,
+                    request,
+                    settings,
+                    profile,
+                    tools_active,
+                    local_generation,
+                    agent_broker_owns_tools,
+                    images,
+                    documents,
+                    known_blobs,
+                    &tx,
+                ) => {
+                    if let Err(error) = result {
+                        let _ = tx.send(Err(error)).await;
+                    }
+                }
             }
         });
         Ok(rx)
@@ -4279,7 +4300,7 @@ mod tests {
         assert_eq!(crate::model_settings::llama_parallel_slots(Some(&chat)), 1);
         assert_eq!(crate::model_settings::llama_parallel_slots(Some(&agent)), 3);
         assert_eq!(configured.parallel_subagents, Some(true));
-        assert_eq!(agent.mtp, Some(false));
+        assert_eq!(agent.mtp, configured.mtp);
         assert_eq!(chat.mtp, configured.mtp);
     }
 

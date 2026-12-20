@@ -54,7 +54,7 @@ export type SubagentExecutionMode =
 export function llamaParallelSlots(
   profile: SubagentProfileDefaults | null | undefined
 ): number {
-  if (!profile?.parallel_subagents) return 1
+  if (profile?.parallel_subagents === false) return 1
   return 1 + resolveMaxSubagents(profile)
 }
 

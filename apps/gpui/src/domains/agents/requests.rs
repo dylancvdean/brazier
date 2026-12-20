@@ -118,6 +118,37 @@ pub(crate) async fn execute(
             .await?;
             Page::Agent(id)
         }
+        ManageSubagent {
+            parent_session,
+            parent_run,
+            child_session,
+            child_run,
+            message,
+        } => {
+            let path = format!(
+                "{AGENTS}/{}/runs/{}/delegations/{}",
+                segment(&parent_session)?,
+                segment(&parent_run)?,
+                segment(&child_session)?
+            );
+            let body = if let Some(message) = message {
+                let mut payload = json!({ "action": "message", "message": message });
+                if let Some(run_id) = child_run {
+                    payload["childRunId"] = json!(run_id);
+                }
+                *notice = "Queued guidance for this subagent.".into();
+                payload
+            } else {
+                let mut payload = json!({ "action": "stop" });
+                if let Some(run_id) = child_run {
+                    payload["childRunId"] = json!(run_id);
+                }
+                *notice = "Stop requested for this subagent.".into();
+                payload
+            };
+            post(api, &path, body).await?;
+            Page::Agent(child_session)
+        }
         NewZot(body) => {
             let created: Value = checked(api.request(Method::POST, "/api/v1/automations/agents").json(&body)).await?.json().await?;
             events.unbounded_send(Event::ZotCreated(text(&created["id"])))?;

@@ -103,9 +103,14 @@ pub(crate) fn concurrency(
     if residency.backend == "llama.cpp" && residency.parallel_slots == Some(1) {
         return cap;
     }
-    // Single-cache MLX likewise serializes inference without multiplying KV
-    // memory across children, so let siblings overlap tool work and approvals.
-    if residency.backend == "MLX" && profile.and_then(|p| p.parallel_subagents) != Some(true) {
+    // Single-cache MLX (and MLX-VLM, which does not use multi-cache args)
+    // serializes inference without multiplying KV memory across children, so
+    // let siblings overlap tool work and approvals.
+    if residency.backend == "MLX"
+        && (profile.and_then(|p| p.parallel_subagents) == Some(false)
+            || brazier_runtime::mlx::MlxKind::from_model_id(model)
+                == Some(brazier_runtime::mlx::MlxKind::Vlm))
+    {
         return cap;
     }
     if residency.warning.is_some()
@@ -130,8 +135,8 @@ impl Budget {
     pub(crate) fn new(profile: Option<&TextProfile>) -> Self {
         let workers = limit(profile);
         Self(std::sync::Mutex::new((
-            32 * workers,
-            4 * 1024 * 1024 * workers,
+            64 * workers,
+            32 * 1024 * 1024 * workers,
         )))
     }
 
@@ -370,7 +375,12 @@ mod tests {
             max_subagents: Some(4),
             ..Default::default()
         };
-        assert_eq!(concurrency(4, None, "m", &residency), 1);
+        let serial = TextProfile {
+            parallel_subagents: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(concurrency(4, Some(&serial), "m", &residency), 1);
+        assert_eq!(concurrency(4, None, "m", &residency), 2);
         assert_eq!(concurrency(4, Some(&profile), "m", &residency), 2);
         residency.parallel_slots = Some(1);
         assert_eq!(concurrency(2, None, "m", &residency), 2);
@@ -393,7 +403,11 @@ mod tests {
             gpu_capacity_bytes: None,
             ..residency
         };
-        assert_eq!(concurrency(4, None, "mlx:acme/model", &mlx_warned), 4);
+        assert_eq!(
+            concurrency(4, Some(&serial), "mlx:acme/model", &mlx_warned),
+            4
+        );
+        assert_eq!(concurrency(4, None, "mlx:acme/model", &mlx_warned), 1);
         assert_eq!(
             concurrency(4, Some(&profile), "mlx:acme/model", &mlx_warned),
             1

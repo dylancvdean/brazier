@@ -641,15 +641,16 @@ pub fn translate_chat_request(
             // after the latest user message so in-turn tool rounds still round-trip
             // thinking for Jinja / chat templates. Harmony also needs reasoning on
             // every prior assistant tool-call turn for reliable multi-round tools.
+            let has_tool_calls = crate::harmony::has_tool_calls(&message.tool_calls);
             let include_reasoning = crate::harmony::include_reasoning_on_message(
                 message
                     .reasoning_content
                     .as_ref()
                     .is_some_and(|text| !text.is_empty()),
-                crate::harmony::has_tool_calls(&message.tool_calls),
+                has_tool_calls,
                 last_user_index.is_none_or(|user_index| index > user_index),
                 drop_prior_reasoning,
-                harmony,
+                harmony || (request.brazier_mode.as_deref() == Some("agent") && has_tool_calls),
             );
             message_to_openai_json_with_reasoning(message, include_reasoning, harmony)
         })
@@ -722,9 +723,16 @@ pub fn translate_chat_request(
     }
     // Prefix-cache the prompt and pin a slot so multi-round tool loops (and
     // concurrent subagents on their own slots) reuse KV state predictably.
+    // One-shot internal utility calls (approval review, compaction) opt out so
+    // they never evict the agent's cached prompt on slot 0.
     if dialect == SamplerDialect::LlamaCpp {
-        body["cache_prompt"] = serde_json::json!(true);
-        body["id_slot"] = serde_json::json!(request.llama_slot.unwrap_or(0));
+        if request.skip_profile_system_prompt && request.llama_slot.is_none() {
+            body["cache_prompt"] = serde_json::json!(false);
+            body["id_slot"] = serde_json::json!(-1);
+        } else {
+            body["cache_prompt"] = serde_json::json!(true);
+            body["id_slot"] = serde_json::json!(request.llama_slot.unwrap_or(0));
+        }
     }
     if let Some(budget) = request
         .reasoning_budget_tokens
@@ -1844,6 +1852,7 @@ impl LaunchPlan {
         let placement =
             placement::plan_placement(&summary, &hardware, settings, profile, effective_target)?;
         let ssd_streaming = placement.ssd_bytes.is_some_and(|bytes| bytes > 0);
+        let parallel = crate::model_settings::llama_parallel_slots(profile);
         Ok(Self {
             context_size,
             batch_size: field(&|profile| profile.batch_size, settings.batch_size),
@@ -1894,16 +1903,10 @@ impl LaunchPlan {
             mtp,
             mtp_draft_tokens: profile
                 .and_then(|profile| profile.mtp_draft_tokens)
-                .unwrap_or(2),
+                .unwrap_or_else(|| crate::model_settings::adaptive_mtp_draft_tokens(parallel)),
             speculative_draft_model: speculative_draft.as_ref().map(|(path, _)| path.clone()),
             speculative_draft_type: speculative_draft.map(|(_, draft_type)| draft_type),
-            // MTP works with one generation slot; llama.cpp rejects it with
-            // parallel continuous batching.
-            parallel: if mtp {
-                1
-            } else {
-                crate::model_settings::llama_parallel_slots(profile)
-            },
+            parallel,
             loras,
             extra_args: profile
                 .map(|profile| profile.extra_args.clone())
@@ -3960,18 +3963,17 @@ mod tests {
             );
         }
 
-        let with_parallel = launch_key(
+        let without_parallel = launch_key(
             &settings,
             Some(&TextProfile {
-                parallel_subagents: Some(true),
-                max_subagents: Some(2),
+                parallel_subagents: Some(false),
                 ..TextProfile::default()
             }),
             Vec::new(),
             false,
             None,
         );
-        assert_ne!(base, with_parallel);
+        assert_ne!(base, without_parallel);
 
         let mtp_model = Path::new("/models/Qwen3.6-27B-MTP-UD-Q4_K_XL.gguf");
         let mtp = launch_key(&settings, None, Vec::new(), false, Some(mtp_model));
@@ -4017,7 +4019,10 @@ mod tests {
                 context_size: 393_216,
                 ..RuntimeSettings::default()
             },
-            None,
+            Some(&TextProfile {
+                parallel_subagents: Some(false),
+                ..TextProfile::default()
+            }),
             Vec::new(),
             RuntimeTarget::Cpu,
             false,

@@ -434,14 +434,41 @@ pub fn decide(request: &PolicyRequest<'_>) -> PolicyDecision {
     }
 
     match request.permission_mode {
-        // Approve-for-me reviews the same approvals Ask would show; the review
-        // happens in the runtime before the user is asked.
-        AgentPermissionMode::Ask | AgentPermissionMode::ApproveForMe => {
+        AgentPermissionMode::Ask => {
             if !needs_prompt_by_risk && !host_action {
                 return PolicyDecision::Allow {
                     environment,
                     profile,
                     rationale: "Sandboxed read inside the workspace.".to_owned(),
+                };
+            }
+            PolicyDecision::RequireApproval {
+                environment,
+                profile,
+                elevation,
+                scope_key,
+                allow_session_scope,
+                summary,
+            }
+        }
+        // Approve-for-me lets non-destructive sandboxed reads and writes inside
+        // the workspace proceed without a review round-trip; commands, network
+        // access, destructive actions, and host actions still require approval
+        // and are checked by the model reviewer when eligible.
+        AgentPermissionMode::ApproveForMe => {
+            if !host_action
+                && !wants_network
+                && (!needs_prompt_by_risk
+                    || (spec.risk == ToolRiskLevel::Write && !escapes_workspace))
+            {
+                return PolicyDecision::Allow {
+                    environment,
+                    profile,
+                    rationale: if spec.risk == ToolRiskLevel::Write {
+                        "Sandboxed workspace write allowed in approve-for-me mode.".to_owned()
+                    } else {
+                        "Sandboxed read inside the workspace.".to_owned()
+                    },
                 };
             }
             PolicyDecision::RequireApproval {

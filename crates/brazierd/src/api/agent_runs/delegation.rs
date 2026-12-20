@@ -81,7 +81,7 @@ pub(super) struct Progress {
     pub(super) pending: Vec<String>,
     report: Option<ChildReport>,
     delivered: bool,
-    stopped: bool,
+    pub(super) stopped: bool,
 }
 
 pub(super) fn take_messages(mailbox: &Mailbox) -> Option<String> {
@@ -120,8 +120,8 @@ impl Drop for Job {
 pub(super) enum ChildAction {
     Message {
         message: String,
-        #[serde(rename = "childRunId")]
-        child_run_id: String,
+        #[serde(default, rename = "childRunId")]
+        child_run_id: Option<String>,
     },
     Stop {
         #[serde(default, rename = "childRunId")]
@@ -151,8 +151,9 @@ pub(super) async fn manage(
     let job = find_job(&team.jobs(), &json!(child))?;
     let _inbox = job.inbox.lock().await;
     let expected = match &action {
-        ChildAction::Message { child_run_id, .. } => Some(child_run_id),
-        ChildAction::Stop { child_run_id } => child_run_id.as_ref(),
+        ChildAction::Message { child_run_id, .. } | ChildAction::Stop { child_run_id } => {
+            child_run_id.as_ref()
+        }
     };
     {
         let current = job.mailbox.borrow();
@@ -164,15 +165,29 @@ pub(super) async fn manage(
     }
     match action {
         ChildAction::Stop { .. } => job.stop(&state, &run).await?,
-        ChildAction::Message { message, .. } => job.enqueue(&state, &run, message.trim()).await?,
+        ChildAction::Message { message, .. } => {
+            let trimmed = message.trim();
+            if trimmed.is_empty() || trimmed.len() > 65536 {
+                return Err(ApiError::bad_request(
+                    "Provide a nonempty message up to 64 KiB.",
+                ));
+            }
+            job.enqueue(&state, &run, trimmed).await?;
+        }
     }
     Ok((StatusCode::ACCEPTED, Json(job.describe())))
 }
 
 impl Job {
     async fn enqueue(&self, state: &AppState, parent: &str, message: &str) -> ApiResult<()> {
-        if self.mailbox.borrow().stopped {
-            return Err(ApiError::bad_request("Child stopped."));
+        {
+            let current = self.mailbox.borrow();
+            if current.stopped {
+                return Err(ApiError::bad_request("Child stopped."));
+            }
+            if current.pending.len() >= 8 {
+                return Err(ApiError::bad_request("Child stopped or inbox full."));
+            }
         }
         state
             .db
@@ -202,7 +217,10 @@ impl Job {
             .stop_delegation(parent, &self.id)
             .await
             .map_err(ApiError::internal)?;
-        self.mailbox.send_modify(|m| m.stopped = true);
+        self.mailbox.send_modify(|m| {
+            m.stopped = true;
+            m.pending.clear();
+        });
         Ok(())
     }
 
@@ -306,6 +324,13 @@ impl Supervisor {
             }
             self.changes.lock().unwrap().record(&report);
             let inbox = self.inbox.lock().await;
+            if report.worktree_path.is_some() {
+                let _ = self
+                    .state
+                    .db
+                    .stop_delegation(&self.parent_run.id, &self.child.id)
+                    .await;
+            }
             self.mailbox.send_modify(|m| {
                 if report.worktree_path.is_some() {
                     m.stopped = true;
@@ -317,6 +342,7 @@ impl Supervisor {
                     m.status = report.status.clone();
                     m.report = Some(report);
                 } else {
+                    m.run_id = None;
                     m.status = "queued".into();
                 }
             });
@@ -325,6 +351,7 @@ impl Supervisor {
                 .wait_for(|m| m.stopped || !m.pending.is_empty())
                 .await
                 .is_err()
+                || self.mailbox.borrow().stopped
             {
                 return;
             }
@@ -396,9 +423,17 @@ impl Supervisor {
             }
             .map_err(ApiError::internal)?
             .ok_or_else(|| ApiError::conflict("Could not start the delegated run."))?;
-            if matches!(mode, RunMode::Start) {
-                take_messages(&self.mailbox);
-            }
+            let queued = if matches!(mode, RunMode::Start) {
+                take_messages(&self.mailbox)
+            } else {
+                None
+            };
+            let effective_prompt = match queued {
+                Some(extra) if !extra.trim().is_empty() && extra.trim() != prompt.trim() => {
+                    format!("{prompt}\n\n{extra}")
+                }
+                _ => prompt.to_owned(),
+            };
             self.mailbox.send_modify(|m| {
                 m.run_id = Some(run.id.clone());
                 m.status = "running".into();
@@ -413,17 +448,17 @@ impl Supervisor {
                     parent_run: self.parent_run.id.clone(),
                     inbox: self.inbox.clone(),
                     parent: self.parent_run.session_id.clone(),
-                    task: prompt.into(),
+                    task: effective_prompt.clone(),
                     role: self.role,
                     slot: *slot,
                     mailbox: self.mailbox.clone(),
                     budget: self.budget.clone(),
                 }),
             );
-            (run, ChildRun(cancel))
+            (run, ChildRun(cancel), effective_prompt)
         };
-        let (run, cancel_on_drop) = child_run;
-        self.patch(json!({"recoveryState":"running", "sharedGeneration":self.shared_generation, "task":prompt,"report":null,"summary":null,"error":null})).await?;
+        let (run, cancel_on_drop, effective_prompt) = child_run;
+        self.patch(json!({"recoveryState":"running", "sharedGeneration":self.shared_generation, "task":effective_prompt,"report":null,"summary":null,"error":null})).await?;
         self.emit_event(
             "subagent-started",
             json!({
@@ -434,8 +469,8 @@ impl Supervisor {
                 "name": self.name,
                 "childRunId": run.id,
                 "model": model,
-                "prompt": prompt,
-                "task": prompt,
+                "prompt": effective_prompt,
+                "task": effective_prompt,
                 "sharedGeneration":self.shared_generation,
                 "status": "running","recoveryState":"running","role":self.role.name(),"worktreePath":writer.as_ref().map(|w|&w.path),
             }),
@@ -639,76 +674,86 @@ impl Runner<'_> {
             })
             .filter(|name| !batch.role.read_only() || read_only_tool(name));
         let tools = subagent::child_tools(names);
-        let mut jobs = Vec::new();
-        for (index, prompt) in batch.prompts.iter().enumerate() {
-            let mut settings = parent.permission_settings;
-            settings.auto_approve_host_actions = false;
-            let child = self
-                .state
-                .db
-                .create_agent_session_owned(
-                    CreateAgentSession {
-                        title: Some("Subagent".into()),
-                        workspace_path: parent.workspace_path.clone(),
-                        model: model.clone(),
-                        runtime_id: Some(parent.runtime_id.clone()),
-                        permission_mode: Some(match parent.permission_mode {
-                            AgentPermissionMode::SkipPermissions => AgentPermissionMode::Ask,
-                            mode => mode,
-                        }),
-                        permission_settings: Some(settings),
-                        enabled_tools: Some(tools.to_vec()),
-                        confine_to_worktree: false,
-                        confirm_elevated_permissions: false,
-                    },
-                    auth.decision_actor_id(),
-                    &auth.user_id,
-                )
-                .await
-                .map_err(ApiError::internal)?;
-            let name = batch
-                .names
-                .get(index)
-                .map(|name| name.to_string())
-                .unwrap_or_else(|| brazier_protocol::agent_types::subagent_name(&child.id));
-            self.state
-                .db
-                .update_agent_session(
-                    &child.id,
-                    UpdateAgentSession {
-                        title: Some(name.clone()),
-                        runtime_metadata: Some(subagent::metadata(
-                            &parent.id,
-                            parent.runtime_metadata.as_ref(),
-                        )),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .map_err(ApiError::internal)?;
+        let mut jobs: Vec<Arc<Job>> = Vec::new();
+        let launch_result: ApiResult<()> = async {
+            for (index, prompt) in batch.prompts.iter().enumerate() {
+                let mut settings = parent.permission_settings;
+                settings.auto_approve_host_actions = false;
+                let child = self
+                    .state
+                    .db
+                    .create_agent_session_owned(
+                        CreateAgentSession {
+                            title: Some("Subagent".into()),
+                            workspace_path: parent.workspace_path.clone(),
+                            model: model.clone(),
+                            runtime_id: Some(parent.runtime_id.clone()),
+                            permission_mode: Some(match parent.permission_mode {
+                                AgentPermissionMode::SkipPermissions => AgentPermissionMode::Ask,
+                                mode => mode,
+                            }),
+                            permission_settings: Some(settings),
+                            enabled_tools: Some(tools.to_vec()),
+                            confine_to_worktree: false,
+                            confirm_elevated_permissions: false,
+                        },
+                        auth.decision_actor_id(),
+                        &auth.user_id,
+                    )
+                    .await
+                    .map_err(ApiError::internal)?;
+                let name = batch
+                    .names
+                    .get(index)
+                    .map(|name| name.to_string())
+                    .unwrap_or_else(|| brazier_protocol::agent_types::subagent_name(&child.id));
+                self.state
+                    .db
+                    .update_agent_session(
+                        &child.id,
+                        UpdateAgentSession {
+                            title: Some(name.clone()),
+                            runtime_metadata: Some(subagent::metadata(
+                                &parent.id,
+                                parent.runtime_metadata.as_ref(),
+                            )),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map_err(ApiError::internal)?;
 
-            let saved = json!({"name":name,"initialTask":prompt,"task":prompt,"role":batch.role.name(),"model":model,
-              "status":"queued","recoveryState":"queued","toolCallId":call.id,"parentRunId":self.run.id,
-              "parentSessionId":parent.id,"childSessionId":child.id,"source":parent.workspace_path,
-              "actor":auth.decision_actor_id(),"user":auth.user_id,"batchSize":batch.prompts.len()});
-            self.state
-                .db
-                .patch_delegation(&self.run.id, &child.id, saved.clone())
-                .await
-                .map_err(ApiError::internal)?;
-            self.emit_event(
-                "subagent-queued",
-                json!({
-                    "childSessionId":child.id,"parentRunId":self.run.id,"parentSessionId":parent.id,
-                    "toolCallId":call.id,"name":name,"task":prompt,"role":batch.role.name(),"model":model,
-                    "status":"queued","recoveryState":"queued"
-                }),
-            )
-            .await?;
-            jobs.push(
-                self.register_child(auth, child, batch.role, saved, false)
-                    .await,
-            );
+                let saved = json!({"name":name,"initialTask":prompt,"task":prompt,"role":batch.role.name(),"model":model,
+                  "status":"queued","recoveryState":"queued","toolCallId":call.id,"parentRunId":self.run.id,
+                  "parentSessionId":parent.id,"childSessionId":child.id,"source":parent.workspace_path,
+                  "actor":auth.decision_actor_id(),"user":auth.user_id,"batchSize":batch.prompts.len()});
+                self.state
+                    .db
+                    .patch_delegation(&self.run.id, &child.id, saved.clone())
+                    .await
+                    .map_err(ApiError::internal)?;
+                self.emit_event(
+                    "subagent-queued",
+                    json!({
+                        "childSessionId":child.id,"parentRunId":self.run.id,"parentSessionId":parent.id,
+                        "toolCallId":call.id,"name":name,"task":prompt,"role":batch.role.name(),"model":model,
+                        "status":"queued","recoveryState":"queued"
+                    }),
+                )
+                .await?;
+                jobs.push(
+                    self.register_child(auth, child, batch.role, saved, false)
+                        .await,
+                );
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(err) = launch_result {
+            for job in &jobs {
+                job.supervisor.abort();
+            }
+            return Err(err);
         }
         if batch.background {
             return Ok(describe(&jobs));
@@ -735,17 +780,22 @@ impl Runner<'_> {
             &model,
             &residency,
         );
-        let dedicated = model == self.run.model
-            && residency.backend == "llama.cpp"
-            && residency
-                .parallel_slots
-                .is_some_and(|slots| slots as usize > limit);
+        let dedicated = brazier_runtime::remote::is_remote_model(&model)
+            || (model == self.run.model
+                && residency.backend == "llama.cpp"
+                && residency
+                    .parallel_slots
+                    .is_some_and(|slots| slots as usize > limit));
         // Only the current server's slot count is known. A different
         // model may load with fewer slots than its configured maximum.
         let shared = residency.backend == "llama.cpp"
             && model == self.run.model
             && residency.parallel_slots == Some(1);
-        let limit = if residency.backend == "llama.cpp" && !dedicated && !shared {
+        let limit = if residency.backend == "llama.cpp"
+            && residency.parallel_slots.is_some()
+            && !dedicated
+            && !shared
+        {
             1
         } else {
             limit
@@ -856,6 +906,15 @@ impl Runner<'_> {
                         .iter()
                         .map(|id| find_job(&jobs, id))
                         .collect::<ApiResult<_>>()?;
+                } else {
+                    let undelivered: Vec<_> = jobs
+                        .iter()
+                        .filter(|job| !job.mailbox.borrow().delivered)
+                        .cloned()
+                        .collect();
+                    if !undelivered.is_empty() {
+                        jobs = undelivered;
+                    }
                 }
                 let ms = match args.get("timeout_ms") {
                     None => 30000,

@@ -71,7 +71,7 @@ register_domains! {
         actions: [Action::Decide(..), Action::CompactAgent(_), Action::DeleteAgent(..),
             Action::Resume(..), Action::NewZot(..), Action::EnableZot(_), Action::CreateAgent(..), Action::Run(..),
             Action::SetAgentModel(..),
-            Action::CancelRun(..), Action::ApplyAgentWorktree(_), Action::AgentPermission(..)]
+            Action::CancelRun(..), Action::ManageSubagent { .. }, Action::ApplyAgentWorktree(_), Action::AgentPermission(..)]
     },
     generate => {
         pages: [Page::Generate],

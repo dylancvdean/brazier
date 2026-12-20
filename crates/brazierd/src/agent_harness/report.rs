@@ -24,6 +24,8 @@ pub(crate) struct ChildReport {
     verification: Vec<Value>,
     failures: Vec<String>,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merged: bool,
     // Keep the complete list for detecting overlaps beyond the display limit.
     #[serde(skip)]
     pub(crate) all_paths: Vec<String>,
@@ -148,6 +150,7 @@ impl ChildReport {
             files_changed,
             all_paths: run.files_changed,
             truncated,
+            merged: false,
         }
     }
 }
@@ -196,7 +199,7 @@ impl Changes {
         let id = &report.agent_id;
         for path in &report.all_paths {
             let path = path.trim_start_matches("./");
-            if report.worktree_path.is_none() {
+            if report.worktree_path.is_none() || report.merged {
                 self.integrated.insert(path.into());
             }
             let agents = self.owners.entry(path.into()).or_default();

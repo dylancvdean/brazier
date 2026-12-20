@@ -69,15 +69,6 @@ export function agentApi(fetch: AgentFetch, credential: Credential) {
   const session = (id: string, signal?: AbortSignal) => call<AgentSessionDetail>(sessionPath(id), 'GET', undefined, signal);
   const runPath = (id: string, run: string) => sessionPath(id) + '/runs/' + encodeURIComponent(run);
   const runs = async (id: string, signal?: AbortSignal) => (await call<{ data: HostRun[] }>(sessionPath(id) + '/runs', 'GET', undefined, signal)).data;
-  async function hasLiveRun(id: string): Promise<boolean> {
-    try {
-      const data = await runs(id);
-      return data.some((run) => runIsActive(run.status));
-    } catch (error) {
-      if (error instanceof DaemonError && (error.status === 404 || error.status === 405)) return false;
-      throw error;
-    }
-  }
 
   return {
     capabilities: () => call<AgentCapabilities>('/api/v1/agent/capabilities'),
@@ -88,7 +79,7 @@ export function agentApi(fetch: AgentFetch, credential: Credential) {
     sessions: async (signal?: AbortSignal) => (await call<{ data: AgentSessionSummary[] }>('/api/v1/agent/sessions', 'GET', undefined, signal)).data
       .filter(session => session.runtime_metadata?.kind !== 'subagent'),
     manageChild: (session: string, run: string, child: string, action:
-      | { action: 'message'; childRunId: string; message: string }
+      | { action: 'message'; childRunId?: string; message: string }
       | { action: 'stop'; childRunId?: string }) =>
       call<unknown>(runPath(session, run) + '/delegations/' + encodeURIComponent(child), 'POST', action),
     session, runs,
@@ -129,23 +120,32 @@ export function agentApi(fetch: AgentFetch, credential: Credential) {
         return false;
       }, CHAT_STALL_MS);
     },
+    waitPath: (id: string, run: string, waitSeconds = 3600) =>
+      `${runPath(id, run)}/wait?wait=${Math.max(1, Math.min(3600, Math.trunc(waitSeconds)))}`,
     async openSession(id: string, isRunningHere: () => boolean) {
       let detail = await session(id);
-      if (await hasLiveRun(id)) return { detail, runningElsewhere: true, interrupted: false };
+      let allRuns = await runs(id).catch((error) => {
+        if (error instanceof DaemonError && (error.status === 404 || error.status === 405)) return [];
+        throw error;
+      });
+      const liveRun = allRuns.find((run) => runIsActive(run.status));
+      if (liveRun) return { detail, runningElsewhere: true, interrupted: false, runs: allRuns, liveRun };
       if (runIsActive(detail.session.last_run_status) && !isRunningHere()) {
         try {
           await call(sessionPath(id) + '/cancel?legacy_only=true', 'POST', {});
         } catch (error) {
           if (error instanceof DaemonError && error.status === 409) {
             detail = await session(id);
-            return { detail, runningElsewhere: await hasLiveRun(id), interrupted: false };
+            allRuns = await runs(id).catch(() => allRuns);
+            const active = allRuns.find((run) => runIsActive(run.status));
+            return { detail, runningElsewhere: Boolean(active), interrupted: false, runs: allRuns, liveRun: active };
           }
           throw error;
         }
         detail = await session(id);
-        return { detail, runningElsewhere: false, interrupted: true };
+        return { detail, runningElsewhere: false, interrupted: true, runs: allRuns, liveRun: undefined };
       }
-      return { detail, runningElsewhere: false, interrupted: false };
+      return { detail, runningElsewhere: false, interrupted: false, runs: allRuns, liveRun: undefined };
     },
     /**
      * Never sends `confirm_elevated_permissions` or asks for host auto-approval: those need proof
@@ -154,6 +154,15 @@ export function agentApi(fetch: AgentFetch, credential: Credential) {
     createSession: (draft: SessionDraft) => call<AgentSessionSummary>('/api/v1/agent/sessions', 'POST', {
       ...draft, permission_settings: { auto_approve_sandboxed_actions: true, auto_approve_host_actions: false },
     }),
+    patchSession: (
+      id: string,
+      patch: {
+        model?: string;
+        permission_mode?: AgentPermissionMode;
+        enabled_tools?: string[];
+        workspace_path?: string;
+      },
+    ) => call<AgentSessionSummary>(`/api/v1/agent/sessions/${encodeURIComponent(id)}`, 'PATCH', patch),
     setWorkspace: (id: string, workspace_path: string) =>
       call<AgentSessionSummary>(`/api/v1/agent/sessions/${encodeURIComponent(id)}`, 'PATCH', { workspace_path }),
     deleteSession: (id: string) => call<void>(`/api/v1/agent/sessions/${encodeURIComponent(id)}`, 'DELETE'),

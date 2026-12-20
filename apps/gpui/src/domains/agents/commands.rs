@@ -67,6 +67,11 @@ impl Desktop {
             .find(|run| session::occupied_run(run));
         let typed_command = prompt.to_ascii_lowercase();
         if let Some((command, _)) = COMMANDS.into_iter().find(|(name, _)| typed_command == *name) {
+            if self.agent_is_subagent() {
+                self.notice = "Slash commands are only available on the main task.".into();
+                cx.notify();
+                return;
+            }
             if active.is_some() {
                 self.notice = "Finish or discard the current run before using an agent command.".into();
                 cx.notify();
@@ -101,7 +106,33 @@ impl Desktop {
             }
             self.fields.agent.update(cx, |field, cx| field.set_value("", window, cx));
         } else if let Page::Agent(id) = self.page.clone() {
-            if let Some(run) = active {
+            if self.agent_is_subagent() {
+                if let Some((parent_session, parent_run, child_run, true)) =
+                    self.agent_subagent_context(&id)
+                {
+                    if prompt.is_empty() {
+                        self.notice = "Subagent guidance carries text only.".into();
+                        cx.notify();
+                        return;
+                    }
+                    self.fields
+                        .agent
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    self.agent_images.clear();
+                    self.agent_audio.clear();
+                    self.status.clear();
+                    self.start(Job::Work(A::ManageSubagent {
+                        parent_session,
+                        parent_run,
+                        child_session: id,
+                        child_run,
+                        message: Some(prompt),
+                    }));
+                } else {
+                    self.notice =
+                        "This subagent is no longer active. Continue from the parent task.".into();
+                }
+            } else if let Some(run) = active {
                 if session::interrupted_run(run) {
                     self.notice = "Resume or discard the interrupted run first.".into();
                 } else if !images.is_empty() {

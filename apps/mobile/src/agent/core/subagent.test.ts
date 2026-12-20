@@ -229,7 +229,7 @@ describe('subagent helpers', () => {
   })
 
   it('derives llama parallel slot count from the profile toggle', () => {
-    expect(llamaParallelSlots(null)).toBe(1)
+    expect(llamaParallelSlots(null)).toBe(3)
     expect(llamaParallelSlots({ parallel_subagents: false, max_subagents: 4 })).toBe(1)
     expect(llamaParallelSlots({ parallel_subagents: true, max_subagents: 2 })).toBe(3)
   })

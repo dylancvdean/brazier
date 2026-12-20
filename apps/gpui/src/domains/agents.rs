@@ -106,9 +106,12 @@ pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<De
                         .flex_1()
                         .min_h_0()
                         .child(scroll)
-                        .when(!view.agent_is_near_bottom() && !entries(&view.panel["data"]).is_empty(), |c| {
-                            c.child(view.agent_scroll_bottom_pill(cx))
-                        }),
+                        .when(
+                            !view.agent_is_near_bottom()
+                                && (!entries(&view.panel["data"]).is_empty()
+                                    || !view.agent_live_blocks.is_empty()),
+                            |c| c.child(view.agent_scroll_bottom_pill(cx)),
+                        ),
                 )
                 .child(view.agent_composer(cx));
             pane.child(row().size_full().min_h_0().child(chat)
@@ -285,8 +288,53 @@ impl Desktop {
             })
     }
 
+    pub(super) fn agent_is_subagent(&self) -> bool {
+        let meta = &self.panel["session"]["runtime_metadata"];
+        meta["kind"] == "subagent" || meta["parent_session_id"].as_str().is_some()
+    }
+
+    pub(super) fn agent_subagent_context(
+        &self,
+        id: &str,
+    ) -> Option<(String, String, Option<String>, bool)> {
+        let parent_session = self.panel["session"]["runtime_metadata"]["parent_session_id"]
+            .as_str()?
+            .to_owned();
+        let entry = self
+            .agent_subagents
+            .iter()
+            .find(|c| c["childSessionId"] == id)
+            .or_else(|| {
+                entries(&self.panel["delegations"])
+                    .iter()
+                    .find(|c| c["childSessionId"] == id)
+            });
+        let parent_run = entry
+            .and_then(|c| c["parentRunId"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)?;
+        let child_run = entry
+            .and_then(|c| c["childRunId"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                entries(&self.panel["runs"])
+                    .iter()
+                    .find(|r| session::active_run(r))
+                    .and_then(|r| r["id"].as_str())
+                    .map(str::to_owned)
+            });
+        let status = entry
+            .and_then(|c| c["status"].as_str())
+            .unwrap_or_default();
+        let is_live = matches!(status, "queued" | "running" | "awaiting-approval")
+            || entries(&self.panel["runs"]).iter().any(session::active_run);
+        Some((parent_session, parent_run, child_run, is_live))
+    }
+
     fn agent_header(&self, id: &str, cx: &Context<Self>) -> Div {
         let active = entries(&self.panel["runs"]).iter().any(session::occupied_run);
+        let is_subagent = self.agent_is_subagent();
         let has_messages = !entries(&self.panel["data"]).is_empty();
         let delete_id = id.to_owned();
         let apply_id = id.to_owned();
@@ -297,14 +345,14 @@ impl Desktop {
             section_card(cx).w_full().max_w(px(WORKSPACE_WIDTH)).gap(px(space::SM))
                 .child(row().flex_wrap().gap(px(space::SM))
                     .when_some(self.panel["session"]["runtime_metadata"]["parent_session_id"].as_str(), |r, parent| {
-                        r.when(!self.agent_team_open, |r| r.child(task("agent-parent-task", "Back to parent task", A::Visit(Page::Agent(parent.to_owned())), cx)))
+                        r.child(task("agent-parent-task", "Back to parent task", A::Visit(Page::Agent(parent.to_owned())), cx))
                     })
                     .child(
                         task("back", "New task", A::Visit(Page::Agents), cx)
                             .disabled(self.busy)
                             .tooltip("Start another task. Running tasks continue in the background."),
                     )
-                    .when(worktree.is_object(), |r| r.child(
+                    .when(!is_subagent && worktree.is_object(), |r| r.child(
                         control("apply-agent-worktree", "Apply to checkout", false, cx)
                             .disabled(self.busy || active)
                             .tooltip(format!(
@@ -319,11 +367,11 @@ impl Desktop {
                             })),
                     ))
                     .child(div().flex_1())
-                    .when(has_messages, |r| r.child(
+                    .when(!is_subagent && has_messages, |r| r.child(
                         task("compact-agent", "Compact context", A::CompactAgent(id.to_owned()), cx)
                             .disabled(self.busy || active)
                     ))
-                    .child(
+                    .when(!is_subagent, |r| r.child(
                         control("delete-agent", "Delete session", false, cx)
                             .danger()
                             .disabled(self.busy || active)
@@ -337,7 +385,7 @@ impl Desktop {
                             .on_click(cx.listener(move |v, _, window, cx| {
                                 v.confirm_delete_agent(delete_id.clone(), window, cx);
                             })),
-                    ))
+                    )))
                 .when(unsandboxed, |c| {
                     c.child(
                         row()
@@ -805,7 +853,7 @@ impl Desktop {
             for (i, run) in entries(&data["runs"]).iter().enumerate() {
                 let status = text(&run["status"]);
                 let interrupted = session::interrupted_run(run);
-                if interrupted && run["canResume"] == true {
+                if interrupted && run["canResume"] == true && !self.agent_is_subagent() {
                     live = live.child(task(
                         ("resume", i),
                         "Resume run",
@@ -896,7 +944,26 @@ impl Desktop {
             let mut orphan_running = false;
             let mut orphan_key = String::new();
             let mut orphan_expanded = false;
+            let mut pending_group: Option<(String, Vec<Div>, usize, bool)> = None;
             let mut agent_items: Vec<AnyElement> = Vec::new();
+            let flush_pending_tools = |pending: &mut Option<(String, Vec<Div>, usize, bool)>,
+                                       items: &mut Vec<AnyElement>,
+                                       action_idx: &mut usize| {
+                if let Some((key, children, count, running)) = pending.take() {
+                    items.push(
+                        self.agent_action_group(
+                            *action_idx,
+                            &key,
+                            count,
+                            running,
+                            children,
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
+                    *action_idx += 1;
+                }
+            };
             let flush_agent = |body: Stateful<Div>, items: &mut Vec<AnyElement>| -> Stateful<Div> {
                 if items.is_empty() {
                     return body;
@@ -951,6 +1018,36 @@ impl Desktop {
                     orphan_running = false;
                 }
                 if role == "system" {
+                    let is_delegation_checkpoint = msg["payload"]["delegatedRunIds"].is_array()
+                        || content.starts_with("Delegation results (tool data)");
+                    if is_delegation_checkpoint {
+                        flush_pending_tools(&mut pending_group, &mut agent_items, &mut action_index);
+                        let count = msg["payload"]["delegatedRunIds"]
+                            .as_array()
+                            .map_or(0, Vec::len);
+                        let label = if count == 1 {
+                            "Collected 1 subagent report".to_owned()
+                        } else if count > 1 {
+                            format!("Collected {count} subagent reports")
+                        } else {
+                            "Collected subagent results".to_owned()
+                        };
+                        agent_items.push(
+                            row()
+                                .gap(px(space::COMPACT))
+                                .items_center()
+                                .py(px(2.))
+                                .child(
+                                    Icon::new(Glyph::GitBranch)
+                                        .small()
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                                .child(caption(label, cx))
+                                .into_any_element(),
+                        );
+                        continue;
+                    }
+                    flush_pending_tools(&mut pending_group, &mut agent_items, &mut action_index);
                     body = flush_agent(body, &mut agent_items);
                     body = body.child(
                         row()
@@ -1016,6 +1113,7 @@ impl Desktop {
                 }
                 let user = role == "user";
                 if user {
+                    flush_pending_tools(&mut pending_group, &mut agent_items, &mut action_index);
                     body = flush_agent(body, &mut agent_items);
                     let mut card_div = div()
                         .flex_1()
@@ -1062,6 +1160,7 @@ impl Desktop {
                     continue;
                 }
                 if !reasoning.trim().is_empty() {
+                    flush_pending_tools(&mut pending_group, &mut agent_items, &mut action_index);
                     let key = format!("msg:{mi}");
                     let label = crate::chat_extras::thought_label(reasoning_ms);
                     agent_items.push(
@@ -1080,9 +1179,11 @@ impl Desktop {
                     );
                 }
                 if !content.is_empty() {
+                    flush_pending_tools(&mut pending_group, &mut agent_items, &mut action_index);
                     agent_items.push(markdown(("agent-msg", mi), &content).into_any_element());
                 }
                 if let Some(error) = error {
+                    flush_pending_tools(&mut pending_group, &mut agent_items, &mut action_index);
                     agent_items.push(
                         crate::ember::notice_kind(
                             error.to_owned(),
@@ -1093,10 +1194,9 @@ impl Desktop {
                     );
                 }
                 if !calls.is_empty() {
-                    let key = format!("actions:{id}:{mi}");
-                    let expanded = self.details.contains(&key);
-                    let mut children = Vec::<Div>::new();
-                    let mut running = false;
+                    let group = pending_group
+                        .get_or_insert_with(|| (format!("actions:{id}:{mi}"), Vec::new(), 0, false));
+                    let expanded = self.details.contains(&group.0);
                     for (ci, call) in calls.iter().enumerate() {
                         let function = call.get("function").unwrap_or(call);
                         let name = text(&function["name"]);
@@ -1108,18 +1208,40 @@ impl Desktop {
                         if let Some(call_id) = call_id {
                             rendered_calls.insert(call_id.to_owned());
                         }
+                        group.2 += 1;
                         if let Some((index, output)) =
                             next_tool_execution(outputs, call_id, &placed_outputs)
                         {
                             placed_outputs.insert(index);
-                            running |= output_running(output);
-                            if expanded {
-                                children.push(self.agent_tool_card(index, output, &arguments, cx));
+                            // Also mark any duplicate/superseded executions for the same
+                            // (run_id, tool_call_id) so retries or approval holds never
+                            // leak into the bottom fallback section.
+                            let run_id = output["run_id"].as_str().filter(|s| !s.is_empty());
+                            if let (Some(cid), Some(rid)) = (call_id, run_id) {
+                                let mut chosen = (index, output);
+                                for (dup_idx, dup) in outputs.iter().enumerate() {
+                                    if !placed_outputs.contains(&dup_idx)
+                                        && dup["tool_call_id"] == cid
+                                        && dup["run_id"] == rid
+                                    {
+                                        placed_outputs.insert(dup_idx);
+                                        chosen = (dup_idx, dup);
+                                    }
+                                }
+                                group.3 |= output_running(chosen.1);
+                                if expanded {
+                                    group.1.push(self.agent_tool_card(chosen.0, chosen.1, &arguments, cx));
+                                }
+                            } else {
+                                group.3 |= output_running(output);
+                                if expanded {
+                                    group.1.push(self.agent_tool_card(index, output, &arguments, cx));
+                                }
                             }
                         } else {
                             let call_running = call_id.is_some_and(|id| live_tool_calls.contains(id));
                             if call_running {
-                                running = true;
+                                group.3 = true;
                             }
                             if expanded {
                                 let idx = preview_index;
@@ -1128,7 +1250,7 @@ impl Desktop {
                                     .map(|c| format!("preview-{mi}-{c}"))
                                     .unwrap_or_else(|| format!("preview-{mi}-{ci}"));
                                 let result = call_id.and_then(|c| tool_results.get(c));
-                                children.push(self.agent_tool_preview(
+                                group.1.push(self.agent_tool_preview(
                                     idx,
                                     &card_key,
                                     &name,
@@ -1141,20 +1263,9 @@ impl Desktop {
                             }
                         }
                     }
-                    agent_items.push(
-                        self.agent_action_group(
-                            action_index,
-                            &key,
-                            calls.len(),
-                            running,
-                            children,
-                            cx,
-                        )
-                        .into_any_element(),
-                    );
-                    action_index += 1;
                 }
             }
+            flush_pending_tools(&mut pending_group, &mut agent_items, &mut action_index);
             if orphan_count > 0 {
                 let children = std::mem::take(&mut orphan_children);
                 agent_items.push(
@@ -1170,19 +1281,6 @@ impl Desktop {
                 );
                 action_index += 1;
             }
-            if active && (!self.agent_live_blocks.is_empty() || self.agent_progress.is_some()) {
-                agent_items.push(
-                    row().gap(px(space::SM))
-                        .child(crate::ember::spinner(cx))
-                        .when_some(self.agent_progress.as_ref(), |r, progress| {
-                            r.child(caption(progress.clone(), cx))
-                        })
-                        .when(self.agent_progress.is_none(), |r| {
-                            r.child(caption("Working on the task…", cx))
-                        })
-                        .into_any_element(),
-                );
-            }
             let mut bi = 0usize;
             while bi < self.agent_live_blocks.len() {
                 let block = &self.agent_live_blocks[bi];
@@ -1197,9 +1295,11 @@ impl Desktop {
                             let key = format!("live-reasoning:{id}:{bi}");
                             let is_last = bi + 1 == self.agent_live_blocks.len();
                             let label = if active && is_last {
-                                "Thinking…"
+                                "Thinking…".to_owned()
                             } else {
-                                "Thoughts"
+                                crate::chat_extras::thought_label(
+                                    self.agent_thinking_timer.millis().filter(|ms| *ms > 0),
+                                )
                             };
                             agent_items.push(
                                 self.agent_reasoning_card(
@@ -1210,7 +1310,7 @@ impl Desktop {
                                     ),
                                     key,
                                     content.trim(),
-                                    label,
+                                    &label,
                                     cx,
                                 )
                                 .into_any_element(),
@@ -1393,10 +1493,39 @@ impl Desktop {
                     );
                 }
             }
+            let latest_run_id = entries(&data["runs"])
+                .first()
+                .and_then(|r| r["id"].as_str());
             let remaining: Vec<usize> = outputs
                 .iter()
                 .enumerate()
-                .filter_map(|(index, _)| (!placed_outputs.contains(&index)).then_some(index))
+                .filter_map(|(index, output)| {
+                    if placed_outputs.contains(&index) {
+                        return None;
+                    }
+                    // Never dump already-rendered tool calls or stale historical/compacted
+                    // executions at the bottom of the transcript.
+                    if output["tool_call_id"]
+                        .as_str()
+                        .is_some_and(|cid| rendered_calls.contains(cid))
+                    {
+                        return None;
+                    }
+                    if !rows.is_empty()
+                        && !output_running(output)
+                        && latest_run_id.is_some_and(|rid| output["run_id"].as_str() != Some(rid))
+                    {
+                        return None;
+                    }
+                    if !rows.is_empty()
+                        && !output_running(output)
+                        && output["tool_call_id"].as_str().is_some_and(|cid| !cid.is_empty())
+                        && !active
+                    {
+                        return None;
+                    }
+                    Some(index)
+                })
                 .collect();
             if !remaining.is_empty() {
                 let key = format!("actions:{id}:outputs");
@@ -1420,6 +1549,21 @@ impl Desktop {
                         cx,
                     )
                     .into_any_element(),
+                );
+            }
+            if active {
+                agent_items.push(
+                    row()
+                        .gap(px(space::SM))
+                        .items_center()
+                        .child(crate::ember::spinner(cx))
+                        .when_some(self.agent_progress.as_ref(), |r, progress| {
+                            r.child(caption(progress.clone(), cx))
+                        })
+                        .when(self.agent_progress.is_none(), |r| {
+                            r.child(caption("Working on the task…", cx))
+                        })
+                        .into_any_element(),
                 );
             }
             body = flush_agent(body, &mut agent_items);
@@ -1707,7 +1851,7 @@ impl Desktop {
             .gap_2()
             .child(
                 crate::ember::button(("agent-subagent", index))
-                    .ghost()
+                    .custom(crate::ember::ghost_variant(false, cx))
                     .w_full()
                     .cursor_pointer()
                     .accessibility_label(if expanded {
@@ -2035,7 +2179,7 @@ impl Desktop {
             .gap_1()
             .child(
                 crate::ember::button(toggle_id)
-                    .ghost()
+                    .custom(crate::ember::ghost_variant(false, cx))
                     .h(px(24.))
                     .px_1()
                     .w_full()
@@ -2123,7 +2267,7 @@ impl Desktop {
             .gap_1()
             .child(
                 crate::ember::button(("agent-actions", index))
-                    .ghost()
+                    .custom(crate::ember::ghost_variant(false, cx))
                     .h(px(24.))
                     .px_1()
                     .w_full()
@@ -2234,7 +2378,7 @@ impl Desktop {
             .p(px(space::SM))
             .child(
                 crate::ember::button(("agent-tool-preview", index))
-                    .ghost()
+                    .custom(crate::ember::ghost_variant(false, cx))
                     .w_full()
                     .cursor_pointer()
                     .accessibility_label(format!("Toggle {name} details"))
@@ -2367,7 +2511,7 @@ impl Desktop {
             .flex_col()
             .gap_2()
             .p(px(space::SM))
-            .child(crate::ember::button(("agent-tool-card", index)).ghost().w_full().cursor_pointer()
+            .child(crate::ember::button(("agent-tool-card", index)).custom(crate::ember::ghost_variant(false, cx)).w_full().cursor_pointer()
                 .accessibility_label(format!("Toggle {} output", text(&output["tool"])))
                 .child(row().w_full().gap(px(space::SM))
                     .when(running, |r| r.child(crate::ember::spinner(cx)))
@@ -2712,6 +2856,84 @@ impl Desktop {
     }
 
     fn agent_composer(&self, cx: &Context<Self>) -> Div {
+        if self.agent_is_subagent() {
+            let child_id = match &self.page {
+                Page::Agent(id) => id.clone(),
+                _ => String::new(),
+            };
+            let parent_id = self.panel["session"]["runtime_metadata"]["parent_session_id"]
+                .as_str()
+                .map(str::to_owned);
+            if let Some((parent_session, parent_run, child_run, true)) =
+                self.agent_subagent_context(&child_id)
+            {
+                let ready = !self.busy
+                    && !self.fields.agent.read(cx).value().trim().is_empty();
+                let stop_parent = parent_session.clone();
+                let stop_parent_run = parent_run.clone();
+                let stop_child = child_id.clone();
+                let stop_child_run = child_run.clone();
+                let actions = row()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(caption("Subagent guidance (queued for next turn)", cx))
+                    .child(div().flex_1())
+                    .child(
+                        control("stop-subagent", "Stop subagent", false, cx)
+                            .danger()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.start(Job::Work(A::ManageSubagent {
+                                    parent_session: stop_parent.clone(),
+                                    parent_run: stop_parent_run.clone(),
+                                    child_session: stop_child.clone(),
+                                    child_run: stop_child_run.clone(),
+                                    message: None,
+                                }));
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        control("queue-subagent-guidance", "Queue guidance", true, cx)
+                            .icon(Glyph::ArrowUp)
+                            .disabled(!ready)
+                            .on_click(cx.listener(|v, _, w, cx| v.send_agent_input(false, w, cx))),
+                    );
+                return self.agent_compose_box(actions, cx);
+            }
+            return row()
+                .justify_center()
+                .px(px(space::LG))
+                .pb(px(space::LG))
+                .flex_shrink_0()
+                .child(
+                    section_card(cx)
+                        .w_full()
+                        .max_w(px(WORKSPACE_WIDTH))
+                        .p(px(space::MD))
+                        .child(
+                            row()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(caption(
+                                    "Subagent session is read-only once finished. Continue from the parent task.",
+                                    cx,
+                                ))
+                                .child(div().flex_1())
+                                .when_some(parent_id, |r, parent| {
+                                    r.child(task(
+                                        "subagent-back-to-parent",
+                                        "Back to parent task",
+                                        A::Visit(Page::Agent(parent)),
+                                        cx,
+                                    ))
+                                }),
+                        ),
+                );
+        }
         let active = entries(&self.panel["runs"])
             .iter()
             .find(|r| session::occupied_run(r));

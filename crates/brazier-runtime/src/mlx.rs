@@ -358,7 +358,14 @@ mod tests {
         use crate::model_settings::TextProfile;
 
         assert_eq!(mlx_lm_agent_cache_args(MlxKind::Vlm, None), None);
-        assert_eq!(mlx_lm_agent_cache_args(MlxKind::Lm, None), None);
+        assert_eq!(
+            mlx_lm_agent_cache_args(MlxKind::Lm, None),
+            Some(MlxLmAgentCacheArgs {
+                prompt_cache_size: 3,
+                decode_concurrency: 3,
+                prompt_concurrency: 3,
+            })
+        );
         assert_eq!(
             mlx_lm_agent_cache_args(
                 MlxKind::Lm,

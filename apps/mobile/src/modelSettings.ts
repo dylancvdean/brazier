@@ -134,10 +134,9 @@ function textGroups({ engine, defaults }: FieldContext): FieldGroup[] {
         hint: 'Researchers use the subagent model unless you choose another model here.' },
       number('max_subagents', 'Max subagents', { min: 1, max: 8, inherited: 2, hint: 'How many child agents may run at once. Default 2.' }),
       ...(llama ? [toggle('parallel_subagents', 'Parallel subagents',
-        'Off keeps one llama.cpp slot (safest on memory). On starts the server with one slot per subagent plus one, so ' +
-        'concurrent children can continuous-batch. Every slot gets the model\u2019s context size, so KV memory grows with ' +
-        'the slot count and a reload is required. Turn this off or lower the context size if launch runs out of memory.',
-        false)] : []),
+        'On by default in Agent mode: starts llama.cpp with one slot per subagent plus one so concurrent children ' +
+        'can continuous-batch. Turn off to keep one slot if memory is tight.',
+        true)] : []),
     ],
   });
   if (llama) {
@@ -151,9 +150,9 @@ function textGroups({ engine, defaults }: FieldContext): FieldGroup[] {
         number('threads', 'Threads', { min: 1 }),
         toggle('flash_attention', 'Flash attention', undefined, settings?.flash_attention),
         toggle('mtp', 'MTP speculative decoding',
-          'Auto-detected for MTP GGUFs. It uses one llama.cpp slot and cannot combine with image projectors.'),
+          'Auto-detected for MTP GGUFs. Works alongside parallel subagents; cannot combine with image projectors.'),
         number('mtp_draft_tokens', 'MTP draft tokens', { min: 1, max: 6,
-          hint: 'How many tokens the model predicts ahead. Default 2; higher is not always faster.' }),
+          hint: 'How many tokens the model predicts ahead. Leave blank to adapt automatically to the active agent count.' }),
         { type: 'draft', key: 'speculative_draft_model', label: 'Draft model',
           hint: 'Speculative decoding drafts tokens with a small model that shares this one\u2019s tokenizer. Auto picks a ' +
             'compatible dspark/dflash beside this model; None turns drafts off.' },

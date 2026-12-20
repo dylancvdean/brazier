@@ -1,8 +1,9 @@
 import { subagentName } from './agent/state.ts';
 import { turnReasoning } from './turnReasoning.ts';
-import { ArrowUp, Ban, Box, Check, ChevronDown, Clock, Folder, LockKeyhole, MessagesSquare, PanelLeft, ScanSearch, Settings2, ShieldCheck, ShieldQuestion, Square, SquarePen, Trash2, TriangleAlert, Wrench, X } from 'lucide-react-native';
+import { ArrowDown, ArrowUp, Ban, Box, Check, ChevronDown, ChevronLeft, Clock, Folder, LockKeyhole, MessagesSquare, PanelLeft, ScanSearch, Settings2, ShieldCheck, ShieldQuestion, Square, SquarePen, Trash2, TriangleAlert, Wrench, X } from 'lucide-react-native';
 import { VoiceButton, type VoiceHost } from './Voice.tsx';
 import { fetch } from 'expo/fetch';
+import { allowCompletionNotice, cancelCompletionNotice, noticeWhenDone } from './backgroundWait.ts';
 import { createBottomFollower } from './bottomFollower.ts';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -131,11 +132,32 @@ function ApprovalCard({ approval, busy, reviewNote, onDecide }: {
   </View>;
 }
 
-function ChildCard({ child, api, parent, controls, live }: {
-  child: Delegation; api: ReturnType<typeof agentApi>; parent: string; controls: boolean; live: boolean;
+function ChildCard({ child, live, onOpen }: {
+  child: Delegation; live: boolean; onOpen: () => void;
 }) {
   const styles = useStyles();
-  const [open, setOpen] = useState(false);
+  const { childSessionId: id, status, report } = child;
+  const review = child.recoveryState === 'needs-review';
+  const running = live && !review && ['queued', 'running', 'awaiting-approval'].includes(status);
+  const pending = running && (status === 'awaiting-approval' || child.approvalId || child.approvals?.length);
+  const title = child.name || subagentName(id);
+  const latest = child.toolActivity?.at(-1);
+  return <Pressable accessibilityRole="button" style={styles.card} onPress={onOpen}>
+    <Text style={styles.listText}>{title}</Text>
+    <Text style={styles.listMeta} numberOfLines={1}>{[child.role, child.model].filter(Boolean).join(' · ')}</Text>
+    <Text style={review || child.error ? styles.error : styles.listMeta}>
+      {review ? 'Needs review on host' : pending ? 'Review approval' : status}
+      {latest ? ' · ' + latest.tool + ' ' + latest.status : ''}
+      {report?.filesChanged?.length ? ' · ' + report.filesChanged.length + ' files' : ''}</Text>
+    {child.summary ? <Text numberOfLines={2} style={styles.listMeta}>{child.summary}</Text> : null}
+  </Pressable>;
+}
+
+function ChildDetail({ child, api, parent, controls, live, onBack }: {
+  child: Delegation; api: ReturnType<typeof agentApi>; parent: string; controls: boolean; live: boolean; onBack: () => void;
+}) {
+  const styles = useStyles();
+  const palette = useTheme();
   const [detail, setDetail] = useState<AgentSessionDetail>();
   const [reload, refresh] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -145,18 +167,25 @@ function ChildCard({ child, api, parent, controls, live }: {
   const { childSessionId: id, childRunId: run, status, report } = child;
   const review = child.recoveryState === 'needs-review';
   const running = live && !review && ['queued', 'running', 'awaiting-approval'].includes(status);
-  const pending = running && (status === 'awaiting-approval' || child.approvalId || child.approvals?.length);
-  const title = child.name || subagentName(id);
   const latest = child.toolActivity?.at(-1);
+
+  // Only blank out the transcript when switching to a different subagent, never on live ticks.
   useEffect(() => {
-    if (!open) return;
-    let current = true;
     setDetail(undefined);
+    setError('');
+    setNotice('');
+  }, [id]);
+
+  useEffect(() => {
+    let current = true;
     api.session(id).then(data => {
-      if (current && data.session.id === id) setDetail(data);
+      if (current && data.session.id === id) {
+        setDetail(data);
+        setError('');
+      }
     }, cause => { if (current) setError(errorText(cause)); });
     return () => { current = false; };
-  }, [api, id, open, run, status, child.approvalId, child.toolCount, reload]);
+  }, [api, id, run, status, child.approvalId, child.toolCount, latest?.tool, latest?.status, reload]);
 
   async function act(action: () => Promise<unknown>, success: string) {
     setBusy(true);
@@ -179,61 +208,68 @@ function ChildCard({ child, api, parent, controls, live }: {
   }
 
   const hasUserPrompt = !!detail?.messages.some(m => m.payload.role === 'user');
-  return <>
-    <Pressable accessibilityRole="button" style={styles.card} onPress={() => setOpen(true)}>
-      <Text style={styles.listText}>{title}</Text>
-      <Text style={styles.listMeta} numberOfLines={1}>{[child.role, child.model].filter(Boolean).join(' · ')}</Text>
-      <Text style={review || child.error ? styles.error : styles.listMeta}>
-        {review ? 'Needs review on host' : pending ? 'Review approval' : status}
-        {latest ? ' · ' + latest.tool + ' ' + latest.status : ''}
-        {report?.filesChanged?.length ? ' · ' + report.filesChanged.length + ' files' : ''}</Text>
-      {child.summary ? <Text numberOfLines={2} style={styles.listMeta}>{child.summary}</Text> : null}
+  const detailRows = useMemo(() => detail ? transcriptRows(viewFromDetail(detail)) : [], [detail]);
+  return <ScrollView keyboardShouldPersistTaps="handled" nestedScrollEnabled contentContainerStyle={{ padding: 18, gap: 12 }}>
+    <Pressable accessibilityRole="button" onPress={onBack} style={[styles.row, { alignSelf: 'flex-start' }]}>
+      <ChevronLeft size={16} color={palette.accent} />
+      <Text style={[styles.listText, { color: palette.accent }]}>All subagents</Text>
     </Pressable>
-    {open ? <Sheet visible title={title} onClose={() => setOpen(false)}>
-      <ScrollView keyboardShouldPersistTaps="handled" nestedScrollEnabled contentContainerStyle={{ padding: 18, gap: 12 }}>
-        {!hasUserPrompt && (child.task || child.prompt) ? <Text selectable style={styles.body}>{child.task || child.prompt}</Text> : null}
-        <Text style={styles.listMeta}>{status} · {child.toolCount ?? detail?.tool_executions.length ?? 0} tools</Text>
-        {review ? <Text style={styles.error}>Review the saved changes on the host before continuing.</Text> : null}
-        {child.worktreePath ? <Text selectable style={styles.mono}>{child.worktreePath}</Text> : null}
-        {error ? <Text style={styles.error}>{error}</Text> : null}
-        {notice ? <Text style={styles.listMeta}>{notice}</Text> : null}
-        {running && detail?.pending_approvals.filter(a => a.session_id === id && a.status === 'pending'
-          && (!child.approvalId || a.id === child.approvalId)).map(a =>
-          <ApprovalCard key={a.id} approval={a} busy={busy} onDecide={(approval, decision, scope) =>
-            void act(() => api.decide(approval, decision, scope), 'Decision sent.')} />)}
-        {running && controls && run ? <>
-          <TextInput accessibilityLabel="Subagent guidance" placeholder="Queue guidance for this subagent"
-            value={message} editable={!busy} onChangeText={setMessage} multiline style={styles.composeInput} />
-          <Action label="Queue guidance" disabled={busy || !message.trim()} onPress={() => void act(async () => {
-            await api.manageChild(parent, child.parentRunId, id, { action: 'message', childRunId: run, message: message.trim() });
-            setMessage('');
-          }, 'Queued for the next turn. Pending approvals still need a decision.')} />
-        </> : null}
-        <View style={styles.row}>
-          <Action label="Refresh" quiet disabled={busy} onPress={() => { setError(''); refresh(n => n + 1); }} />
-          {running && (controls || run) ? <Action label="Stop subagent" quiet disabled={busy} onPress={stopChild} /> : null}
-        </View>
-        {child.summary || child.error ? <Text selectable style={styles.body}>{child.summary || child.error}</Text> : null}
-        {report?.filesChanged?.map(path => <Text selectable key={path} style={styles.mono}>{path}</Text>)}
-        {report?.verification?.map((v, i) => <Text selectable key={i} style={styles.mono}>{v.status} · {v.command}</Text>)}
-        {report?.failures?.map((failure, i) => <Text key={i} style={styles.error}>{failure}</Text>)}
-        {report?.truncated ? <Text style={styles.listMeta}>The host shortened this report.</Text> : null}
-        {detail && transcriptRows(viewFromDetail(detail)).map(row => {
-          if (row.kind === 'tool') return <ToolRow key={row.key} entry={row.entry} />;
-          const message = row.message;
-          if (message.role !== 'user' && message.role !== 'assistant') return null;
-          return <Text selectable key={row.key} style={styles.body}>{message.role === 'user' ? 'Task · ' : ''}{message.text}</Text>;
-        })}
-      </ScrollView>
-    </Sheet> : null}
-  </>;
+    {!hasUserPrompt && (child.task || child.prompt) ? <Text selectable style={styles.body}>{child.task || child.prompt}</Text> : null}
+    <Text style={styles.listMeta}>{status} · {child.toolCount ?? detail?.tool_executions.length ?? 0} tools</Text>
+    {review ? <Text style={styles.error}>Review the saved changes on the host before continuing.</Text> : null}
+    {child.worktreePath ? <Text selectable style={styles.mono}>{child.worktreePath}</Text> : null}
+    {error ? <Text style={styles.error}>{error}</Text> : null}
+    {notice ? <Text style={styles.listMeta}>{notice}</Text> : null}
+    {running && detail?.pending_approvals.filter(a => a.session_id === id && a.status === 'pending'
+      && (!child.approvalId || a.id === child.approvalId)).map(a =>
+      <ApprovalCard key={a.id} approval={a} busy={busy} onDecide={(approval, decision, scope) =>
+        void act(() => api.decide(approval, decision, scope), 'Decision sent.')} />)}
+    {running && controls ? <>
+      <TextInput accessibilityLabel="Subagent guidance" placeholder="Queue guidance for this subagent"
+        value={message} editable={!busy} onChangeText={setMessage} multiline style={styles.composeInput} />
+      <Action label="Queue guidance" disabled={busy || !message.trim()} onPress={() => void act(async () => {
+        await api.manageChild(parent, child.parentRunId, id, { action: 'message', ...(run ? { childRunId: run } : {}), message: message.trim() });
+        setMessage('');
+      }, 'Queued for the next turn. Pending approvals still need a decision.')} />
+    </> : null}
+    <View style={styles.row}>
+      <Action label="Refresh" quiet disabled={busy} onPress={() => { setError(''); refresh(n => n + 1); }} />
+      {running && (controls || run) ? <Action label="Stop subagent" quiet disabled={busy} onPress={stopChild} /> : null}
+    </View>
+    {child.summary || child.error ? <Text selectable style={styles.body}>{child.summary || child.error}</Text> : null}
+    {report?.filesChanged?.map(path => <Text selectable key={path} style={styles.mono}>{path}</Text>)}
+    {report?.verification?.map((v, i) => <Text selectable key={i} style={styles.mono}>{v.status} · {v.command}</Text>)}
+    {report?.failures?.map((failure, i) => <Text key={i} style={styles.error}>{failure}</Text>)}
+    {report?.truncated ? <Text style={styles.listMeta}>The host shortened this report.</Text> : null}
+    {detailRows.map(row => {
+      if (row.kind === 'tool') return <ToolRow key={row.key} entry={row.entry} />;
+      const msg = row.message;
+      if (msg.role === 'user') {
+        return <View key={row.key} style={styles.userBubble}><Text selectable style={styles.body}>{msg.text}</Text></View>;
+      }
+      if (msg.role === 'system') return <Text key={row.key} style={styles.listMeta}>{msg.text}</Text>;
+      if (msg.role !== 'assistant') return null;
+      const reasoning = msg.reasoning?.trim();
+      const text = msg.text?.trim();
+      if (!reasoning && !text && !msg.error) return null;
+      return <View key={row.key} style={styles.assistant}>
+        {reasoning ? <Reasoning text={reasoning} /> : null}
+        {text ? <Markdown text={text} /> : null}
+        {msg.error ? <Text selectable style={styles.error}>{msg.error}</Text> : null}
+      </View>;
+    })}
+  </ScrollView>;
 }
 
 const refused = (cause: unknown) => cause instanceof DaemonError && (cause.status === 401 || cause.status === 403);
 
-export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthorized, onOpenChat, onOpenSettings }: {
+export function Agent({ chatModel, voiceHost, credential, hostName, visible = true, requestedSession, onBackgroundComplete, onUnauthorized, onOpenChat, onOpenSettings }: {
   chatModel: string; voiceHost?: VoiceHost;
-  credential: Credential; hostName: string; onUnauthorized: (error: unknown) => void;
+  credential: Credential; hostName: string;
+  visible?: boolean;
+  requestedSession?: { id: string; nonce: number } | null;
+  onBackgroundComplete?: (notice: { title: string; body: string; sessionId: string }) => void;
+  onUnauthorized: (error: unknown) => void;
   onOpenChat: () => void; onOpenSettings: () => void;
 }) {
   const styles = useStyles();
@@ -249,17 +285,34 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
   const [capabilities, setCapabilities] = useState<AgentCapabilities | null>(null);
   const [sheet, setSheet] = useState<'models' | 'workspace' | 'mode' | 'tools' | null>(null);
   const [showTeam, setShowTeam] = useState(false);
+  const [selectedChildId, setSelectedChildId] = useState<string | null>(null);
   const [showDrawer, setShowDrawer] = useState(false);
   const [text, setText] = useState('');
   const [folder, setFolder] = useState('');
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [deciding, setDeciding] = useState(false);
+  const [atBottom, setAtBottom] = useState(true);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const activeTitleRef = useRef('');
+  activeTitleRef.current = active?.title ?? '';
+  const onBackgroundCompleteRef = useRef(onBackgroundComplete);
+  onBackgroundCompleteRef.current = onBackgroundComplete;
+  const watchedJob = useRef<string | null>(null);
+  const leaveRef = useRef<(() => void) | null>(null);
   const activeId = useRef<string | null>(null);
   const mounted = useRef(true);
-  useEffect(() => () => { mounted.current = false; }, []);
+  useEffect(() => () => {
+    mounted.current = false;
+    if (watchedJob.current) cancelCompletionNotice(watchedJob.current);
+  }, []);
   const scroll = useRef<ScrollView>(null);
   const follower = useRef(createBottomFollower()).current;
+  const followBottom = () => {
+    follower.follow();
+    setAtBottom(true);
+  };
   const controller = useMemo(() => new AgentController(fetch, credential, (sessionId, event) => {
     if (sessionId === activeId.current) setView((current) => applyEvent(current, event));
   }), [credential]);
@@ -272,7 +325,12 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
   const inactiveAt = useRef<number | null>(null);
   const resyncGeneration = useRef(0);
   const resyncController = useRef<AbortController | null>(null);
+  const cancelResync = () => {
+    resyncGeneration.current += 1;
+    resyncController.current?.abort();
+  };
   const followRun = (session: string, run: string) => {
+    allowCompletionNotice();
     setRunningElsewhere(false);
     cutShort.current.delete(session);
     setView(current => ({ ...current, running: true, error: '', summary: null }));
@@ -280,18 +338,24 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
     setWatch({ session, run, after: 0 });
   };
   useEffect(() => {
-    if (!watch) return;
+    if (!watch) {
+      if (watchedJob.current) {
+        cancelCompletionNotice(watchedJob.current);
+        watchedJob.current = null;
+      }
+      return;
+    }
     const { session, run } = watch;
     let stream: AbortController | undefined;
     let retry: ReturnType<typeof setTimeout> | undefined;
-    let active = true;
+    let isLive = true;
     const disconnect = () => {
       stream?.abort();
       clearTimeout(retry);
     };
     const connect = async () => {
       disconnect();
-      if (!active || !mounted.current || session !== activeId.current) return;
+      if (!isLive || !mounted.current || session !== activeId.current) return;
       stream = new AbortController();
       const { signal } = stream;
       try {
@@ -303,13 +367,13 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
           if (signal.aborted || session !== activeId.current) return;
           setView(current => current.progress === 'Reconnecting to task…' ? { ...current, progress: '' } : current);
         });
-        if (signal.aborted || !active || !mounted.current) return;
+        if (signal.aborted || !isLive || !mounted.current) return;
         const allRuns = await api.runs(session, signal);
         const record = allRuns.find(item => item.id === run);
-        if (signal.aborted || !active || !mounted.current || session !== activeId.current) return;
+        if (signal.aborted || !isLive || !mounted.current || session !== activeId.current) return;
         if (!record || runIsActive(record.status)) throw Error('Task stream disconnected.');
         const detail = await api.session(session, signal);
-        if (signal.aborted || !active || !mounted.current || session !== activeId.current) return;
+        if (signal.aborted || !isLive || !mounted.current || session !== activeId.current) return;
         replace(detail.session);
         const nextLive = allRuns.find(item => item.id !== run && runIsActive(item.status));
         if (nextLive) {
@@ -317,14 +381,21 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
           followRun(session, nextLive.id);
           return;
         }
-        const proceed = canSendFollowup(record.status, !!watch.stopping);
+        const proceed = canSendFollowup(record.status, !!watchRef.current?.stopping);
         const stopped = record.status === 'cancelled' && !(proceed && queue.current.length);
         if (!proceed) unsend();
         setView(current => ({ ...viewFromDetail(detail), delegations: detail.delegations ?? current.delegations, summary: current.summary,
-          error: record.error || current.error || (stopped ? 'Task stopped.' : '') }));
+          error: (record.error ? agentErrorText(record.error) : '') || current.error || (stopped ? 'Task stopped.' : '') }));
+        if (!visibleRef.current && record.status !== 'cancelled') {
+          onBackgroundCompleteRef.current?.({
+            title: record.status === 'failed' ? 'Agent task failed' : 'Agent task finished',
+            body: detail.session.title || 'Your agent task is ready.',
+            sessionId: session,
+          });
+        }
         setWatch(null);
       } catch (cause) {
-        if (signal.aborted || !active || !mounted.current || session !== activeId.current) return;
+        if (signal.aborted || !isLive || !mounted.current || session !== activeId.current) return;
         if (cause instanceof DaemonError && cause.status && cause.status >= 400 && cause.status < 500) {
           unsend();
           report(cause);
@@ -337,10 +408,28 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
       }
     };
     const listener = AppState.addEventListener('change', state => {
-      if (state === 'background') disconnect();
+      if (state === 'background') {
+        disconnect();
+        const jobId = `agent:${session}`;
+        watchedJob.current = jobId;
+        noticeWhenDone(
+          jobId,
+          {
+            url: credential.origin + api.waitPath(session, run, 3600),
+            apiKey: credential.apiKey,
+            ...(credential.certificateSha256 ? { pin: credential.certificateSha256 } : {}),
+          },
+          'Agent task finished',
+          activeTitleRef.current || 'Your agent task has an update.',
+          { screen: 'agent', targetId: session },
+        );
+      } else if (state === 'active' && watchedJob.current) {
+        cancelCompletionNotice(watchedJob.current);
+        watchedJob.current = null;
+      }
     });
     void connect();
-    return () => { active = false; listener.remove(); disconnect(); };
+    return () => { isLive = false; listener.remove(); disconnect(); };
   }, [api, watch]);
 
   // Mobile OSes suspend sockets in the background. On return to foreground, always
@@ -383,12 +472,13 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
       if (live) {
         setRunningElsewhere(false);
         cutShort.current.delete(id);
+        const sameLive = priorWatch?.session === id && priorWatch.run === live.id;
         setView({ ...viewFromDetail(detail), running: true, progress: '' });
         setWatch({
           session: id,
           run: live.id,
-          after: 0,
-          stopping: priorWatch?.session === id && priorWatch.run === live.id ? priorWatch.stopping : undefined,
+          after: sameLive ? priorWatch.after : 0,
+          stopping: sameLive ? priorWatch.stopping : undefined,
         });
         return;
       }
@@ -405,7 +495,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
           ...viewFromDetail(detail),
           delegations: detail.delegations ?? current.delegations,
           summary: current.summary,
-          error: watchedRecord.error || (stopped ? 'Task stopped.' : ''),
+          error: (watchedRecord.error ? agentErrorText(watchedRecord.error) : '') || (stopped ? 'Task stopped.' : ''),
         }));
       } else {
         setView({
@@ -436,6 +526,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
         inactiveAt.current = null;
         if (suspended.current || longInactive) {
           suspended.current = false;
+          if (longInactive && watchRef.current) setWatch(null);
           resyncRef.current();
         }
       }
@@ -458,6 +549,8 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
   const isOn = (name: string) => enabled ? enabled.includes(name) : true;
   const enabledCount = offered.filter((tool) => isOn(tool.name)).length;
   const locked = view.running || !!busy;
+  // Host-owned runs outlive this screen, so switching tasks or starting a new task stays unlocked.
+  const navLocked = !!busy || (view.running && !watch);
   // Tasks sent while the agent is working; they run in order once it is done.
   const [queued, setQueued] = useState<string[]>([]);
   const queue = useRef<string[]>([]);
@@ -522,46 +615,60 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
 
   useEffect(() => { void refresh(); }, []);
 
+  const lastChatModel = useRef(chatModel);
   useEffect(() => {
+    if (chatModel === lastChatModel.current) return;
+    lastChatModel.current = chatModel;
     if (models.some(({ id }) => id === chatModel)) setDraft(current => ({ ...current, model: chatModel }));
   }, [chatModel, models]);
 
+  useEffect(() => {
+    if (!requestedSession?.id) return;
+    const match = sessions.find(s => s.id === requestedSession.id);
+    if (match) void openSession(match);
+    else void api.session(requestedSession.id).then(detail => openSession(detail.session)).catch(() => undefined);
+  }, [requestedSession?.nonce]);
+
   function newTask() {
     unsend();
-    resyncController.current?.abort();
+    cancelResync();
     setWatch(null);
     setShowDrawer(false);
+    setShowTeam(false);
+    setSelectedChildId(null);
     select(null);
     setView(emptyView);
     setError('');
   }
 
   async function openSession(session: AgentSessionSummary) {
-    // Queued tasks were written for the task being left: they are not sent to another one.
-    unsend();
-    resyncController.current?.abort();
-    setWatch(null);
-    follower.follow();
+    cancelResync();
     setShowDrawer(false);
+    setShowTeam(false);
+    setSelectedChildId(null);
     await attempt('Loading task…', async () => {
-      const { detail, runningElsewhere: elsewhere, interrupted } = await api.openSession(
+      const { detail, runningElsewhere: elsewhere, interrupted, runs, liveRun } = await api.openSession(
         session.id, () => controller.isRunning(session.id));
+      // Only detach the previous session's watch and queue once the target session actually loaded.
+      unsend();
+      setWatch(null);
+      followBottom();
       if (interrupted) cutShort.current.add(session.id);
-      setSessions((current) => current.map((entry) => entry.id === session.id ? detail.session : entry));
-      select(detail.session, elsewhere);
+      setSessions((current) => current.some(entry => entry.id === session.id)
+        ? current.map((entry) => entry.id === session.id ? detail.session : entry)
+        : [detail.session, ...current]);
+      select(detail.session, elsewhere && !liveRun);
       setView(viewFromDetail(detail));
       if (!elsewhere && detail.session.last_run_status === 'failed') {
-        const latest = await api.runs(session.id).then(runs => runs[0], () => undefined);
+        const latest = runs[0];
         if (latest?.status === 'failed' && latest.error) setError(agentErrorText(latest.error));
       }
-      if (elsewhere) {
-        const live = (await api.runs(session.id)).find(run => runIsActive(run.status));
-        if (live) followRun(session.id, live.id);
-        else {
-          const latest = await api.session(session.id);
-          select(latest.session);
-          setView(viewFromDetail(latest));
-        }
+      if (liveRun) {
+        followRun(session.id, liveRun.id);
+      } else if (elsewhere) {
+        const latest = await api.session(session.id);
+        select(latest.session);
+        setView(viewFromDetail(latest));
       }
     });
   }
@@ -570,30 +677,42 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
     Alert.alert('Delete this task?', `“${session.title}” and its history are removed from ${hostName}.`, [
       { text: 'Cancel', style: 'cancel' },
       { text: 'Delete', style: 'destructive', onPress: () => void attempt('Deleting…', async () => {
-        await controller.close(session.id).catch(() => undefined);
+        if (controller.isRunning(session.id)) await controller.close(session.id).catch(() => undefined);
         await api.deleteSession(session.id);
         setSessions((current) => current.filter((entry) => entry.id !== session.id));
-        if (activeId.current === session.id) { resyncController.current?.abort(); setWatch(null); select(null); setView(emptyView); }
+        if (activeId.current === session.id) { cancelResync(); setWatch(null); select(null); setView(emptyView); }
       }) },
     ]);
+  }
+
+  async function patchActiveSession(
+    label: string,
+    patch: { model?: string; permission_mode?: AgentPermissionMode; enabled_tools?: string[] },
+    legacy: (id: string) => Promise<unknown>,
+  ) {
+    if (!active) return;
+    const id = active.id;
+    await attempt(label, async () => {
+      try {
+        replace(await api.patchSession(id, patch));
+      } catch (cause) {
+        if (!(cause instanceof DaemonError && (cause.status === 404 || cause.status === 405))) throw cause;
+        await legacy(id);
+        await reload(id);
+      }
+    });
   }
 
   async function chooseModel(id: string) {
     setSheet(null);
     if (!active) return setDraft((current) => ({ ...current, model: id }));
-    await attempt('Changing model…', async () => {
-      await controller.setModel(active.id, id);
-      await reload(active.id);
-    });
+    await patchActiveSession('Changing model…', { model: id }, (sessionId) => controller.setModel(sessionId, id));
   }
 
   async function chooseMode(next: AgentPermissionMode) {
     setSheet(null);
     if (!active) return setDraft((current) => ({ ...current, mode: next }));
-    await attempt('Changing permissions…', async () => {
-      await controller.setPermissionMode(active.id, next);
-      await reload(active.id);
-    });
+    await patchActiveSession('Changing permissions…', { permission_mode: next }, (sessionId) => controller.setPermissionMode(sessionId, next));
   }
 
   // The host checks the folder when a session takes it: only the owner may probe paths, so a
@@ -607,19 +726,15 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
     }
     const applied = await attempt('Checking folder…', async () => {
       replace(await api.setWorkspace(active.id, wanted));
-      // A loaded session keeps the folder it was opened with and would start delegated tasks
-      // there; drop it so the next run loads the session with its new folder.
-      await controller.close(active.id);
+      // Only drop a legacy controller session if it was actually running; never fail after PATCH succeeded.
+      if (controller.isRunning(active.id)) await controller.close(active.id).catch(() => undefined);
     });
     if (applied) setSheet(null);
   }
 
   async function setTools(names: string[]) {
     if (!active) return setDraft((current) => ({ ...current, tools: names }));
-    await attempt('Changing tools…', async () => {
-      await controller.setTools(active.id, names);
-      await reload(active.id);
-    });
+    await patchActiveSession('Changing tools…', { enabled_tools: names }, (sessionId) => controller.setTools(sessionId, names));
   }
   const toggleTool = (name: string) => {
     const current = offered.filter((tool) => isOn(tool.name)).map((tool) => tool.name);
@@ -647,7 +762,8 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
   }, [locked, runningElsewhere, queued]);
 
   async function send(prompt: string) {
-    follower.follow();
+    cancelResync();
+    followBottom();
     let session = active;
     if (!session) {
       const created = await attempt('Starting task…', async () => {
@@ -697,6 +813,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
   /** Carries on a run that did not finish. A task the host never received is sent again rather than "continued". */
   async function resume() {
     if (!active) return;
+    cancelResync();
     const id = active.id;
     let prompt = CONTINUE_PROMPT;
     const read = await attempt('Loading task…', async () => {
@@ -753,13 +870,15 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
       if (watch) {
         // Acknowledging cancellation doesn't release the session. The stream
         // unlocks the queue only after the host confirms a terminal status.
-        watch.stopping = true;
-        await api.stop(active.id, watch.run);
+        const currentWatch = watch;
+        setWatch(current => current && current.session === currentWatch.session && current.run === currentWatch.run
+          ? { ...current, stopping: true } : current);
+        await api.stop(active.id, currentWatch.run);
       } else await controller.cancel(active.id);
     } catch (cause) {
       if (watch) {
         if (watch.session !== activeId.current) return;
-        watch.stopping = false;
+        setWatch(current => current ? { ...current, stopping: false } : current);
         unsend();
       }
       report(cause);
@@ -823,7 +942,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
       }} />
       <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>{active?.title ?? 'New task'}</Text>
       {chip(modelName(model) || 'Choose model', 'Choose model', 'models')}
-      <IconButton icon={SquarePen} label="New task" disabled={locked} onPress={newTask} />
+      <IconButton icon={SquarePen} label="New task" disabled={navLocked} onPress={newTask} />
     </View>
     <View style={[styles.row, { paddingHorizontal: 10, paddingVertical: 8 }]}>
       {chip(workspace ? folderName(workspace) : 'Choose folder', 'Choose folder', 'workspace')}
@@ -843,47 +962,66 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
         : `Describe a task. It runs on ${hostName}, in ${folderName(workspace)}.`}</Text>
       {!model && !busy ? <Action label="Choose model" onPress={() => setSheet('models')} /> : null}
       {model && !workspace && !busy ? <Action label="Choose folder" onPress={() => { setFolder(''); setSheet('workspace'); }} /> : null}
-    </Pressable> : <ScrollView style={styles.flex} contentContainerStyle={styles.messages} ref={scroll}
-      onContentSizeChange={() => { if (follower.following()) scroll.current?.scrollToEnd({ animated: false }); }}
-      scrollEventThrottle={64} onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) =>
-        follower.scrolled({ top: contentOffset.y, contentHeight: contentSize.height, viewHeight: layoutMeasurement.height })} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
-      {rows.map((row) => {
-        if (row.kind === 'tool') {
-          const group = groups.get(row.key);
-          if (!group) return null;
-          const latest = group.at(-1)!;
-          return <ToolBar key={row.key} label={latest.tool + ' · ' + latest.status} count={group.length}>
-            {group.map(entry => <ToolRow key={entry.toolCallId} entry={entry} />)}
-          </ToolBar>;
-        }
-        const message = row.message;
-        if (message.role === 'user') {
-          return <View key={row.key} style={styles.userBubble}><Text selectable style={styles.body}>{message.text}</Text></View>;
-        }
-        if (message.role === 'system') return <Text key={row.key} style={styles.listMeta}>{message.text}</Text>;
-        if (message.role !== 'assistant') return null;
-        const reasoning = thoughts.get(row.key);
-        if (!reasoning && !message.text.trim() && !message.error) return null;
-        return <View key={row.key} style={styles.assistant}>
-          {reasoning ? <Reasoning text={reasoning} /> : null}
-          {message.text.trim() ? <Markdown text={message.text} /> : null}
-          {message.error ? <Text selectable style={styles.error}>{message.error}</Text> : null}
-        </View>;
-      })}
-      <Reasoning live text={view.reasoning} />
-      {view.streaming ? <View style={styles.assistant}><Markdown text={view.streaming} /></View> : null}
-      {view.approvals.map((approval) =>
-        <ApprovalCard key={approval.id} approval={approval} busy={deciding}
-          reviewNote={view.timeline.find(entry => entry.status === 'reviewing')?.reviewNote}
-          onDecide={(...args) => void decide(...args)} />)}
-      {view.summary && !view.running ? <Text style={styles.listMeta}>Done · {summaryLine(view.summary)}</Text> : null}
-      {unfinished ? <View style={{ gap: 6, alignItems: 'flex-start' }}>
-        <Text style={styles.listMeta}>{view.error ? 'This task stopped before it finished.'
-          : 'This task was interrupted before it finished.'}</Text>
-        <Action label="Continue" quiet onPress={() => void resume()} />
+    </Pressable> : <View style={styles.flex}>
+      <ScrollView style={styles.flex} contentContainerStyle={styles.messages} ref={scroll}
+        onContentSizeChange={() => { if (follower.following()) scroll.current?.scrollToEnd({ animated: false }); }}
+        scrollEventThrottle={64} onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) => {
+          follower.scrolled({ top: contentOffset.y, contentHeight: contentSize.height, viewHeight: layoutMeasurement.height });
+          const nextBottom = follower.following();
+          setAtBottom(prev => prev === nextBottom ? prev : nextBottom);
+        }} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
+        {rows.map((row) => {
+          if (row.kind === 'tool') {
+            const group = groups.get(row.key);
+            if (!group) return null;
+            const latest = group.at(-1)!;
+            return <ToolBar key={row.key} label={latest.tool + ' · ' + latest.status} count={group.length}>
+              {group.map((entry, idx) => <ToolRow key={`${row.key}-${idx}-${entry.toolCallId}`} entry={entry} />)}
+            </ToolBar>;
+          }
+          const message = row.message;
+          if (message.role === 'user') {
+            return <View key={row.key} style={styles.userBubble}><Text selectable style={styles.body}>{message.text}</Text></View>;
+          }
+          if (message.role === 'system') return <Text key={row.key} style={styles.listMeta}>{message.text}</Text>;
+          if (message.role !== 'assistant') return null;
+          const reasoning = thoughts.get(row.key);
+          if (!reasoning && !message.text.trim() && !message.error) return null;
+          return <View key={row.key} style={styles.assistant}>
+            {reasoning ? <Reasoning text={reasoning} /> : null}
+            {message.text.trim() ? <Markdown text={message.text} /> : null}
+            {message.error ? <Text selectable style={styles.error}>{message.error}</Text> : null}
+          </View>;
+        })}
+        <Reasoning live text={view.reasoning} />
+        {view.streaming ? <View style={styles.assistant}><Markdown text={view.streaming} /></View> : null}
+        {view.approvals.map((approval) =>
+          <ApprovalCard key={approval.id} approval={approval} busy={deciding}
+            reviewNote={view.timeline.findLast(entry =>
+              (entry.approvalId === approval.id || (!entry.approvalId && entry.tool === approval.tool))
+              && (entry.status === 'reviewing' || entry.status === 'awaiting-approval'))?.reviewNote}
+            onDecide={(...args) => void decide(...args)} />)}
+        {view.summary && !view.running ? <Text style={styles.listMeta}>Done · {summaryLine(view.summary)}</Text> : null}
+        {unfinished ? <View style={{ gap: 6, alignItems: 'flex-start' }}>
+          <Text style={styles.listMeta}>{view.error ? 'This task stopped before it finished.'
+            : 'This task was interrupted before it finished.'}</Text>
+          <Action label="Continue" quiet onPress={() => void resume()} />
+        </View> : null}
+        <Queued messages={queued} onRemove={(index) => setQueue(queued.filter((_, at) => at !== index))} />
+      </ScrollView>
+      {!atBottom ? <View pointerEvents="box-none" style={{ position: 'absolute', left: 0, right: 0, bottom: 10, alignItems: 'center' }}>
+        <Pressable accessibilityRole="button" accessibilityLabel="Go to bottom" onPress={() => {
+          followBottom();
+          scroll.current?.scrollToEnd({ animated: true });
+        }} style={{
+          flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 14, paddingVertical: 7,
+          borderRadius: 999, backgroundColor: palette.raised, borderWidth: 1, borderColor: palette.line,
+        }}>
+          <ArrowDown size={14} color={palette.text} />
+          <Text style={[styles.listMeta, { color: palette.text, fontWeight: '600' }]}>Go to bottom</Text>
+        </Pressable>
       </View> : null}
-      <Queued messages={queued} onRemove={(index) => setQueue(queued.filter((_, at) => at !== index))} />
-    </ScrollView>}
+    </View>}
     {watch && view.running && text.trim() && !watch.stopping ?
       <Action label="Interrupt and send" quiet onPress={() => void stop(true)} /> : null}
     {status ? <Busy inline label={status} /> : null}
@@ -898,18 +1036,37 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
         <ArrowUp size={21} color={palette.onAccent} /></Pressable> : null}
     </View>
 
-    <Sheet title="Subagents" visible={showTeam} onClose={() => setShowTeam(false)}>
-      <ScrollView contentContainerStyle={{ gap: 10, padding: 16 }}>
-        {active && view.delegations.map((child, index) =>
-          <View key={child.childSessionId} style={{ gap: 6 }}>
-            {view.delegations[index - 1]?.parentRunId !== child.parentRunId ?
-              <Text style={styles.listMeta}>{watch?.run === child.parentRunId ? 'Current run' : 'Run ' + child.parentRunId.slice(0, 8)}</Text> : null}
-            <ChildCard child={child} api={api} parent={active.id}
+    {(() => {
+      const selectedChild = selectedChildId
+        ? view.delegations.find(d => d.childSessionId === selectedChildId) ?? null
+        : null;
+      const sheetTitle = selectedChild ? (selectedChild.name || subagentName(selectedChild.childSessionId)) : 'Subagents';
+      return <Sheet title={sheetTitle} visible={showTeam} onClose={() => { setShowTeam(false); setSelectedChildId(null); }}>
+        {selectedChild && active ? (
+          <ChildDetail
+            child={selectedChild}
+            api={api}
+            parent={active.id}
             controls={!!capabilities?.delegation_controls}
-            live={watch?.session === active.id && watch.run === child.parentRunId && !watch.stopping} />
-          </View>)}
-      </ScrollView>
-    </Sheet>
+            live={watch?.session === active.id && watch.run === selectedChild.parentRunId && !watch.stopping}
+            onBack={() => setSelectedChildId(null)}
+          />
+        ) : (
+          <ScrollView contentContainerStyle={{ gap: 10, padding: 16 }}>
+            {active && view.delegations.map((child, index) =>
+              <View key={child.childSessionId} style={{ gap: 6 }}>
+                {view.delegations[index - 1]?.parentRunId !== child.parentRunId ?
+                  <Text style={styles.listMeta}>{watch?.run === child.parentRunId ? 'Current run' : 'Run ' + child.parentRunId.slice(0, 8)}</Text> : null}
+                <ChildCard
+                  child={child}
+                  live={watch?.session === active.id && watch.run === child.parentRunId && !watch.stopping}
+                  onOpen={() => setSelectedChildId(child.childSessionId)}
+                />
+              </View>)}
+          </ScrollView>
+        )}
+      </Sheet>;
+    })()}
 
     <Sheet title="Agent model" visible={sheet === 'models'} onClose={() => setSheet(null)}>
       <ScrollView>
@@ -988,17 +1145,18 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
       </ScrollView>
     </Sheet>
 
-    <Modal transparent visible={showDrawer} animationType="fade" onRequestClose={() => setShowDrawer(false)}>
+    <Modal transparent visible={showDrawer} animationType="fade" onRequestClose={() => setShowDrawer(false)}
+      onDismiss={() => { const next = leaveRef.current; leaveRef.current = null; next?.(); }}>
       <View style={styles.backdrop}>
         <SafeAreaView style={styles.drawer}>
           <DrawerHeader subtitle={hostName + ' · Agent'} />
-          <View style={{ paddingHorizontal: 18 }}><Action label="New task" disabled={locked} onPress={newTask} /></View>
+          <View style={{ paddingHorizontal: 18 }}><Action label="New task" disabled={navLocked} onPress={newTask} /></View>
           <Text style={[styles.section, { paddingHorizontal: 18 }]}>Tasks</Text>
           <ScrollView style={styles.flex}>
             {busy === 'Refreshing…' ? <ActivityIndicator color={palette.accent} /> : null}
             {sessions.length === 0 && !busy ? <Text style={[styles.listMeta, { padding: 18 }]}>
               No tasks from this device yet.</Text> : null}
-            {sessions.map((session) => <Pressable key={session.id} accessibilityRole="button" disabled={locked}
+            {sessions.map((session) => <Pressable key={session.id} accessibilityRole="button" disabled={navLocked}
               style={[styles.listItem, styles.drawerItem, { paddingHorizontal: 10, paddingVertical: 4 }, session.id === active?.id && styles.listItemOn]}
               onPress={() => void openSession(session)}>
               <View style={styles.flex}>
@@ -1009,12 +1167,12 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
                     : cutShort.current.has(session.id) ? 'Interrupted'
                     : runStatusLabel(session.last_run_status)}</Text>
               </View>
-              <IconButton icon={Trash2} label={`Delete ${session.title}`} disabled={locked} onPress={() => removeSession(session)} />
+              <IconButton icon={Trash2} label={`Delete ${session.title}`} disabled={navLocked || (session.id === active?.id && view.running)} onPress={() => removeSession(session)} />
             </Pressable>)}
           </ScrollView>
           <View style={styles.drawerLinks}>
-            <DrawerLink icon={MessagesSquare} label="Chat" onPress={() => { setShowDrawer(false); onOpenChat(); }} />
-            <DrawerLink icon={Settings2} label="Settings" onPress={() => { setShowDrawer(false); onOpenSettings(); }} />
+            <DrawerLink icon={MessagesSquare} label="Chat" onPress={() => { leaveRef.current = onOpenChat; setShowDrawer(false); }} />
+            <DrawerLink icon={Settings2} label="Settings" onPress={() => { leaveRef.current = onOpenSettings; setShowDrawer(false); }} />
           </View>
         </SafeAreaView>
         <Pressable style={styles.flex} accessibilityLabel="Close tasks" onPress={() => setShowDrawer(false)} />

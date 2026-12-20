@@ -2575,7 +2575,7 @@ impl Desktop {
                     .as_ref()
                     .is_some_and(|command| matches!(command, Command::Load(load) if load == id));
                 let mut model_button = crate::ember::button(("entry", i))
-                    .ghost()
+                    .custom(crate::ember::ghost_variant(selected, cx))
                     .when(models, |b| b.h(px(58.)))
                     .when(!models, |b| b.h(px(52.)))
                     .cursor_pointer()
@@ -2583,7 +2583,6 @@ impl Desktop {
                     .min_w_0()
                     .accessibility_label(accessible)
                     .toggled(selected)
-                    .when(selected, |b| b.bg(cx.theme().accent))
                     .when(highlighted, |b| b.border_1().border_color(cx.theme().ring))
                     .when(loading_this, |b| b.child(crate::ember::spinner(cx)))
                     .when(!loading_this, |b| {
@@ -3246,7 +3245,10 @@ impl Desktop {
         let actions = group(cx)
             .child(
                 crate::ember::button("downloads")
-                    .ghost()
+                    .custom(crate::ember::ghost_variant(
+                        self.download_tracker.expanded,
+                        cx,
+                    ))
                     .h(px(CONTROL_HEIGHT))
                     .px(px(if open_downloads > 0 { space::SM } else { 6. }))
                     .rounded(px(radius::CONTROL))
@@ -3255,7 +3257,6 @@ impl Desktop {
                     .when(recent_activity || section == Page::Downloads, |d| {
                         d.text_color(cx.theme().primary)
                     })
-                    .when(self.download_tracker.expanded, |d| d.bg(cx.theme().accent))
                     .child(
                         row()
                             .gap(px(5.))
@@ -3298,7 +3299,7 @@ impl Desktop {
                     Glyph::Command,
                     format!("Command Palette ({})", ember::shortcut_label("k", false)),
                 )
-                .ghost()
+                .custom(crate::ember::ghost_variant(false, cx))
                 .on_click(cx.listener(|v, _, w, cx| v.show_picker(Picker::Commands, w, cx))),
             )
             .child(
@@ -3307,10 +3308,7 @@ impl Desktop {
                     Glyph::SlidersHorizontal,
                     format!("Manage ({})", ember::shortcut_label(",", false)),
                 )
-                .ghost()
-                .when(!MODES.contains(&section), |b| {
-                    b.text_color(cx.theme().primary).bg(cx.theme().accent)
-                })
+                .custom(crate::ember::ghost_variant(!MODES.contains(&section), cx))
                 .on_click(cx.listener(|v, _, w, cx| v.execute(&Entry::Manage, w, cx))),
             );
         let bar = row()
@@ -3531,6 +3529,16 @@ impl Desktop {
                     .into_any_element()
             } else {
                 crate::ember::list_button_content(("chat", i), display_title.clone(), active, cx)
+                    .when(!active, |b| {
+                        let theme = cx.theme();
+                        b.custom(
+                            gpui_kit::component::button::ButtonCustomVariant::new(cx)
+                                .color(theme.transparent)
+                                .foreground(theme.foreground)
+                                .hover(theme.transparent)
+                                .active(theme.foreground.opacity(0.14)),
+                        )
+                    })
                     .when(
                         window.is_window_hovered() && window.is_window_active(),
                         |b| b.tooltip(display_title.clone()),
@@ -3570,7 +3578,10 @@ impl Desktop {
                 .min_w_0()
                 .gap(px(2.))
                 .rounded(px(radius::CONTROL))
-                .when(active, |r| r.bg(cx.theme().accent.opacity(0.55)))
+                .when(!active, |r| {
+                    let hover_bg = cx.theme().foreground.opacity(0.08);
+                    r.hover(move |style| style.bg(hover_bg))
+                })
                 .child(main_col);
             let armed = self.delete_confirm.is_armed_for(&id);
             if armed && !self.busy {
@@ -3598,7 +3609,7 @@ impl Desktop {
                     .gap_0()
                     .child(
                         icon_button(("chat-rename", i), Glyph::Pencil, "Rename chat")
-                            .ghost()
+                            .custom(crate::ember::ghost_variant(false, cx))
                             .size(px(ember::size::ICON_TARGET))
                             .text_color(cx.theme().muted_foreground)
                             .on_click(cx.listener(move |v, _, window, cx| {
@@ -3612,7 +3623,7 @@ impl Desktop {
                     )
                     .child(
                         icon_button(("chat-export", i), Glyph::Download, "Export chat JSON")
-                            .ghost()
+                            .custom(crate::ember::ghost_variant(false, cx))
                             .size(px(ember::size::ICON_TARGET))
                             .text_color(cx.theme().muted_foreground)
                             .on_click(cx.listener(move |v, _, _, cx| {
@@ -3622,7 +3633,7 @@ impl Desktop {
                     )
                     .child(
                         icon_button(("chat-del", i), Glyph::Trash, "Delete chat")
-                            .ghost()
+                            .custom(crate::ember::ghost_variant(false, cx))
                             .size(px(ember::size::ICON_TARGET))
                             .text_color(cx.theme().muted_foreground)
                             .on_click(cx.listener(move |v, _, window, cx| {

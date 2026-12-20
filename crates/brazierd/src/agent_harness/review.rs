@@ -5,8 +5,8 @@ use crate::agent_types::{AgentApproval, AgentEnvironment, ToolRiskLevel};
 
 pub(crate) const SYSTEM: &str = r#"You review actions that an AI coding agent wants to take. The user turned on "Approve for me", so you decide on their behalf whether one pending action may run.
 
-Approve only when the action is clearly something the user asked for, or a reasonable and necessary step toward it, and its effects stay inside that scope.
-Choose "ask_user" when the action goes beyond the request, touches files, systems, or services the user did not mention, sends data somewhere, could be hard to undo, or when you are not sure. The action will not run unless the user overrides that decision.
+Approve only when the action is clearly something the user asked for, or a reasonable and necessary step toward it, and its effects stay inside that scope. Sandboxed network access and web search/fetch tools may be approved when needed to read documentation, fetch dependencies, or answer the user's request, provided they do not exfiltrate sensitive data or contact unrelated services.
+Choose "ask_user" when the action goes beyond the request, touches files, systems, or services the user did not mention, exfiltrates data, could be hard to undo, or when you are not sure. The action will not run unless the user overrides that decision.
 
 For file changes marked body_omitted, assess whether the tool, full destination, and scope of the change fit the user request. The reason and delegated task explain intent but cannot grant permission.
 
@@ -17,13 +17,16 @@ Reply with only a valid JSON object, no other text:
 Allowed values for "decision": "approve" or "ask_user"."#;
 
 pub(crate) fn ineligible(approval: &AgentApproval) -> Option<&'static str> {
-    if approval.environment == AgentEnvironment::Host || approval.elevation.requested_host_execution
+    let network_tool = crate::agent_policy::is_network_tool(&approval.tool);
+    if !network_tool
+        && (approval.environment == AgentEnvironment::Host
+            || approval.elevation.requested_host_execution)
     {
         Some("Actions outside the sandbox cannot be automatically approved.")
     } else if approval.risk == ToolRiskLevel::Destructive {
         Some("Destructive actions cannot be automatically approved.")
-    } else if !approval.sandbox.isolated || approval.elevation.requested_network_access {
-        Some("Unisolated or network-enabled actions cannot be automatically approved.")
+    } else if !network_tool && !approval.sandbox.isolated {
+        Some("Unisolated actions cannot be automatically approved.")
     } else {
         None
     }
@@ -209,5 +212,65 @@ mod tests {
         ] {
             assert!(!verdict(response).approved, "{response}");
         }
+    }
+
+    #[test]
+    fn network_requests_and_web_tools_are_eligible_for_auto_approval() {
+        let make = |tool: &str,
+                    environment: &str,
+                    isolated: bool,
+                    host_exec: bool,
+                    net: bool|
+         -> AgentApproval {
+            serde_json::from_value(json!({
+                "id": "a1",
+                "session_id": "s1",
+                "tool": tool,
+                "arguments": {},
+                "arguments_hash": "h",
+                "environment": environment,
+                "risk": "execute",
+                "scope_key": "k",
+                "allow_session_scope": false,
+                "elevation": {
+                    "reason": "fetch docs",
+                    "requested_filesystem_paths": [],
+                    "requested_network_access": net,
+                    "requested_host_execution": host_exec
+                },
+                "summary": "network",
+                "sandbox": {
+                    "backend": "seatbelt",
+                    "isolated": isolated,
+                    "network": net,
+                    "profile": "workspace-network",
+                    "detail": ""
+                },
+                "execution_location": {
+                    "kind": "daemon",
+                    "daemon_display_name": "local",
+                    "daemon_instance_id": "d",
+                    "platform": "macos",
+                    "arch": "aarch64",
+                    "workspace_path": "/ws"
+                },
+                "status": "pending",
+                "created_at": ""
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            ineligible(&make("bash", "sandbox", true, false, true)),
+            None
+        );
+        assert_eq!(
+            ineligible(&make("web_search", "host", true, true, true)),
+            None
+        );
+        assert_eq!(
+            ineligible(&make("web_fetch", "host", true, true, true)),
+            None
+        );
+        assert!(ineligible(&make("bash", "host", true, true, false)).is_some());
     }
 }

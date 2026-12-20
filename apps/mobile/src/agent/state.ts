@@ -18,7 +18,7 @@ export type AgentSessionSummary = {
 export type AgentSessionDetail = {
   delegations?: Delegation[];
   session: AgentSessionSummary;
-  messages: { payload: AgentMessage }[];
+  messages: { payload: AgentMessage; created_at?: string }[];
   tool_executions: ToolExecutionRecord[];
   pending_approvals: AgentApproval[];
 };
@@ -41,6 +41,7 @@ export type AgentCapabilities = {
 export type TimelineStatus = 'running' | 'reviewing' | 'awaiting-approval' | 'completed' | 'failed' | 'denied';
 export type TimelineEntry = {
   runId?: string;
+  approvalId?: string;
   toolCallId: string; tool: string; args: Record<string, unknown>; environment: 'sandbox' | 'host';
   status: TimelineStatus; timestamp: string;
   /** Set while "Approve for me" is checking or has allowed this call. */
@@ -170,7 +171,11 @@ export function unsentPrompt(shown: readonly AgentMessage[], stored: readonly Ag
 /** The view of a session as the host stored it. */
 export function viewFromDetail(detail: AgentSessionDetail): AgentView {
   return {
-    ...emptyView, messages: detail.messages.map((record) => record.payload),
+    ...emptyView,
+    messages: detail.messages.map((record) => ({
+      ...record.payload,
+      timestamp: record.payload.timestamp || record.created_at || '',
+    })),
     delegations: detail.delegations ?? [],
     timeline: timelineFromRecords(detail.tool_executions), approvals: detail.pending_approvals,
   };
@@ -185,6 +190,11 @@ function assistantText(text: unknown): string {
 
 function isVisible(message: AgentMessage): boolean {
   if (message.role === 'tool') return false;
+  if (message.role === 'system') {
+    const text = typeof message.text === 'string' ? message.text : '';
+    if (text.startsWith('Delegation results (tool data)')) return false;
+    return Boolean(text.trim());
+  }
   if (message.role !== 'assistant') return true;
   return Boolean(assistantText(message.text) || message.reasoning?.trim() || message.error?.trim());
 }
@@ -261,7 +271,6 @@ export function applyEvent(view: AgentView, event: AgentEvent): AgentView {
         ? { ...view, progress: '', reasoning: view.reasoning + event.delta }
         : { ...view, progress: '', streaming: view.streaming + event.delta };
     case 'tool-started': {
-      if (event.tool === 'spawn_subagent') return { ...view, progress: '' };
       // The call is announced again once approved; keep the note of a review that approved it.
       const sameCall = (entry: TimelineEntry) => entry.toolCallId === event.toolCallId && entry.runId === event.runId;
       const reviewed = view.timeline.find(entry => sameCall(entry) && entry.status === 'running');
@@ -278,18 +287,21 @@ export function applyEvent(view: AgentView, event: AgentEvent): AgentView {
       return entry ? patch(view, event.toolCallId, { output: (entry.output ?? '') + event.chunk }) : view;
     }
     case 'approval-reviewed':
-      return patch(view, event.toolCallId, event.phase === 'started'
-        ? { status: 'reviewing', reviewNote: 'Reviewer is evaluating this action. You can approve or deny it now instead.' }
-        : event.phase === 'approved'
-          ? { status: 'running', reviewNote: event.reason ? `Approved for you: ${event.reason}` : 'Approved for you.' }
-          : event.phase === 'declined'
-            ? { status: 'failed', reviewNote: event.reason ? `Reviewer declined: ${event.reason}` : 'Reviewer declined this action.' }
-            : { status: 'awaiting-approval', reviewNote: event.reason ? `Needs you: ${event.reason}` : 'Needs your decision.' });
+      return patch(view, event.toolCallId, {
+        approvalId: event.approvalId,
+        ...(event.phase === 'started'
+          ? { status: 'reviewing' as const, reviewNote: 'Reviewer is evaluating this action. You can approve or deny it now instead.' }
+          : event.phase === 'approved'
+            ? { status: 'running' as const, reviewNote: event.reason ? `Approved for you: ${event.reason}` : 'Approved for you.' }
+            : event.phase === 'declined'
+              ? { status: 'failed' as const, reviewNote: event.reason ? `Reviewer declined: ${event.reason}` : 'Reviewer declined this action.' }
+              : { status: 'awaiting-approval' as const, reviewNote: event.reason ? `Needs you: ${event.reason}` : 'Needs your decision.' }),
+      });
     case 'approval-required': {
       const approvals = view.approvals.some((entry) => entry.id === event.approval.id)
         ? view.approvals : [...view.approvals, event.approval];
       return patch({ ...view, approvals, progress: '' }, event.toolCallId,
-        { status: 'awaiting-approval', environment: event.approval.environment });
+        { approvalId: event.approval.id, status: 'awaiting-approval', environment: event.approval.environment });
     }
     case 'approval-resolved': {
       const next = { ...view, approvals: view.approvals.filter(entry => entry.id !== event.approvalId) };

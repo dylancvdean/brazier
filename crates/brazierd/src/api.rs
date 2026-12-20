@@ -15729,10 +15729,10 @@ mod tests {
                     assert_eq!(request["messages"].as_array().unwrap().last().unwrap()["content"], "The user denied this action.");
                     json!({"content":"The file was not written."})
                 } else {
-                    assert!(request["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "write"));
+                    assert!(request["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "bash"));
                     json!({"tool_calls":[{
-                        "index":0,"id":"call-write","type":"function",
-                        "function":{"name":"write","arguments":"{\"path\":\"hello.txt\",\"content\":\"hi\"}"}
+                        "index":0,"id":"call-bash","type":"function",
+                        "function":{"name":"bash","arguments":"{\"command\":\"printf hi > hello.txt\"}"}
                     }]})
                 };
                 let reason = if delta.get("tool_calls").is_some() { "tool_calls" } else { "stop" };
@@ -15932,10 +15932,10 @@ mod tests {
                 let delta = if messages.iter().any(|message| message["role"] == "tool") {
                     json!({"content":"The file was written."})
                 } else {
-                    assert!(request["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "write"));
+                    assert!(request["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "bash"));
                     json!({"tool_calls":[{
-                        "index":0,"id":"call-write","type":"function",
-                        "function":{"name":"write","arguments":"{\"path\":\"hello.txt\",\"content\":\"hi\"}"}
+                        "index":0,"id":"call-bash","type":"function",
+                        "function":{"name":"bash","arguments":"{\"command\":\"printf hi > hello.txt\"}"}
                     }]})
                 };
                 let reason = if delta.get("tool_calls").is_some() { "tool_calls" } else { "stop" };
@@ -16059,8 +16059,8 @@ mod tests {
                                 json!({"content":"The file was written."})
                             } else {
                                 json!({"tool_calls":[{
-                                    "index":0,"id":"call-write","type":"function",
-                                    "function":{"name":"write","arguments":"{\"path\":\"user-wins.txt\",\"content\":\"ok\"}"}
+                                    "index":0,"id":"call-bash","type":"function",
+                                    "function":{"name":"bash","arguments":"{\"command\":\"printf ok > user-wins.txt\"}"}
                                 }]})
                             };
                             let reason = if delta.get("tool_calls").is_some() { "tool_calls" } else { "stop" };
@@ -16224,8 +16224,8 @@ mod tests {
                     json!({"content":"I could not write the file because the reviewer declined it."})
                 } else {
                     json!({"tool_calls":[{
-                        "index":0,"id":"call-write","type":"function",
-                        "function":{"name":"write","arguments":"{\"path\":\"declined.txt\",\"content\":\"no\"}"}
+                        "index":0,"id":"call-bash","type":"function",
+                        "function":{"name":"bash","arguments":"{\"command\":\"printf no > declined.txt\"}"}
                     }]})
                 };
                 let reason = if delta.get("tool_calls").is_some() { "tool_calls" } else { "stop" };

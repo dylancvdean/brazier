@@ -53,6 +53,7 @@ test('opening a live daemon task only reads it', async () => {
       ? { data: [{ status: 'completed' }, { status }] } : detail, calls)(url, init);
     assert.deepEqual(await agentApi(fetch, credential).openSession('s', () => false), {
       detail, runningElsewhere: true, interrupted: false,
+      runs: [{ status: 'completed' }, { status }], liveRun: { status },
     });
     assert.deepEqual(calls.map(({ url, init }) => [new URL(url).pathname, init.method]), [
       ['/api/v1/agent/sessions/s', 'GET'], ['/api/v1/agent/sessions/s/runs', 'GET'],
@@ -71,6 +72,7 @@ test('opening a stale mobile task cleans up the legacy run and offers Continue',
   };
   assert.deepEqual(await agentApi(fetch, credential).openSession('s', () => false), {
     detail, runningElsewhere: false, interrupted: true,
+    runs: [{ status: 'completed' }], liveRun: undefined,
   });
   assert.deepEqual(calls.map(({ init }) => init.method), ['GET', 'GET', 'POST', 'GET']);
   assert.match(calls[2]!.url, /\/cancel\?legacy_only=true$/);

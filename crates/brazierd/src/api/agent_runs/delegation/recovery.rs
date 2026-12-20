@@ -113,9 +113,14 @@ impl Supervisor {
         if report.status != "completed" {
             return Ok("needs-review");
         }
-        current_auth(&self.state, &self.auth)
+        if let Err(error) = current_auth(&self.state, &self.auth)
             .await
-            .and_then(|a| require_inference(&a))?;
+            .and_then(|a| require_inference(&a))
+        {
+            report.status = "failed".into();
+            report.summary = error.message;
+            return Ok("needs-review");
+        }
         let _guard = self
             .state
             .agent_runs
@@ -123,11 +128,20 @@ impl Supervisor {
             .lock_owned()
             .await;
         let parent =
-            authorized_agent_session(&self.state, &self.auth, &self.parent_run.session_id).await?;
+            match authorized_agent_session(&self.state, &self.auth, &self.parent_run.session_id)
+                .await
+            {
+                Ok(parent) => parent,
+                Err(error) => {
+                    report.status = "failed".into();
+                    report.summary = error.message;
+                    return Ok("needs-review");
+                }
+            };
         if parent.workspace_path != self.source {
-            return Err(ApiError::conflict(
-                "Parent workspace changed before integration.",
-            ));
+            report.status = "failed".into();
+            report.summary = "Parent workspace changed before integration.".into();
+            return Ok("needs-review");
         }
         let paths = match agent_worktree::writer_patch(&writer).await {
             Ok(paths) => paths,
@@ -149,6 +163,7 @@ impl Supervisor {
         match agent_worktree::merge_writer(&writer).await {
             Ok(applied) => {
                 report.record_paths(applied.changed_paths);
+                report.merged = true;
                 if FsPath::new(&writer.path).exists() {
                     report.summary.push_str("\nFile changes merged. The private checkout was retained for its Git history or refs.");
                 } else {
@@ -417,7 +432,7 @@ fn registered_batch(assistant: &Value, rows: &[Value]) -> bool {
                         && matching
                             .iter()
                             .zip(batch.prompts)
-                            .all(|(row, task)| row["task"] == task)
+                            .all(|(row, task)| row["initialTask"] == task || row["task"] == task)
                 }
                 _ => false,
             })

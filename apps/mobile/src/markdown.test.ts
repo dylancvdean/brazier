@@ -52,3 +52,33 @@ test('a line of inline code in triple backticks is not a fence opener', () => {
     { type: 'paragraph', children: [{ type: 'text', text: 'after' }] },
   ]);
 });
+
+test('parses GFM pipe tables with alignments and inline formatting', () => {
+  const blocks = parseMarkdown([
+    '| Tool | Status | Count |',
+    '| :--- | :---: | ---: |',
+    '| `read` | **ok** | 3 |',
+    '| edit | done | 1 |',
+  ].join('\n'));
+  assert.deepEqual(blocks, [{
+    type: 'table',
+    headers: [
+      [{ type: 'text', text: 'Tool' }],
+      [{ type: 'text', text: 'Status' }],
+      [{ type: 'text', text: 'Count' }],
+    ],
+    alignments: ['left', 'center', 'right'],
+    rows: [
+      [
+        [{ type: 'code', text: 'read' }],
+        [{ type: 'strong', children: [{ type: 'text', text: 'ok' }] }],
+        [{ type: 'text', text: '3' }],
+      ],
+      [
+        [{ type: 'text', text: 'edit' }],
+        [{ type: 'text', text: 'done' }],
+        [{ type: 'text', text: '1' }],
+      ],
+    ],
+  }]);
+});

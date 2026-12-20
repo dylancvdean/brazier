@@ -4,12 +4,50 @@ export type Inline =
   | { type: 'strong' | 'em'; children: Inline[] }
   | { type: 'link'; href: string; children: Inline[] };
 
+export type TableAlign = 'left' | 'center' | 'right';
+
 export type Block =
   | { type: 'paragraph' | 'quote'; children: Inline[] }
   | { type: 'heading'; level: number; children: Inline[] }
   | { type: 'item'; marker: string; depth: number; children: Inline[] }
   | { type: 'code'; language: string; text: string }
+  | { type: 'table'; headers: Inline[][]; alignments: TableAlign[]; rows: Inline[][][] }
   | { type: 'rule' };
+
+function splitTableRow(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('|') && !trimmed.endsWith('\\|')) trimmed = trimmed.slice(0, -1);
+  const cells: string[] = [];
+  let current = '';
+  for (let i = 0; i < trimmed.length; i += 1) {
+    if (trimmed[i] === '\\' && trimmed[i + 1] === '|') {
+      current += '|';
+      i += 1;
+    } else if (trimmed[i] === '|') {
+      cells.push(current.trim());
+      current = '';
+    } else {
+      current += trimmed[i];
+    }
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function parseTableSeparator(line: string): TableAlign[] | null {
+  if (!line.includes('|')) return null;
+  const cells = splitTableRow(line);
+  if (cells.length === 0) return null;
+  const alignments: TableAlign[] = [];
+  for (const cell of cells) {
+    if (!/^:?-{3,}:?$/.test(cell)) return null;
+    if (cell.startsWith(':') && cell.endsWith(':')) alignments.push('center');
+    else if (cell.endsWith(':')) alignments.push('right');
+    else alignments.push('left');
+  }
+  return alignments;
+}
 
 const inlinePattern = /(`+)([\s\S]+?)\1|\*\*([\s\S]+?)\*\*|__([\s\S]+?)__|\*([^*\s][^*]*?)\*|\b_([^_\s][^_]*?)_\b|\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)/;
 
@@ -57,7 +95,24 @@ export function parseMarkdown(source: string): Block[] {
     const item = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(line);
     const quote = /^\s*>\s?(.*)$/.exec(line);
     if (!line.trim()) flush();
-    else if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { flush(); blocks.push({ type: 'rule' }); }
+    else if (line.includes('|') && i + 1 < lines.length) {
+      const alignments = parseTableSeparator(lines[i + 1]);
+      const headerCells = alignments ? splitTableRow(line) : null;
+      if (alignments && headerCells && headerCells.length === alignments.length) {
+        flush();
+        const headers = headerCells.map(parseInline);
+        const rows: Inline[][][] = [];
+        for (i += 2; i < lines.length && lines[i].trim() && lines[i].includes('|'); i += 1) {
+          const cells = splitTableRow(lines[i]);
+          const normalized = Array.from({ length: alignments.length }, (_, col) => parseInline(cells[col] ?? ''));
+          rows.push(normalized);
+        }
+        i -= 1;
+        blocks.push({ type: 'table', headers, alignments, rows });
+        continue;
+      }
+      paragraph.push(line);
+    } else if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { flush(); blocks.push({ type: 'rule' }); }
     else if (heading) { flush(); blocks.push({ type: 'heading', level: heading[1].length, children: parseInline(heading[2]) }); }
     else if (item) {
       flush();

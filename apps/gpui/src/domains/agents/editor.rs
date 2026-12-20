@@ -373,34 +373,47 @@ impl Desktop {
             return div();
         }
         let busy = !self.can_change_agent_model();
+        let is_subagent = self.agent_is_subagent();
         let worktree = &session["runtime_metadata"]["worktree"];
         let source = worktree["source_path"].as_str().or_else(|| session["workspace_path"].as_str());
         let mut permissions = row().w_full().items_center().gap(px(space::XS)).flex_wrap();
         if let Some(mode) = session["permission_mode"].as_str() {
-            permissions = permissions.child(caption("Session permissions", cx));
-            permissions = permissions.child(self.permission_selector(mode, cx));
+            if is_subagent {
+                permissions = permissions.child(caption(
+                    format!("Subagent · {} permissions (inherited)", mode),
+                    cx,
+                ));
+            } else {
+                permissions = permissions.child(caption("Session permissions", cx));
+                permissions = permissions.child(self.permission_selector(mode, cx));
+            }
         }
         permissions = permissions
             .child(div().flex_1())
             .child(self.agent_team_toggle(cx));
         let key = id.to_owned();
-        let mut workspace_controls = row().gap(px(space::SM)).flex_wrap()
-            .child(control("agent-session-prompt", "System prompt", false, cx)
-                .disabled(busy || source.is_none())
-                .on_click(cx.listener(|view, _, window, cx| view.open_agent_prompt(window, cx))),
-        );
-        if let Some(source) = source {
+        let mut workspace_controls = row().gap(px(space::SM)).flex_wrap();
+        if !is_subagent {
             workspace_controls = workspace_controls.child(
-                control("agent-session-worktree", if worktree.is_object() { "Worktree details" } else { "Isolate in a worktree" }, false, cx)
-                    .disabled(busy)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if view.panel["session"]["runtime_metadata"]["worktree"].is_object() {
-                            view.inspect_agent_worktree(key.clone(), window, cx);
-                        } else {
-                            view.patch_agent_session(key.clone(), json!({"confine_to_worktree":true}), window, cx);
-                        }
-                    })),
+                control("agent-session-prompt", "System prompt", false, cx)
+                    .disabled(busy || source.is_none())
+                    .on_click(cx.listener(|view, _, window, cx| view.open_agent_prompt(window, cx))),
             );
+        }
+        if let Some(source) = source {
+            if !is_subagent {
+                workspace_controls = workspace_controls.child(
+                    control("agent-session-worktree", if worktree.is_object() { "Worktree details" } else { "Isolate in a worktree" }, false, cx)
+                        .disabled(busy)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if view.panel["session"]["runtime_metadata"]["worktree"].is_object() {
+                                view.inspect_agent_worktree(key.clone(), window, cx);
+                            } else {
+                                view.patch_agent_session(key.clone(), json!({"confine_to_worktree":true}), window, cx);
+                            }
+                        })),
+                );
+            }
             workspace_controls = workspace_controls.child(
                 caption(source.to_owned(), cx).max_w(px(320.)).truncate(),
             );

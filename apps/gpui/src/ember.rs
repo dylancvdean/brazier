@@ -647,6 +647,26 @@ pub fn list_button(id: impl Into<ElementId>, title: String, active: bool, cx: &A
     list_button_content(id, title.clone(), active, cx).tooltip(title)
 }
 
+/// Neutral hover for inactive ghost buttons and stable accent styling for
+/// selected rows/toggles, avoiding `gpui-component`'s default `Ghost`
+/// accent-on-hover and `.toggled()` hover-inversion.
+pub fn ghost_variant(active: bool, cx: &App) -> ButtonCustomVariant {
+    let theme = cx.theme();
+    if active {
+        ButtonCustomVariant::new(cx)
+            .color(theme.accent)
+            .foreground(theme.primary)
+            .hover(theme.accent)
+            .active(theme.accent)
+    } else {
+        ButtonCustomVariant::new(cx)
+            .color(theme.transparent)
+            .foreground(theme.foreground)
+            .hover(theme.foreground.opacity(0.08))
+            .active(theme.foreground.opacity(0.14))
+    }
+}
+
 pub fn list_button_content(
     id: impl Into<ElementId>,
     title: String,
@@ -654,7 +674,7 @@ pub fn list_button_content(
     cx: &App,
 ) -> Button {
     button(id)
-        .ghost()
+        .custom(ghost_variant(active, cx))
         .cursor_pointer()
         .w_full()
         .min_w_0()
@@ -662,16 +682,6 @@ pub fn list_button_content(
         .px(px(10.))
         .toggled(active)
         .accessibility_label(title.clone())
-        // Keep the selected fill on hover so the active row doesn't flash to neutral.
-        .when(active, |b| {
-            b.custom(
-                ButtonCustomVariant::new(cx)
-                    .color(cx.theme().accent)
-                    .foreground(cx.theme().primary)
-                    .hover(cx.theme().accent)
-                    .active(cx.theme().accent),
-            )
-        })
         .child(
             div()
                 .flex_1()

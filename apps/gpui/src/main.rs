@@ -265,6 +265,7 @@ struct Desktop {
     agent_stream_cursor: i64,
     agent_live_text: String,
     agent_live_reasoning: String,
+    agent_thinking_timer: brazier_protocol::thinking::ThinkingTimer,
     agent_progress: Option<String>,
     agent_outcome: Option<String>,
     agent_scroll: ScrollHandle,
@@ -1165,7 +1166,25 @@ impl Desktop {
                                 if tick.is_multiple_of(5)
                                     || view.panel["runs"].as_array().is_some_and(|runs| {
                                         runs.iter().any(session::active_run)
-                                    }) =>
+                                    })
+                                    || (tick.is_multiple_of(2)
+                                        && view.panel["session"]["runtime_metadata"]
+                                            ["parent_session_id"]
+                                            .as_str()
+                                            .is_some_and(|parent_id| {
+                                                view.agent_sessions.iter().any(|s| {
+                                                    s["id"] == parent_id
+                                                        && matches!(
+                                                            text(&s["last_run_status"]).as_str(),
+                                                            "running" | "awaiting-approval"
+                                                        )
+                                                }) || view.agent_subagents.iter().any(|c| {
+                                                    matches!(
+                                                        text(&c["status"]).as_str(),
+                                                        "queued" | "running" | "awaiting-approval"
+                                                    )
+                                                })
+                                            })) =>
                             {
                                 Poll::Agent(id.clone())
                             }
@@ -1245,6 +1264,7 @@ impl Desktop {
             agent_stream_cursor: 0,
             agent_live_text: String::new(),
             agent_live_reasoning: String::new(),
+            agent_thinking_timer: Default::default(),
             agent_progress: None,
             agent_outcome: None,
             agent_scroll: ScrollHandle::new(),
@@ -2192,11 +2212,22 @@ impl Desktop {
         {
             session["last_run_status"] = json!(status);
         } else {
-            self.agent_sessions.push(json!({
-                "id": id,
-                "title": "Agent task",
-                "last_run_status": status,
-            }));
+            let is_subagent = (matches!(&self.page, Page::Agent(current) if current == id)
+                && (self.panel["session"]["runtime_metadata"]["kind"] == "subagent"
+                    || self.panel["session"]["runtime_metadata"]["parent_session_id"]
+                        .as_str()
+                        .is_some()))
+                || self
+                    .agent_subagents
+                    .iter()
+                    .any(|child| child["childSessionId"] == id);
+            if !is_subagent {
+                self.agent_sessions.push(json!({
+                    "id": id,
+                    "title": "Agent task",
+                    "last_run_status": status,
+                }));
+            }
         }
         if matches!(&self.page, Page::Agent(current) if current == id) {
             self.panel["session"]["last_run_status"] = json!(status);
@@ -2311,9 +2342,11 @@ impl Desktop {
             "text-delta" => {
                 let delta = text(&event["delta"]);
                 if event["channel"] == "reasoning" {
+                    self.agent_thinking_timer.start();
                     self.agent_live_reasoning.push_str(&delta);
                     self.push_agent_live_text("reasoning", &delta);
                 } else {
+                    self.agent_thinking_timer.pause();
                     self.agent_live_text.push_str(&delta);
                     self.push_agent_live_text("text", &delta);
                 }
@@ -2331,10 +2364,25 @@ impl Desktop {
                 }
             }
             "message-committed" => {
-                if event["message"]["role"] == "assistant" {
-                    self.agent_live_text.clear();
-                    self.agent_live_reasoning.clear();
-                    self.agent_live_blocks.clear();
+                if let Some(msg) = event.get("message").filter(|m| m.is_object()) {
+                    if let Some(list) = self.panel["data"].as_array_mut() {
+                        let role = msg["role"].as_str().unwrap_or_default();
+                        let duplicate = list.last().is_some_and(|last| {
+                            last["role"] == role
+                                && last["payload"]["text"] == msg["text"]
+                                && last["payload"]["toolCalls"] == msg["toolCalls"]
+                                && last["payload"]["toolCallId"] == msg["toolCallId"]
+                        });
+                        if !duplicate {
+                            list.push(json!({ "role": role, "payload": msg }));
+                        }
+                    }
+                    if msg["role"] == "assistant" {
+                        self.agent_live_text.clear();
+                        self.agent_live_reasoning.clear();
+                        self.agent_live_blocks.clear();
+                        self.agent_thinking_timer = Default::default();
+                    }
                 }
             }
             "compacted" => {
@@ -2457,9 +2505,10 @@ impl Desktop {
                 self.upsert_agent_subagent(&event, &kind);
             }
             "tool-started" => {
+                self.agent_thinking_timer.pause();
                 self.agent_progress = None;
                 let call_id = text(&event["toolCallId"]);
-                if !call_id.is_empty() && event["tool"] != "spawn_subagent" {
+                if !call_id.is_empty() {
                     if let Some(outputs) = self.panel["tool_executions"].as_array_mut() {
                         let entry = outputs.iter_mut().find(|output| {
                             output["tool_call_id"] == call_id && output["run_id"] == run
@@ -2543,6 +2592,7 @@ impl Desktop {
             "run-completed" | "run-failed" | "run-cancelled" | "run-interrupted" => {
                 self.agent_live_text.clear();
                 self.agent_live_reasoning.clear();
+                self.agent_thinking_timer = Default::default();
                 self.agent_progress = None;
                 self.agent_live_blocks.clear();
                 let summary = text(&event["summary"]);
@@ -5240,6 +5290,7 @@ impl Desktop {
                         self.abort_agent_stream();
                         self.agent_live_text.clear();
                         self.agent_live_reasoning.clear();
+                        self.agent_thinking_timer = Default::default();
                         self.agent_progress = None;
                         self.agent_outcome = None;
                         self.agent_live_blocks.clear();
@@ -5248,6 +5299,7 @@ impl Desktop {
                         self.agent_expanded_subagents.clear();
                         self.agent_run_summary = None;
                         self.agent_stream_cursor = 0;
+                        self.agent_scroll_to_bottom();
                     }
                     self.restore_agent_delegations(&data);
                 }

@@ -59,6 +59,7 @@ pub(crate) fn parallel_tools(model: &str) -> bool {
     .any(|family| model.contains(family))
 }
 
+#[cfg(test)]
 pub(crate) fn tool_waves<T>(mut calls: &[T], concurrent: impl Fn(&T) -> bool) -> Vec<&[T]> {
     let mut waves = Vec::new();
     while !calls.is_empty() {
@@ -67,6 +68,30 @@ pub(crate) fn tool_waves<T>(mut calls: &[T], concurrent: impl Fn(&T) -> bool) ->
             .take_while(|call| concurrent(call))
             .count()
             .max(1);
+        let (wave, remaining) = calls.split_at(end);
+        waves.push(wave);
+        calls = remaining;
+    }
+    waves
+}
+
+/// Partition calls into sequential waves while grouping consecutive calls that
+/// belong to the same concurrent cohort (for example, keeping `spawn_subagent`
+/// calls in their own wave separate from `wait_agent`, `list_agents`, or `read`).
+pub(crate) fn tool_waves_by_group<T, G: PartialEq>(
+    mut calls: &[T],
+    group: impl Fn(&T) -> Option<G>,
+) -> Vec<&[T]> {
+    let mut waves = Vec::new();
+    while !calls.is_empty() {
+        let end = match group(&calls[0]) {
+            Some(first) => calls
+                .iter()
+                .take_while(|call| group(call).as_ref() == Some(&first))
+                .count()
+                .max(1),
+            None => 1,
+        };
         let (wave, remaining) = calls.split_at(end);
         waves.push(wave);
         calls = remaining;
@@ -100,7 +125,7 @@ fn parallel_tools_capability_only_controls_concurrent_waves() {
 
 #[derive(Default)]
 pub(crate) struct LoopGuard {
-    outcomes: HashMap<(String, bool, u64), u32>,
+    outcomes: HashMap<String, (bool, u64, u32)>,
     latest: HashMap<String, u32>,
     error_streak: Option<((String, bool, u64), u32)>,
     blocked: HashSet<String>,
@@ -144,9 +169,19 @@ impl LoopGuard {
             (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
         });
         let outcome = (key.clone(), error, digest);
-        let count = self.outcomes.entry(outcome.clone()).or_default();
-        *count += 1;
-        self.latest.insert(key, *count);
+        let count = match self.outcomes.get_mut(&key) {
+            Some((prev_error, prev_digest, prev_count))
+                if *prev_error == error && *prev_digest == digest =>
+            {
+                *prev_count += 1;
+                *prev_count
+            }
+            _ => {
+                self.outcomes.insert(key.clone(), (error, digest, 1));
+                1
+            }
+        };
+        self.latest.insert(key, count);
         self.error_streak = if !error {
             None
         } else {
@@ -157,7 +192,7 @@ impl LoopGuard {
                 .map_or(1, |(_, count)| count + 1);
             Some((outcome, streak))
         };
-        if *count < 3 {
+        if count < 3 {
             output.to_owned()
         } else {
             format!(

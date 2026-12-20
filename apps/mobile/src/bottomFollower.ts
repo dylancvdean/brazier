@@ -14,7 +14,7 @@ export function createBottomFollower() {
   return {
     following: () => stuck,
     /** The reader sent a message or opened another transcript. */
-    follow: () => { stuck = true; },
+    follow: () => { stuck = true; previous = 0; },
     scrolled: ({ top, contentHeight, viewHeight }: ScrollMetrics) => {
       if (contentHeight - top - viewHeight < STICK_THRESHOLD) stuck = true;
       else if (top < previous) stuck = false;

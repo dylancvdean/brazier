@@ -19,7 +19,12 @@ pub async fn is_git_root(path: &Path) -> bool {
     let Ok(root) = git(path, &["rev-parse", "--show-toplevel"]).await else {
         return false;
     };
-    matches!((path.canonicalize(), Path::new(&root).canonicalize()), (Ok(a), Ok(b)) if a == b)
+    if !matches!((path.canonicalize(), Path::new(&root).canonicalize()), (Ok(a), Ok(b)) if a == b) {
+        return false;
+    }
+    // Unborn repositories (e.g. fresh `git init` with no commits) cannot
+    // snapshot HEAD into a private writer checkout yet.
+    git(path, &["rev-parse", "--verify", "HEAD"]).await.is_ok()
 }
 
 // Serialize snapshots and applies across worker processes. The OS releases

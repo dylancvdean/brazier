@@ -397,7 +397,7 @@ impl Default for InheritedDefaults {
             capability_tools: None,
             capability_computer_use: None,
             max_subagents: 2,
-            parallel_subagents: false,
+            parallel_subagents: true,
         }
     }
 }
@@ -485,7 +485,7 @@ pub(crate) fn inherited_defaults(
         capability_tools,
         capability_computer_use,
         max_subagents: 2,
-        parallel_subagents: false,
+        parallel_subagents: true,
     }
 }
 

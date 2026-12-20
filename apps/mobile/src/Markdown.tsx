@@ -18,6 +18,11 @@ export function Markdown({ text }: { text: string }) {
     rule: { height: StyleSheet.hairlineWidth, backgroundColor: p.line, marginVertical: 4 },
     item: { flexDirection: 'row', gap: 8 },
     marker: { fontSize: 16, lineHeight: 24, color: p.muted, minWidth: 14 },
+    tableWrap: { borderRadius: 10, borderWidth: 1, borderColor: p.line, backgroundColor: p.panel, overflow: 'hidden' },
+    tableRow: { flexDirection: 'row', borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: p.line },
+    tableHeaderRow: { backgroundColor: p.raised },
+    tableCell: { minWidth: 96, maxWidth: 240, paddingHorizontal: 10, paddingVertical: 8, borderRightWidth: StyleSheet.hairlineWidth, borderRightColor: p.line },
+    tableCellText: { fontSize: 14, lineHeight: 20, color: p.text },
   }), [p]);
 
   const inline = (nodes: Inline[], prefix: string) => nodes.map((node, index) => {
@@ -40,6 +45,32 @@ export function Markdown({ text }: { text: string }) {
       if (block.type === 'code') {
         return <ScrollView key={key} horizontal style={styles.pre}>
           <Text selectable style={styles.preText}>{block.text}</Text>
+        </ScrollView>;
+      }
+      if (block.type === 'table') {
+        return <ScrollView key={key} horizontal style={styles.tableWrap}>
+          <View>
+            <View style={[styles.tableRow, styles.tableHeaderRow]}>
+              {block.headers.map((cell, col) => (
+                <View key={`${key}.h.${col}`} style={[styles.tableCell, col === block.headers.length - 1 && { borderRightWidth: 0 }]}>
+                  <Text selectable style={[styles.tableCellText, { fontWeight: '700', textAlign: block.alignments[col] }]}>
+                    {inline(cell, `${key}.h.${col}`)}
+                  </Text>
+                </View>
+              ))}
+            </View>
+            {block.rows.map((row, rowIndex) => (
+              <View key={`${key}.r.${rowIndex}`} style={[styles.tableRow, rowIndex === block.rows.length - 1 && { borderBottomWidth: 0 }]}>
+                {row.map((cell, col) => (
+                  <View key={`${key}.r.${rowIndex}.${col}`} style={[styles.tableCell, col === row.length - 1 && { borderRightWidth: 0 }]}>
+                    <Text selectable style={[styles.tableCellText, { textAlign: block.alignments[col] }]}>
+                      {inline(cell, `${key}.r.${rowIndex}.${col}`)}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            ))}
+          </View>
         </ScrollView>;
       }
       if (block.type === 'heading') {

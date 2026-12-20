@@ -1,5 +1,5 @@
 /** Destinations a completion notification tap can navigate directly to. */
-export type NotificationScreen = 'chat' | 'generate' | 'zots';
+export type NotificationScreen = 'chat' | 'generate' | 'zots' | 'agent';
 
 /** Deep-link target attached to a background completion notification. */
 export type NotificationTarget = {
@@ -39,7 +39,7 @@ export type WaitNativeModule = {
 
 export const NOTIFICATION_TAP_EVENT = 'BrazierBackgroundWaitNotificationTap';
 
-const VALID_SCREENS = new Set<NotificationScreen>(['chat', 'generate', 'zots']);
+const VALID_SCREENS = new Set<NotificationScreen>(['chat', 'generate', 'zots', 'agent']);
 
 export function parseNotificationTarget(raw: unknown): NotificationTarget | null {
   if (!raw || typeof raw !== 'object') return null;

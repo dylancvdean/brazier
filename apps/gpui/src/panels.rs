@@ -662,7 +662,7 @@ impl Desktop {
             let sidebar_running =
                 computer_page && (item["status"] == "running" || item["running"] == true);
             let row_button = crate::ember::button(("history-item", i))
-                .ghost()
+                .custom(crate::ember::ghost_variant(active, cx))
                 .cursor_pointer()
                 .w_full()
                 .h(px(if detail.is_empty() {
@@ -672,9 +672,6 @@ impl Desktop {
                 }))
                 .px(px(8.))
                 .rounded(px(radius::CONTROL))
-                .when(active, |b| {
-                    b.bg(cx.theme().accent).text_color(cx.theme().primary)
-                })
                 .toggled(active)
                 .tooltip(label.clone())
                 .accessibility_label(label.clone())
@@ -878,7 +875,7 @@ impl Desktop {
             .gap_1()
             .child(
                 crate::ember::button(("history-item", i))
-                    .ghost()
+                    .custom(crate::ember::ghost_variant(active, cx))
                     .cursor_pointer()
                     .flex_1()
                     .min_w_0()
@@ -889,9 +886,6 @@ impl Desktop {
                     }))
                     .px(px(8.))
                     .rounded(px(radius::CONTROL))
-                    .when(active, |b| {
-                        b.bg(cx.theme().accent).text_color(cx.theme().primary)
-                    })
                     .toggled(active)
                     .tooltip(label.clone())
                     .accessibility_label(label.clone())
@@ -1018,8 +1012,12 @@ impl Desktop {
     }
 
     pub(crate) fn workspace_scroll(&self) -> Stateful<Div> {
+        let scroll_id: SharedString = match &self.page {
+            Page::Agent(id) => format!("agent-scroll-{id}").into(),
+            _ => self.page.label().into(),
+        };
         column()
-            .id(self.page.label())
+            .id(scroll_id)
             .when(self.page == Page::Generate, |body| {
                 body.track_scroll(&self.generation.scroll)
             })

@@ -201,7 +201,12 @@ impl Desktop {
             .id("thread")
             .track_scroll(&self.scroll)
             .overflow_y_scroll()
-            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+            .on_scroll(cx.listener(|v, _, _, cx| {
+                if !v.is_near_bottom() {
+                    v.follow_stream = false;
+                }
+                cx.notify();
+            }))
             .flex_1()
             .min_h_0()
             .items_center()
@@ -1051,6 +1056,7 @@ impl Desktop {
                                         .border_1()
                                         .border_color(cx.theme().input)
                                         .on_click(cx.listener(|v, _, _, cx| {
+                                            v.follow_stream = true;
                                             v.scroll.scroll_to_bottom();
                                             cx.notify();
                                         })),
@@ -1227,10 +1233,8 @@ impl Desktop {
                         } else {
                             "Tools and memory".to_owned()
                         })
+                        .custom(crate::ember::ghost_variant(tools > 0, cx))
                         .toggled(tools > 0)
-                        .when(tools > 0, |b| {
-                            b.bg(cx.theme().accent).text_color(cx.theme().primary)
-                        })
                         .on_click(cx.listener(|v, _, w, cx| {
                             v.loading_page = None;
                             v.tools_request = true;
@@ -1269,9 +1273,14 @@ impl Desktop {
                     .iter()
                     .find(|c| c.0 == current)
                     .map_or_else(|| "Default".to_owned(), |c| c.1.clone());
+                let thinking_active = current.0 == Some(true)
+                    || current
+                        .2
+                        .as_deref()
+                        .is_some_and(|e| !matches!(e, "off" | "none"));
                 bar.child(
                     crate::ember::button("thinking")
-                        .ghost()
+                        .custom(crate::ember::ghost_variant(thinking_active, cx))
                         .h(px(CONTROL_HEIGHT))
                         .child(Icon::new(Glyph::Brain).small())
                         .child(if current.0.is_none() && current.2.is_none() {
@@ -1280,7 +1289,7 @@ impl Desktop {
                             label.clone()
                         })
                         .tooltip(format!("Thinking · {label}"))
-                        .toggled(current.0 == Some(true) || current.2.as_deref().is_some_and(|e| !matches!(e, "off" | "none")))
+                        .toggled(thinking_active)
                         .disabled(self.busy)
                         .dropdown_menu(move |mut menu, _, _| {
                             for (value, _, label) in choices.iter().cloned() {

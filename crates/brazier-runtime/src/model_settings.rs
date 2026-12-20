@@ -581,12 +581,12 @@ pub const DEFAULT_MAX_SUBAGENTS: u32 = 2;
 
 /// llama-server `--parallel` slots for a text profile.
 ///
-/// Off (default): 1. On: `1 + max_subagents` so the parent plus concurrent
-/// children can share continuous batching.
+/// On (default): `1 + max_subagents` so the parent plus concurrent children can
+/// share continuous batching. Off: 1.
 pub fn llama_parallel_slots(profile: Option<&TextProfile>) -> u32 {
     let enabled = profile
         .and_then(|profile| profile.parallel_subagents)
-        .unwrap_or(false);
+        .unwrap_or(true);
     if !enabled {
         return 1;
     }
@@ -595,6 +595,18 @@ pub fn llama_parallel_slots(profile: Option<&TextProfile>) -> u32 {
         .unwrap_or(DEFAULT_MAX_SUBAGENTS)
         .clamp(1, 8);
     1 + max
+}
+
+/// Adaptive MTP draft token lookahead based on the number of concurrent agent
+/// slots. Single-stream generation benefits from deeper lookahead, while
+/// multi-agent continuous batching already increases compute utilization and
+/// performs better with shorter draft lengths.
+pub fn adaptive_mtp_draft_tokens(slots: u32) -> u8 {
+    match slots {
+        0 | 1 => 3,
+        2 => 2,
+        _ => 1,
+    }
 }
 
 fn validate_diffusion(profile: &DiffusionProfile) -> anyhow::Result<()> {
@@ -1200,7 +1212,7 @@ mod tests {
 
     #[test]
     fn llama_parallel_slots_follow_the_toggle_and_max() {
-        assert_eq!(llama_parallel_slots(None), 1);
+        assert_eq!(llama_parallel_slots(None), 1 + DEFAULT_MAX_SUBAGENTS);
         assert_eq!(
             llama_parallel_slots(Some(&TextProfile {
                 parallel_subagents: Some(false),
@@ -1224,6 +1236,10 @@ mod tests {
             })),
             5
         );
+        assert_eq!(adaptive_mtp_draft_tokens(1), 3);
+        assert_eq!(adaptive_mtp_draft_tokens(2), 2);
+        assert_eq!(adaptive_mtp_draft_tokens(3), 1);
+        assert_eq!(adaptive_mtp_draft_tokens(5), 1);
     }
 
     /// A settings file that has drifted out of range must not stop the daemon

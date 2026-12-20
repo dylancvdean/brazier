@@ -1299,13 +1299,14 @@ pub fn system_prompt_components(
              the same call."
         }
         AgentPermissionMode::ApproveForMe => {
-            "Writes, command execution, network access, and anything outside the workspace need \
-             approval. A reviewer checks each request against the user's instructions and may \
-             approve sandboxed, non-destructive actions; the user can still approve or deny any \
-             action while the reviewer is checking. If the reviewer declines an action, or it \
-             cannot be reviewed, the call comes back refused instead of waiting for the user. \
-             A refusal is final for that action: do not retry it, rephrase it, or appeal it; \
-             adapt or explain the blocker."
+            "Sandboxed reads and file edits inside the workspace run automatically. Command \
+             execution, network access, destructive actions, and anything outside the workspace \
+             need approval. A reviewer checks eligible requests (including sandboxed network \
+             commands and web search/fetch) against the user's instructions and may approve \
+             non-destructive actions; the user can still approve or deny any action while the \
+             reviewer is checking. If the reviewer declines an action, or it cannot be reviewed, \
+             the call comes back refused instead of waiting for the user. A refusal is final for \
+             that action: do not retry it, rephrase it, or appeal it; adapt or explain the blocker."
         }
         AgentPermissionMode::SandboxOnly => {
             "Sandboxed work runs without prompts. Anything that would leave the workspace or the \

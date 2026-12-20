@@ -208,6 +208,7 @@ impl Job {
                 A::Dictate(_) | A::Transcribe(_) => JobKind::Dictate,
                 A::Run(..)
                 | A::CancelRun(..)
+                | A::ManageSubagent { .. }
                 | A::CreateAgent(..)
                 | A::Decide(..)
                 | A::Resume(..)

@@ -161,6 +161,13 @@ pub enum Action {
     EnableZot(String),
     Run(String, String, Vec<String>),
     CancelRun(String, String),
+    ManageSubagent {
+        parent_session: String,
+        parent_run: String,
+        child_session: String,
+        child_run: Option<String>,
+        message: Option<String>,
+    },
     Generate(String, String, Value, crate::domains::generate::References),
     CancelGenerate,
     DeleteGeneration(String),

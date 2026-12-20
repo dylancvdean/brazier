@@ -959,19 +959,14 @@ impl Desktop {
             let active = i == selected;
             list = list.child(
                 crate::ember::button(("slash", i))
-                    .ghost()
+                    .custom(crate::ember::ghost_variant(active, cx))
                     .w_full()
                     .h(px(30.))
                     .px_2()
                     .rounded(px(radius::CONTROL))
                     .cursor_pointer()
                     .toggled(active)
-                    .when(active, |b| {
-                        b.bg(cx.theme().accent)
-                            .text_color(cx.theme().primary)
-                            .border_1()
-                            .border_color(cx.theme().ring)
-                    })
+                    .when(active, |b| b.border_1().border_color(cx.theme().ring))
                     .accessibility_label(cmd.name)
                     .on_click(cx.listener(move |v, _, window, cx| {
                         let draft = v.draft.read(cx).value().to_string();

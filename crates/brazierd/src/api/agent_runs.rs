@@ -137,6 +137,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route(RUN, get(read))
         .route("/api/v1/agent/sessions/{session_id}/compact", post(compact))
         .route(&format!("{RUN}/events"), get(events))
+        .route(&format!("{RUN}/wait"), get(wait_run))
         .route(&format!("{RUN}/cancel"), post(cancel))
         .route(
             &format!("{RUN}/delegations/{{child_id}}"),
@@ -356,6 +357,53 @@ struct Cursor {
     after: Option<i64>,
 }
 
+#[derive(Deserialize)]
+struct WaitQuery {
+    wait: Option<u64>,
+}
+
+async fn wait_run(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path((session_id, run_id)): Path<(String, String)>,
+    Query(query): Query<WaitQuery>,
+) -> ApiResult<Json<Value>> {
+    let run = authorized_run(&state, &auth, &session_id, &run_id).await?;
+    let Some(seconds) = query.wait else {
+        return Ok(Json(json!({ "active": run.is_live() })));
+    };
+    if !run.is_live() {
+        return Ok(Json(json!({ "active": false })));
+    }
+    let deadline = Instant::now() + Duration::from_secs(seconds.min(3600));
+    loop {
+        let changed = state.agent_runs.changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if current_auth(&state, &auth).await.is_err()
+            || state.agent_runs.close_streams.load(Ordering::Acquire)
+        {
+            return Ok(Json(json!({ "active": false })));
+        }
+        let Some(current) = state
+            .db
+            .agent_run(&session_id, &run_id)
+            .await
+            .map_err(ApiError::internal)?
+        else {
+            return Ok(Json(json!({ "active": false })));
+        };
+        if !current.is_live() {
+            return Ok(Json(json!({ "active": false })));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(Json(json!({ "active": true })));
+        }
+        let _ = tokio::time::timeout(remaining.min(Duration::from_secs(5)), changed).await;
+    }
+}
+
 async fn events(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -364,19 +412,30 @@ async fn events(
     headers: HeaderMap,
 ) -> ApiResult<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>> {
     authorized_run(&state, &auth, &session_id, &run_id).await?;
-    let mut after = match headers.get("last-event-id") {
-        Some(value) => value
-            .to_str()
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .ok_or_else(|| ApiError::bad_request("Last-Event-ID must be an integer."))?,
-        None => query.after.unwrap_or_default(),
+    let query_after = query.after.unwrap_or_default();
+    let header_after = match headers.get("last-event-id") {
+        Some(value) => {
+            let text = value
+                .to_str()
+                .map_err(|_| ApiError::bad_request("Last-Event-ID must be an integer."))?
+                .trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some(
+                    text.parse::<i64>()
+                        .map_err(|_| ApiError::bad_request("Last-Event-ID must be an integer."))?,
+                )
+            }
+        }
+        None => None,
     };
-    if after < 0 {
+    if query_after < 0 || header_after.is_some_and(|n| n < 0) {
         return Err(ApiError::bad_request(
             "The event cursor cannot be negative.",
         ));
     }
+    let mut after = header_after.map_or(query_after, |header| header.max(query_after));
     let stream = stream! {
         loop {
             let changed = state.agent_runs.changed.notified();
@@ -406,18 +465,26 @@ async fn events(
                 let _ = tokio::time::timeout(Duration::from_secs(1), changed).await;
                 continue;
             }
+            let start_after = after;
             for row in rows {
-                let (Some(kind), Some(seq)) = (row["type"].as_str(), row["sequence"].as_i64())
-                else {
-                    tracing::warn!(%run_id, "skipping malformed durable agent event");
+                let Some(seq) = row["sequence"].as_i64() else {
+                    tracing::warn!(%run_id, "skipping malformed durable agent event without sequence");
                     continue;
                 };
-                after = seq;
+                after = after.max(seq);
+                let Some(kind) = row["type"].as_str() else {
+                    tracing::warn!(%run_id, seq, "skipping malformed durable agent event without type");
+                    continue;
+                };
                 yield Ok(Event::default().id(after.to_string()).event(kind).data(row.to_string()));
+            }
+            if after == start_after {
+                tracing::error!(%run_id, after, "aborting SSE replay after non-advancing event batch");
+                break;
             }
         }
     };
-    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(10))))
 }
 
 async fn cancel(
@@ -768,15 +835,11 @@ impl Runner<'_> {
             ],
             "stream": true,
             "brazier_mode": "agent",
-            "llama_slot": self.delegation.as_ref().map_or(0, |d| d.slot),
             "max_tokens": max_tokens,
             "temperature": 0.2,
             "enable_reasoning": false,
             "skip_profile_system_prompt": true,
         }))?;
-        if let Some(child) = &self.delegation {
-            child.charge(self.state, system.len() + text.len()).await?;
-        }
         let mut tokens = queued_model_stream(self.state, &self.auth.user_id, request, true)
             .await
             .map_err(|error| anyhow::anyhow!(error.message))?;
@@ -1080,18 +1143,19 @@ impl Runner<'_> {
         if delta.is_empty() {
             return Ok(());
         }
-        // A parent may draft an answer before collecting its background work.
-        // Hold that draft so clients never display two conflicting final answers.
-        if channel == "reasoning" || !self.team.has_unread() {
-            self.emit_event("text-delta", json!({"channel":channel, "delta":delta}))
-                .await?;
-        }
         if channel == "reasoning" {
             self.reasoning_started.get_or_insert_with(Instant::now);
             self.live_reasoning.push_str(delta);
         } else {
             self.pause_reasoning_timer();
             self.live_text.push_str(delta);
+        }
+        // A parent may draft an answer before collecting its background work.
+        // Hold both text and reasoning deltas so clients never display a
+        // discarded draft or leak stale reasoning into reconciliation.
+        if !self.team.has_unread() {
+            self.emit_event("text-delta", json!({"channel":channel, "delta":delta}))
+                .await?;
         }
         Ok(())
     }
@@ -1180,18 +1244,25 @@ impl Runner<'_> {
                 if events.is_empty() {
                     break;
                 }
+                let start_after = after;
                 for event in events {
-                    let (Some(kind), Some(seq)) =
-                        (event["type"].as_str(), event["sequence"].as_i64())
-                    else {
+                    let Some(seq) = event["sequence"].as_i64() else {
                         tracing::warn!(run_id = %self.run.id, "skipping malformed durable agent event on resume");
                         continue;
                     };
-                    after = seq;
+                    after = after.max(seq);
+                    let Some(kind) = event["type"].as_str() else {
+                        tracing::warn!(run_id = %self.run.id, seq, "skipping malformed durable agent event without type on resume");
+                        continue;
+                    };
                     self.summary
                         .get_mut()
                         .unwrap_or_else(|poison| poison.into_inner())
                         .observe(kind, &event);
+                }
+                if after == start_after {
+                    tracing::error!(run_id = %self.run.id, after, "aborting resume replay after non-advancing event batch");
+                    break;
                 }
             }
         }
@@ -1361,7 +1432,10 @@ impl Runner<'_> {
                         splitter.backend_reasoning();
                         self.emit_delta("reasoning", &delta).await?;
                     }
-                    StreamEvent::ClientToolCalls(turn_calls) => calls = turn_calls,
+                    StreamEvent::ClientToolCalls(turn_calls) => {
+                        self.pause_reasoning_timer();
+                        calls = turn_calls;
+                    }
                     StreamEvent::Load { phase, message } => {
                         self.emit_event(
                             "model-loading",
@@ -1453,6 +1527,14 @@ impl Runner<'_> {
                     .await?;
                     continue;
                 }
+                if let Some(child) = &self.delegation
+                    && !child.mailbox.borrow().stopped
+                    && !child.mailbox.borrow().pending.is_empty()
+                {
+                    self.commit("assistant", assistant, RunUpdate::Checkpoint)
+                        .await?;
+                    continue;
+                }
                 return Ok(Some(AppendAgentMessage {
                     role: "assistant".into(),
                     payload: assistant,
@@ -1463,13 +1545,21 @@ impl Runner<'_> {
                 .await?;
             rounds += 1;
             let mut halt = false;
-            for wave in agent_harness::tool_waves(&calls, |call| {
-                call.name == subagent::TOOL
-                    || (parallel && concurrent_tool(call, &prepared_tools))
+            for wave in agent_harness::tool_waves_by_group(&calls, |call| {
+                if call.name == subagent::TOOL {
+                    Some(0u8)
+                } else if parallel && concurrent_tool(call, &prepared_tools) {
+                    Some(1u8)
+                } else {
+                    None
+                }
             }) {
                 let checks = wave.iter().map(|call| {
+                    let exempt = matches!(call.name.as_str(), "wait_agent" | "list_agents");
                     let notice = if halt {
                         Some("Tool skipped after repeated calls.")
+                    } else if exempt {
+                        None
                     } else {
                         match guard.before(&call.name, &call.arguments) {
                             LoopDecision::Skip => Some("[harness notice: Repeated identical call blocked. Change strategy or explain the blocker.]"),
@@ -1480,22 +1570,22 @@ impl Runner<'_> {
                             LoopDecision::Allow => None,
                         }
                     };
-                    (call, notice)
+                    (call, notice, exempt)
                 }).collect::<Vec<_>>();
                 let mut results = Vec::with_capacity(wave.len());
                 for group in checks.chunks(8) {
                     let mut batch = Vec::with_capacity(group.len());
-                    for &(call, notice) in group {
+                    for &(call, notice, _) in group {
                         batch.push(self.start_tool(call, &prepared_tools, notice));
                     }
                     results.extend(join_all(batch).await);
                 }
-                for ((call, notice), result) in checks.into_iter().zip(results) {
+                for ((call, notice, exempt), result) in checks.into_iter().zip(results) {
                     let (output, error) = match result? {
                         Ok(started) => self.finish_tool(call, started).await?,
                         Err(result) => result,
                     };
-                    let output = if notice.is_none() {
+                    let output = if notice.is_none() && !exempt {
                         guard.after(&call.name, &call.arguments, error, &output)
                     } else {
                         output

@@ -76,7 +76,7 @@ impl Database {
         let fields = patch
             .as_object_mut()
             .ok_or_else(|| anyhow::anyhow!("Expected delegation object"))?;
-        let initial = fields.remove("initialTask");
+        let initial = fields.get("initialTask").cloned();
         ensure!(
             initial.as_ref().is_none_or(Value::is_string),
             "Expected initial task text"

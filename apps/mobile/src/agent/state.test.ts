@@ -317,3 +317,29 @@ test('subagent labels survive replay without exposing instructions', () => {
   assert.equal(subagentName('ffff-1234'), 'Wren 4095');
   assert.equal(argsPreview('spawn_subagent', { prompt: 'private task' }), 'Delegate task');
 });
+
+test('viewFromDetail inherits record created_at so completed turns stay interleaved with actions', () => {
+  const view = viewFromDetail({
+    session: {
+      id: 's1', title: 'Task', model: 'm', runtime_id: 'light',
+      permission_mode: 'ask', permission_settings: { auto_approve_sandboxed_actions: true, auto_approve_host_actions: false },
+      last_run_status: 'completed', created_at: '2026-12-20 00:00:00', updated_at: '2026-12-20 00:01:00',
+    },
+    messages: [
+      { created_at: '2026-12-20 00:00:01', payload: { role: 'user', text: 'Fix it', timestamp: '' } },
+      { created_at: '2026-12-20 00:00:02', payload: { role: 'assistant', text: 'Checking first.', toolCalls: [{ id: 'c1', name: 'read', arguments: {} }], timestamp: '' } },
+      { created_at: '2026-12-20 00:00:05', payload: { role: 'assistant', text: 'All fixed!', timestamp: '' } },
+    ],
+    tool_executions: [
+      { id: 'e1', run_id: 'r1', tool_call_id: 'c1', tool: 'read', arguments: {}, environment: 'sandbox', status: 'completed', created_at: '2026-12-20 00:00:03' },
+    ] as never,
+    pending_approvals: [],
+  });
+  const rows = transcriptRows(view);
+  assert.deepEqual(rows.map(r => r.kind === 'tool' ? `tool:${r.entry.tool}` : `${r.message.role}:${'text' in r.message ? r.message.text : ''}`), [
+    'user:Fix it',
+    'assistant:Checking first.',
+    'tool:read',
+    'assistant:All fixed!',
+  ]);
+});

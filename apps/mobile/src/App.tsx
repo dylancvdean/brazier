@@ -91,6 +91,7 @@ function Shell({ preferences, onPreferences }: {
   const [pendingTarget, setPendingTarget] = useState<NotificationTarget | null>(null);
   const [requestedChat, setRequestedChat] = useState<{ id: string; nonce: number } | null>(null);
   const [requestedZot, setRequestedZot] = useState<{ id: string; nonce: number } | null>(null);
+  const [requestedAgent, setRequestedAgent] = useState<{ id: string; nonce: number } | null>(null);
   const [banner, setBanner] = useState<{ title: string; body: string; target: NotificationTarget } | null>(null);
   // Agent is mounted on first use and then kept, so a running task survives a visit to Chat.
   const [disabledAgentTools, setDisabledAgentTools] = useState<string[]>(WEB_TOOLS);
@@ -195,8 +196,10 @@ function Shell({ preferences, onPreferences }: {
     return () => clearTimeout(timer);
   }, [banner]);
   useEffect(() => {
-    if (banner && banner.target.screen === view) setBanner(null);
-  }, [view, banner]);
+    if (banner && (banner.target.screen === view || (banner.target.screen === 'agent' && agent === 'shown'))) {
+      setBanner(null);
+    }
+  }, [view, agent, banner]);
 
   // Handle notification tap deep-linking (both cold launch pending tap and warm taps).
   useEffect(() => {
@@ -227,6 +230,15 @@ function Shell({ preferences, onPreferences }: {
         setView('zots');
         if (pendingTarget.targetId) setRequestedZot({ id: pendingTarget.targetId, nonce: Date.now() });
       }
+      setPendingTarget(null);
+      return;
+    }
+    if (pendingTarget.screen === 'agent') {
+      if (onDevice || !credential) { setPendingTarget(null); return; }
+      setBanner(null);
+      setView('chat');
+      setAgent('shown');
+      if (pendingTarget.targetId) setRequestedAgent({ id: pendingTarget.targetId, nonce: Date.now() });
       setPendingTarget(null);
       return;
     }
@@ -565,6 +577,9 @@ function Shell({ preferences, onPreferences }: {
     {agent === 'unopened' ? null : <View style={main === 'agent' ? styles.flex : { display: 'none' }}>
       {host.scopes.includes('agent')
         ? <Agent chatModel={chatModel} voiceHost={main === 'agent' ? voiceHost : undefined} key={hostId(credential) + userKey(identity)} credential={credential} hostName={name} onUnauthorized={reportAccess}
+          visible={main === 'agent'}
+          requestedSession={requestedAgent}
+          onBackgroundComplete={({ title, body, sessionId }) => setBanner({ title, body, target: { screen: 'agent', targetId: sessionId } })}
           onOpenChat={() => setAgent('hidden')} onOpenSettings={() => setView('settings')} />
         : <AgentUnavailable hostName={name} userName={host.user?.role === 'member' && !host.user.agent_allowed ? host.user.name : undefined}
           onRetry={() => setRevision((value) => value + 1)} onBack={() => setAgent('hidden')} />}
