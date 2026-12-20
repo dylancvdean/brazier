@@ -13,7 +13,13 @@ try {
     $app = Join-Path $env:BRAZIER_ROOT 'brazier.exe'
     $child = Start-Process -FilePath $app -WorkingDirectory $env:BRAZIER_ROOT -PassThru
     if ($env:BRAZIER_PACKAGE_SMOKE) {
-        if (!$child.WaitForExit(120000) -or $child.ExitCode -ne 0) { throw 'Updated app failed to start.' }
+        $null = $child.Handle
+        if (!$child.WaitForExit(120000)) {
+            Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue
+            throw 'Updated app timed out.'
+        }
+        $child.WaitForExit()
+        if ($child.ExitCode -ne 0) { throw ('Updated app failed to start (exit code ' + $child.ExitCode + ').') }
     }
 } catch {
     if ($env:BRAZIER_PACKAGE_SMOKE) { throw }

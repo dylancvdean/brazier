@@ -17,7 +17,10 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr,
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -64,11 +67,15 @@ const PRIVATE_NETWORK_CLIENT_SERVER_CAPABILITY: &str = "privateNetworkClientServ
 
 fn helper_probe_command(executable: &Path) -> Command {
     let mut command = Command::new(executable);
+    // `brazierd` uses the Windows GUI subsystem, so when launched from the
+    // desktop without redirected stdio its stderr handle is null. Bind all
+    // three standard streams to NUL so `create_appcontainer_process` always
+    // receives valid inheritable handles.
     command
         .arg(PROBE_ARGUMENT)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
+        .stderr(Stdio::null());
     // The probe runs only cmd.exe builtins, mklink and icacls. Inheriting every
     // developer tool on PATH made it recursively grant/revoke large toolchain
     // trees, exhausting the 15-second startup budget. Actual agent commands
@@ -689,11 +696,13 @@ struct AppContainerProfile {
 
 impl AppContainerProfile {
     fn create(capabilities: &Capabilities) -> anyhow::Result<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let name = format!("Brazier.Agent.{}.{unique:x}", std::process::id());
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let name = format!("Brazier.Agent.{}.{unique:x}.{seq:x}", std::process::id());
         let name_wide = wide(&name);
         let display = wide("Brazier isolated agent command");
         let description = wide("Ephemeral AppContainer for one Brazier agent command");
@@ -1564,6 +1573,17 @@ mod tests {
         let root = temp.path().join("workspace");
         let child = root.join("protected");
         std::fs::create_dir_all(&child).unwrap();
+        // Temp directories on Windows CI may start without SE_DACL_AUTO_INHERITED;
+        // normalize `root` before snapshotting so the first `icacls` call does
+        // not add parent-inherited ACEs as a side effect.
+        assert!(
+            Command::new("icacls.exe")
+                .arg(&root)
+                .arg("/inheritance:e")
+                .status()
+                .unwrap()
+                .success()
+        );
         assert!(
             Command::new("icacls.exe")
                 .arg(&child)
@@ -1584,7 +1604,12 @@ mod tests {
                     .unwrap()
                     .success()
             );
-            std::fs::read(file).unwrap()
+            let bytes = std::fs::read(file).unwrap();
+            let words: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+                .collect();
+            String::from_utf16_lossy(&words)
         };
         let original = snapshot();
         let caps = Capabilities::new(false).unwrap();
