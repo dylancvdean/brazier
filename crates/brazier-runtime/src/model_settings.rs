@@ -148,7 +148,8 @@ pub struct TextProfile {
     /// Use llama.cpp's multi-token prediction draft head (`--spec-type draft-mtp`).
     /// `None` auto-enables it for an MTP GGUF filename.
     pub mtp: Option<bool>,
-    /// Maximum MTP draft tokens per step. Unset uses the conservative default of 2.
+    /// Maximum MTP draft tokens per step. Unset adapts to the active parallel
+    /// slot count (`adaptive_mtp_draft_tokens`).
     pub mtp_draft_tokens: Option<u8>,
     /// Explicit speculative draft GGUF. A bare filename is resolved beside
     /// the main model; an absolute path can point elsewhere.

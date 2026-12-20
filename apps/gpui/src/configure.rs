@@ -135,7 +135,7 @@ fn numeric_field(key: &str) -> Option<crate::ember::NumericField> {
         "dry_multiplier" => NumericField::decimal("DRY multiplier", 0., 100.),
         "dry_base" => NumericField::decimal("DRY base", 1., 100.),
         "dry_allowed_length" => NumericField::integer("DRY allowed length", 1, 100_000),
-        "mtp_draft_tokens" => NumericField::integer("MTP draft tokens", 1, 1024),
+        "mtp_draft_tokens" => NumericField::integer("MTP draft tokens", 1, 6),
         "rope_freq_base" | "rope_freq_scale" | "yarn_orig_ctx" => {
             NumericField::decimal("RoPE value", 0., 1_000_000.)
         }
@@ -186,7 +186,13 @@ fn profile_field_help(key: &str) -> Option<String> {
             "Omit earlier thinking from multi-turn context to save tokens."
         }
         "parallel_subagents" => {
-            "Reserve a generation slot per subagent in Agent mode. Uses more KV memory and disables built-in MTP. Otherwise agents share one slot."
+            "On by default in Agent mode: reserves a generation slot per subagent plus one for continuous batching. Uses more KV memory; turn off to share one slot."
+        }
+        "mtp" => {
+            "Auto-detected for MTP GGUFs. Works alongside parallel subagents; cannot combine with image projectors."
+        }
+        "mtp_draft_tokens" => {
+            "Tokens the model predicts ahead per step. Blank adapts automatically to the active agent slot count."
         }
         "max_subagents" => "Most concurrent subagents this model may coordinate (1–8).",
         "width" | "height" => "Generation size in pixels (64–8192).",
