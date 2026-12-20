@@ -1027,19 +1027,37 @@ impl Desktop {
             }))
             .flex_1()
             .min_h_0()
-            .child(thread)
-            .when(!self.is_near_bottom() && !self.messages.is_empty(), |d| {
-                d.child(
-                    row().justify_center().pb_1().child(
-                        control("jump-bottom", "Jump to latest", false, cx)
-                            .icon(Glyph::ArrowDown)
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.scroll.scroll_to_bottom();
-                                cx.notify();
-                            })),
-                    ),
-                )
-            })
+            .child(
+                column()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(thread)
+                    .when(!self.is_near_bottom() && !self.messages.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .bottom(px(space::SM))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    control("jump-bottom", "Go to bottom", false, cx)
+                                        .icon(Glyph::ArrowDown)
+                                        .rounded_full()
+                                        .px(px(space::MD))
+                                        .bg(cx.theme().popover)
+                                        .border_1()
+                                        .border_color(cx.theme().input)
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.scroll.scroll_to_bottom();
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    }),
+            )
             .when_some(self.slash_popup(cx), |d, popup| d.child(popup))
             .when_some(self.chat_loading_label(), |pane, label| {
                 pane.child(row().w_full().flex_shrink_0().justify_center().px_4().pb_2().child(

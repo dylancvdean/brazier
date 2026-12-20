@@ -16,17 +16,47 @@ export type SessionDraft = {
   enabled_tools?: string[];
 };
 
+const REQUEST_TIMEOUT_MS = 15_000;
+
+function timedSignal(parent?: AbortSignal, ms = REQUEST_TIMEOUT_MS) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => controller.abort();
+  if (parent) {
+    if (parent.aborted) controller.abort();
+    else parent.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, ms);
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    clear: () => {
+      clearTimeout(timer);
+      parent?.removeEventListener('abort', onParentAbort);
+    },
+  };
+}
+
 export function agentApi(fetch: AgentFetch, credential: Credential) {
-  async function call<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+  async function call<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
     let response: Awaited<ReturnType<AgentFetch>>;
+    const request = timedSignal(signal);
     try {
       response = await fetch(credential.origin + path, {
-        method, credentials: 'omit', redirect: 'error',
+        method, signal: request.signal, credentials: 'omit', redirect: 'error',
         headers: { authorization: `Bearer ${credential.apiKey}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
     } catch (error) {
+      if (request.didTimeout()) {
+        throw new UnreachableError('The host did not answer. Check the network and that Brazier is running there.');
+      }
       throw UnreachableError.from(error);
+    } finally {
+      request.clear();
     }
     if (response.ok) return (response.status === 204 ? undefined : await response.json()) as T;
     const payload = await response.json().catch(() => null) as { error?: { message?: string } } | null;
@@ -36,9 +66,9 @@ export function agentApi(fetch: AgentFetch, credential: Credential) {
   }
 
   const sessionPath = (id: string) => `/api/v1/agent/sessions/${encodeURIComponent(id)}`;
-  const session = (id: string) => call<AgentSessionDetail>(sessionPath(id));
+  const session = (id: string, signal?: AbortSignal) => call<AgentSessionDetail>(sessionPath(id), 'GET', undefined, signal);
   const runPath = (id: string, run: string) => sessionPath(id) + '/runs/' + encodeURIComponent(run);
-  const runs = async (id: string) => (await call<{ data: HostRun[] }>(sessionPath(id) + '/runs')).data;
+  const runs = async (id: string, signal?: AbortSignal) => (await call<{ data: HostRun[] }>(sessionPath(id) + '/runs', 'GET', undefined, signal)).data;
   async function hasLiveRun(id: string): Promise<boolean> {
     try {
       const data = await runs(id);
@@ -55,7 +85,7 @@ export function agentApi(fetch: AgentFetch, credential: Credential) {
     tools: async () => (await call<{ data: (AgentTool & { opt_in?: boolean })[] }>('/api/v1/agent/tools'))
       .data.filter((tool) => tool.opt_in !== true),
     /** Sessions visible to this paired user (excluding delegated subagent sessions). */
-    sessions: async () => (await call<{ data: AgentSessionSummary[] }>('/api/v1/agent/sessions')).data
+    sessions: async (signal?: AbortSignal) => (await call<{ data: AgentSessionSummary[] }>('/api/v1/agent/sessions', 'GET', undefined, signal)).data
       .filter(session => session.runtime_metadata?.kind !== 'subagent'),
     manageChild: (session: string, run: string, child: string, action:
       | { action: 'message'; childRunId: string; message: string }
@@ -65,12 +95,35 @@ export function agentApi(fetch: AgentFetch, credential: Credential) {
     start: (id: string, text: string) => call<HostRun>(sessionPath(id) + '/runs', 'POST', { text }),
     stop: (id: string, run: string) => call<HostRun>(runPath(id, run) + '/cancel', 'POST', {}),
     resume: (id: string, run: string) => call<HostRun>(runPath(id, run) + '/resume', 'POST', {}),
-    async events(id: string, run: string, after: number, signal: AbortSignal, receive: (event: RunEvent) => void) {
-      const response = await fetch(credential.origin + runPath(id, run) + '/events?after=' + after, {
-        method: 'GET', signal, credentials: 'omit', redirect: 'error',
-        headers: { authorization: 'Bearer ' + credential.apiKey, accept: 'text/event-stream' },
-      });
-      if (!response.ok || !response.body) throw new DaemonError('Cannot follow task (' + response.status + ').', response.status);
+    async events(
+      id: string,
+      run: string,
+      after: number,
+      signal: AbortSignal,
+      receive: (event: RunEvent) => void,
+      onConnected?: () => void,
+    ) {
+      // Connections woken from app suspension can hang indefinitely before headers arrive.
+      const connect = timedSignal(signal);
+      let response: Awaited<ReturnType<AgentFetch>>;
+      try {
+        response = await fetch(credential.origin + runPath(id, run) + '/events?after=' + after, {
+          method: 'GET', signal: connect.signal, credentials: 'omit', redirect: 'error',
+          headers: { authorization: 'Bearer ' + credential.apiKey, accept: 'text/event-stream' },
+        });
+      } catch (error) {
+        if (connect.didTimeout()) {
+          throw new UnreachableError('The host did not answer. Check the network and that Brazier is running there.');
+        }
+        if (signal.aborted) throw new DaemonError('Stream stopped.');
+        throw UnreachableError.from(error);
+      } finally {
+        connect.clear();
+      }
+      if (!response.ok) throw new DaemonError('Cannot follow task (' + response.status + ').', response.status);
+      onConnected?.();
+      // An already-terminal run with no newer events closes immediately; some mobile stacks yield a null body.
+      if (!response.body) return;
       await consumeEventStream<RunEvent>(response.body, signal, event => {
         if (!signal.aborted && event.sequence > after) receive(event);
         return false;

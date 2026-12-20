@@ -552,6 +552,8 @@ fn launch(
             summary: SummaryMutex::default(),
             live_text: String::new(),
             live_reasoning: String::new(),
+            reasoning_started: None,
+            reasoning_elapsed: Duration::ZERO,
             delegation,
             team,
             tool_images: HashMap::new(),
@@ -666,6 +668,8 @@ struct Runner<'a> {
     summary: SummaryMutex<RunSummary>,
     live_text: String,
     live_reasoning: String,
+    reasoning_started: Option<Instant>,
+    reasoning_elapsed: Duration,
     delegation: Option<Delegation>,
     team: Arc<Team>,
     tool_images: HashMap<String, Vec<ToolImage>>,
@@ -1083,14 +1087,29 @@ impl Runner<'_> {
                 .await?;
         }
         if channel == "reasoning" {
+            self.reasoning_started.get_or_insert_with(Instant::now);
             self.live_reasoning.push_str(delta);
         } else {
+            self.pause_reasoning_timer();
             self.live_text.push_str(delta);
         }
         Ok(())
     }
 
+    fn pause_reasoning_timer(&mut self) {
+        if let Some(started) = self.reasoning_started.take() {
+            self.reasoning_elapsed += started.elapsed();
+        }
+    }
+
+    fn take_reasoning_ms(&mut self) -> Option<u64> {
+        self.pause_reasoning_timer();
+        let ms = std::mem::take(&mut self.reasoning_elapsed).as_millis() as u64;
+        (ms > 0).then_some(ms)
+    }
+
     fn take_partial_message(&mut self, error: &str) -> Option<AppendAgentMessage> {
+        let reasoning_ms = self.take_reasoning_ms();
         if self.live_text.trim().is_empty() {
             return None;
         }
@@ -1101,6 +1120,9 @@ impl Runner<'_> {
         });
         if !self.live_reasoning.trim().is_empty() {
             payload["reasoning"] = json!(std::mem::take(&mut self.live_reasoning));
+            if let Some(ms) = reasoning_ms {
+                payload["reasoningMs"] = json!(ms);
+            }
         }
         Some(AppendAgentMessage {
             role: "assistant".into(),
@@ -1190,6 +1212,8 @@ impl Runner<'_> {
             });
         let parallel = agent_harness::parallel_tools(&self.run.model);
         'turn: loop {
+            self.reasoning_started = None;
+            self.reasoning_elapsed = Duration::ZERO;
             self.auth = current_auth(self.state, &self.auth).await?;
             require_inference(&self.auth)?;
             let Json(prompt) = agent_system_prompt(
@@ -1408,8 +1432,12 @@ impl Runner<'_> {
             let mut assistant =
                 json!({ "role":"assistant","text":std::mem::take(&mut self.live_text) });
             let reasoning = std::mem::take(&mut self.live_reasoning);
+            let reasoning_ms = self.take_reasoning_ms();
             if !reasoning.is_empty() {
                 assistant["reasoning"] = json!(reasoning);
+                if let Some(ms) = reasoning_ms {
+                    assistant["reasoningMs"] = json!(ms);
+                }
             }
             if calls.is_empty() {
                 if self.team.has_unread() {
@@ -1436,7 +1464,8 @@ impl Runner<'_> {
             rounds += 1;
             let mut halt = false;
             for wave in agent_harness::tool_waves(&calls, |call| {
-                parallel && concurrent_tool(call, &prepared_tools)
+                call.name == subagent::TOOL
+                    || (parallel && concurrent_tool(call, &prepared_tools))
             }) {
                 let checks = wave.iter().map(|call| {
                     let notice = if halt {
@@ -1454,7 +1483,7 @@ impl Runner<'_> {
                     (call, notice)
                 }).collect::<Vec<_>>();
                 let mut results = Vec::with_capacity(wave.len());
-                for group in checks.chunks(4) {
+                for group in checks.chunks(8) {
                     let mut batch = Vec::with_capacity(group.len());
                     for &(call, notice) in group {
                         batch.push(self.start_tool(call, &prepared_tools, notice));

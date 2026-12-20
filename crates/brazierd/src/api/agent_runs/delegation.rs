@@ -269,6 +269,26 @@ impl Supervisor {
     }
 
     async fn supervise(self, mut task: String, mut saved: Option<Value>) {
+        struct ExitGuard(Mailbox, String);
+        impl Drop for ExitGuard {
+            fn drop(&mut self) {
+                self.0.send_modify(|m| {
+                    m.stopped = true;
+                    m.pending.clear();
+                    if m.report.is_none() {
+                        let mut report = ChildReport::new(
+                            "failed",
+                            "Subagent supervisor exited unexpectedly.".into(),
+                            &[],
+                        );
+                        report.agent_id = self.1.clone();
+                        m.status = report.status.clone();
+                        m.report = Some(report);
+                    }
+                });
+            }
+        }
+        let _exit_guard = ExitGuard(self.mailbox.clone(), self.child.id.clone());
         let mut updates = self.mailbox.subscribe();
         loop {
             let result = self.run_task(&task, saved.take()).await;

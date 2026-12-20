@@ -293,15 +293,16 @@ export function Sheet({ title, visible, onClose, onDismiss, children }: {
   useEffect(() => { if (visible) Keyboard.dismiss(); }, [visible]);
   return <Modal transparent visible={visible} animationType="slide" onRequestClose={onClose} onDismiss={onDismiss}>
     <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={[styles.flex, { paddingBottom: inset }]}>
-    <Pressable style={styles.sheetBackdrop} onPress={onClose} accessibilityLabel={`Close ${title}`}>
-      <Pressable accessible={false} accessibilityViewIsModal style={styles.sheet} onPress={() => undefined}>
+    <View style={styles.sheetBackdrop}>
+      <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel={`Close ${title}`} />
+      <View accessibilityViewIsModal style={styles.sheet}>
         <View style={styles.sheetHead}>
           <Text accessibilityRole="header" style={[styles.heading, styles.flex]}>{title}</Text>
           <IconButton icon={X} label="Close" onPress={onClose} />
         </View>
         {children}
-      </Pressable>
-    </Pressable>
+      </View>
+    </View>
     </KeyboardAvoidingView>
   </Modal>;
 }

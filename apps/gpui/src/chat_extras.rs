@@ -187,7 +187,7 @@ pub fn tool_summary(count: usize) -> String {
     }
 }
 
-fn thought_label(ms: Option<u64>) -> String {
+pub(crate) fn thought_label(ms: Option<u64>) -> String {
     let Some(ms) = ms else {
         return "Thoughts".into();
     };

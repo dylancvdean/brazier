@@ -16,7 +16,8 @@ import {
   type AgentApproval, type AgentCapabilities, type AgentPermissionMode, type AgentSessionSummary, type AgentTool,
   type Delegation, type AgentSessionDetail, type AgentView, type TimelineEntry,
 } from './agent/state.ts';
-import { daemonClient, DaemonError, type Credential, type Model } from './api.ts';
+import { daemonClient, DaemonError, UnreachableError, type Credential, type Model } from './api.ts';
+import { withReconnect } from './reconnect.ts';
 import { Markdown } from './Markdown.tsx';
 import { useTheme } from './theme.ts';
 import { DrawerHeader, DrawerLink, SelectionMark, Glyph, Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, Reasoning, ToolBar, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
@@ -177,6 +178,7 @@ function ChildCard({ child, api, parent, controls, live }: {
     ]);
   }
 
+  const hasUserPrompt = !!detail?.messages.some(m => m.payload.role === 'user');
   return <>
     <Pressable accessibilityRole="button" style={styles.card} onPress={() => setOpen(true)}>
       <Text style={styles.listText}>{title}</Text>
@@ -188,8 +190,8 @@ function ChildCard({ child, api, parent, controls, live }: {
       {child.summary ? <Text numberOfLines={2} style={styles.listMeta}>{child.summary}</Text> : null}
     </Pressable>
     {open ? <Sheet visible title={title} onClose={() => setOpen(false)}>
-      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 18, gap: 12 }}>
-        <Text selectable style={styles.body}>{child.task || child.prompt}</Text>
+      <ScrollView keyboardShouldPersistTaps="handled" nestedScrollEnabled contentContainerStyle={{ padding: 18, gap: 12 }}>
+        {!hasUserPrompt && (child.task || child.prompt) ? <Text selectable style={styles.body}>{child.task || child.prompt}</Text> : null}
         <Text style={styles.listMeta}>{status} · {child.toolCount ?? detail?.tool_executions.length ?? 0} tools</Text>
         {review ? <Text style={styles.error}>Review the saved changes on the host before continuing.</Text> : null}
         {child.worktreePath ? <Text selectable style={styles.mono}>{child.worktreePath}</Text> : null}
@@ -254,6 +256,8 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
   const [error, setError] = useState('');
   const [deciding, setDeciding] = useState(false);
   const activeId = useRef<string | null>(null);
+  const mounted = useRef(true);
+  useEffect(() => () => { mounted.current = false; }, []);
   const scroll = useRef<ScrollView>(null);
   const follower = useRef(createBottomFollower()).current;
   const controller = useMemo(() => new AgentController(fetch, credential, (sessionId, event) => {
@@ -262,6 +266,12 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
   useEffect(() => () => controller.dispose(), [controller]);
   // A host run outlives this screen. Only its event subscription belongs to the phone.
   const [watch, setWatch] = useState<{ session: string; run: string; after: number; stopping?: boolean } | null>(null);
+  const watchRef = useRef(watch);
+  watchRef.current = watch;
+  const suspended = useRef(false);
+  const inactiveAt = useRef<number | null>(null);
+  const resyncGeneration = useRef(0);
+  const resyncController = useRef<AbortController | null>(null);
   const followRun = (session: string, run: string) => {
     setRunningElsewhere(false);
     cutShort.current.delete(session);
@@ -274,12 +284,14 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
     const { session, run } = watch;
     let stream: AbortController | undefined;
     let retry: ReturnType<typeof setTimeout> | undefined;
+    let active = true;
     const disconnect = () => {
       stream?.abort();
       clearTimeout(retry);
     };
     const connect = async () => {
       disconnect();
+      if (!active || !mounted.current || session !== activeId.current) return;
       stream = new AbortController();
       const { signal } = stream;
       try {
@@ -287,14 +299,24 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
           if (signal.aborted || session !== activeId.current || event.sequence <= watch.after) return;
           watch.after = event.sequence;
           setView(current => ({ ...applyEvent(current, event), running: true }));
+        }, () => {
+          if (signal.aborted || session !== activeId.current) return;
+          setView(current => current.progress === 'Reconnecting to task…' ? { ...current, progress: '' } : current);
         });
-        if (signal.aborted) return;
-        const record = (await api.runs(session)).find(item => item.id === run);
-        if (signal.aborted || session !== activeId.current) return;
+        if (signal.aborted || !active || !mounted.current) return;
+        const allRuns = await api.runs(session, signal);
+        const record = allRuns.find(item => item.id === run);
+        if (signal.aborted || !active || !mounted.current || session !== activeId.current) return;
         if (!record || runIsActive(record.status)) throw Error('Task stream disconnected.');
-        const detail = await api.session(session);
-        if (signal.aborted) return;
+        const detail = await api.session(session, signal);
+        if (signal.aborted || !active || !mounted.current || session !== activeId.current) return;
         replace(detail.session);
+        const nextLive = allRuns.find(item => item.id !== run && runIsActive(item.status));
+        if (nextLive) {
+          setView(viewFromDetail(detail));
+          followRun(session, nextLive.id);
+          return;
+        }
         const proceed = canSendFollowup(record.status, !!watch.stopping);
         const stopped = record.status === 'cancelled' && !(proceed && queue.current.length);
         if (!proceed) unsend();
@@ -302,8 +324,8 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
           error: record.error || current.error || (stopped ? 'Task stopped.' : '') }));
         setWatch(null);
       } catch (cause) {
-        if (signal.aborted) return;
-        if (cause instanceof DaemonError && cause.status && cause.status < 500) {
+        if (signal.aborted || !active || !mounted.current || session !== activeId.current) return;
+        if (cause instanceof DaemonError && cause.status && cause.status >= 400 && cause.status < 500) {
           unsend();
           report(cause);
           setView(current => ({ ...current, running: false, progress: '' }));
@@ -315,12 +337,114 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
       }
     };
     const listener = AppState.addEventListener('change', state => {
-      if (state === 'active') void connect();
-      else if (state === 'background') disconnect();
+      if (state === 'background') disconnect();
     });
     void connect();
-    return () => { listener.remove(); disconnect(); };
+    return () => { active = false; listener.remove(); disconnect(); };
   }, [api, watch]);
+
+  // Mobile OSes suspend sockets in the background. On return to foreground, always
+  // resync the active session from the host whether or not a run was being watched.
+  const resyncRef = useRef<() => void>(() => undefined);
+  resyncRef.current = () => {
+    const generation = resyncGeneration.current += 1;
+    resyncController.current?.abort();
+    const controller = new AbortController();
+    resyncController.current = controller;
+    const { signal } = controller;
+    const wanted = () => mounted.current && !signal.aborted && resyncGeneration.current === generation;
+    const retryable = (cause: unknown) => cause instanceof UnreachableError;
+
+    void withReconnect({
+      attempt: () => api.sessions(signal),
+      transient: retryable,
+      wanted,
+    }).then(stored => {
+      if (wanted()) setSessions(stored);
+    }, () => undefined);
+
+    const id = activeId.current;
+    if (!id) return;
+    const priorWatch = watchRef.current;
+    if (priorWatch?.session === id) {
+      setView(current => ({ ...current, progress: 'Reconnecting to task…' }));
+    }
+    void withReconnect({
+      attempt: async () => {
+        const [detail, allRuns] = await Promise.all([api.session(id, signal), api.runs(id, signal)]);
+        return { detail, allRuns };
+      },
+      transient: retryable,
+      wanted: () => wanted() && activeId.current === id,
+    }).then(({ detail, allRuns }) => {
+      if (!wanted() || activeId.current !== id) return;
+      replace(detail.session);
+      const live = allRuns.find(item => runIsActive(item.status));
+      if (live) {
+        setRunningElsewhere(false);
+        cutShort.current.delete(id);
+        setView({ ...viewFromDetail(detail), running: true, progress: '' });
+        setWatch({
+          session: id,
+          run: live.id,
+          after: 0,
+          stopping: priorWatch?.session === id && priorWatch.run === live.id ? priorWatch.stopping : undefined,
+        });
+        return;
+      }
+      setRunningElsewhere(false);
+      const watchedRecord = priorWatch?.session === id
+        ? allRuns.find(item => item.id === priorWatch.run)
+        : undefined;
+      const latestRecord = watchedRecord ?? allRuns[0];
+      if (watchedRecord) {
+        const proceed = canSendFollowup(watchedRecord.status, !!priorWatch?.stopping);
+        if (!proceed) unsend();
+        const stopped = watchedRecord.status === 'cancelled' && !(proceed && queue.current.length);
+        setView(current => ({
+          ...viewFromDetail(detail),
+          delegations: detail.delegations ?? current.delegations,
+          summary: current.summary,
+          error: watchedRecord.error || (stopped ? 'Task stopped.' : ''),
+        }));
+      } else {
+        setView({
+          ...viewFromDetail(detail),
+          error: latestRecord?.status === 'failed' && latestRecord.error ? agentErrorText(latestRecord.error) : '',
+        });
+      }
+      if (priorWatch?.session === id) setWatch(null);
+    }, (cause) => {
+      if (!wanted() || activeId.current !== id) return;
+      if (refused(cause)) onUnauthorized(cause);
+      // If we were watching a run and foreground resync failed transiently, restart watch so its retry loop continues.
+      if (priorWatch?.session === id) {
+        setWatch({ ...priorWatch });
+      }
+    });
+  };
+  useEffect(() => {
+    const listener = AppState.addEventListener('change', state => {
+      if (state === 'background') {
+        suspended.current = true;
+        inactiveAt.current = null;
+        resyncController.current?.abort();
+      } else if (state === 'inactive') {
+        if (inactiveAt.current === null) inactiveAt.current = Date.now();
+      } else if (state === 'active') {
+        const longInactive = inactiveAt.current !== null && Date.now() - inactiveAt.current > 3_000;
+        inactiveAt.current = null;
+        if (suspended.current || longInactive) {
+          suspended.current = false;
+          resyncRef.current();
+        }
+      }
+    });
+    return () => {
+      listener.remove();
+      resyncController.current?.abort();
+    };
+  }, [api]);
 
   /** Sessions whose local run did not finish. */
   const cutShort = useRef(new Set<string>());
@@ -404,6 +528,8 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
 
   function newTask() {
     unsend();
+    resyncController.current?.abort();
+    setWatch(null);
     setShowDrawer(false);
     select(null);
     setView(emptyView);
@@ -413,6 +539,8 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
   async function openSession(session: AgentSessionSummary) {
     // Queued tasks were written for the task being left: they are not sent to another one.
     unsend();
+    resyncController.current?.abort();
+    setWatch(null);
     follower.follow();
     setShowDrawer(false);
     await attempt('Loading task…', async () => {
@@ -445,7 +573,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, onUnauthoriz
         await controller.close(session.id).catch(() => undefined);
         await api.deleteSession(session.id);
         setSessions((current) => current.filter((entry) => entry.id !== session.id));
-        if (activeId.current === session.id) { select(null); setView(emptyView); }
+        if (activeId.current === session.id) { resyncController.current?.abort(); setWatch(null); select(null); setView(emptyView); }
       }) },
     ]);
   }

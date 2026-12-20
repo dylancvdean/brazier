@@ -130,3 +130,18 @@ test('child worktrees never seed the remote task drawer', async () => {
   ] }), credential);
   assert.deepEqual(await api.sessions(), [{ id: 'parent' }]);
 });
+
+test('events handles an empty 200 body cleanly and wraps offline errors as unreachable', async () => {
+  let connected = false;
+  const emptyOk = agentApi(async () => ({ ok: true, status: 200, json: async () => null, body: null }), credential);
+  await emptyOk.events('s', 'r', 5, new AbortController().signal, () => {
+    assert.fail('no events expected');
+  }, () => { connected = true; });
+  assert.equal(connected, true);
+
+  const offline = agentApi(async () => { throw new Error('network lost'); }, credential);
+  await assert.rejects(
+    offline.events('s', 'r', 5, new AbortController().signal, () => undefined),
+    UnreachableError,
+  );
+});

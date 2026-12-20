@@ -4728,6 +4728,63 @@ async fn agent_live_reasoning_and_tool_batches_are_disclosures(cx: &mut TestAppC
     .await;
 }
 
+#[gpui_kit::test]
+async fn agent_spawn_subagent_tool_calls_expand_to_show_arguments_and_output(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("session".into());
+            v.panel = json!({
+                "session": {"id":"session","title":"Build app","model":"m","permission_mode":"ask"},
+                "runs": [],
+                "approvals": {},
+                "tool_executions": [],
+                "data": [
+                    {"role":"user","payload":{"role":"user","text":"Build backend and frontend"}},
+                    {
+                        "role":"assistant",
+                        "payload":{
+                            "role":"assistant",
+                            "text":"",
+                            "reasoning":"Split the work.",
+                            "reasoningMs": 4200,
+                            "toolCalls":[
+                                {"id":"s1","name":"spawn_subagent","arguments":{"name":"Backend","role":"implementer","prompt":"Build API","background":true}},
+                                {"id":"s2","name":"spawn_subagent","arguments":{"name":"Frontend","role":"implementer","prompt":"Build UI","background":true}}
+                            ]
+                        }
+                    },
+                    {"role":"tool","payload":{"role":"tool","tool":"spawn_subagent","toolCallId":"s1","output":"{\"agents\":[{\"name\":\"Backend\"}]}","isError":false}},
+                    {"role":"tool","payload":{"role":"tool","tool":"spawn_subagent","toolCallId":"s2","output":"{\"agents\":[{\"name\":\"Frontend\"}]}","isError":false}}
+                ]
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("toggle-team").is_some());
+        assert!(w.try_find(("agent-actions", 0usize)).is_some());
+        assert!(w.try_find(("agent-tool-preview", 0usize)).is_none());
+
+        w.click(("agent-actions", 0usize), cx);
+        w.render_frame(cx);
+        assert!(w.try_find(("agent-tool-preview", 0usize)).is_some());
+        assert!(w.try_find(("agent-tool-preview", 1usize)).is_some());
+
+        w.click(("agent-tool-preview", 0usize), cx);
+        w.render_frame(cx);
+        assert_eq!(
+            view.read(cx).agent_editor.expanded_tool.as_deref(),
+            Some("preview-1-s1")
+        );
+        w.click(("agent-tool-preview", 0usize), cx);
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).agent_editor.expanded_tool.as_deref(), None);
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
 #[test]
 fn agent_sidebar_search_matches_metadata() {
     let session = json!({

@@ -168,8 +168,8 @@ pub fn sync(window: &mut Window, cx: &mut App) {
         theme.caret = theme.primary;
         // Quiet surfaces with a hairline border, matching the composer and sidebar host row.
         theme.button = color(0x0f0f11, 0xffffff);
-        theme.button_hover = color(0x19191c, 0xf1f1f3);
-        theme.button_active = color(0x222226, 0xe6e6e9);
+        theme.button_hover = color(0x1f1f24, 0xe4e4e8);
+        theme.button_active = color(0x29292f, 0xd8d8de);
         theme.button_foreground = theme.secondary_foreground;
         theme.button_primary = theme.primary;
         theme.button_primary_hover = theme.primary_hover;
@@ -926,8 +926,8 @@ pub fn choice_button(
             ButtonCustomVariant::new(cx)
                 .color(theme.transparent)
                 .foreground(theme.secondary_foreground)
-                .hover(theme.muted)
-                .active(theme.secondary)
+                .hover(theme.foreground.opacity(0.08))
+                .active(theme.foreground.opacity(0.14))
         })
         .toggled(selected)
 }

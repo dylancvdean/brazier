@@ -94,11 +94,22 @@ pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<De
         Page::Agent(id) => {
             let timeline = column().id("agent-timeline").w_full().max_w(px(WORKSPACE_WIDTH))
                 .p(px(space::LG)).gap(px(space::MD)).flex_shrink_0();
+            let scroll = view
+                .workspace_scroll()
+                .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                .child(view.agents_panel(timeline.pb(px(52.)), cx));
             let chat = column().flex_1().min_w_0().h_full()
                 .child(view.agent_header(id, cx))
-                .child(column().relative().flex_1().min_h_0()
-                    .child(view.workspace_scroll().child(view.agents_panel(timeline.pb(px(52.)), cx)))
-                    .child(view.agent_team_toggle(cx)))
+                .child(
+                    column()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .child(scroll)
+                        .when(!view.agent_is_near_bottom() && !entries(&view.panel["data"]).is_empty(), |c| {
+                            c.child(view.agent_scroll_bottom_pill(cx))
+                        }),
+                )
                 .child(view.agent_composer(cx));
             pane.child(row().size_full().min_h_0().child(chat)
                 .when(view.agent_team_open, |r| {
@@ -857,12 +868,56 @@ impl Desktop {
                 .collect();
             let mut placed_outputs = HashSet::new();
             let mut rendered_calls: HashSet<String> = HashSet::new();
+            let mut tool_results: std::collections::HashMap<String, (String, bool)> =
+                std::collections::HashMap::new();
+            for msg in rows {
+                if msg["role"] == "tool" {
+                    let fallback = {
+                        let c = text(&msg["payload"]["content"]);
+                        if c.is_empty() {
+                            text(&msg["payload"]["text"])
+                        } else {
+                            c
+                        }
+                    };
+                    let (call_id, _, output) = tool_result(&msg["payload"], &fallback);
+                    if let Some(call_id) = call_id {
+                        tool_results.insert(
+                            call_id.to_owned(),
+                            (output.to_owned(), msg["payload"]["isError"] == true),
+                        );
+                    }
+                }
+            }
             let mut action_index = 0usize;
+            let mut preview_index = 0usize;
             let mut orphan_children = Vec::<Div>::new();
             let mut orphan_count = 0usize;
             let mut orphan_running = false;
             let mut orphan_key = String::new();
             let mut orphan_expanded = false;
+            let mut agent_items: Vec<AnyElement> = Vec::new();
+            let flush_agent = |body: Stateful<Div>, items: &mut Vec<AnyElement>| -> Stateful<Div> {
+                if items.is_empty() {
+                    return body;
+                }
+                let children = std::mem::take(items);
+                body.child(
+                    row()
+                        .items_start()
+                        .gap(px(space::MD))
+                        .py(px(space::SM))
+                        .child(avatar(false, cx))
+                        .child(
+                            column()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(space::XS))
+                                .child(heading_role("Agent".into()))
+                                .children(children),
+                        ),
+                )
+            };
             for (mi, msg) in rows.iter().enumerate() {
                 let role = text(&msg["role"]);
                 let content = {
@@ -880,19 +935,23 @@ impl Desktop {
                 };
                 if role != "tool" && orphan_count > 0 {
                     let children = std::mem::take(&mut orphan_children);
-                    body = body.child(self.agent_action_group(
-                        action_index,
-                        &orphan_key,
-                        orphan_count,
-                        orphan_running,
-                        children,
-                        cx,
-                    ));
+                    agent_items.push(
+                        self.agent_action_group(
+                            action_index,
+                            &orphan_key,
+                            orphan_count,
+                            orphan_running,
+                            children,
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
                     action_index += 1;
                     orphan_count = 0;
                     orphan_running = false;
                 }
                 if role == "system" {
+                    body = flush_agent(body, &mut agent_items);
                     body = body.child(
                         row()
                             .w_full()
@@ -937,76 +996,112 @@ impl Desktop {
                             orphan_children.push(self.agent_tool_card(index, output, preview, cx));
                         }
                     } else if orphan_expanded {
-                        orphan_children.push(self.agent_tool_preview(tool_name, preview, cx));
+                        let idx = preview_index;
+                        preview_index += 1;
+                        let key = call_id
+                            .map(|c| format!("preview-{c}"))
+                            .unwrap_or_else(|| format!("preview-orphan-{mi}-{idx}"));
+                        orphan_children.push(self.agent_tool_preview(
+                            idx,
+                            &key,
+                            tool_name,
+                            &Value::Null,
+                            Some(preview),
+                            msg["payload"]["isError"] == true,
+                            false,
+                            cx,
+                        ));
                     }
                     continue;
                 }
                 let user = role == "user";
+                if user {
+                    body = flush_agent(body, &mut agent_items);
+                    let mut card_div = div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(heading_role("You".into()));
+                    if !content.is_empty() {
+                        card_div = card_div.child(markdown(("agent-msg", mi), &content));
+                    }
+                    body = body.child(
+                        row()
+                            .items_start()
+                            .gap(px(space::MD))
+                            .py(px(space::SM))
+                            .rounded(px(radius::CARD))
+                            .bg(cx.theme().muted)
+                            .px(px(space::MD))
+                            .child(avatar(true, cx))
+                            .child(card_div),
+                    );
+                    continue;
+                }
                 let payload_reasoning = text(&msg["payload"]["reasoning"]);
                 let reasoning = if payload_reasoning.is_empty() {
                     text(&msg["reasoning"])
                 } else {
                     payload_reasoning
                 };
+                let reasoning_ms = msg["payload"]["reasoningMs"]
+                    .as_u64()
+                    .or_else(|| msg["payload"]["reasoning_ms"].as_u64())
+                    .or_else(|| msg["reasoning_ms"].as_u64());
                 let calls = agent_calls(&msg["payload"]);
                 let error = msg["payload"]["error"]
                     .as_str()
                     .filter(|error| !error.is_empty());
-                if !user
-                    && content.trim().is_empty()
+                if content.trim().is_empty()
                     && reasoning.trim().is_empty()
                     && calls.is_empty()
                     && error.is_none()
                 {
                     continue;
                 }
-                let mut card_div =
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(heading_role(if role == "user" {
-                            "You".into()
-                        } else if role == "assistant" {
-                            "Agent".into()
-                        } else {
-                            role
-                        }));
                 if !reasoning.trim().is_empty() {
                     let key = format!("msg:{mi}");
-                    card_div = card_div.child(self.agent_reasoning_card(
-                        ReasoningCardIds::new(
-                            ("agent-reasoning", mi),
-                            ("agent-reasoning-preview", mi),
-                            ("agent-reasoning-body", mi),
-                        ),
-                        key,
-                        &reasoning,
-                        "Reasoning",
-                        cx,
-                    ));
+                    let label = crate::chat_extras::thought_label(reasoning_ms);
+                    agent_items.push(
+                        self.agent_reasoning_card(
+                            ReasoningCardIds::new(
+                                ("agent-reasoning", mi),
+                                ("agent-reasoning-preview", mi),
+                                ("agent-reasoning-body", mi),
+                            ),
+                            key,
+                            &reasoning,
+                            &label,
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
                 }
                 if !content.is_empty() {
-                    card_div = card_div.child(markdown(("agent-msg", mi), &content));
+                    agent_items.push(markdown(("agent-msg", mi), &content).into_any_element());
                 }
                 if let Some(error) = error {
-                    card_div = card_div.child(crate::ember::notice_kind(
-                        error.to_owned(),
-                        crate::ember::NoticeKind::Error,
-                        cx,
-                    ));
+                    agent_items.push(
+                        crate::ember::notice_kind(
+                            error.to_owned(),
+                            crate::ember::NoticeKind::Error,
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
                 }
                 if !calls.is_empty() {
                     let key = format!("actions:{id}:{mi}");
                     let expanded = self.details.contains(&key);
                     let mut children = Vec::<Div>::new();
                     let mut running = false;
-                    for call in calls {
+                    for (ci, call) in calls.iter().enumerate() {
                         let function = call.get("function").unwrap_or(call);
                         let name = text(&function["name"]);
-                        let arguments = tool_arguments(&function["arguments"]);
+                        let raw_args = &function["arguments"];
+                        let arguments = tool_arguments(raw_args);
                         let call_id = call["id"]
                             .as_str()
                             .or_else(|| call["tool_call_id"].as_str());
@@ -1022,47 +1117,61 @@ impl Desktop {
                                 children.push(self.agent_tool_card(index, output, &arguments, cx));
                             }
                         } else {
-                            if call_id.is_some_and(|id| live_tool_calls.contains(id)) {
+                            let call_running = call_id.is_some_and(|id| live_tool_calls.contains(id));
+                            if call_running {
                                 running = true;
                             }
                             if expanded {
-                                children.push(self.agent_tool_preview(&name, &arguments, cx));
+                                let idx = preview_index;
+                                preview_index += 1;
+                                let card_key = call_id
+                                    .map(|c| format!("preview-{mi}-{c}"))
+                                    .unwrap_or_else(|| format!("preview-{mi}-{ci}"));
+                                let result = call_id.and_then(|c| tool_results.get(c));
+                                children.push(self.agent_tool_preview(
+                                    idx,
+                                    &card_key,
+                                    &name,
+                                    raw_args,
+                                    result.map(|(text, _)| text.as_str()),
+                                    result.is_some_and(|(_, is_err)| *is_err),
+                                    call_running,
+                                    cx,
+                                ));
                             }
                         }
                     }
-                    card_div = card_div.child(self.agent_action_group(
-                        action_index,
-                        &key,
-                        calls.len(),
-                        running,
-                        children,
-                        cx,
-                    ));
+                    agent_items.push(
+                        self.agent_action_group(
+                            action_index,
+                            &key,
+                            calls.len(),
+                            running,
+                            children,
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
                     action_index += 1;
                 }
-                body = body.child(row()
-                        .items_start()
-                        .gap(px(space::MD))
-                        .py(px(space::SM))
-                        .when(user, |row| row.rounded(px(radius::CARD)).bg(cx.theme().muted).px(px(space::MD)))
-                        .child(avatar(user, cx))
-                        .child(card_div),
-                );
             }
             if orphan_count > 0 {
                 let children = std::mem::take(&mut orphan_children);
-                body = body.child(self.agent_action_group(
-                    action_index,
-                    &orphan_key,
-                    orphan_count,
-                    orphan_running,
-                    children,
-                    cx,
-                ));
+                agent_items.push(
+                    self.agent_action_group(
+                        action_index,
+                        &orphan_key,
+                        orphan_count,
+                        orphan_running,
+                        children,
+                        cx,
+                    )
+                    .into_any_element(),
+                );
                 action_index += 1;
             }
             if active && (!self.agent_live_blocks.is_empty() || self.agent_progress.is_some()) {
-                body = body.child(
+                agent_items.push(
                     row().gap(px(space::SM))
                         .child(crate::ember::spinner(cx))
                         .when_some(self.agent_progress.as_ref(), |r, progress| {
@@ -1070,7 +1179,8 @@ impl Desktop {
                         })
                         .when(self.agent_progress.is_none(), |r| {
                             r.child(caption("Working on the task…", cx))
-                        }),
+                        })
+                        .into_any_element(),
                 );
             }
             let mut bi = 0usize;
@@ -1085,19 +1195,31 @@ impl Desktop {
                         }
                         if block["channel"] == "reasoning" {
                             let key = format!("live-reasoning:{id}:{bi}");
-                            body = body.child(self.agent_reasoning_card(
-                                ReasoningCardIds::new(
-                                    ("agent-live-reasoning-toggle", bi),
-                                    ("agent-live-reasoning-preview", bi),
-                                    ("agent-live-reasoning-body", bi),
-                                ),
-                                key,
-                                content.trim(),
-                                "Reasoning · live",
-                                cx,
-                            ));
+                            let is_last = bi + 1 == self.agent_live_blocks.len();
+                            let label = if active && is_last {
+                                "Thinking…"
+                            } else {
+                                "Thoughts"
+                            };
+                            agent_items.push(
+                                self.agent_reasoning_card(
+                                    ReasoningCardIds::new(
+                                        ("agent-live-reasoning-toggle", bi),
+                                        ("agent-live-reasoning-preview", bi),
+                                        ("agent-live-reasoning-body", bi),
+                                    ),
+                                    key,
+                                    content.trim(),
+                                    label,
+                                    cx,
+                                )
+                                .into_any_element(),
+                            );
                         } else {
-                            body = body.child(markdown(("agent-live-block", bi), content.trim()));
+                            agent_items.push(
+                                markdown(("agent-live-block", bi), content.trim())
+                                    .into_any_element(),
+                            );
                         }
                         bi += 1;
                     }
@@ -1156,14 +1278,17 @@ impl Desktop {
                             }
                         }
                         if count > 0 {
-                            body = body.child(self.agent_action_group(
-                                action_index,
-                                &key,
-                                count,
-                                running,
-                                children,
-                                cx,
-                            ));
+                            agent_items.push(
+                                self.agent_action_group(
+                                    action_index,
+                                    &key,
+                                    count,
+                                    running,
+                                    children,
+                                    cx,
+                                )
+                                .into_any_element(),
+                            );
                             action_index += 1;
                         }
                         bi = end;
@@ -1231,7 +1356,7 @@ impl Desktop {
                         } else {
                             crate::ember::NoticeKind::Info
                         };
-                        body = body.child(crate::ember::notice_kind(message, kind, cx));
+                        agent_items.push(crate::ember::notice_kind(message, kind, cx).into_any_element());
                         bi += 1;
                     }
                     _ => {
@@ -1246,20 +1371,26 @@ impl Desktop {
             {
                 if !self.agent_live_reasoning.trim().is_empty() {
                     let key = format!("live-reasoning-legacy:{id}");
-                    body = body.child(self.agent_reasoning_card(
-                        ReasoningCardIds::new(
-                            "agent-live-reasoning-toggle",
-                            "agent-live-reasoning-preview",
-                            "agent-live-reasoning-legacy",
-                        ),
-                        key,
-                        self.agent_live_reasoning.trim(),
-                        "Reasoning · live",
-                        cx,
-                    ));
+                    agent_items.push(
+                        self.agent_reasoning_card(
+                            ReasoningCardIds::new(
+                                "agent-live-reasoning-toggle",
+                                "agent-live-reasoning-preview",
+                                "agent-live-reasoning-legacy",
+                            ),
+                            key,
+                            self.agent_live_reasoning.trim(),
+                            if active { "Thinking…" } else { "Thoughts" },
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
                 }
                 if !self.agent_live_text.trim().is_empty() {
-                    body = body.child(markdown("agent-live-stream", self.agent_live_text.trim()));
+                    agent_items.push(
+                        markdown("agent-live-stream", self.agent_live_text.trim())
+                            .into_any_element(),
+                    );
                 }
             }
             let remaining: Vec<usize> = outputs
@@ -1279,15 +1410,19 @@ impl Desktop {
                         children.push(self.agent_tool_card(index, output, "", cx));
                     }
                 }
-                body = body.child(self.agent_action_group(
-                    action_index,
-                    &key,
-                    remaining.len(),
-                    running,
-                    children,
-                    cx,
-                ));
+                agent_items.push(
+                    self.agent_action_group(
+                        action_index,
+                        &key,
+                        remaining.len(),
+                        running,
+                        children,
+                        cx,
+                    )
+                    .into_any_element(),
+                );
             }
+            body = flush_agent(body, &mut agent_items);
             if let Some(summary) = &self.agent_run_summary {
                 body = body.child(self.agent_summary_panel(summary, cx));
             }
@@ -1304,18 +1439,6 @@ impl Desktop {
                 ));
             }
             body = body.child(live);
-            if !self.agent_is_near_bottom() && !rows.is_empty() {
-                body = body.child(
-                    row().justify_center().child(
-                        control("agent-jump-bottom", "Jump to latest", false, cx)
-                            .icon(Glyph::ArrowDown)
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.agent_scroll_to_bottom();
-                                cx.notify();
-                            })),
-                    ),
-                );
-            }
             if let Some(q) = self.followups.get(id).filter(|q| !q.is_empty()) {
                 if self.paused_queues.contains(id) {
                     let key = id.clone();
@@ -1356,22 +1479,133 @@ impl Desktop {
         body
     }
 
-    fn agent_team_toggle(&self, cx: &Context<Self>) -> Div {
+    fn agent_scroll_bottom_pill(&self, cx: &Context<Self>) -> Div {
+        div()
+            .absolute()
+            .bottom(px(space::SM))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                control("agent-jump-bottom", "Go to bottom", false, cx)
+                    .icon(Glyph::ArrowDown)
+                    .rounded_full()
+                    .px(px(space::MD))
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().input)
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.agent_scroll_to_bottom();
+                        cx.notify();
+                    })),
+            )
+    }
+
+    pub(super) fn agent_team_toggle(&self, cx: &Context<Self>) -> Button {
         let open = self.agent_team_open;
-        let mut hint = if open { "Hide subagents" } else { "Show subagents" }.to_owned();
-        for (status, label) in [("awaiting-approval", "pending approval"), ("running", "running"), ("queued", "queued")] {
-            let count = self.agent_subagents.iter().filter(|child| child["status"] == status).count();
-            if count > 0 {
-                hint.push_str(&format!(" · {count} {label}"));
-            }
+        let is_child = self.panel["session"]["runtime_metadata"]["parent_session_id"]
+            .as_str()
+            .is_some();
+        let monitored = if is_child {
+            let current_id = match &self.page {
+                Page::Agent(id) => id.as_str(),
+                _ => "",
+            };
+            self.agent_subagents
+                .iter()
+                .find(|child| child["childSessionId"].as_str() == Some(current_id))
+                .and_then(|child| child["name"].as_str())
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    self.panel["session"]["title"]
+                        .as_str()
+                        .filter(|title| !title.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| brazier_protocol::agent_types::subagent_name(current_id))
+        } else {
+            "Main agent".to_owned()
+        };
+        let total = self.agent_subagents.len();
+        let approvals = self
+            .agent_subagents
+            .iter()
+            .filter(|child| child["status"] == "awaiting-approval")
+            .count();
+        let active = self
+            .agent_subagents
+            .iter()
+            .filter(|child| matches!(child["status"].as_str(), Some("running" | "queued")))
+            .count();
+        let mut hint = if open { "Hide agent tree" } else { "Show agent tree" }.to_owned();
+        if total > 0 {
+            hint.push_str(&format!(
+                " · {total} {}",
+                if total == 1 { "subagent" } else { "subagents" }
+            ));
         }
-        div().absolute().bottom(px(space::SM)).right(px(space::LG))
-            .bg(cx.theme().background).rounded(px(radius::CONTROL))
-            .child(icon_button("toggle-team", if open { Glyph::PanelRightClose } else { Glyph::PanelRightOpen }, hint)
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.agent_team_open = !view.agent_team_open;
-                    cx.notify();
-                })))
+        if approvals > 0 {
+            hint.push_str(&format!(" · {approvals} pending approval"));
+        } else if active > 0 {
+            hint.push_str(&format!(" · {active} active"));
+        }
+        let badge_tone = if approvals > 0 {
+            crate::ember::Tone::Warning
+        } else if active > 0 {
+            crate::ember::Tone::Accent
+        } else {
+            crate::ember::Tone::Neutral
+        };
+        let count_label = if total == 1 {
+            "1 subagent".to_owned()
+        } else {
+            format!("{total} subagents")
+        };
+        let button = crate::ember::button("toggle-team")
+            .small()
+            .px(px(space::SM))
+            .cursor_pointer()
+            .accessibility_label(hint.clone())
+            .tooltip(hint)
+            .child(
+                row()
+                    .items_center()
+                    .gap(px(space::COMPACT))
+                    .child(
+                        Icon::new(if is_child { Glyph::GitBranch } else { Glyph::Bot })
+                            .small()
+                            .text_color(cx.theme().primary),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(140.))
+                            .truncate()
+                            .text_size(px(type_scale::LABEL))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(monitored),
+                    )
+                    .child(crate::ember::badge(count_label, badge_tone, cx))
+                    .child(
+                        Icon::new(if open {
+                            Glyph::PanelRightClose
+                        } else {
+                            Glyph::PanelRightOpen
+                        })
+                        .small()
+                        .text_color(cx.theme().muted_foreground),
+                    ),
+            )
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.agent_team_open = !view.agent_team_open;
+                cx.notify();
+            }));
+        if open {
+            crate::ember::accent_tint(button, cx)
+        } else {
+            button
+        }
     }
 
     fn agent_team(&self, cx: &Context<Self>) -> Div {
@@ -1794,15 +2028,16 @@ impl Desktop {
             .collect::<Vec<_>>()
             .join(" ")
             .chars()
-            .take(120)
+            .take(100)
             .collect();
         let body_text = reasoning.trim().to_owned();
-        card(cx, radius::GROUP)
-            .p_2()
+        column()
             .gap_1()
             .child(
                 crate::ember::button(toggle_id)
                     .ghost()
+                    .h(px(24.))
+                    .px_1()
                     .w_full()
                     .cursor_pointer()
                     .aria_expanded(expanded)
@@ -1814,8 +2049,9 @@ impl Desktop {
                     .child(
                         row()
                             .w_full()
-                            .gap_2()
+                            .gap(px(space::COMPACT))
                             .min_w_0()
+                            .items_center()
                             .child(
                                 Icon::new(if expanded {
                                     Glyph::ChevronDown
@@ -1825,13 +2061,19 @@ impl Desktop {
                                 .small()
                                 .text_color(cx.theme().muted_foreground),
                             )
-                            .child(caption(label.to_owned(), cx))
-                            .when(!expanded, |r| {
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(type_scale::LABEL))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(label.to_owned()),
+                            )
+                            .when(!expanded && !preview.is_empty(), |r| {
                                 r.child(
                                     crate::ember::ellipsis(preview_id, preview.clone(), cx)
                                         .flex_1()
                                         .text_size(px(type_scale::CAPTION))
-                                        .text_color(cx.theme().muted_foreground),
+                                        .text_color(cx.theme().muted_foreground.opacity(0.75)),
                                 )
                             }),
                     )
@@ -1842,7 +2084,17 @@ impl Desktop {
                         cx.notify();
                     })),
             )
-            .when(expanded, move |d| d.child(markdown(body_id, &body_text)))
+            .when(expanded, move |d| {
+                d.child(
+                    div()
+                        .pl_3()
+                        .ml_1()
+                        .border_l_1()
+                        .border_color(cx.theme().border)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(markdown(body_id, &body_text)),
+                )
+            })
     }
 
     fn agent_action_group(
@@ -1855,18 +2107,25 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Div {
         let expanded = self.details.contains(key);
-        let label = if count == 1 {
-            "Took 1 action".to_owned()
+        let label = if running {
+            if count == 1 {
+                "Using 1 tool…".to_owned()
+            } else {
+                format!("Using {count} tools…")
+            }
+        } else if count == 1 {
+            "Used 1 tool".to_owned()
         } else {
-            format!("Took {count} actions")
+            format!("Used {count} tools")
         };
         let toggle_key = key.to_owned();
-        card(cx, radius::GROUP)
-            .p_2()
-            .gap_2()
+        column()
+            .gap_1()
             .child(
                 crate::ember::button(("agent-actions", index))
                     .ghost()
+                    .h(px(24.))
+                    .px_1()
                     .w_full()
                     .cursor_pointer()
                     .aria_expanded(expanded)
@@ -1874,8 +2133,9 @@ impl Desktop {
                     .child(
                         row()
                             .w_full()
-                            .gap_2()
+                            .gap(px(space::COMPACT))
                             .min_w_0()
+                            .items_center()
                             .child(
                                 Icon::new(if expanded {
                                     Glyph::ChevronDown
@@ -1900,6 +2160,7 @@ impl Desktop {
                                     .truncate()
                                     .text_left()
                                     .text_size(px(type_scale::LABEL))
+                                    .text_color(cx.theme().muted_foreground)
                                     .child(label),
                             ),
                     )
@@ -1910,38 +2171,170 @@ impl Desktop {
                         cx.notify();
                     })),
             )
-            .when(expanded, |d| d.child(column().gap(px(space::SM)).children(children)))
-    }
-
-    fn agent_tool_preview(&self, name: &str, preview: &str, cx: &Context<Self>) -> Div {
-        let preview = if name == "spawn_subagent" { "Delegate task" } else { preview.trim() }.to_owned();
-        card(cx, radius::GROUP)
-            .p(px(space::MD))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                row()
-                    .gap_2()
-                    .child(
-                        Icon::new(if name.contains("subagent") {
-                            Glyph::GitBranch
-                        } else {
-                            Glyph::Wrench
-                        })
-                        .small()
-                        .text_color(cx.theme().primary),
-                    )
-                    .child(caption(name.to_owned(), cx)),
-            )
-            .when(!preview.is_empty(), |d| {
+            .when(expanded, |d| {
                 d.child(
-                    div()
-                        .text_size(px(type_scale::LABEL))
-                        .text_color(cx.theme().secondary_foreground)
-                        .child(preview),
+                    column()
+                        .pl_3()
+                        .ml_1()
+                        .border_l_1()
+                        .border_color(cx.theme().border)
+                        .gap(px(space::SM))
+                        .children(children),
                 )
             })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn agent_tool_preview(
+        &self,
+        index: usize,
+        card_key: &str,
+        name: &str,
+        raw_args: &Value,
+        output: Option<&str>,
+        failed: bool,
+        running: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let id = card_key.to_owned();
+        let expanded = self.agent_editor.expanded_tool.as_ref() == Some(&id);
+        let parsed_args = match raw_args {
+            Value::String(raw) => serde_json::from_str::<Value>(raw).ok(),
+            Value::Null => None,
+            other => Some(other.clone()),
+        };
+        let pretty_args = match &parsed_args {
+            Some(value) if !value.is_null() => {
+                serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+            }
+            _ => tool_arguments(raw_args),
+        };
+        let summary = tool_preview_summary(name, parsed_args.as_ref(), &pretty_args);
+        let tint = if failed {
+            cx.theme().danger
+        } else if running {
+            cx.theme().warning
+        } else {
+            cx.theme().primary
+        };
+        let status_label = if running {
+            "running"
+        } else if failed {
+            "failed"
+        } else if output.is_some() {
+            "completed"
+        } else {
+            ""
+        };
+        let mut card_div = card(cx, 10.)
+            .when(failed, |c| c.border_color(cx.theme().danger.opacity(0.4)))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p(px(space::SM))
+            .child(
+                crate::ember::button(("agent-tool-preview", index))
+                    .ghost()
+                    .w_full()
+                    .cursor_pointer()
+                    .accessibility_label(format!("Toggle {name} details"))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(px(space::SM))
+                            .items_center()
+                            .when(running, |r| r.child(crate::ember::spinner(cx)))
+                            .when(!running, |r| {
+                                r.child(
+                                    Icon::new(if failed {
+                                        Glyph::CircleAlert
+                                    } else if name.contains("subagent")
+                                        || matches!(
+                                            name,
+                                            "list_agents" | "wait_agent" | "send_message" | "stop_agent"
+                                        )
+                                    {
+                                        Glyph::GitBranch
+                                    } else {
+                                        Glyph::Wrench
+                                    })
+                                    .small()
+                                    .text_color(tint),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::BODY))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(name.to_owned()),
+                            )
+                            .when(!summary.is_empty(), |r| {
+                                r.child(caption(summary, cx).max_w(px(320.)).truncate())
+                            })
+                            .child(div().flex_1())
+                            .when(!status_label.is_empty(), |r| {
+                                r.child(caption(status_label, cx))
+                            })
+                            .child(
+                                Icon::new(if expanded {
+                                    Glyph::ChevronDown
+                                } else {
+                                    Glyph::ChevronRight
+                                })
+                                .small(),
+                            ),
+                    )
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.agent_editor.expanded_tool = (!expanded).then(|| id.clone());
+                        cx.notify();
+                    })),
+            );
+        if expanded {
+            if !pretty_args.is_empty() && pretty_args != "{}" {
+                card_div = card_div.child(
+                    column()
+                        .id(("agent-tool-preview-args", index))
+                        .gap_1()
+                        .child(caption("Arguments", cx))
+                        .child(
+                            div()
+                                .max_h(px(220.))
+                            .overflow_y_scrollbar()
+                            .rounded(px(6.))
+                            .bg(cx.theme().background.opacity(0.55))
+                            .p_2()
+                            .font_family("monospace")
+                            .text_size(px(11.))
+                            .child(pretty_args),
+                    ),
+                );
+            }
+            if let Some(output) = output.filter(|s| !s.trim().is_empty()) {
+                let formatted = serde_json::from_str::<Value>(output)
+                    .ok()
+                    .and_then(|value| serde_json::to_string_pretty(&value).ok())
+                    .unwrap_or_else(|| output.to_owned());
+                card_div = card_div.child(
+                    column()
+                        .id(("agent-tool-preview-output", index))
+                        .gap_1()
+                        .child(caption("Output", cx))
+                        .child(
+                            div()
+                                .max_h(px(260.))
+                            .overflow_y_scrollbar()
+                            .rounded(px(6.))
+                            .bg(cx.theme().background.opacity(0.55))
+                            .p_2()
+                            .font_family("monospace")
+                            .text_size(px(11.))
+                            .when(failed, |d| d.text_color(cx.theme().danger))
+                            .child(formatted),
+                    ),
+                );
+            }
+        }
+        card_div
     }
 
     fn agent_tool_card(&self, index: usize, output: &Value, fallback: &str, cx: &Context<Self>) -> Div {
@@ -2752,6 +3145,51 @@ fn tool_arguments(value: &Value) -> String {
         Value::Null => String::new(),
         Value::String(raw) => raw.clone(),
         _ => value.to_string(),
+    }
+}
+
+fn tool_preview_summary(name: &str, parsed: Option<&Value>, raw: &str) -> String {
+    if name == "spawn_subagent"
+        && let Some(args) = parsed.and_then(Value::as_object)
+    {
+        let mut parts = Vec::new();
+        if let Some(label) = args.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            parts.push(label.to_owned());
+        } else if let Some(names) = args.get("names").and_then(Value::as_array) {
+            let joined = names
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !joined.is_empty() {
+                parts.push(joined);
+            }
+        }
+        if let Some(role) = args.get("role").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            parts.push(role.to_owned());
+        }
+        if args.get("background").and_then(Value::as_bool) == Some(true) {
+            parts.push("background".to_owned());
+        }
+        if let Some(prompts) = args.get("prompts").and_then(Value::as_array) {
+            parts.push(format!("{} tasks", prompts.len()));
+        } else if let Some(prompt) = args.get("prompt").and_then(Value::as_str) {
+            let one_line = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+            let snippet: String = one_line.chars().take(72).collect();
+            if !snippet.is_empty() {
+                parts.push(snippet);
+            }
+        }
+        if !parts.is_empty() {
+            return parts.join(" · ");
+        }
+    }
+    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact == "{}" {
+        String::new()
+    } else {
+        compact.chars().take(100).collect()
     }
 }
 

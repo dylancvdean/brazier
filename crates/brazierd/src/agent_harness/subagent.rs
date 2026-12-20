@@ -103,6 +103,11 @@ pub(crate) fn concurrency(
     if residency.backend == "llama.cpp" && residency.parallel_slots == Some(1) {
         return cap;
     }
+    // Single-cache MLX likewise serializes inference without multiplying KV
+    // memory across children, so let siblings overlap tool work and approvals.
+    if residency.backend == "MLX" && profile.and_then(|p| p.parallel_subagents) != Some(true) {
+        return cap;
+    }
     if residency.warning.is_some()
         || matches!((residency.gpu_bytes, residency.gpu_capacity_bytes), (Some(used), Some(capacity)) if used >= capacity)
     {
@@ -376,6 +381,22 @@ mod tests {
         assert_eq!(
             concurrency(4, Some(&profile), "remote:a/base", &residency),
             4
+        );
+        // Single-cache MLX serializes generation without multiplying KV cache,
+        // so siblings can overlap tools even under a memory warning; parallel
+        // MLX still falls back to 1 when warned.
+        let mlx_warned = ModelResidency {
+            backend: "MLX",
+            warning: Some("tight memory".into()),
+            parallel_slots: None,
+            gpu_bytes: None,
+            gpu_capacity_bytes: None,
+            ..residency
+        };
+        assert_eq!(concurrency(4, None, "mlx:acme/model", &mlx_warned), 4);
+        assert_eq!(
+            concurrency(4, Some(&profile), "mlx:acme/model", &mlx_warned),
+            1
         );
     }
 

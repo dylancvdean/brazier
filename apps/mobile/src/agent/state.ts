@@ -338,11 +338,14 @@ export function applyEvent(view: AgentView, event: AgentEvent): AgentView {
       // The composer already showed the user's own turn.
       if (event.message.role === 'user') return view;
       const next = event.message.role === 'assistant' ? { ...view, streaming: '', reasoning: '' } : view;
-      // Replay after reopening still consumes the deltas for a saved message.
+      // Replay after reopening or foreground resume still consumes deltas for saved messages.
       const message = event.message;
       if (message.role === 'assistant' && view.messages.some(m => m.role === 'assistant' &&
-        m.timestamp === message.timestamp && m.text === message.text && m.reasoning === message.reasoning &&
-        m.error === message.error && JSON.stringify(m.toolCalls) === JSON.stringify(message.toolCalls))) return next;
+        m.timestamp === message.timestamp && (m.text ?? '') === (message.text ?? '') &&
+        (m.reasoning ?? '') === (message.reasoning ?? '') && (m.error ?? '') === (message.error ?? '') &&
+        JSON.stringify(m.toolCalls ?? null) === JSON.stringify(message.toolCalls ?? null))) return next;
+      if (message.role === 'system' && view.messages.some(m => m.role === 'system' &&
+        m.timestamp === message.timestamp && (m.text ?? '') === (message.text ?? ''))) return next;
       return isVisible(event.message) ? { ...next, messages: [...next.messages, event.message] } : next;
     }
     case 'run-completed':

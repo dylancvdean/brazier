@@ -32,7 +32,7 @@ pub(super) fn permission_help(mode: &str) -> &'static str {
 #[derive(Default)]
 pub(crate) struct Editor {
     pub(crate) scroll: ScrollHandle,
-    pub(super) expanded_tool: Option<String>,
+    pub(crate) expanded_tool: Option<String>,
     scope: Option<Scope>,
     content: Option<Content>,
     pending: bool,
@@ -375,11 +375,14 @@ impl Desktop {
         let busy = !self.can_change_agent_model();
         let worktree = &session["runtime_metadata"]["worktree"];
         let source = worktree["source_path"].as_str().or_else(|| session["workspace_path"].as_str());
-        let mut permissions = row().gap(px(space::XS)).flex_wrap();
+        let mut permissions = row().w_full().items_center().gap(px(space::XS)).flex_wrap();
         if let Some(mode) = session["permission_mode"].as_str() {
             permissions = permissions.child(caption("Session permissions", cx));
             permissions = permissions.child(self.permission_selector(mode, cx));
         }
+        permissions = permissions
+            .child(div().flex_1())
+            .child(self.agent_team_toggle(cx));
         let key = id.to_owned();
         let mut workspace_controls = row().gap(px(space::SM)).flex_wrap()
             .child(control("agent-session-prompt", "System prompt", false, cx)
