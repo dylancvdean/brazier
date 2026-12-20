@@ -1159,6 +1159,7 @@ impl Desktop {
     }
 
     pub fn navigate(&mut self, page: Page) {
+        self.sidebar_overlay_open = false;
         let page = if page == Page::Updates {
             self.updater.check();
             Page::Customization
@@ -1382,6 +1383,9 @@ impl Desktop {
         if self.guard_route_entry(entry, window, cx) {
             return;
         }
+        if matches!(entry, Entry::Chat(_) | Entry::New | Entry::Incognito) {
+            self.sidebar_overlay_open = false;
+        }
         let picking_model = self.picker == Some(Picker::Models);
         if self.picker.is_some() {
             self.dismiss_picker(window, cx);
@@ -1428,8 +1432,12 @@ impl Desktop {
             }
             Entry::Sidebar => {
                 self.delete_confirm.disarm();
-                self.sidebar_visible = !self.sidebar_visible;
-                self.persist_sidebar_preferences();
+                if self.sidebar_overlays(window) {
+                    self.sidebar_overlay_open = !self.sidebar_overlay_open;
+                } else {
+                    self.sidebar_visible = !self.sidebar_visible;
+                    self.persist_sidebar_preferences();
+                }
             }
             Entry::Downloads => self.toggle_downloads(cx),
             Entry::CheckUpdates if cfg!(sparkle) => self.updater.check(),
@@ -1501,7 +1509,11 @@ impl Desktop {
             Entry::Privacy => self.new_chat(!self.options.private, window, cx),
             Entry::Search => {
                 self.navigate(Page::Chat);
-                self.sidebar_visible = true;
+                if self.sidebar_overlays(window) {
+                    self.sidebar_overlay_open = true;
+                } else {
+                    self.sidebar_visible = true;
+                }
                 self.search.read(cx).focus_handle(cx).focus(window, cx);
             }
             Entry::Refresh if self.page == Page::Host => self.refresh_hosts(cx),
@@ -2360,6 +2372,7 @@ impl Desktop {
             return backdrop.child(
                 popup
                     .w(px(600.))
+                    .max_w(relative(0.95))
                     .max_h(relative(0.88))
                     .track_focus(&self.overlay_focus)
                     .focus_trap("connections-focus-trap", &self.overlay_focus)
@@ -3198,12 +3211,24 @@ impl Desktop {
             .collect()
     }
 
+    pub(crate) fn sidebar_overlays(&self, window: &Window) -> bool {
+        // Reserve enough room for the entire resize range to avoid undocking mid-drag.
+        window.viewport_size().width < px(ember::breakpoint::MIN_WORKSPACE) + SIDEBAR_MAX
+    }
+
+    pub(crate) fn workspace_width(&self, window: &Window) -> Pixels {
+        let width = window.viewport_size().width;
+        if self.sidebar_visible && !self.sidebar_overlays(window) {
+            width - self.sidebar_width
+        } else {
+            width
+        }
+    }
+
     pub fn toolbar(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let section = self.visible_section();
-        let compact = window.viewport_size().width < px(ember::breakpoint::COMPACT)
-            || window.viewport_size().height < px(ember::breakpoint::SHORT);
-        let narrow = window.viewport_size().width < px(ember::breakpoint::NARROW);
-        let docked = self.sidebar_visible && !narrow;
+        let docked = self.sidebar_visible && !self.sidebar_overlays(window);
+        let visible = docked || self.sidebar_overlay_open;
         let width = if docked {
             self.sidebar_width
         } else if cfg!(target_os = "macos") {
@@ -3212,6 +3237,10 @@ impl Desktop {
         } else {
             px(44.)
         };
+        let available = window.viewport_size().width - width;
+        let compact = available < px(ember::breakpoint::COMPACT)
+            || window.viewport_size().height < px(ember::breakpoint::SHORT);
+        let icons = available < px(700.);
         let mut modes = group(cx);
         for (i, page) in enabled_modes(&self.modes).enumerate() {
             let label = if page == Page::Computer {
@@ -3219,13 +3248,25 @@ impl Desktop {
             } else {
                 page.label()
             };
-            modes = modes.child(
+            let mode = if icons {
+                let glyph = match page {
+                    Page::Chat => Glyph::MessagesSquare,
+                    Page::Zots => Glyph::Sparkles,
+                    Page::Agents => Glyph::Bot,
+                    Page::Generate => Glyph::Image,
+                    Page::Voice => Glyph::Mic,
+                    Page::Computer => Glyph::Monitor,
+                    _ => unreachable!(),
+                };
+                icon_button(("mode", i), glyph, label)
+                    .custom(ember::ghost_variant(section == page, cx))
+            } else {
                 segment(("mode", i), label, section == page, cx)
                     .when(compact, |b| b.px(px(space::XS + space::HAIR)))
-                    .on_click(cx.listener(move |v, _, w, cx| {
-                        v.execute(&Entry::Visit(page.clone()), w, cx)
-                    })),
-            );
+            };
+            modes = modes.child(mode.on_click(
+                cx.listener(move |v, _, w, cx| v.execute(&Entry::Visit(page.clone()), w, cx)),
+            ));
         }
         let recent_activity = !self
             .download_tracker
@@ -3241,7 +3282,9 @@ impl Desktop {
             .iter()
             .filter(|j| domains::models::downloads::is_active_job(j))
             .count();
-        let background = self.background_indicators(compact, cx);
+        let background = (available >= px(500.))
+            .then(|| self.background_indicators(compact, cx))
+            .flatten();
         let actions = group(cx)
             .child(
                 crate::ember::button("downloads")
@@ -3329,14 +3372,14 @@ impl Desktop {
                     .child(
                         icon_button(
                             "sidebar",
-                            if self.sidebar_visible {
+                            if visible {
                                 Glyph::PanelLeftClose
                             } else {
                                 Glyph::PanelLeftOpen
                             },
                             format!(
                                 "{} ({})",
-                                if self.sidebar_visible {
+                                if visible {
                                     "Hide Sidebar"
                                 } else {
                                     "Show Sidebar"

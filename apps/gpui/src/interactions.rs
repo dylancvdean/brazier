@@ -31,6 +31,14 @@ pub(crate) async fn in_workspace(
     cx: &mut TestAppContext,
     test: impl FnOnce(&Entity<Desktop>, &mut UnboundedReceiver<Job>, &mut Window, &mut App),
 ) -> UnboundedReceiver<Job> {
+    in_workspace_with_options(cx, WindowOptions::default(), test).await
+}
+
+async fn in_workspace_with_options(
+    cx: &mut TestAppContext,
+    options: WindowOptions,
+    test: impl FnOnce(&Entity<Desktop>, &mut UnboundedReceiver<Job>, &mut Window, &mut App),
+) -> UnboundedReceiver<Job> {
     // A current-thread runtime left idle keeps the Keychain and network out of the test.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -41,7 +49,7 @@ pub(crate) async fn in_workspace(
     let (window, view) = cx
         .update(|cx| {
             gpui_kit::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, move |w, cx| {
+            gpui_kit::open_window(options, cx, move |w, cx| {
                 cx.new(|cx| {
                     let mut view = Desktop::new(w, cx, handle, jobs, events_tx, events);
                     view.busy = false;
@@ -5852,4 +5860,58 @@ async fn generation_opens_blank_and_only_selects_an_explicit_or_new_result(
         assert!(w.try_find("save-gen").is_none());
     })
     .await;
+}
+
+#[gpui_kit::test]
+async fn narrow_agent_header_keeps_status_between_sidebars(cx: &mut TestAppContext) {
+    use gpui_kit::{Bounds, WindowBounds, px, size};
+    for width in [560., 1216.] {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                Default::default(),
+                size(px(width), px(540.)),
+            ))),
+            ..Default::default()
+        };
+        in_workspace_with_options(cx, options, |view, _, w, cx| {
+            view.update(cx, |v,cx| {
+                v.page = Page::Agent("session".into());
+                v.sidebar_visible = true;
+                v.sidebar_width = px(320.);
+                v.agent_team_open = width > 560.;
+                v.panel = json!({
+                    "session":{"id":"session","title":"Long session ".repeat(20),"model":"long-model-".repeat(20),"permission_mode":"ask","workspace_path":"/long/path".repeat(20)},
+                    "sandbox":{"isolated":true,"backend":"macOS"},
+                    "grants":[{"tool":"read"}]
+                });
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(w.viewport_size().width, px(width));
+            let grants = w.find("session-grants-badge").bounds();
+            let title = w.find("agent-session-title").bounds();
+            let model = w.find("agent-session-model").bounds();
+            assert!(title.bottom() <= model.top(), "{title:?} {model:?}");
+            assert!(model.size.width > px(50.) && model.right() <= grants.left(), "{model:?} {grants:?}");
+            assert!(grants.top() > w.find("delete-agent").bounds().bottom());
+            assert!(grants.bottom() <= w.find("agent-session-prompt").bounds().top());
+            assert!(w.find("permission-selector").bounds().right() <= w.find("toggle-team").bounds().left());
+            assert!(w.find("manage").bounds().right() <= px(width));
+            let left = if width > 560. { px(320.) } else { px(0.) };
+            for id in ["agent-session-title","agent-session-worktree","permission-selector","toggle-team","session-grants-badge","delete-agent"] {
+                let bounds = w.find(id).bounds();
+                assert!(bounds.left() >= left && bounds.right() <= left + px(560.), "{id} {bounds:?}");
+            }
+            if width == 560. {
+                w.click("sidebar",cx);
+                assert!(view.read(cx).sidebar_overlay_open);
+                w.click("sidebar",cx);
+                assert!(view.read(cx).sidebar_visible);
+                w.click("toggle-team",cx);
+                w.render_frame(cx);
+                w.click("close-team",cx);
+                assert!(!view.read(cx).agent_team_open);
+            }
+        }).await;
+    }
 }

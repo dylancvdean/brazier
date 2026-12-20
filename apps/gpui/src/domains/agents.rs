@@ -9,6 +9,7 @@ use crate::panels::{entries, heading_role};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use std::collections::HashSet;
 
+const TEAM_WIDTH: f32 = 336.;
 const WORKSPACE_WIDTH: f32 = 820.;
 pub(crate) const AGENT_IMAGE_LIMIT: usize = 8;
 const AGENT_IMAGE_MAX_BYTES: usize = 10 * 1024 * 1024;
@@ -92,6 +93,14 @@ pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<De
         Page::Agents => pane.child(view.workspace_scroll().child(view.new_agent(cx))),
         Page::Zots => pane.child(view.workspace_scroll().child(view.zots_workspace(window, cx))),
         Page::Agent(id) => {
+            let mut width = view.workspace_width(window);
+            if view.agent_team_open {
+                width -= px(TEAM_WIDTH);
+                if width < px(ember::breakpoint::MIN_WORKSPACE) {
+                    return pane.child(view.agent_team(cx).w_full());
+                }
+            }
+            let compact = width < px(760.);
             let timeline = column().id("agent-timeline").w_full().max_w(px(WORKSPACE_WIDTH))
                 .p(px(space::LG)).gap(px(space::MD)).flex_shrink_0();
             let scroll = view
@@ -99,7 +108,7 @@ pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<De
                 .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
                 .child(view.agents_panel(timeline.pb(px(52.)), cx));
             let chat = column().flex_1().min_w_0().h_full()
-                .child(view.agent_header(id, cx))
+                .child(view.agent_header(id, compact, cx))
                 .child(
                     column()
                         .relative()
@@ -332,7 +341,7 @@ impl Desktop {
         Some((parent_session, parent_run, child_run, is_live))
     }
 
-    fn agent_header(&self, id: &str, cx: &Context<Self>) -> Div {
+    fn agent_header(&self, id: &str, compact: bool, cx: &Context<Self>) -> Div {
         let active = entries(&self.panel["runs"]).iter().any(session::occupied_run);
         let is_subagent = self.agent_is_subagent();
         let has_messages = !entries(&self.panel["data"]).is_empty();
@@ -403,7 +412,7 @@ impl Desktop {
                             )),
                     )
                 })
-                .child(self.agent_session_options(id, cx)),
+                .child(self.agent_session_options(id, compact, cx)),
         )
     }
 
@@ -1801,7 +1810,7 @@ impl Desktop {
             }
             body = body.when(multiple_runs, |d| d.child(caption(title, cx))).child(tree);
         }
-        column().w(px(336.)).flex_shrink_0().h_full().border_l_1().border_color(cx.theme().border)
+        column().w(px(TEAM_WIDTH)).flex_shrink_0().h_full().border_l_1().border_color(cx.theme().border)
             .child(row().p_3().justify_between().child("Agent tree").child(
                 icon_button("close-team", Glyph::X, "Close agent tree").on_click(cx.listener(|v, _, _, cx| {
                     v.agent_team_open = false;

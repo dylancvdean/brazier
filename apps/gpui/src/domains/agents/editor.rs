@@ -367,7 +367,7 @@ impl Desktop {
             }))
     }
 
-    pub(super) fn agent_session_options(&self, id: &str, cx: &Context<Self>) -> Div {
+    pub(super) fn agent_session_options(&self, id: &str, compact: bool, cx: &Context<Self>) -> Div {
         let session = &self.panel["session"];
         if session.is_null() {
             return div();
@@ -384,7 +384,7 @@ impl Desktop {
                     cx,
                 ));
             } else {
-                permissions = permissions.child(caption("Session permissions", cx));
+                if !compact { permissions = permissions.child(caption("Session permissions", cx)); }
                 permissions = permissions.child(self.permission_selector(mode, cx));
             }
         }
@@ -392,7 +392,7 @@ impl Desktop {
             .child(div().flex_1())
             .child(self.agent_team_toggle(cx));
         let key = id.to_owned();
-        let mut workspace_controls = row().gap(px(space::SM)).flex_wrap();
+        let mut workspace_controls = row().w_full().min_w_0().gap(px(space::SM));
         if !is_subagent {
             workspace_controls = workspace_controls.child(
                 control("agent-session-prompt", "System prompt", false, cx)
@@ -415,7 +415,8 @@ impl Desktop {
                 );
             }
             workspace_controls = workspace_controls.child(
-                caption(source.to_owned(), cx).max_w(px(320.)).truncate(),
+                ember::middle_ellipsis("agent-source-path", source.to_owned(), cx)
+                    .flex_1().text_size(px(type_scale::CAPTION)).text_color(cx.theme().muted_foreground),
             );
         }
         let grant_values = entries(&self.panel["grants"]);
@@ -443,57 +444,61 @@ impl Desktop {
         } else {
             "Unsandboxed".to_owned()
         };
-        column().gap(px(space::SM))
-            .child(
-                row()
-                    .gap(px(space::SM))
-                    .min_w_0()
-                    .child(Icon::new(Glyph::Bot).small().text_color(cx.theme().primary))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(type_scale::HEADING))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(text(&session["title"])),
-                    )
-                    .child(caption(model_name(&text(&session["model"])), cx))
-                    .child(crate::ember::badge(
-                        sandbox_label,
-                        if sandbox["isolated"] == true {
-                            crate::ember::Tone::Success
-                        } else {
-                            crate::ember::Tone::Warning
-                        },
-                        cx,
-                    ))
-                    .when(grants > 0, |r| {
-                        let label = format!(
-                            "{grants} session {}",
-                            if grants == 1 { "grant" } else { "grants" }
-                        );
-                        let tip = if grant_tooltip.is_empty() {
-                            label.clone()
-                        } else {
-                            format!("Session grants:\n{grant_tooltip}")
-                        };
-                        r.child(
-                            crate::ember::button("session-grants-badge")
-                                .ghost()
-                                .p_0()
-                                .rounded_full()
-                                .accessibility_label(tip.clone())
-                                .tooltip(tip)
-                                .child(crate::ember::badge(
-                                    label,
-                                    crate::ember::Tone::Accent,
-                                    cx,
-                                )),
-                        )
-                    }),
-            )
-            .child(workspace_controls)
+        let title_text = ember::ellipsis("agent-session-title", text(&session["title"]), cx)
+            .flex_1().text_size(px(type_scale::HEADING)).font_weight(FontWeight::SEMIBOLD);
+        let model = ember::ellipsis("agent-session-model", model_name(&text(&session["model"])), cx)
+            .flex_1().text_size(px(type_scale::CAPTION)).text_color(cx.theme().muted_foreground);
+        #[cfg(test)]
+        let (title_text, model) = {
+            use gpui_kit::TestSupportExt as _;
+            (title_text.test_support(), model.test_support())
+        };
+        let title = row().min_w_0().gap(px(space::SM))
+            .child(Icon::new(Glyph::Bot).small().text_color(cx.theme().primary))
+            .child(title_text);
+        let status = row().min_w_0().gap(px(space::SM))
+            .child(model)
+            .child(crate::ember::badge(
+                sandbox_label,
+                if sandbox["isolated"] == true {
+                    crate::ember::Tone::Success
+                } else {
+                    crate::ember::Tone::Warning
+                },
+                cx,
+            ))
+            .when(grants > 0, |r| {
+                let label = format!(
+                    "{grants} session {}",
+                    if grants == 1 { "grant" } else { "grants" }
+                );
+                let tip = if grant_tooltip.is_empty() {
+                    label.clone()
+                } else {
+                    format!("Session grants:\n{grant_tooltip}")
+                };
+                r.child(
+                    crate::ember::button("session-grants-badge")
+                        .ghost()
+                        .p_0()
+                        .rounded_full()
+                        .accessibility_label(tip.clone())
+                        .tooltip(tip)
+                        .child(crate::ember::badge(
+                            label,
+                            crate::ember::Tone::Accent,
+                            cx,
+                        )),
+                )
+            });
+        let options = column().w_full().min_w_0().gap(px(space::SM));
+        let options = if compact {
+            options.child(title.w_full()).child(status.w_full())
+        } else {
+            options.child(row().w_full().gap(px(space::SM))
+                .child(title.flex_1()).child(status.w(relative(0.58))))
+        };
+        options.child(workspace_controls)
             .child(permissions)
     }
 

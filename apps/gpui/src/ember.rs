@@ -54,7 +54,7 @@ pub mod size {
 /// narrow turns the sidebar into an overlay so the workspace keeps its width.
 pub mod breakpoint {
     pub const COMPACT: f32 = 860.;
-    pub const NARROW: f32 = 720.;
+    pub const MIN_WORKSPACE: f32 = 560.;
     pub const SHORT: f32 = 600.;
 }
 

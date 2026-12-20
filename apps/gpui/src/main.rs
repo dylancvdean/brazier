@@ -293,6 +293,7 @@ struct Desktop {
     tools_request: bool,
     underlying_connections: Option<connections::Connections>,
     sidebar_visible: bool,
+    sidebar_overlay_open: bool,
     sidebar_width: Pixels,
     picker: Option<Picker>,
     picker_return: Option<FocusHandle>,
@@ -1455,6 +1456,7 @@ impl Desktop {
             repo: cx.new(|cx| InputState::new(window, cx).placeholder("Hugging Face owner/repo")),
             file: cx.new(|cx| InputState::new(window, cx).placeholder("Filename.gguf")),
             sidebar_visible,
+            sidebar_overlay_open: false,
             sidebar_width,
             picker: None,
             picker_return: None,
@@ -6770,13 +6772,16 @@ impl Render for Desktop {
         } else {
             domains::render(self, pane, window, cx)
         };
-        let narrow = window.viewport_size().width < px(ember::breakpoint::NARROW);
+        let narrow = self.sidebar_overlays(window);
+        if !narrow {
+            self.sidebar_overlay_open = false;
+        }
         let mut body_row = row().flex_1().min_h_0().relative();
         if self.sidebar_visible && !narrow {
             body_row = body_row.child(self.sidebar(window, cx));
         }
         body_row = body_row.child(pane);
-        if self.sidebar_visible && narrow {
+        if self.sidebar_overlay_open {
             body_row = body_row
                 .child(
                     div()
@@ -6786,8 +6791,7 @@ impl Render for Desktop {
                         .occlude()
                         .bg(cx.theme().overlay)
                         .on_click(cx.listener(|v, _, _, cx| {
-                            v.sidebar_visible = false;
-                            v.persist_sidebar_preferences();
+                            v.sidebar_overlay_open = false;
                             cx.notify();
                         })),
                 )
@@ -6937,7 +6941,7 @@ fn main() {
         // from run(). Wait for the session to release any daemon it owns.
         cx.on_app_quit(move |_| shutdown.clone()).detach();
         let saved = settings::appearance::load();
-        let min_size = size(px(560.), px(540.));
+        let min_size = size(px(ember::breakpoint::MIN_WORKSPACE), px(540.));
         let saved_size = size(
             px(saved["window_width"].as_f64().unwrap_or(1280.) as f32).max(min_size.width),
             px(saved["window_height"].as_f64().unwrap_or(780.) as f32).max(min_size.height),
