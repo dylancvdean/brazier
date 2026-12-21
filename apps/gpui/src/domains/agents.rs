@@ -10,6 +10,8 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use std::collections::HashSet;
 
 const TEAM_WIDTH: f32 = 336.;
+/// Messages drawn when a session opens, and added by each "Show earlier".
+const TRANSCRIPT_PAGE: usize = 60;
 const WORKSPACE_WIDTH: f32 = 820.;
 pub(crate) const AGENT_IMAGE_LIMIT: usize = 8;
 const AGENT_IMAGE_MAX_BYTES: usize = 10 * 1024 * 1024;
@@ -56,6 +58,40 @@ fn is_wav_path(path: &std::path::Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+}
+
+/// The part of a long transcript that is laid out. Every drawn message costs
+/// time on every frame, so older ones wait until they are asked for.
+#[derive(Default)]
+pub(crate) struct TranscriptWindow {
+    session: String,
+    start: usize,
+    len: usize,
+    /// Content height and distance from the end when older messages were
+    /// requested, until the scroll position has been corrected for them. The
+    /// count ends the wait when they turn out not to change the height.
+    anchor: Option<(Pixels, Pixels, u8)>,
+}
+
+impl TranscriptWindow {
+    fn update(&mut self, session: &str, len: usize, following: bool) {
+        // Compaction replaces old messages, so positions no longer line up.
+        let replaced = self.session != session || len < self.len;
+        // Move forward only while the newest message is in view, and in steps,
+        // so text never shifts under someone reading further up.
+        if replaced || (following && len - self.start > 2 * TRANSCRIPT_PAGE) {
+            self.start = len.saturating_sub(TRANSCRIPT_PAGE);
+            self.anchor = None;
+        }
+        if self.session != session {
+            self.session = session.to_owned();
+        }
+        self.len = len;
+    }
+
+    fn show_earlier(&mut self) {
+        self.start = self.start.saturating_sub(TRANSCRIPT_PAGE);
+    }
 }
 
 pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<Desktop>) -> Div {
@@ -162,6 +198,36 @@ impl Desktop {
         }
         let offset = self.agent_scroll.offset().y;
         (max + offset) <= px(72.)
+    }
+
+    pub(crate) fn update_agent_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Page::Agent(id) = &self.page else {
+            self.agent_window.anchor = None;
+            return;
+        };
+        let len = entries(&self.panel["data"]).len();
+        let following = self.agent_is_near_bottom();
+        self.agent_window.update(id, len, following);
+        if let Some((height, below, frames)) = self.agent_window.anchor {
+            let max = self.agent_scroll.max_offset().y;
+            if max == height && frames > 0 {
+                self.agent_window.anchor = Some((height, below, frames - 1));
+                // The added messages are laid out by this frame; look again after it.
+                cx.on_next_frame(window, |_, _, cx| cx.notify());
+            } else {
+                self.agent_window.anchor = None;
+                let x = self.agent_scroll.offset().x;
+                self.agent_scroll.set_offset(point(x, below - max));
+            }
+        }
+    }
+
+    /// Add older messages above without moving the ones being read.
+    fn show_earlier_agent_messages(&mut self, cx: &mut Context<Self>) {
+        let max = self.agent_scroll.max_offset().y;
+        self.agent_window.anchor = Some((max, max + self.agent_scroll.offset().y, 3));
+        self.agent_window.show_earlier();
+        cx.notify();
     }
 
     pub(crate) fn agent_scroll_to_bottom(&self) {
@@ -350,51 +416,46 @@ impl Desktop {
         let worktree = &self.panel["session"]["runtime_metadata"]["worktree"];
         let sandbox = &self.panel["sandbox"];
         let unsandboxed = sandbox["isolated"] == false && sandbox["sandboxed_execution"] != true;
+        let actions = row().flex_shrink_0().gap(px(space::XS))
+            .when_some(self.panel["session"]["runtime_metadata"]["parent_session_id"].as_str(), |r, parent| {
+                r.child(task("agent-parent-task", "Back to parent task", A::Visit(Page::Agent(parent.to_owned())), cx))
+            })
+            .when(!is_subagent && worktree.is_object(), |r| r.child(
+                control("apply-agent-worktree", "Apply to checkout", false, cx)
+                    .disabled(self.busy || active)
+                    .tooltip(format!(
+                        "Apply changes from branch {} to the source checkout.",
+                        text(&worktree["branch"])
+                    ))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if !v.busy && !v.agent_session_running(&apply_id) {
+                            v.start(Job::Work(A::ApplyAgentWorktree(apply_id.clone())));
+                            cx.notify();
+                        }
+                    })),
+            ))
+            .when(!is_subagent && has_messages, |r| r.child(
+                task("compact-agent", "Compact context", A::CompactAgent(id.to_owned()), cx)
+                    .ghost()
+                    .disabled(self.busy || active)
+                    .tooltip("Summarize older messages to free up context.")
+            ))
+            .when(!is_subagent, |r| r.child(
+                icon_button("delete-agent", Glyph::Trash, "Delete session")
+                    .disabled(self.busy || active)
+                    .tooltip(if active {
+                        "Stop the running task before deleting this session."
+                    } else if worktree.is_object() {
+                        "Delete this session after confirming any managed worktree changes."
+                    } else {
+                        "Delete this session and its transcript."
+                    })
+                    .on_click(cx.listener(move |v, _, window, cx| {
+                        v.confirm_delete_agent(delete_id.clone(), window, cx);
+                    })),
+            ));
         row().justify_center().px(px(space::LG)).pt(px(space::LG)).flex_shrink_0().child(
             section_card(cx).w_full().max_w(px(WORKSPACE_WIDTH)).gap(px(space::SM))
-                .child(row().flex_wrap().gap(px(space::SM))
-                    .when_some(self.panel["session"]["runtime_metadata"]["parent_session_id"].as_str(), |r, parent| {
-                        r.child(task("agent-parent-task", "Back to parent task", A::Visit(Page::Agent(parent.to_owned())), cx))
-                    })
-                    .child(
-                        task("back", "New task", A::Visit(Page::Agents), cx)
-                            .disabled(self.busy)
-                            .tooltip("Start another task. Running tasks continue in the background."),
-                    )
-                    .when(!is_subagent && worktree.is_object(), |r| r.child(
-                        control("apply-agent-worktree", "Apply to checkout", false, cx)
-                            .disabled(self.busy || active)
-                            .tooltip(format!(
-                                "Apply changes from branch {} to the source checkout.",
-                                text(&worktree["branch"])
-                            ))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                if !v.busy && !v.agent_session_running(&apply_id) {
-                                    v.start(Job::Work(A::ApplyAgentWorktree(apply_id.clone())));
-                                    cx.notify();
-                                }
-                            })),
-                    ))
-                    .child(div().flex_1())
-                    .when(!is_subagent && has_messages, |r| r.child(
-                        task("compact-agent", "Compact context", A::CompactAgent(id.to_owned()), cx)
-                            .disabled(self.busy || active)
-                    ))
-                    .when(!is_subagent, |r| r.child(
-                        control("delete-agent", "Delete session", false, cx)
-                            .danger()
-                            .disabled(self.busy || active)
-                            .tooltip(if active {
-                                "Stop the running task before deleting this session."
-                            } else if worktree.is_object() {
-                                "Delete this session after confirming any managed worktree changes."
-                            } else {
-                                "Delete this session and its transcript."
-                            })
-                            .on_click(cx.listener(move |v, _, window, cx| {
-                                v.confirm_delete_agent(delete_id.clone(), window, cx);
-                            })),
-                    )))
                 .when(unsandboxed, |c| {
                     c.child(
                         row()
@@ -412,7 +473,7 @@ impl Desktop {
                             )),
                     )
                 })
-                .child(self.agent_session_options(id, compact, cx)),
+                .child(self.agent_session_options(id, compact, actions, cx)),
         )
     }
 
@@ -922,9 +983,42 @@ impl Desktop {
                 .collect();
             let mut placed_outputs = HashSet::new();
             let mut rendered_calls: HashSet<String> = HashSet::new();
-            let mut tool_results: std::collections::HashMap<String, (String, bool)> =
+            let executions = Executions::new(outputs);
+            let first_shown = self.agent_window.start.min(rows.len());
+            // Hidden messages still claim their executions, so a reused call id
+            // further down is matched to the right one.
+            for msg in &rows[..first_shown] {
+                if msg["role"] == "tool" {
+                    let (call_id, _, _) = tool_result(&msg["payload"], "");
+                    if let Some((index, _)) = executions.next(call_id, &placed_outputs) {
+                        placed_outputs.insert(index);
+                    }
+                } else {
+                    for call in agent_calls(&msg["payload"]) {
+                        let call_id = call["id"].as_str().or_else(|| call["tool_call_id"].as_str());
+                        if let Some(call_id) = call_id {
+                            rendered_calls.insert(call_id.to_owned());
+                        }
+                        executions.claim(call_id, &mut placed_outputs);
+                    }
+                }
+            }
+            if first_shown > 0 {
+                body = body.child(
+                    row().w_full().justify_center().child(
+                        control(
+                            "agent-show-earlier",
+                            format!("Show earlier messages ({first_shown})"),
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| v.show_earlier_agent_messages(cx))),
+                    ),
+                );
+            }
+            let mut tool_results: std::collections::HashMap<&str, (String, bool)> =
                 std::collections::HashMap::new();
-            for msg in rows {
+            for msg in &rows[first_shown..] {
                 if msg["role"] == "tool" {
                     let fallback = {
                         let c = text(&msg["payload"]["content"]);
@@ -935,11 +1029,17 @@ impl Desktop {
                         }
                     };
                     let (call_id, _, output) = tool_result(&msg["payload"], &fallback);
-                    if let Some(call_id) = call_id {
-                        tool_results.insert(
-                            call_id.to_owned(),
-                            (output.to_owned(), msg["payload"]["isError"] == true),
-                        );
+                    // Only a call without an execution shows this copy.
+                    if let Some(call_id) = call_id.filter(|id| !executions.contains(id)) {
+                        let key = msg["payload"]["toolCallId"].as_str()
+                            .or_else(|| msg["payload"]["tool_call_id"].as_str());
+                        debug_assert_eq!(key, Some(call_id));
+                        if let Some(key) = key {
+                            tool_results.insert(
+                                key,
+                                (output.to_owned(), msg["payload"]["isError"] == true),
+                            );
+                        }
                     }
                 }
             }
@@ -991,7 +1091,7 @@ impl Desktop {
                         ),
                 )
             };
-            for (mi, msg) in rows.iter().enumerate() {
+            for (mi, msg) in rows.iter().enumerate().skip(first_shown) {
                 let role = text(&msg["role"]);
                 let content = {
                     let c = text(&msg["payload"]["content"]);
@@ -1086,7 +1186,7 @@ impl Desktop {
                     let (call_id, tool_name, preview) = tool_result(&msg["payload"], &content);
                     if call_id.is_some_and(|id| rendered_calls.contains(id)) {
                         if let Some((index, _)) =
-                            next_tool_execution(outputs, call_id, &placed_outputs)
+                            executions.next(call_id, &placed_outputs)
                         {
                             placed_outputs.insert(index);
                         }
@@ -1100,7 +1200,7 @@ impl Desktop {
                     }
                     orphan_count += 1;
                     if let Some((index, output)) =
-                        next_tool_execution(outputs, call_id, &placed_outputs)
+                        executions.next(call_id, &placed_outputs)
                     {
                         placed_outputs.insert(index);
                         orphan_running |= output_running(output);
@@ -1225,33 +1325,11 @@ impl Desktop {
                         }
                         group.2 += 1;
                         if let Some((index, output)) =
-                            next_tool_execution(outputs, call_id, &placed_outputs)
+                            executions.claim(call_id, &mut placed_outputs)
                         {
-                            placed_outputs.insert(index);
-                            // Also mark any duplicate/superseded executions for the same
-                            // (run_id, tool_call_id) so retries or approval holds never
-                            // leak into the bottom fallback section.
-                            let run_id = output["run_id"].as_str().filter(|s| !s.is_empty());
-                            if let (Some(cid), Some(rid)) = (call_id, run_id) {
-                                let mut chosen = (index, output);
-                                for (dup_idx, dup) in outputs.iter().enumerate() {
-                                    if !placed_outputs.contains(&dup_idx)
-                                        && dup["tool_call_id"] == cid
-                                        && dup["run_id"] == rid
-                                    {
-                                        placed_outputs.insert(dup_idx);
-                                        chosen = (dup_idx, dup);
-                                    }
-                                }
-                                group.3 |= output_running(chosen.1);
-                                if expanded {
-                                    group.1.push(self.agent_tool_card(chosen.0, chosen.1, &arguments, cx));
-                                }
-                            } else {
-                                group.3 |= output_running(output);
-                                if expanded {
-                                    group.1.push(self.agent_tool_card(index, output, &arguments, cx));
-                                }
+                            group.3 |= output_running(output);
+                            if expanded {
+                                group.1.push(self.agent_tool_card(index, output, &arguments, cx));
                             }
                         } else {
                             let call_running = call_id.is_some_and(|id| live_tool_calls.contains(id));
@@ -1362,7 +1440,7 @@ impl Desktop {
                                 continue;
                             }
                             if let Some((index, output)) =
-                                next_tool_execution(outputs, Some(call_id.as_str()), &placed_outputs)
+                                executions.next(Some(call_id.as_str()), &placed_outputs)
                             {
                                 placed_outputs.insert(index);
                                 count += 1;
@@ -1371,9 +1449,7 @@ impl Desktop {
                                     children.push(self.agent_tool_card(index, output, "", cx));
                                 }
                             } else if !call_id.is_empty()
-                                && outputs
-                                    .iter()
-                                    .any(|output| output["tool_call_id"] == call_id.as_str())
+                                && executions.contains(&call_id)
                             {
                                 continue;
                             } else {
@@ -2171,7 +2247,7 @@ impl Desktop {
             .collect::<Vec<_>>()
             .join(" ")
             .chars()
-            .take(100)
+            .take(240)
             .collect();
         let body_text = reasoning.trim().to_owned();
         column()
@@ -3445,15 +3521,47 @@ fn tool_result<'a>(payload: &'a Value, content: &'a str) -> (Option<&'a str>, &'
     (id.filter(|_| !denied), name, output)
 }
 
-fn next_tool_execution<'a>(
-    outputs: &'a [Value],
-    call_id: Option<&str>,
-    placed: &HashSet<usize>,
-) -> Option<(usize, &'a Value)> {
-    let call_id = call_id?;
-    outputs.iter().enumerate().find(|(index, output)| {
-        !placed.contains(index) && output["tool_call_id"] == call_id
-    })
+/// The execution ledger, indexed by tool call. A transcript looks up every one
+/// of its calls on every frame.
+struct Executions<'a> {
+    rows: &'a [Value],
+    by_call: std::collections::HashMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> Executions<'a> {
+    fn new(rows: &'a [Value]) -> Self {
+        let mut by_call = std::collections::HashMap::<_, Vec<usize>>::new();
+        for (index, row) in rows.iter().enumerate() {
+            if let Some(call) = row["tool_call_id"].as_str() {
+                by_call.entry(call).or_default().push(index);
+            }
+        }
+        Self { rows, by_call }
+    }
+
+    fn contains(&self, call_id: &str) -> bool {
+        self.by_call.contains_key(call_id)
+    }
+
+    fn next(&self, call_id: Option<&str>, placed: &HashSet<usize>) -> Option<(usize, &'a Value)> {
+        let index = *self.by_call.get(call_id?)?.iter().find(|index| !placed.contains(index))?;
+        Some((index, &self.rows[index]))
+    }
+
+    /// Take the next execution of a call together with any repeats in the same
+    /// run (retries, approval holds), returning the latest.
+    fn claim(&self, call_id: Option<&str>, placed: &mut HashSet<usize>) -> Option<(usize, &'a Value)> {
+        let (mut chosen, output) = self.next(call_id, placed)?;
+        placed.insert(chosen);
+        if let Some(run) = output["run_id"].as_str().filter(|run| !run.is_empty()) {
+            for &index in &self.by_call[call_id?] {
+                if self.rows[index]["run_id"] == run && placed.insert(index) {
+                    chosen = index;
+                }
+            }
+        }
+        Some((chosen, &self.rows[chosen]))
+    }
 }
 
 #[cfg(test)]
@@ -3480,14 +3588,14 @@ mod tests {
         let (id, name, preview) = tool_result(&payload, "");
         assert_eq!((name, preview), ("read_file", "file contents"));
         let placed = HashSet::new();
-        let (index, output) = next_tool_execution(&outputs, id, &placed).unwrap();
+        let (index, output) = Executions::new(&outputs).next(id, &placed).unwrap();
         assert_eq!(index, 1);
         assert_eq!(output["artifact_id"], "artifact");
         let legacy = json!({"tool_call_id":"first","tool_name":"read_file"});
         let (id, name, preview) = tool_result(&legacy, "legacy contents");
         assert_eq!((name, preview), ("read_file", "legacy contents"));
-        assert_eq!(next_tool_execution(&outputs, id, &placed).unwrap().0, 0);
-        assert!(next_tool_execution(&outputs, None, &placed).is_none());
+        assert_eq!(Executions::new(&outputs).next(id, &placed).unwrap().0, 0);
+        assert!(Executions::new(&outputs).next(None, &placed).is_none());
     }
 
     #[::core::prelude::v1::test]
@@ -3499,11 +3607,29 @@ mod tests {
         ];
         let mut placed = HashSet::new();
         for (call_id, artifact) in [("call_1", "first"), ("call_1", "second"), ("call_2", "other")] {
-            let (index, output) = next_tool_execution(&outputs, Some(call_id), &placed).unwrap();
+            let (index, output) = Executions::new(&outputs).next(Some(call_id), &placed).unwrap();
             assert_eq!(output["artifact_id"], artifact);
             assert!(placed.insert(index));
         }
-        assert!(next_tool_execution(&outputs, Some("call_1"), &placed).is_none());
+        assert!(Executions::new(&outputs).next(Some("call_1"), &placed).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_long_transcript_grows_backwards_and_holds_still_while_reading() {
+        let mut window = TranscriptWindow::default();
+        window.update("a", 300, true);
+        assert_eq!(window.start, 240);
+        // Reading further up: new messages never move the start.
+        window.show_earlier();
+        window.update("a", 500, false);
+        assert_eq!(window.start, 180);
+        window.update("a", 501, true);
+        assert_eq!(window.start, 441);
+        // Compaction leaves a short transcript; show all of it.
+        window.update("a", 20, false);
+        assert_eq!(window.start, 0);
+        window.update("b", 100, false);
+        assert_eq!(window.start, 40);
     }
 
     #[::core::prelude::v1::test]
@@ -3518,7 +3644,7 @@ mod tests {
             "output":"The user denied this action.\n\n[harness notice: repeated error]"
         });
         let (id, _, preview) = tool_result(&denied, "");
-        assert!(next_tool_execution(&outputs, id, &placed).is_none());
+        assert!(Executions::new(&outputs).next(id, &placed).is_none());
         assert!(preview.starts_with("The user denied this action."));
 
         let completed = json!({
@@ -3526,9 +3652,9 @@ mod tests {
             "output":"The user denied this action."
         });
         let (id, _, _) = tool_result(&completed, "");
-        let (index, output) = next_tool_execution(&outputs, id, &placed).unwrap();
+        let (index, output) = Executions::new(&outputs).next(id, &placed).unwrap();
         assert_eq!(output["artifact_id"], "completed-output");
         assert!(placed.insert(index));
-        assert!(next_tool_execution(&outputs, id, &placed).is_none());
+        assert!(Executions::new(&outputs).next(id, &placed).is_none());
     }
 }

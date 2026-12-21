@@ -3794,45 +3794,27 @@ impl Desktop {
             list = list.child(crate::observed(
                 column()
                     .id("history-empty")
-                    .px(px(10.))
-                    .py(px(12.))
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(if query.is_empty() {
-                                "No saved chats yet"
-                            } else {
-                                "No matches"
-                            }),
-                    )
-                    .when(!query.is_empty(), |d| {
-                        d.child(caption(
-                            format!("No conversations match \"{raw_query}\". Search checks titles and message text."),
-                            cx,
-                        ))
-                    }),
+                    .child(crate::ember::sidebar_empty(
+                        if query.is_empty() { "No saved chats yet" } else { "No matches" },
+                        if query.is_empty() {
+                            String::new()
+                        } else {
+                            format!("No conversations match \"{raw_query}\". Search checks titles and message text.")
+                        },
+                        cx,
+                    )),
             ));
         }
         column()
             .flex_1()
             .min_h_0()
             .child(
-                column()
-                    .p(px(space::SM + space::HAIR))
-                    .gap(px(space::SM + space::HAIR))
+                crate::ember::sidebar_head()
                     .child(
                         row()
                             .gap(px(space::HAIR))
                             .child(
-                                crate::ember::button("new")
-                                    .h(px(ember::size::ROW))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .cursor_pointer()
-                                    .rounded(px(radius::CONTROL))
-                                    .border_color(cx.theme().border)
+                                crate::ember::sidebar_new("new", "New chat", cx)
                                     .accessibility_label(format!(
                                         "New chat ({})",
                                         ember::shortcut_label("n", false)
@@ -3841,19 +3823,6 @@ impl Desktop {
                                         "New chat ({})",
                                         ember::shortcut_label("n", false)
                                     ))
-                                    .child(
-                                        Icon::new(Glyph::Plus)
-                                            .with_size(px(14.))
-                                            .text_color(cx.theme().primary),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .text_size(px(type_scale::LABEL))
-                                            .text_color(cx.theme().foreground)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child("New chat"),
-                                    )
                                     .on_click(cx.listener(|v, _, w, cx| v.new_chat(false, w, cx))),
                             )
                             .child(
@@ -3871,35 +3840,22 @@ impl Desktop {
                                 .on_click(cx.listener(|v, _, w, cx| v.new_chat(true, w, cx))),
                             ),
                     )
-                    .child(
-                        crate::ember::field(&self.search, cx)
-                            .small()
-                            .aria_label("Search conversations")
-                            .text_size(px(type_scale::LABEL))
-                            .min_h(px(27.))
-                            .prefix(
-                                Icon::new(Glyph::Search)
-                                    .with_size(px(13.))
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                            .cleanable(true),
-                    ),
+                    .child(crate::ember::sidebar_search(
+                        &self.search,
+                        "Search conversations",
+                        cx,
+                    )),
             )
             .child(
-                row()
-                    .pl(px(14.))
-                    .pr(px(4.))
-                    .justify_between()
-                    .child(caption("Recent", cx))
-                    .child(
-                        icon_button("history-import", Glyph::Upload, "Import Chat")
-                            .ghost()
-                            .tooltip("Import chat JSON")
-                            .size(px(ember::size::ICON_TARGET))
-                            .text_color(cx.theme().muted_foreground)
-                            .disabled(self.busy || self.options.private)
-                            .on_click(cx.listener(|v, _, _, cx| v.pick_file(true, cx))),
-                    ),
+                crate::ember::sidebar_label("Recent", cx).child(
+                    icon_button("history-import", Glyph::Upload, "Import Chat")
+                        .ghost()
+                        .tooltip("Import chat JSON")
+                        .size(px(ember::size::ICON_TARGET))
+                        .text_color(cx.theme().muted_foreground)
+                        .disabled(self.busy || self.options.private)
+                        .on_click(cx.listener(|v, _, _, cx| v.pick_file(true, cx))),
+                ),
             )
             .child(list)
     }
@@ -4054,6 +4010,13 @@ impl Desktop {
             }
             hosts::HostState::Unknown => "Offline",
         };
+        // Shown in place of the status so a refresh never moves the list.
+        let status =
+            if status == "Connected" && self.loading_page.as_ref().is_some_and(instant_page) {
+                "Refreshing…"
+            } else {
+                status
+            };
         let dot_color = match state {
             hosts::HostState::Connected if !online && self.busy => cx.theme().warning,
             hosts::HostState::Connected => cx.theme().success,
@@ -4092,9 +4055,6 @@ impl Desktop {
                     }
                 }),
             )
-            .when(self.loading_page.as_ref().is_some_and(instant_page), |d| {
-                d.child(crate::ember::loading("Refreshing…", cx))
-            })
             .child(content)
             .child(
                 div()

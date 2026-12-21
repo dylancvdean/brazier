@@ -723,6 +723,81 @@ pub fn field_label(label: impl Into<SharedString>, cx: &App) -> Div {
         .child(label.into())
 }
 
+/// Every workspace sidebar opens the same way: a button that starts something
+/// new, a search field, then a labelled list. These helpers keep them aligned.
+pub fn sidebar_head() -> Div {
+    column()
+        .p(px(space::SM + space::HAIR))
+        .gap(px(space::SM + space::HAIR))
+}
+
+pub fn sidebar_new(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App) -> Button {
+    let label: SharedString = label.into();
+    button(id)
+        .h(px(size::ROW))
+        .flex_1()
+        .min_w_0()
+        .cursor_pointer()
+        .border_color(cx.theme().border)
+        .accessibility_label(label.clone())
+        .child(
+            Icon::new(Glyph::Plus)
+                .with_size(px(14.))
+                .text_color(cx.theme().primary),
+        )
+        .child(
+            div()
+                .flex_1()
+                .text_left()
+                .text_size(px(type_scale::LABEL))
+                .text_color(cx.theme().foreground)
+                .font_weight(FontWeight::MEDIUM)
+                .child(label),
+        )
+}
+
+pub fn sidebar_search(
+    state: &Entity<InputState>,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> Input {
+    field(state, cx)
+        .small()
+        .aria_label(label)
+        .text_size(px(type_scale::LABEL))
+        .min_h(px(27.))
+        .prefix(
+            Icon::new(Glyph::Search)
+                .with_size(px(13.))
+                .text_color(cx.theme().muted_foreground),
+        )
+        .cleanable(true)
+}
+
+pub fn sidebar_label(label: impl Into<SharedString>, cx: &App) -> Div {
+    row()
+        .flex_shrink_0()
+        .h(px(size::ICON_TARGET))
+        .pl(px(14.))
+        .pr(px(space::XS))
+        .justify_between()
+        .child(section_label(label, cx))
+}
+
+pub fn sidebar_empty(
+    title: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+    cx: &App,
+) -> Div {
+    let detail: SharedString = detail.into();
+    column()
+        .px(px(space::SM))
+        .py(px(space::MD))
+        .gap(px(space::XS))
+        .child(hint(title, cx))
+        .when(!detail.is_empty(), |d| d.child(caption(detail, cx)))
+}
+
 pub fn section_label(label: impl Into<SharedString>, cx: &App) -> Div {
     div()
         .text_size(px(10.5))

@@ -847,6 +847,43 @@ impl Desktop {
         .detach();
     }
 
+    pub(crate) fn zots_sidebar_head(
+        &self,
+        area: Stateful<Div>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        if self.panel["settings"]["persistent_agent_enabled"] != true {
+            return area.pt(px(space::SM));
+        }
+        let slots = self.panel["access"]["available_additional_slots"]
+            .as_i64()
+            .unwrap_or(0);
+        let can_add = self.can_create_zot();
+        area.child(
+            crate::ember::sidebar_head().child(
+                row().child(
+                    crate::ember::sidebar_new("new-zot-workspace", "New Zot", cx)
+                        .disabled(!can_add || self.zots.loading)
+                        .tooltip(match slots {
+                            _ if !can_add => "This host has no room for another Zot".to_owned(),
+                            1 => "Create a named Zot. This host has room for 1 more.".to_owned(),
+                            _ => {
+                                format!("Create a named Zot. This host has room for {slots} more.")
+                            }
+                        })
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.zots.creating = true;
+                            cx.notify();
+                        })),
+                ),
+            ),
+        )
+        .child(
+            crate::ember::sidebar_label("Zots", cx)
+                .when(self.zots.loading, |r| r.child(crate::ember::spinner(cx))),
+        )
+    }
+
     pub fn zots_sidebar_list(&self, cx: &Context<Self>) -> Div {
         if self.panel["settings"]["persistent_agent_enabled"] != true {
             return column();
@@ -864,9 +901,6 @@ impl Desktop {
                 agent["created_at"].as_str().unwrap_or_default().to_owned(),
             )
         });
-        let access = &self.panel["access"];
-        let slots = access["available_additional_slots"].as_i64().unwrap_or(0);
-        let max_slots = access["max_additional_agents"].as_i64().unwrap_or(0);
         let can_add = self.can_create_zot();
         let mut active_list = column().gap(px(2.));
         let mut retired_list = column().gap(px(2.));
@@ -1048,31 +1082,6 @@ impl Desktop {
         }
         column()
             .gap_2()
-            .child(
-                row()
-                    .px(px(4.))
-                    .gap_2()
-                    .justify_between()
-                    .child(caption(
-                        format!("{slots} of {max_slots} additional slots"),
-                        cx,
-                    ))
-                    .when(self.zots.loading, |r| r.child(crate::ember::spinner(cx))),
-            )
-            .child(
-                control("new-zot-workspace", "New Zot…", false, cx)
-                    .disabled(!can_add || self.zots.loading)
-                    .tooltip(if can_add {
-                        "Create a named Zot"
-                    } else {
-                        "No additional Zot slots are available on this host"
-                    })
-                    .w_full()
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.zots.creating = true;
-                        cx.notify();
-                    })),
-            )
             .when(!has_active && !has_retired, |body| {
                 body.child(crate::ember::empty_state(
                     Glyph::Sparkles,

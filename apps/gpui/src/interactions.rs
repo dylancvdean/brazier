@@ -1781,12 +1781,17 @@ async fn enter_queues_without_interrupting_an_active_agent(cx: &mut TestAppConte
         w.input("unsent draft", cx);
         w.render_frame(cx);
         w.click(("send-queued", 1usize), cx);
-        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::CancelRun(id, run)))
-            if id == "session" && run == "run"));
+        assert!(
+            matches!(requests.try_recv(), Ok(Job::Work(Command::CancelRun(id, run)))
+            if id == "session" && run == "run")
+        );
         let queue = &view.read(cx).followups["session"];
         assert_eq!(queue[0].1, "urgent");
         assert_eq!(queue[1].1, "follow up");
-        assert_eq!(view.read(cx).fields.agent.read(cx).value().as_ref(), "unsent draft");
+        assert_eq!(
+            view.read(cx).fields.agent.read(cx).value().as_ref(),
+            "unsent draft"
+        );
     })
     .await;
 }
@@ -6050,4 +6055,103 @@ async fn slow_agent_snapshot_cannot_replace_live_events(cx: &mut TestAppContext)
             v.abort_agent_stream();
         });
     }).await;
+}
+
+/// Sized like the longest real agent sessions: hundreds of messages, each tool
+/// result in the transcript and again in the execution ledger.
+fn long_agent_session(turns: usize) -> serde_json::Value {
+    let mut data = vec![json!({"role":"user","payload":{"role":"user","text":"First request"}})];
+    let mut executions = Vec::new();
+    for turn in 0..turns {
+        let call = format!("call-{turn}");
+        data.push(json!({"role":"assistant","payload":{
+            "text":format!("Step {turn}: **checking** `src/file_{turn}.rs` next.\n\n- one\n- two"),
+            "reasoning":"I should look at the next file before editing it. ".repeat(30),
+            "toolCalls":[{"id":call,"name":"read","arguments":{"path":format!("src/file_{turn}.rs")}}],
+        }}));
+        data.push(json!({"role":"tool","payload":{"tool":"read","toolCallId":call,"output":"let value = 1;\n".repeat(300)}}));
+        executions.push(json!({"id":format!("exec-{turn}"),"run_id":"run","tool_call_id":call,"tool":"read","status":"completed","output_preview":"let value = 1;\n".repeat(300)}));
+    }
+    json!({
+        "session":{"id":"session","title":"Long","model":"m","permission_mode":"ask","workspace_path":"/work"},
+        "data":data, "tool_executions":executions, "runs":[]
+    })
+}
+
+#[gpui_kit::test]
+#[ignore = "prints frame times; run with --ignored --nocapture"]
+async fn measure_long_agent_transcript_frames(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("session".into());
+            v.panel = long_agent_session(165);
+            cx.notify();
+        });
+        for _ in 0..3 {
+            w.render_frame(cx);
+        }
+        let started = std::time::Instant::now();
+        for _ in 0..20 {
+            view.update(cx, |_, cx| cx.notify());
+            w.render_frame(cx);
+        }
+        println!("FRAME {:?}", started.elapsed() / 20);
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn long_agent_transcript_opens_at_the_end_and_shows_earlier_messages(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("session".into());
+            v.panel = long_agent_session(60);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("agent-reasoning", 119usize)).is_some());
+        assert!(w.try_find(("agent-reasoning", 1usize)).is_none());
+        // Offsets count up from minus the hidden height, so this is how much
+        // content lies below the visible part.
+        let below = |view: &Entity<Desktop>, cx: &App| {
+            let scroll = &view.read(cx).agent_scroll;
+            scroll.max_offset().y + scroll.offset().y
+        };
+        view.update(cx, |v, _| v.agent_scroll_to_bottom());
+        w.render_frame(cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).agent_is_near_bottom());
+        w.scroll(
+            ("agent-reasoning", 119usize),
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+                gpui_kit::px(0.),
+                gpui_kit::px(1_000_000.),
+            )),
+            cx,
+        );
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).agent_scroll.offset().y, gpui_kit::px(0.));
+        for _ in 0..2 {
+            view.update(cx, |v, cx| {
+                v.agent_scroll.set_offset(Default::default());
+                cx.notify();
+            });
+            w.render_frame(cx);
+            let reading = below(view, cx);
+            w.click("agent-show-earlier", cx);
+            for _ in 0..4 {
+                w.render_frame(cx);
+            }
+            assert!(
+                (below(view, cx) - reading).abs() < gpui_kit::px(2.),
+                "{:?} {reading:?}",
+                below(view, cx)
+            );
+        }
+        assert!(w.try_find("agent-show-earlier").is_none());
+        assert!(w.try_find(("agent-reasoning", 1usize)).is_some());
+    })
+    .await;
 }

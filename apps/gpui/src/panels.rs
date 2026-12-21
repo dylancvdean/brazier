@@ -374,114 +374,71 @@ impl Desktop {
             .flex_1()
             .min_h_0()
             .px(px(6.))
-            .gap(px(3.))
-            .child(
-                row()
-                    .pl_2()
-                    .pr_1()
-                    .justify_between()
-                    .h(px(26.))
-                    .child(crate::ember::section_label(title, cx))
-                    .when(agent_page, |d| {
-                        d.child(
-                            icon_button("add-agent", Glyph::SquarePen, "New task")
-                                .ghost()
-                                .size(px(ember::size::ICON_TARGET))
-                                .text_color(cx.theme().muted_foreground)
+            .gap(px(3.));
+        let mut area = column().id("history-area").flex_1().min_h_0();
+        if agent_page {
+            area = area.child(
+                crate::ember::sidebar_head()
+                    .child(
+                        row().child(
+                            crate::ember::sidebar_new("add-agent", "New task", cx)
+                                .tooltip(
+                                    "Start another task. Running tasks continue in the background.",
+                                )
                                 .on_click(cx.listener(|v, _, _, cx| {
                                     v.agent_rename_id = None;
                                     v.start(Job::Work(A::Visit(Page::Agents)));
                                     cx.notify()
                                 })),
-                        )
-                    })
-                    .when(computer_page, |d| {
-                        d.child(
-                            icon_button("add-computer", Glyph::Plus, "New computer session")
-                                .ghost()
-                                .size(px(ember::size::ICON_TARGET))
-                                .text_color(cx.theme().muted_foreground)
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    v.start(Job::Work(A::Visit(Page::Computer)));
-                                    cx.notify()
-                                })),
-                        )
-                    }),
-            );
-        let mut area = column().id("history-area").flex_1().min_h_0();
-        if computer_page {
-            area = area.child(
-                div()
-                    .px(px(space::SM + space::HAIR))
-                    .pt(px(space::SM + space::HAIR))
-                    .child(
-                        crate::ember::field(&self.fields.computer_search, cx)
-                            .small()
-                            .text_size(px(type_scale::LABEL))
-                            .min_h(px(27.))
-                            .prefix(
-                                Icon::new(Glyph::Search)
-                                    .with_size(px(13.))
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                            .cleanable(true),
-                    ),
-            );
-        }
-        if agent_page {
-            area = area.child(
-                div()
-                    .px(px(space::SM + space::HAIR))
-                    .pt(px(space::SM + space::HAIR))
-                    .child(
-                        crate::ember::field(&self.fields.agent_search, cx)
-                            .small()
-                            .text_size(px(type_scale::LABEL))
-                            .min_h(px(27.))
-                            .prefix(
-                                Icon::new(Glyph::Search)
-                                    .with_size(px(13.))
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                            .cleanable(true),
-                    ),
-            );
-        }
-        if self.page == Page::Zots {
-            return area.child(list.child(self.zots_sidebar_list(cx)));
-        }
-        if items.is_empty() {
-            list = list.child(
-                column()
-                    .items_center()
-                    .gap_1()
-                    .py_6()
-                    .px_3()
-                    .child(caption(
-                        if agent_page {
-                            "No tasks yet."
-                        } else if computer_page && !computer_query.is_empty() {
-                            "No matching sessions."
-                        } else if computer_page {
-                            "No computer sessions yet."
-                        } else {
-                            "No saved items."
-                        },
-                        cx,
-                    ))
-                    .child(caption(
-                        if agent_page {
-                            "Start a task to see it here."
-                        } else if computer_page && !computer_query.is_empty() {
-                            "Search by title, target, model, status or date."
-                        } else if computer_page {
-                            "Start a browser or desktop session."
-                        } else {
-                            ""
-                        },
+                        ),
+                    )
+                    .child(crate::ember::sidebar_search(
+                        &self.fields.agent_search,
+                        "Search tasks",
                         cx,
                     )),
             );
+        } else if computer_page {
+            area = area.child(
+                crate::ember::sidebar_head()
+                    .child(row().child(
+                        crate::ember::sidebar_new("add-computer", "New session", cx).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.start(Job::Work(A::Visit(Page::Computer)));
+                                cx.notify()
+                            }),
+                        ),
+                    ))
+                    .child(crate::ember::sidebar_search(
+                        &self.fields.computer_search,
+                        "Search computer sessions",
+                        cx,
+                    )),
+            );
+        }
+        if self.page == Page::Zots {
+            return self
+                .zots_sidebar_head(area, cx)
+                .child(list.child(self.zots_sidebar_list(cx)));
+        }
+        area = area.child(crate::ember::sidebar_label("Recent", cx));
+        if items.is_empty() {
+            let (title, detail) = if agent_page {
+                ("No tasks yet", "Start a task to see it here.")
+            } else if computer_page && !computer_query.is_empty() {
+                (
+                    "No matches",
+                    "Search by title, target, model, status or date.",
+                )
+            } else if computer_page {
+                (
+                    "No computer sessions yet",
+                    "Start a browser or desktop session.",
+                )
+            } else {
+                ("No saved items", "")
+            };
+            list = list.child(crate::ember::sidebar_empty(title, detail, cx));
             return area.child(list);
         }
         if agent_page {
@@ -492,16 +449,11 @@ impl Desktop {
                 .filter(|(_, item)| agent_session_matches(item, &query))
                 .collect();
             if filtered.is_empty() {
-                return area.child(
-                    list.child(
-                        div()
-                            .px(px(10.))
-                            .py_3()
-                            .text_size(px(12.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("No matching agent sessions"),
-                    ),
-                );
+                return area.child(list.child(crate::ember::sidebar_empty(
+                    "No matches",
+                    "Search by title or folder.",
+                    cx,
+                )));
             }
             let groups = agent_folder_groups(filtered);
             let weak = cx.weak_entity();

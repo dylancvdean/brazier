@@ -405,6 +405,63 @@ pub fn fast_model(stats: &Value) -> bool {
     ms > 0. && stats["completion_tokens"].as_f64().unwrap_or_default() * 1000. >= 20. * ms
 }
 
+/// Some models think aloud even with reasoning off. Keep the prompt-based title
+/// rather than showing "The user said…" in the sidebar.
+fn clean_title(reply: &str) -> Option<String> {
+    let reply = reply.rsplit("</think>").next().unwrap_or(reply).trim();
+    let title = reply
+        .lines()
+        .next()?
+        .trim_start_matches("Title:")
+        .trim_matches(['"', '\'', '*', '#', ' ', '.']);
+    let lower = title.to_lowercase();
+    let thinking = [
+        "the user ",
+        "user says",
+        "user said",
+        "i need to ",
+        "i should ",
+        "i will ",
+        "i'll ",
+        "we need to ",
+        "we should ",
+        "let me ",
+        "okay, ",
+        "ok, ",
+        "alright, ",
+    ]
+    .iter()
+    .any(|opening| lower.starts_with(opening));
+    let usable = !title.is_empty()
+        && !title.starts_with('<')
+        && !thinking
+        && title.split_whitespace().count() <= 10
+        && title.chars().count() <= 72;
+    usable.then(|| title.to_owned())
+}
+
+#[test]
+fn titles_reject_leaked_reasoning() {
+    assert_eq!(
+        clean_title("\"Casual Greeting Exchange.\"").as_deref(),
+        Some("Casual Greeting Exchange")
+    );
+    assert_eq!(
+        clean_title("<think>hm</think>\nTitle: iPod Data Recovery").as_deref(),
+        Some("iPod Data Recovery")
+    );
+    assert_eq!(
+        clean_title("I need to respond to the user. Should be"),
+        None
+    );
+    assert_eq!(
+        clean_title("The user said \"sup\" (a casual greeting)"),
+        None
+    );
+    assert_eq!(clean_title("<think>unfinished"), None);
+    assert_eq!(clean_title(""), None);
+}
+
 async fn generate_title(
     api: &Daemon,
     id: &str,
@@ -426,16 +483,8 @@ async fn generate_title(
         .json(&body)
         .timeout(std::time::Duration::from_secs(45));
     let response = checked(request).await?.json::<Value>().await?;
-    let title = text(&response["choices"][0]["message"]["content"])
-        .trim()
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim_matches(['"', '\'', ' ', '.'])
-        .chars()
-        .take(72)
-        .collect::<String>();
-    anyhow::ensure!(!title.is_empty() && !title.starts_with('<'));
+    let title = clean_title(&text(&response["choices"][0]["message"]["content"]))
+        .context("The model did not suggest a usable title")?;
     // Another device could have renamed this conversation during generation.
     let path = format!("{CHATS}/{id}");
     let latest = checked(api.request(Method::GET, &path))

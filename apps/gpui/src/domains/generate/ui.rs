@@ -202,39 +202,37 @@ impl Desktop {
             .flex_1()
             .min_h_0()
             .px(px(ember::space::SM))
-            .gap(px(ember::space::XS))
+            .gap(px(ember::space::XS));
+        let area = column().id("generation-history-area").flex_1().min_h_0()
             .child(
-                control("new-generation", "New generation", false, cx)
-                    .icon(Glyph::Plus)
-                    .w_full()
-                    .disabled(locked)
-                    .on_click(cx.listener(|v, _, window, cx| {
-                        if v.generation_locked() {
-                            return;
-                        }
-                        v.new_generation(window, cx);
-                        cx.notify();
-                    })),
+                ember::sidebar_head()
+                    .child(row().child(
+                        ember::sidebar_new("new-generation", "New generation", cx)
+                            .disabled(locked)
+                            .on_click(cx.listener(|v, _, window, cx| {
+                                if v.generation_locked() {
+                                    return;
+                                }
+                                v.new_generation(window, cx);
+                                cx.notify();
+                            })),
+                    ))
+                    .child(ember::sidebar_search(
+                        &self.generation.history_search,
+                        "Search generations",
+                        cx,
+                    )),
             )
-            .child(
-                crate::ember::field(&self.generation.history_search, cx)
-                    .small()
-                    .aria_label("Search generations")
-                    .text_size(px(ember::type_scale::LABEL))
-                    .min_h(px(27.))
-                    .prefix(
-                        Icon::new(Glyph::Search)
-                            .with_size(px(13.))
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .cleanable(true),
-            )
-            .child(crate::ember::section_label("Generation History", cx));
+            .child(ember::sidebar_label("Recent", cx));
         if rows.is_empty() {
             if self.loading_page == Some(Page::Generate) {
-                return list.child(crate::ember::loading("Loading generations…", cx));
+                return area.child(list.child(crate::ember::loading("Loading generations…", cx)));
             }
-            return list.child(caption("Your creations will appear here.", cx));
+            return area.child(list.child(ember::sidebar_empty(
+                "No generations yet",
+                "Your creations will appear here.",
+                cx,
+            )));
         }
         let mut found = false;
         for (i, item) in rows.iter().enumerate() {
@@ -414,7 +412,7 @@ impl Desktop {
                     .on_click(cx.listener(|v, _, _, cx| v.load_more_generation_history(cx))),
             );
         }
-        list
+        area.child(list)
     }
 
     pub(crate) fn load_more_generation_history(&mut self, cx: &mut Context<Self>) {

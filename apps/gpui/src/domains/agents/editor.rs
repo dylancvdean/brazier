@@ -367,16 +367,16 @@ impl Desktop {
             }))
     }
 
-    pub(super) fn agent_session_options(&self, id: &str, compact: bool, cx: &Context<Self>) -> Div {
+    pub(super) fn agent_session_options(&self, id: &str, compact: bool, actions: Div, cx: &Context<Self>) -> Div {
         let session = &self.panel["session"];
         if session.is_null() {
-            return div();
+            return row().justify_end().child(actions);
         }
         let busy = !self.can_change_agent_model();
         let is_subagent = self.agent_is_subagent();
         let worktree = &session["runtime_metadata"]["worktree"];
         let source = worktree["source_path"].as_str().or_else(|| session["workspace_path"].as_str());
-        let mut permissions = row().w_full().items_center().gap(px(space::XS)).flex_wrap();
+        let mut permissions = row().when(compact, |r| r.w_full()).items_center().gap(px(space::XS)).flex_wrap();
         if let Some(mode) = session["permission_mode"].as_str() {
             if is_subagent {
                 permissions = permissions.child(caption(
@@ -384,12 +384,11 @@ impl Desktop {
                     cx,
                 ));
             } else {
-                if !compact { permissions = permissions.child(caption("Session permissions", cx)); }
                 permissions = permissions.child(self.permission_selector(mode, cx));
             }
         }
         permissions = permissions
-            .child(div().flex_1())
+            .when(compact, |r| r.child(div().flex_1()))
             .child(self.agent_team_toggle(cx));
         let key = id.to_owned();
         let mut workspace_controls = row().w_full().min_w_0().gap(px(space::SM));
@@ -491,15 +490,15 @@ impl Desktop {
                         )),
                 )
             });
-        let options = column().w_full().min_w_0().gap(px(space::SM));
-        let options = if compact {
-            options.child(title.w_full()).child(status.w_full())
+        let options = column().w_full().min_w_0().gap(px(space::SM))
+            .child(row().w_full().min_w_0().gap(px(space::SM))
+                .child(title.flex_1()).child(actions))
+            .child(status.w_full());
+        if compact {
+            options.child(workspace_controls).child(permissions)
         } else {
-            options.child(row().w_full().gap(px(space::SM))
-                .child(title.flex_1()).child(status.w(relative(0.58))))
-        };
-        options.child(workspace_controls)
-            .child(permissions)
+            options.child(workspace_controls.child(permissions.flex_shrink_0()))
+        }
     }
 
     pub(super) fn agent_editor_panel(&self, cx: &Context<Self>) -> Option<Div> {

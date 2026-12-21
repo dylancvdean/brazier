@@ -270,6 +270,7 @@ struct Desktop {
     agent_progress: Option<String>,
     agent_outcome: Option<String>,
     agent_scroll: ScrollHandle,
+    agent_window: domains::agents::TranscriptWindow,
     agent_live_blocks: Vec<Value>,
     agent_team_open: bool,
     agent_subagents: Vec<Value>,
@@ -1278,6 +1279,7 @@ impl Desktop {
             agent_progress: None,
             agent_outcome: None,
             agent_scroll: ScrollHandle::new(),
+            agent_window: Default::default(),
             agent_live_blocks: Vec::new(),
             agent_team_open: false,
             agent_subagents: Vec::new(),
@@ -5112,6 +5114,7 @@ impl Desktop {
                 self.agent_progress = None;
                 self.agent_outcome = None;
                 self.agent_scroll = ScrollHandle::new();
+                self.agent_window = Default::default();
                 self.agent_live_blocks.clear();
                 self.agent_subagents.clear();
                 self.agent_approval_reviews.clear();
@@ -6523,6 +6526,7 @@ impl Render for Desktop {
                 self.page = page.clone();
             }
         }
+        self.update_agent_window(window, cx);
         let draft_value = self.draft.read(cx).value().to_string();
         self.draft_nonempty = !draft_value.trim().is_empty();
         if self.slash_draft != draft_value {
@@ -6890,11 +6894,15 @@ impl Render for Desktop {
             .filter(|page| !instant_page(page))
         {
             pane.child(
-                column()
-                    .p_6()
-                    .gap_4()
-                    .child(heading(page.label()))
-                    .child(ember::loading(self.status.clone(), cx)),
+                column().w_full().items_center().child(
+                    column()
+                        .w_full()
+                        .max_w(px(868.))
+                        .p_6()
+                        .gap_4()
+                        .child(heading(page.label()))
+                        .child(ember::loading(self.status.clone(), cx)),
+                ),
             )
         } else {
             domains::render(self, pane, window, cx)
