@@ -12,12 +12,13 @@ license=('MIT')
 # The daemon is built as a stripped Cargo release binary; makepkg's debug
 # package/index hook has no DWARF data to process.
 options=(!debug !lto)
-depends=('alsa-lib' 'opus' 'libxkbcommon-x11' 'libxcb' 'fontconfig' 'vulkan-icd-loader')
-makedepends=('cargo' 'git' 'nodejs' 'rust')
+# Agents run commands inside bubblewrap; without it they have no sandbox.
+depends=('alsa-lib' 'bubblewrap' 'libxkbcommon-x11' 'libxcb' 'fontconfig' 'vulkan-icd-loader')
+makedepends=('cargo' 'git' 'nodejs')
 # Host packages Brazier uses when building or preparing engine runtimes from
 # the app. None are required just to launch the UI against a prebuilt runtime.
 optdepends=(
-  'git: clone engine sources for llama.cpp, whisper.cpp, stable-diffusion.cpp, vLLM, vLLM-Omni, and Fish MLX builds'
+  'git: clone engine sources for llama.cpp, whisper.cpp, stable-diffusion.cpp, vLLM, and vLLM-Omni builds'
   'cmake: configure CMake-based engine builds (llama.cpp, whisper.cpp, stable-diffusion.cpp)'
   'base-devel: C/C++ toolchain (gcc, make, pkgconf, …) for compiling engine sources'
   'cuda: NVIDIA CUDA toolkit for CUDA builds of llama.cpp, whisper.cpp, stable-diffusion.cpp, and vLLM'
@@ -25,11 +26,11 @@ optdepends=(
   'rocm-opencl-sdk: OpenCL SDK used alongside ROCm engine builds'
   'hipsparselt: hipSPARSELt library required for vLLM on AMD GPUs (ROCm)'
   'vulkan-headers: Vulkan headers for Vulkan builds of llama.cpp and related engines'
-  'vulkan-icd-loader: Vulkan loader for Vulkan engine builds'
   'spirv-headers: SPIR-V headers for Vulkan engine builds'
   'glslang: SPIR-V shader tooling for Vulkan engine builds'
-  'uv: create Python environments for vLLM, vLLM-Omni, Fish MLX, and streaming ASR'
+  'uv: create Python environments for vLLM, vLLM-Omni, and streaming ASR'
   'ffmpeg: sample video frames for vision models and convert audio for transcription'
+  'poppler: read PDF attachments and documents'
   'polkit: authorize installation of the optional Wayland emergency-key fallback'
 )
 # source=("${pkgname}::git+${url}.git#branch=master")

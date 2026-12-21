@@ -28,7 +28,9 @@ case "$profile" in
     *) echo "Expected debug or release" >&2; exit 1 ;;
 esac
 bin="${CARGO_TARGET_DIR:-target}/$profile"
-name="Brazier GPUI"
+# Development builds keep their own identifier, so they install beside the
+# released app and macOS remembers their permissions separately.
+name="Brazier Dev"
 identifier=com.brazier.gpui
 if [[ "$profile" == release ]]; then
     name=Brazier

@@ -53,7 +53,7 @@ cargo run --locked -p brazier
 
 The root `pnpm build` and `pnpm dev` commands also target GPUI. Keep the
 three binaries together. On macOS, `bash apps/gpui/bundle.sh` creates an
-ad hoc signed `apps/gpui/dist/Brazier GPUI.app`. Pass `release` for an optimized build.
+ad hoc signed `apps/gpui/dist/Brazier Dev.app`. Pass `release` for an optimized build.
 
 GPUI shares the local desktop daemon, models and conversation database.
 Set `BRAZIER_DATA_DIR` to an empty directory for an isolated run. Filter chats

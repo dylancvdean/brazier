@@ -36,6 +36,10 @@ Both clients use `~/Library/Application Support/Brazier` for daemon data.
 A push to master builds and smoke-tests unsigned Linux, macOS, and Windows packages on
 the CI runners without invoking the release workflow. Windows remains experimental.
 
+`PKGBUILD-appimage` installs the published AppImage, so its checksums exist only
+after a release. Set its `pkgver` to the new version (`-` becomes `_`), then run
+`updpkgsums PKGBUILD-appimage`. `pnpm version:bump` updates only `PKGBUILD`.
+
 Build a local macOS candidate with `bash apps/gpui/bundle.sh release`. It uses
 ad hoc signing. The release workflow separately signs and notarizes the app
 and DMG. The installed-package probe starts a private daemon, runs the client

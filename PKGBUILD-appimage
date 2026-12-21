@@ -3,7 +3,7 @@
 pkgname=brazier-bin
 # Pacman reserves `-` as the separator before pkgrel, so encode upstream
 # prerelease separators with `_` in pkgver.
-pkgver=0.2.9_beta.32
+pkgver=0.5.8_beta.15
 pkgrel=1
 pkgdesc='Desktop client and local API for open-weight AI models (AppImage)'
 arch=('x86_64')
@@ -11,11 +11,14 @@ url='https://github.com/dylancvdean/brazier'
 license=('MIT')
 provides=('brazier')
 conflicts=('brazier')
-depends=('fuse2')
+# The AppImage carries only Brazier's own binaries, so it needs the same host
+# libraries as the source package, plus FUSE to mount itself. Agents run commands
+# inside bubblewrap; without it they have no sandbox.
+depends=('fuse2' 'alsa-lib' 'bubblewrap' 'libxkbcommon-x11' 'libxcb' 'fontconfig' 'vulkan-icd-loader')
 # Host packages Brazier uses when building or preparing engine runtimes from
 # the app. None are required just to launch the UI against a prebuilt runtime.
 optdepends=(
-  'git: clone engine sources for llama.cpp, whisper.cpp, stable-diffusion.cpp, vLLM, vLLM-Omni, and Fish MLX builds'
+  'git: clone engine sources for llama.cpp, whisper.cpp, stable-diffusion.cpp, vLLM, and vLLM-Omni builds'
   'cmake: configure CMake-based engine builds (llama.cpp, whisper.cpp, stable-diffusion.cpp)'
   'base-devel: C/C++ toolchain (gcc, make, pkgconf, …) for compiling engine sources'
   'cuda: NVIDIA CUDA toolkit for CUDA builds of llama.cpp, whisper.cpp, stable-diffusion.cpp, and vLLM'
@@ -23,11 +26,12 @@ optdepends=(
   'rocm-opencl-sdk: OpenCL SDK used alongside ROCm engine builds'
   'hipsparselt: hipSPARSELt library required for vLLM on AMD GPUs (ROCm)'
   'vulkan-headers: Vulkan headers for Vulkan builds of llama.cpp and related engines'
-  'vulkan-icd-loader: Vulkan loader for Vulkan engine builds'
   'spirv-headers: SPIR-V headers for Vulkan engine builds'
   'glslang: SPIR-V shader tooling for Vulkan engine builds'
-  'uv: create Python environments for vLLM, vLLM-Omni, Fish MLX, and streaming ASR'
+  'uv: create Python environments for vLLM, vLLM-Omni, and streaming ASR'
   'ffmpeg: sample video frames for vision models and convert audio for transcription'
+  'poppler: read PDF attachments and documents'
+  'polkit: authorize installation of the optional Wayland emergency-key fallback'
 )
 # Stripping an AppImage corrupts its embedded runtime and payload.
 options=(!strip !debug)
@@ -40,10 +44,10 @@ source=(
 )
 noextract=('Brazier.AppImage')
 sha256sums=(
-  '85e8d75db62cda9976718708d690a23dd189668095f2584eb722ccc80dbc7338'
+  'cd91ad597b5fea0c0307d1466d9b1f63f2044c60de223c5b90882e2d30ac7bd8'
   '67281f70a7d8c90757519d812d13b391abb02ffc125f921fd34f598b303509b4'
   '821a8169603e993693146b1f169c6027caa81489b5b193fceeabb89f78bb75f7'
-  '6d384b6723d0f6068be94568d78bac7759177c6ef440a4986512d48ba2dae700'
+  '4217ca3d074029fc6197989a0ab675201786fd374e39246942697e57f5d3ea0d'
 )
 
 package() {
@@ -57,20 +61,8 @@ package() {
   install -dm755 "${pkgdir}/usr/bin"
   cat > "${pkgdir}/usr/bin/brazier" <<'EOF'
 #!/bin/sh
-# Pacman owns this AppImage; do not let electron-updater replace it in place.
-export BRAZIER_DISABLE_UPDATES=1
-# Prefer native Wayland. X11 software compositing on rootless XWayland
-# fails to paint. Override with ELECTRON_OZONE_PLATFORM_HINT=x11.
-if [ -z "${ELECTRON_OZONE_PLATFORM_HINT:-}" ]; then
-  if [ "${XDG_SESSION_TYPE:-}" = "wayland" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
-    export ELECTRON_OZONE_PLATFORM_HINT=wayland
-  else
-    export ELECTRON_OZONE_PLATFORM_HINT=x11
-  fi
-fi
-if [ "${ELECTRON_OZONE_PLATFORM_HINT}" = "x11" ]; then
-  unset WAYLAND_DISPLAY
-fi
+# Pacman owns this AppImage; do not let Brazier replace it in place.
+export BRAZIER_INSTALLED=1
 exec /opt/brazier-bin/Brazier.AppImage "$@"
 EOF
   chmod 755 "${pkgdir}/usr/bin/brazier"
