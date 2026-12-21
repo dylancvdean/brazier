@@ -71,7 +71,7 @@ export function MediaView({ credential, blob, actions = true }: {
   }
 
   const link = (text: string, onPress: () => void) => <Pressable accessibilityRole="button" hitSlop={8}
-    disabled={working} onPress={onPress}><Text style={[styles.chipText, { color: palette.accent }]}>{text}</Text></Pressable>;
+    disabled={working} onPress={onPress}><Text style={[styles.chipText, { color: palette.accent, fontWeight: '600' }]}>{text}</Text></Pressable>;
 
   return <View style={[styles.card, { padding: 0, gap: 0, overflow: 'hidden' }]}>
     {error ? <View style={[styles.row, { padding: 12 }]}>
@@ -103,7 +103,7 @@ export function MediaThumb({ credential, blob, size }: { credential: MediaSource
   const palette = useTheme();
   const video = mediaKind(blob.mime_type) === 'video';
   const box = {
-    width: size, height: size, borderRadius: 8, backgroundColor: palette.raised,
+    width: size, height: size, borderRadius: 10, backgroundColor: palette.card,
     alignItems: 'center' as const, justifyContent: 'center' as const, overflow: 'hidden' as const,
   };
   if (video) return <View style={box}><Glyph icon={Play} size={22} /></View>;

@@ -9,6 +9,7 @@ import { historyStore } from '../history.ts';
 import { blobFileName, parseHistory, type Generator } from '../media.ts';
 import { availableRuntimes, localEngine, type ChatBackend, type ChatEngine, type LocalTools, type LocalEngine, type Runtime } from './engine.ts';
 import { imageEngine } from './images.ts';
+import { installedName } from './catalogue.ts';
 import {
   fileUrl, listRepoFiles, modelChoices, parseSlug, readRepoInfo, repoInfo, type ModelChoice, type RepoLicense, type RuntimeId,
 } from './huggingface.ts';
@@ -112,7 +113,7 @@ function traced<R extends { id: RuntimeId; load(model: InstalledModel | null, si
   return {
     ...runtime,
     load: (model, signal) => !model ? runtime.load(model, signal) : traceLoad(loadNote,
-      { model: model.name, runtime: runtime.id, size: model.size, startedAt: Date.now() }, async (log) => {
+      { model: installedName(model), runtime: runtime.id, size: model.size, startedAt: Date.now() }, async (log) => {
         const stop = runtime.id === 'llama.cpp' ? await llamaLog(log) : () => undefined;
         try {
           await runtime.load(model, signal);
@@ -345,7 +346,7 @@ export async function downloadModel(slug: string, choice: ModelChoice): Promise<
     notify();
   };
   active = {
-    id, name: choice.name, size: choice.size, bytes: 0,
+    id, name: installedName({ slug, entry: choice.entry, runtime: choice.runtime }), size: choice.size, bytes: 0,
     cancel: () => { cancelled = true; void current?.cancelAsync().catch(() => undefined); },
   };
   notify();

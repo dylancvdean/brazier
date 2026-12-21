@@ -1,6 +1,7 @@
 import type { Model } from '../api.ts';
 import type { ActiveGeneration, GenerateBody, GenerateResult } from '../media.ts';
 import type { RuntimeId, VideoFamily } from './huggingface.ts';
+import { installedName } from './catalogue.ts';
 import type { InstalledModel } from './models.ts';
 
 export type ImageRequest = {
@@ -163,7 +164,7 @@ export function imageEngine(runtime: ImageRuntime, deps: {
       if (!await runtime.available()) return [];
       const videos = await runtime.video();
       return (await deps.installed()).filter((model) => model.runtime === runtime.id && (!model.video || videos))
-        .map((model): Model => ({ id: imageModelId(model), name: model.name, engine: runtime.id }));
+        .map((model): Model => ({ id: imageModelId(model), name: installedName(model), engine: runtime.id }));
     },
     generate(body) {
       if (job) return Promise.reject(new Error('Another image or video is still being generated.'));

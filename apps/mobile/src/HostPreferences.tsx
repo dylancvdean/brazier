@@ -3,10 +3,10 @@ import { useEffect, useState } from 'react';
 import { Alert, ScrollView, Text, View } from 'react-native';
 import type { daemonClient } from './api.ts';
 import { groups, parseSetting, type HostSettings } from './hostFields.ts';
-import { friendlyName } from './hostModels.ts';
+import { friendlyName } from './modelNames.ts';
 import { modelKindFor } from './modelSettings.ts';
-import { SettingsCard, SettingsSection, SettingSwitch } from './SettingsUI.tsx';
-import { Action, Busy, ErrorText, Sheet, errorText, TextInput, useStyles } from './ui.tsx';
+import { SettingSwitch } from './SettingsUI.tsx';
+import { Action, Busy, ErrorText, Group, Row, Sheet, errorText, TextInput, useStyles } from './ui.tsx';
 
 export function HostPreferences({ client, initial, onSaved, onClose }: {
   client: ReturnType<typeof daemonClient>; initial?: string; onSaved?: () => void; onClose?: () => void;
@@ -74,20 +74,19 @@ export function HostPreferences({ client, initial, onSaved, onClose }: {
   }
 
   return <>
-    {!initial ? <>
-      <SettingsSection>Host defaults</SettingsSection>
-      <SettingsCard>
-        <TextInput style={styles.input} placeholder="Search host settings" accessibilityLabel="Search host settings"
-          value={query} onChangeText={search} />
+    {!initial ? <View style={{ gap: 7 }}>
+      <Text accessibilityRole="header" style={styles.section}>Host defaults</Text>
+      <TextInput style={styles.input} placeholder="Search host settings" accessibilityLabel="Search host settings"
+        value={query} onChangeText={search} clearButtonMode="while-editing" autoCorrect={false} />
+      <Group footer="These apply to everyone who uses this host.">
         {groups.filter(g => [g.title, ...g.fields.map(f => f[1])].join(' ').toLowerCase().includes(query.trim().toLowerCase()))
-          .map(g => <Action key={g.title} label={g.title} quiet onPress={() => change(g.title)} />)}
+          .map(g => <Row key={g.title} title={g.title} onPress={() => change(g.title)} />)}
         {['MCP servers', 'Remote models'].filter(name => name.toLowerCase().includes(query.trim().toLowerCase())).map(name =>
           <Integrations key={name} name={name} client={client} onSaved={onSaved} />)}
-      </SettingsCard>
-    </> : null}
+      </Group>
+    </View> : null}
     {group ? <Sheet visible title={group.title} onClose={() => change()}>
       <ScrollView contentContainerStyle={styles.panel} keyboardShouldPersistTaps="handled">
-        <Text style={styles.label}>Host defaults</Text>
         {group.hint ? <Text style={styles.listMeta}>{group.hint}</Text> : null}
         {!values && !error ? <Busy inline label="Loading settings…" /> : null}
         {values ? group.fields.map(([key, label, kind]) => {
@@ -105,7 +104,7 @@ export function HostPreferences({ client, initial, onSaved, onClose }: {
             {choices ? <>
               {value != null && value !== '' && !choices.includes(value) ? <Text style={styles.listMeta}>{String(value)}</Text> : null}
               <ScrollView horizontal keyboardShouldPersistTaps="handled" contentContainerStyle={styles.row}>
-                {choices.map(item => <Action key={item} label={item ? (key.endsWith('_model') ? friendlyName(item) : item) : 'Automatic'}
+                {choices.map(item => <Action small key={item} label={item ? (key.endsWith('_model') ? friendlyName(item) : item) : 'Automatic'}
                   quiet={item !== (value ?? '')} disabled={busy} onPress={() => set(item)} />)}
               </ScrollView>
             </> : <TextInput style={[styles.input, kind === 'prompt' && styles.invite]} accessibilityLabel={label} editable={!busy}
@@ -117,9 +116,9 @@ export function HostPreferences({ client, initial, onSaved, onClose }: {
       </ScrollView>
       <View style={styles.settingsFooter}>
         {error ? <ErrorText message={error} /> : null}
-        <View style={styles.row}>
-          <Action label={busy ? 'Saving…' : 'Save to host'} disabled={!dirty || busy} onPress={() => void save()} />
+        <View style={{ flexDirection: 'row', gap: 8 }}>
           <Action label="Reload" quiet disabled={busy} onPress={() => change(title)} />
+          <View style={styles.flex}><Action label={busy ? 'Saving…' : 'Save to host'} disabled={!dirty || busy} onPress={() => void save()} /></View>
         </View>
       </View>
     </Sheet> : null}

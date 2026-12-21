@@ -1,4 +1,3 @@
-import { ChevronLeft } from 'lucide-react-native';
 import { useEffect, useState } from 'react';
 import { Alert, ScrollView, Text, View } from 'react-native';
 import type { PairingScope } from '../../../packages/pairing/src/invite.ts';
@@ -8,7 +7,7 @@ import {
   selectWikipediaArchives,
 } from './knowledge.ts';
 import { formatBytes } from './local/huggingface.ts';
-import { Action, barTextScale, Busy, dragDismiss, errorText, IconButton, TextInput, useStyles } from './ui.tsx';
+import { Action, Busy, dragDismiss, errorText, TextInput, useStyles, Header, Page } from './ui.tsx';
 
 export type KnowledgeClient = {
   wikipediaLibrary: (refresh?: boolean) => Promise<WikipediaLibrary>;
@@ -119,11 +118,8 @@ export function Knowledge({ client, scopes, hostName, blocked, onClose }: Knowle
   const kiwixGroups = groupKiwixSources(kiwix?.categories ?? [], selectKiwixSources(kiwix?.sources ?? [], query, otherLanguages));
   const groups = groupWikipediaArchives(selectWikipediaArchives(library?.archives ?? [], query, otherLanguages));
 
-  return <View style={styles.container}>
-    <View style={styles.topBar}>
-      <IconButton icon={ChevronLeft} label="Back" onPress={onClose} />
-      <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>Knowledge bases</Text>
-    </View>
+  return <Page onBack={onClose}>
+    <Header title="Knowledge bases" onBack={onClose} />
     <ScrollView contentContainerStyle={styles.panel} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
       <Text style={styles.section}>Wikipedia</Text>
       {blocked ? <View style={styles.card}><Text style={styles.body}>{blocked}</Text></View> : !client ? <View style={styles.card}>
@@ -141,9 +137,9 @@ export function Knowledge({ client, scopes, hostName, blocked, onClose }: Knowle
         <TextInput value={query} onChangeText={setQuery} autoCapitalize="none" autoCorrect={false}
           accessibilityLabel="Search sources and languages" placeholder="Search sources and languages"
           style={styles.input} />
-        <Action label={otherLanguages ? 'Show English only' : 'Install other languages'} quiet
+        <Action small label={otherLanguages ? 'Show English only' : 'Install other languages'} quiet
           onPress={() => setOtherLanguages((shown) => !shown)} />
-        <Action label="Refresh catalog" quiet disabled={busyId != null} onPress={() => void load(true).then(() => setLoadError(''), (cause: unknown) => setLoadError(accessError(cause, hostName)))} />
+        <Action small label="Refresh catalog" quiet disabled={busyId != null} onPress={() => void load(true).then(() => setLoadError(''), (cause: unknown) => setLoadError(accessError(cause, hostName)))} />
         {library?.catalog_error ? <Text style={styles.body}>{library.catalog_error}</Text> : null}
         {groups.map((group) => <View key={group.language} style={styles.card}>
           <Text style={styles.body}>{group.languageName}</Text>
@@ -195,7 +191,7 @@ export function Knowledge({ client, scopes, hostName, blocked, onClose }: Knowle
       </>}
       {actionError || loadError ? <Text selectable accessibilityRole="alert" style={styles.error}>{actionError || loadError}</Text> : null}
     </ScrollView>
-  </View>;
+  </Page>;
 }
 
 /** A host older than the Kiwix endpoints answers 404: show Wikipedia alone. */
@@ -252,16 +248,16 @@ function ArchiveRow({ archive, label, detail, job, busy, onInstall, onRemove, on
       <Text style={styles.listMeta}>{progress}{note ? ` · ${note}` : ''}</Text>
       <View style={styles.row}>
         {job.status === 'paused'
-          ? <Action label="Resume" quiet disabled={busy} onPress={() => onResume(job.id)} />
-          : <Action label="Pause" quiet disabled={busy || job.status === 'pending'} onPress={() => onPause(job.id)} />}
-        <Action label="Cancel" quiet disabled={busy} onPress={() => onCancel(job.id)} />
+          ? <Action small label="Resume" quiet disabled={busy} onPress={() => onResume(job.id)} />
+          : <Action small label="Pause" quiet disabled={busy || job.status === 'pending'} onPress={() => onPause(job.id)} />}
+        <Action small label="Cancel" quiet disabled={busy} onPress={() => onCancel(job.id)} />
       </View>
     </> : null}
     {job?.status === 'failed' && job.error ? <Text selectable style={styles.error}>{job.error}</Text> : null}
     {!active ? <View style={styles.row}>
       {archive.in_catalog && (!installed || update)
-        ? <Action label={update ? 'Update' : 'Download'} disabled={busy} onPress={onInstall} /> : null}
-      {installed ? <Action label="Remove" quiet danger disabled={busy} onPress={onRemove} /> : null}
+        ? <Action small label={update ? 'Update' : 'Download'} disabled={busy} onPress={onInstall} /> : null}
+      {installed ? <Action small label="Remove" quiet danger disabled={busy} onPress={onRemove} /> : null}
     </View> : null}
   </View>;
 }

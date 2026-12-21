@@ -9,12 +9,25 @@ the host. Stopping generation keeps the user message but discards the
 unfinished reply. Settings holds the theme (system, dark, light) and the paired
 hosts; each host keeps its own credential and pinned certificate.
 
-Models on the host in use are managed from Settings → the host's card → Models:
+Models on the host in use are managed from Settings → **On** *host* → Models:
 the installed library (filter, sort, delete), each model's saved settings (the
 ones the desktop app's Configure dialog edits, stored on the host for every
 device), the host's recommendations, Hugging Face search and the download
 queue. This needs an invite with host management; a phone paired without it
 sees the library and is told how to pair again.
+
+## Layout
+
+Chat, Agent, Generate and Zots share one menu (`src/WorkspaceDrawer.tsx`): the
+machine models run on, the workspaces, then what the workspace keeps. Open it
+with the button at the top left or a drag from the left edge. On the screens
+under Settings the same drag goes back. In Chat, Agent and Generate the title
+is also the model picker.
+
+`src/ui.tsx` holds the shared parts: `Header`, `Group` and `Row` for lists,
+`Segmented`, `Sheet`, `Drawer`, `Composer` and the buttons. Build screens from
+these rather than styling a new bar or card. Colours come from
+`packages/theme`; `src/theme.ts` adds the surfaces only the phone uses.
 
 ## Voice on a paired host
 
@@ -24,14 +37,14 @@ persona and transcription models. These changes apply to all clients. A
 management invite is needed to edit defaults. An inference-only invite can
 use voice once the host is ready.
 
-Use **Settings → Hosts → Models → Recommended** to review the voice model
+Use **Settings → On *host* → Models → Recommended** to review the voice model
 terms and queue downloads. Install and activate the matching Fish MLX or
 vLLM-Omni engine on the host using desktop. Live voice runs on the paired
 host. The phone handles the microphone, playback and echo cancellation.
 
 - In a new, empty Chat, tap the waveform in the send position to start a
   call with host defaults. Typing or attaching a file brings Send back.
-- Open **Voice** in the drawer to pick a different model or persona for
+- Open **Voice** in the menu to pick a different model or persona for
   this call. Tool access starts off. Enabling it lets the host run its
   voice tools without asking again for each call.
 - Voice starts a separate session. It cannot read the current chat.
@@ -197,7 +210,7 @@ the size matches, and a GGUF's architecture is one the bundled llama.cpp loads.
 
 ### Agent on this device
 
-Choose **This device**, then open the chat drawer and tap **Agent**. Pick a
+Choose **This device**, then open the menu and tap **Agent**. Pick a
 GGUF model trained for function calling. Agent lists models by runtime, so
 a model without a tool-capable chat template can still appear. Apple
 Intelligence and MLX models are available in ordinary chat.
@@ -214,7 +227,7 @@ cat distinct
 The agent can read these files and use the same commands. Try asking it to
 count the unique lines in `fruit` and save the answer in `summary.txt`. Tap a
 tool call to see what ran. Open **Files & terminal** to inspect files or share
-selected text. The task drawer lets you reopen, rename or delete a task.
+selected text. The menu lets you reopen, rename or delete a task.
 
 - Each task has a private virtual text filesystem shared by its branches.
   The app saves files and the working directory on the phone. Deleting a
@@ -329,8 +342,8 @@ settings** puts them back in the form and **Delete** removes the entry.
 
 Both hold the newest 500. `src/history.ts` has the store and the host client, `src/Gallery.tsx` the gallery.
 
-The chat drawer (`src/Conversations.tsx`) lists conversations with the one written to last first, searches them
-by title and message text, and renames and deletes them (**⋯**), on a host through its conversation endpoints and
+The menu of Chat (`src/Conversations.tsx`) lists conversations with the one written to last first, searches them
+by title and message text, and renames and deletes them (**⋯**, or a long press), on a host through its conversation endpoints and
 on this device in `src/local/conversations.ts`.
 
 `src/local/engine.ts` is the interface Chat talks to; a paired host and this
@@ -355,7 +368,7 @@ composer to send again. Either way the earlier version stays saved as another
 branch; where a message has more than one, **‹ 2/3 ›** under it switches
 between them, as in the desktop app.
 
-With a paired host, **📎** attaches photos and videos from the library and
+With a paired host, **+** attaches photos and videos from the library and
 files: documents always, images with a vision model, audio when the host
 transcribes or the model hears, video when the host has ffmpeg and the model
 sees. A photo stored as HEIC is sent as a JPEG, whether it comes from Photos
@@ -364,12 +377,12 @@ Earlier media the chosen model cannot read is left out of what the model is
 sent, with a note in its place, and stays in the conversation for a model that
 can.
 
-For a model on this device, **📎** attaches text files and the text of Word
+For a model on this device, **+** attaches text files and the text of Word
 (.docx), RTF and HTML documents, read on the phone and saved in the message.
 The first 6,000 characters of a file are kept. PDF and media need a paired
 host.
 
-**Incognito chat**, in the conversation drawer, is kept only on the screen:
+An **incognito chat**, started with the ghost at the top of a new chat, is kept only on the screen:
 no conversation is made on the host or the phone, the host is not asked to
 save the reply, and memories are not recalled. Leaving it, or closing the app,
 discards it, and deletes from the host the files that were attached to it

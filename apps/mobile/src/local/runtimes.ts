@@ -5,6 +5,11 @@ import { CONTEXT_TOKENS, contextBytes } from './memory.ts';
 import { ImageCancelled, type ImageFile, type ImageProgress, type ImageRequest, type ImageRuntime } from './images.ts';
 import { videoFiles, type InstalledModel } from './models.ts';
 
+/** llama.rn types this as a promise, but its native call returns nothing. */
+const stopCompletion = (context: LlamaContext) => {
+  void Promise.resolve(context.stopCompletion()).catch(() => undefined);
+};
+
 /** llama.cpp through llama.rn: GGUF files, Metal on iOS. */
 export function llamaRuntime(modelPath: (model: InstalledModel) => string): Runtime {
   let context: LlamaContext | null = null;
@@ -20,7 +25,7 @@ export function llamaRuntime(modelPath: (model: InstalledModel) => string): Runt
     async generate(messages, signal, onToken, onReasoning) {
       const current = context;
       if (!current) throw new Error('The model is not loaded.');
-      const stop = () => { void current.stopCompletion().catch(() => undefined); };
+      const stop = () => stopCompletion(current);
       signal.addEventListener('abort', stop, { once: true });
       let shown = '';
       let thought = '';
@@ -42,7 +47,7 @@ export function llamaRuntime(modelPath: (model: InstalledModel) => string): Runt
     async generateWithTools(messages, tools, signal, onToken, onReasoning) {
       const current = context;
       if (!current) throw new Error('The model is not loaded.');
-      const stop = () => { void current.stopCompletion().catch(() => undefined); };
+      const stop = () => stopCompletion(current);
       signal.addEventListener('abort', stop, { once: true });
       let shown = '';
       let thought = '';

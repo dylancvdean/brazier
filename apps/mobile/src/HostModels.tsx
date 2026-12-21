@@ -1,10 +1,10 @@
-import { ChevronDown, ChevronLeft } from 'lucide-react-native';
+import { ChevronDown } from 'lucide-react-native';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, AppState, Linking, Pressable, ScrollView, Text, View } from 'react-native';
 import type { PairingScope } from '../../../packages/pairing/src/invite.ts';
 import { type daemonClient, DaemonError, UnreachableError, type DownloadJob } from './api.ts';
 import {
-  downloadGroupId, downloadGroups, transferLabel, bundleBytes, capabilityTags, CATEGORY_BLURBS, CATEGORY_LABELS, defaultDiscoverEngine, deleteWarning, discoverEngines,
+  downloadGroupId, downloadGroups, transferLabel, transferTitle, bundleBytes, capabilityTags, CATEGORY_BLURBS, CATEGORY_LABELS, defaultDiscoverEngine, deleteWarning, discoverEngines,
   engineLabel, fit, FIT_LABELS, groupQuants, heldJobs, isExternalModel, isModelJob, isRemoteModel, jobIsOpen, jobPercent, jobStatus,
   jobTitle, LIBRARY_SORTS, libraryDiskBytes, managementNotice, modelEngine, modelName, repoCards, resolveBundle,
   selectLibrary, setupIsOpen, setupRequest, variantChoices, variantInstalled, type Bundle, type BundleRecommendation, type DiscoverEngine,
@@ -13,9 +13,10 @@ import {
 } from './hostModels.ts';
 import { formatBytes } from './local/huggingface.ts';
 import { ModelSettings } from './ModelSettings.tsx';
+import { friendlyName, modelTitle } from './modelNames.ts';
 import { modelKindFor, profileCount, type HostDefaults } from './modelSettings.ts';
 import { useTheme } from './theme.ts';
-import { SelectionMark, Glyph, Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Sheet, TextInput, useStyles } from './ui.tsx';
+import { SelectionMark, Glyph, Action, Busy, dragDismiss, ErrorText, errorText, KeyboardScreen, Sheet, TextInput, useStyles, Header } from './ui.tsx';
 
 type Client = ReturnType<typeof daemonClient>;
 type Tab = 'library' | 'recommended' | 'download';
@@ -228,7 +229,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
   }
 
   function removeModel(model: HostModel) {
-    const { name } = modelName(model);
+    const name = friendlyName(model.id);
     Alert.alert(`Delete ${name}?`, deleteWarning(model, hostName), [
       { text: 'Cancel', style: 'cancel' },
       { text: 'Delete', style: 'destructive', onPress: () => void run(model.id, async () => {
@@ -241,26 +242,26 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
   }
 
   function modelCard(model: HostModel) {
-    const { name, repo } = modelName(model);
+    const { repo } = modelName(model);
     const modelEngineId = modelEngine(model);
     const external = isExternalModel(model);
     const tags = capabilityTags(model);
     const configured = profileCount(settings?.models[model.id]);
     return <View key={model.id} style={styles.card}>
-      <Text style={styles.body}>{name}</Text>
+      <Text style={styles.body}>{friendlyName(model.id)}</Text>
       <Text style={styles.listMeta}>{[
         engineLabel(modelEngineId), repo, model.size_bytes != null ? formatBytes(model.size_bytes) : '',
         external ? `${model.library_label ?? 'external'} folder` : '', ...tags,
       ].filter(Boolean).join(' · ')}</Text>
       {canManage ? <View style={styles.row}>
-        <Action label={configured ? `Configured · ${configured}` : 'Configure'} quiet disabled={busy !== null}
+        <Action small label={configured ? `Configured · ${configured}` : 'Configure'} quiet disabled={busy !== null}
           // The saved settings are read again first: the desktop app may have changed them since this list was loaded.
           onPress={() => void run(`configure:${model.id}`, async () => {
             setSettings(await client!.modelSettings());
             setConfiguring(model.id);
           })} />
         {isRemoteModel(model) ? null
-          : <Action label={busy === model.id ? 'Deleting…' : 'Delete'} quiet danger disabled={busy !== null} onPress={() => removeModel(model)} />}
+          : <Action small label={busy === model.id ? 'Deleting…' : 'Delete'} quiet danger disabled={busy !== null} onPress={() => removeModel(model)} />}
       </View> : null}
     </View>;
   }
@@ -289,24 +290,24 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
       Deleting a model removes its files from {hostName}, including files in folders you added.</Text> : null}
   </>;
 
-  const jobCard = (job: DownloadJob) => {
+  const jobCard = (job: DownloadJob, title = jobTitle(job)) => {
     const active = jobIsOpen(job);
     const id = `job:${job.id}`;
     return <View key={job.id} style={{ gap: 6 }}>
-      <Text style={styles.body}>{jobTitle(job)}</Text>
+      <Text style={styles.body}>{title}</Text>
       {active ? <View accessibilityRole="progressbar" accessibilityValue={{ min: 0, max: 100, now: jobPercent(job) }} style={styles.track}>
         <View style={[styles.trackFill, { width: `${jobPercent(job)}%` }]} />
       </View> : null}
       <Text selectable style={[styles.listMeta, job.status === 'failed' && { color: palette.danger }]}>
         {jobStatus(job, formatBytes)}{active && job.status !== 'paused' && job.error ? ` · ${job.error}` : ''}</Text>
       <View style={styles.row}>
-        {job.status === 'downloading' ? <Action label="Pause" quiet disabled={busy === id}
+        {job.status === 'downloading' ? <Action small label="Pause" quiet disabled={busy === id}
           onPress={() => void run(id, async () => { await client!.pauseDownload(job.id); await refreshJobs(); })} /> : null}
-        {job.status === 'paused' || job.status === 'failed' ? <Action label={job.status === 'failed' ? 'Retry' : 'Resume'} quiet disabled={busy === id}
+        {job.status === 'paused' || job.status === 'failed' ? <Action small label={job.status === 'failed' ? 'Retry' : 'Resume'} quiet disabled={busy === id}
           onPress={() => void run(id, async () => { await client!.resumeDownload(job.id); setupsOpen.current = true; await refreshJobs(); })} /> : null}
-        {active ? <Action label="Cancel" quiet danger disabled={busy === id}
+        {active ? <Action small label="Cancel" quiet danger disabled={busy === id}
           onPress={() => void run(id, async () => { await client!.cancelDownload(job.id); await refreshJobs(); })} />
-          : held.has(job.id) ? null : <Action label="Dismiss" quiet disabled={busy === id}
+          : held.has(job.id) ? null : <Action small label="Dismiss" quiet disabled={busy === id}
             onPress={() => void run(id, async () => { await client!.dismissDownload(job.id); await refreshJobs(); })} />}
       </View>
     </View>;
@@ -316,15 +317,15 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
     <Text accessibilityRole="header" style={[styles.body, { fontWeight: '600' }]}>
       Download queue{openJobs.length ? ` · ${openJobs.length} in progress` : ''}</Text>
     {downloadGroups([...openJobs, ...settledJobs]).map(group => {
-      if (group.length === 1) return jobCard(group[0]);
+      if (group.length === 1) return jobCard(group[0], transferTitle(group));
       const id = group[0].download_group!;
       return <View style={styles.field} key={id}>
-        <Action quiet label={transferLabel(group) + (group.some(j => j.status === 'failed') ? ' · Failed' : '')}
+        <Action small quiet label={transferLabel(group) + (group.some(j => j.status === 'failed') ? ' · Failed' : '')}
           onPress={() => expandGroup(expandedGroup === id ? '' : id)} />
-        {expandedGroup === id ? group.map(jobCard) : null}
+        {expandedGroup === id ? group.map((job) => jobCard(job)) : null}
       </View>;
     })}
-    {settledJobs.length > 1 && !held.size ? <Action label="Clear finished" quiet disabled={busy !== null}
+    {settledJobs.length > 1 && !held.size ? <Action small label="Clear finished" quiet disabled={busy !== null}
       onPress={() => void run('clear', async () => { await client!.clearFinishedDownloads(); await refreshJobs(); })} /> : null}
   </View> : null;
 
@@ -348,7 +349,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
       {entry.tight ? <Text style={styles.listMeta}>Nothing fits the host’s memory comfortably; this is the smallest build.</Text> : null}
       {entry.runtime_build ? <Text style={styles.listMeta}>Builds {entry.runtime_build.label} automatically.</Text> : null}
       {tokenNote(entry.gated)}
-      <Action label={busy === id ? 'Starting…' : installed ? 'Install again' : 'Install'} quiet={installed} disabled={busy !== null || !!entry.unresolved || !request.works.length || (entry.gated && tokenMissing)}
+      <Action small label={busy === id ? 'Starting…' : installed ? 'Install again' : 'Install'} quiet={installed} disabled={busy !== null || !!entry.unresolved || !request.works.length || (entry.gated && tokenMissing)}
         onPress={() => void run(id, async () => { await client!.startSetup(request); setupsOpen.current = true; await refreshJobs(); }, queued(entry.label))} />
     </View>;
   }
@@ -400,7 +401,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
           const bundle = bundles?.find((candidate) => candidate.id === part.bundle_id);
           const picked = bundle ? variantChoices(bundle, part.variant ?? entry.variant) : {};
           const installed = !!bundle && variantInstalled(bundles ?? [], models ?? [], bundle, picked);
-          return <Action key={id} label={installed ? `${part.role || 'Model'} installed` : parts.length > 1 ? `Install ${part.role}` : 'Install'}
+          return <Action small key={id} label={installed ? `${part.role || 'Model'} installed` : parts.length > 1 ? `Install ${part.role}` : 'Install'}
             disabled={busy !== null || !!entry.unresolved || !bundle || installed || (entry.gated && tokenMissing)}
             onPress={() => startBundle(bundle!, picked, id)} />;
         })}
@@ -417,12 +418,12 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
       <TextInput accessibilityLabel="Hugging Face access token" secureTextEntry autoCapitalize="none" autoCorrect={false}
         placeholder="hf_…" style={styles.input} value={tokenDraft} onChangeText={setTokenDraft} />
       <View style={styles.row}>
-        <Action label="Save token" disabled={busy !== null || !tokenDraft.trim()} onPress={() => void run('token', async () => {
+        <Action small label="Save token" disabled={busy !== null || !tokenDraft.trim()} onPress={() => void run('token', async () => {
           await client!.saveHubToken(tokenDraft.trim());
           setTokenDraft('');
           setToken(await client!.hubToken());
         }, `The token was saved on ${hostName}.`)} />
-        {token.source === 'stored' ? <Action label="Remove token" quiet danger disabled={busy !== null} onPress={() => Alert.alert(
+        {token.source === 'stored' ? <Action small label="Remove token" quiet danger disabled={busy !== null} onPress={() => Alert.alert(
           'Remove the token?', `${hostName} can no longer download gated models until a new one is saved.`, [
             { text: 'Cancel', style: 'cancel' },
             { text: 'Remove', style: 'destructive', onPress: () => void run('token', async () => {
@@ -454,7 +455,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
         {license && needsConsent ? <>
           <Text style={styles.label}>{license.name}</Text>
           <Text selectable style={styles.listMeta}>{license.summary}</Text>
-          {license.urls?.filter(url => url.startsWith('https://')).map(url => <Action key={url} quiet label={url}
+          {license.urls?.filter(url => url.startsWith('https://')).map(url => <Action small key={url} quiet label={url}
             onPress={() => void Linking.openURL(url).catch(cause => setError(describe(cause)))} />)}
           <Action label="Accept license terms" disabled={!!busy} onPress={() => Alert.alert('Accept ' + license.name + '?',
             'This records acceptance on ' + hostName + '.', [{ text: 'Cancel', style: 'cancel' }, { text: 'Accept',
@@ -466,7 +467,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
         {stack.models?.filter(m => ['fish-mlx', 'streaming-asr', 'vllm-omni'].includes(m.kind)).map(m =>
           <View key={m.repo_id} style={styles.field}>
             <Text style={styles.listMeta}>{m.summary}</Text>
-            <Action label={'Download ' + m.label} disabled={!!busy || (needsConsent && m.kind !== 'streaming-asr')}
+            <Action small label={'Download ' + m.label} disabled={!!busy || (needsConsent && m.kind !== 'streaming-asr')}
               onPress={() => void run(m.repo_id, async () => {
                 await client!.queueSpeech(m.repo_id, m.kind);
                 await refreshJobs();
@@ -522,7 +523,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
         quant.files.some((file) => file.path === preferred) ? 'Suggested' : '', quant.projector ? 'Adds image input' : '', verdict,
         installed ? 'Installed' : '',
       ].filter(Boolean).join(' · ')}</Text>
-      <Action label={busy === id ? 'Queuing…' : installed ? 'Download again' : quant.projector ? 'Add capability' : 'Download'}
+      <Action small label={busy === id ? 'Queuing…' : installed ? 'Download again' : quant.projector ? 'Add capability' : 'Download'}
         quiet={installed} disabled={busy !== null}
         onPress={() => download(repo.id, trust, id, quant.name, async () => {
           const group = quant.files.length > 1 ? downloadGroupId() : undefined;
@@ -537,8 +538,9 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
     const state = expanded === repo.id ? opened[repo.id] : undefined;
     return <View key={repo.id} style={styles.card}>
       <Pressable accessibilityRole="button" accessibilityState={{ expanded: !!state }} onPress={() => toggleRepo(repo)} style={{ gap: 4 }}>
-        <Text style={styles.body}>{repo.id}</Text>
+        <Text style={styles.body}>{modelTitle(repo.id)}</Text>
         <Text style={styles.listMeta}>{[
+          repo.id,
           `${repo.downloads.toLocaleString()} downloads`, `${repo.likes.toLocaleString()} likes`,
           repo.last_modified ? `updated ${repo.last_modified.slice(0, 10)}` : '', repo.gated ? 'Token required' : '',
           repo.preferred_quantizer ? 'Unsloth preferred' : '',
@@ -551,7 +553,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
           : <Text style={styles.listMeta}>No {engine === 'whisper.cpp' ? 'Whisper' : 'GGUF'} files found in this repo.</Text>)
           : <>
             <Text style={styles.body}>Full model snapshot</Text>
-            <Action label={busy === `get:${repo.id}` ? 'Queuing…' : 'Download'} disabled={busy !== null}
+            <Action small label={busy === `get:${repo.id}` ? 'Queuing…' : 'Download'} disabled={busy !== null}
               onPress={() => download(repo.id, state.trust, `get:${repo.id}`, repo.id,
                 () => engine === 'fish-mlx' || engine === 'vllm-omni' || engine === 'streaming-asr'
                   ? client!.queueSpeech(repo.id, engine) : client!.queueSnapshot(repo.id, engine === 'mlx-vlm' ? 'mlx-vlm' : 'mlx-lm'))} />
@@ -581,7 +583,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
         <Text style={[styles.listText, { textTransform: 'capitalize' }]}>{component.role}</Text>
         <Text style={styles.listMeta}>{picked[index] ?? 'Default size'}</Text><Glyph icon={ChevronDown} size={14} />
       </Pressable> : null)}
-      <Action label={busy === id ? 'Queuing…' : bundle.installed ? 'Install again' : 'Install'} quiet={bundle.installed}
+      <Action small label={busy === id ? 'Queuing…' : bundle.installed ? 'Install again' : 'Install'} quiet={bundle.installed}
         disabled={busy !== null} onPress={() => startBundle(bundle, picked, id)} />
     </View>;
   }
@@ -590,10 +592,10 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
   const shownBundles = (bundles ?? []).filter((bundle) => allBundles || bundle.featured || bundle.installed);
   const results = found?.key === searchKey ? found.results : null;
   const discover = <>
-    <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.row}
-      accessibilityRole="radiogroup" accessibilityLabel="Model type">
+    <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginHorizontal: -16 }}
+      contentContainerStyle={[styles.row, { flexWrap: 'nowrap', paddingHorizontal: 16 }]} accessibilityRole="radiogroup" accessibilityLabel="Model type">
       {engines.map(({ id, label }) => <Pressable key={id} accessibilityRole="radio" accessibilityState={{ checked: engine === id }}
-        style={[styles.chip, engine === id && { borderColor: palette.accent, backgroundColor: palette.accentSoft }]}
+        style={[styles.chip, engine === id && styles.chipOn]}
         onPress={() => { setEngine(id); setExpanded(null); setOpened({}); }}>
         <Text style={[styles.chipText, engine === id && { color: palette.accent }]}>{label}</Text>
       </Pressable>)}
@@ -618,11 +620,8 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
   </>;
 
   const picking = variantPicker ? variantPicker.bundle.components[variantPicker.index] : null;
-  return <KeyboardScreen>
-    <View style={styles.topBar}>
-      <IconButton icon={ChevronLeft} label="Back" onPress={onClose} />
-      <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>Models on {hostName}</Text>
-    </View>
+  return <KeyboardScreen onEdgeSwipe={onClose}>
+    <Header title={`Models on ${hostName}`} onBack={onClose} />
     <ScrollView contentContainerStyle={styles.panel} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
       {blocked ? <View style={styles.card}><Text style={styles.body}>{blocked}</Text></View>
         : !client || scopes == null ? <Busy label={`Connecting to ${hostName}…`} /> : <>

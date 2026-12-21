@@ -1,14 +1,15 @@
 import { turnReasoning } from './turnReasoning.ts';
-import { ArrowUp, AudioLines, Bot, ChevronDown, ChevronLeft, ChevronRight, CircleOff, CircleX, FileText, Film, Globe, Images, Library, MessagesSquare, Mic, Orbit, PanelLeft, Paperclip, Pencil, RotateCw, Settings2, SlidersHorizontal, Sparkles, Square, SquarePen, Wrench, X, type LucideIcon } from 'lucide-react-native';
-import { friendlyName } from './hostModels.ts';
+import { AudioLines, Bot, ChevronLeft, ChevronRight, CircleX, FileText, Film, FolderOpen, Ghost, Globe, Images, Menu, Mic, Pencil, Plus, RotateCw, Share as ShareIcon, SlidersHorizontal, SquarePen, Wrench, X, type LucideIcon } from 'lucide-react-native';
+import { engineLabel } from './hostModels.ts';
+import { friendlyName } from './modelNames.ts';
 import { offerVoice } from './voice.ts';
 import { HostPreferences } from './HostPreferences.tsx';
 import { VoiceSheet, VoiceButton, type VoiceHost } from './Voice.tsx';
 import { withReconnect } from './reconnect.ts';
 import { createBottomFollower } from './bottomFollower.ts';
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, AppState, Keyboard, Modal, Platform, Pressable, SafeAreaView, ScrollView, Text, View,
+  Alert, AppState, Keyboard, Platform, Pressable, ScrollView, Share, Text, View,
 } from 'react-native';
 import {
   generationLabel, attachmentsOf, branchPoints, branchSiblings, chatBranch, chatContext, DaemonError, interruptsRunningWork, latestBranchTip, messageText, reasoningOf,
@@ -30,7 +31,9 @@ import { forgetBlobFile } from './blobFiles.ts';
 import { MediaList } from './Media.tsx';
 import { pickFiles, pickLibraryMedia, type PickedFile } from './photos.ts';
 import { useTheme } from './theme.ts';
-import { DrawerHeader, DrawerLink, SelectionMark, Glyph, Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, Reasoning, ToolBar, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
+import { WorkspaceDrawer, type Mode, type Navigation } from './WorkspaceDrawer.tsx';
+import { SettingSwitch } from './SettingsUI.tsx';
+import { Glyph, Action, Busy, Composer, dragDismiss, EmptyState, ErrorText, errorText, Group, Header, IconButton, JumpToLatest, Reasoning, Row, SendButton, StopButton, ToolBar, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
 
 // Only retry reads. Repeating a write after a lost response could submit the same turn twice.
 const retryHostRead = (cause: unknown) => !(cause instanceof DaemonError) ||
@@ -56,11 +59,11 @@ function ToolCalls({ calls }: { calls: readonly ToolCall[] }) {
   const [open, setOpen] = useState<number | null>(null);
   const latest = calls.find(call => call.pending) ?? calls.at(-1);
   if (!latest) return null;
-  return <ToolBar label={latest.name + (latest.pending ? '…' : latest.is_error ? ' failed' : '')} count={calls.length}>{calls.map((call, index) => <Pressable key={index} accessibilityState={{ expanded: open === index }} accessibilityRole="button" style={styles.card}
+  return <ToolBar failed={!!latest.is_error} label={latest.name + (latest.pending ? '…' : latest.is_error ? ' failed' : '')} count={calls.length}>{calls.map((call, index) => <Pressable key={index} accessibilityState={{ expanded: open === index }} accessibilityRole="button" style={styles.card}
     onPress={() => setOpen(open === index ? null : index)}>
     <View style={styles.inline}>
       <Glyph icon={call.is_error ? CircleX : Wrench} size={15} />
-      <Text style={call.is_error ? styles.error : styles.listMeta}>{call.name}{call.is_error ? ' failed' : ''}</Text>
+      <Text style={styles.label}>{call.name}{call.is_error ? ' failed' : ''}</Text>
     </View>
     {open === index ? <>
       <Text selectable style={styles.mono}>{call.arguments}</Text>
@@ -82,6 +85,11 @@ const outgoingLabel = ({ text, attachments }: Outgoing) =>
 
 /** An incognito chat is kept in this screen's memory only: no conversation is made for it, here or on a host. */
 const INCOGNITO: Conversation = { id: 'incognito', title: 'Incognito chat' };
+/** What sets a model apart in the list, in a few words. */
+const modelDetail = ({ engine, capabilities }: Model) => [
+  engine && engineLabel(engine), capabilities?.input_modalities?.includes('image') ? 'Sees images' : '', capabilities?.tools ? 'Uses tools' : '',
+].filter(Boolean).join('  ·  ') || undefined;
+
 const noAttachments: AttachmentSupport = { image: false, audio: false, video: false };
 
 /** Steps through the alternatives to a message: other replies to the same message, or other edits of it. */
@@ -111,20 +119,18 @@ function BranchSwitch({ messages, id, disabled, onSelect }: {
  * run on the phone. A device agent has an isolated workspace for each task.
  */
 export function Chat({
-  hiddenModes = [], titles, voiceHost, backend: api, onModel, workspace, credential, hostName, modelsRevision = 0, disabledTools, onDisabledTools, onUnauthorized, onOpenSettings,
-  onOpenGenerate, onOpenAgent, onOpenZots, zotUnreadCount = 0, requestedConversation = null, onOpenModels, location,
+  hiddenModes = [], titles, voiceHost, backend: api, onModel, workspace, credential, hostName, modelsRevision = 0, disabledTools, onDisabledTools, onUnauthorized,
+  navigation, requestedConversation = null, onOpenModels,
 }: {
   hiddenModes?: string[];
   titles?: 'always' | 'fast' | 'never';
   voiceHost?: VoiceHost;
   backend: ChatBackend; onModel?: (id: string) => void; workspace?: AgentWorkspace; credential: Credential | null; hostName: string; modelsRevision?: number;
   disabledTools: readonly string[];
-  onDisabledTools: (names: string[]) => void; onUnauthorized: (error: unknown) => void; onOpenSettings: () => void;
-  onOpenGenerate: () => void; onOpenAgent: () => void; onOpenZots?: () => void; zotUnreadCount?: number;
+  onDisabledTools: (names: string[]) => void; onUnauthorized: (error: unknown) => void;
+  navigation: Navigation;
   requestedConversation?: { id: string; nonce: number } | null;
   onOpenModels?: () => void;
-  /** The conversation title with the switch for where inference runs under it. */
-  location?: (title: string, busy: boolean) => ReactNode;
 }) {
   const styles = useStyles();
   const palette = useTheme();
@@ -231,10 +237,12 @@ export function Chat({
   shownChat.current = selected;
   const scroll = useRef<ScrollView>(null);
   const follower = useRef(createBottomFollower()).current;
+  const [atBottom, setAtBottom] = useState(true);
+  const followBottom = () => { follower.follow(); setAtBottom(true); };
   const afterDismiss = useRef<(() => void) | null>(null);
   // On iOS a modal whose screen is hidden while it is still closing never finishes, and no modal opens after it.
   const leave = (open: () => void) => {
-    setShowDrawer(false); setShowModels(false); setShowAttach(false);
+    setShowModels(false); setShowAttach(false);
     if (Platform.OS === 'ios') afterDismiss.current = open; else open();
   };
   const dismissed = () => { const open = afterDismiss.current; afterDismiss.current = null; open?.(); };
@@ -535,7 +543,7 @@ export function Chat({
   async function openConversation(conversation: Conversation) {
     invalidateFollow();
     const version = followVersion.current;
-    follower.follow();
+    followBottom();
     // Queued messages were written for the chat being left: they are not sent to another one.
     unsend();
     setShowDrawer(false);
@@ -568,6 +576,7 @@ export function Chat({
 
   function newChat(private_ = false) {
     invalidateFollow();
+    followBottom();
     resetWeb();
     setQueue([]); setSelected(private_ ? INCOGNITO : null); shownChat.current = private_ ? INCOGNITO : null;
     show([], []); setEditing(null); setDraft(''); setAttachments([]); setError(''); setShowDrawer(false);
@@ -697,7 +706,7 @@ export function Chat({
    * replied to; with `again` the shown reply is written anew from the message it answered.
    */
   async function send(outgoing: Outgoing | null, again?: { user: Message; history: Message[] }) {
-    follower.follow();
+    followBottom();
     if (!model || checking || busy || currentTurn.current) return;
     const prompt = outgoing ? outgoing.text : null;
     if (prompt === null && (!selected || messages.at(-1)?.role !== 'user')) return;
@@ -883,52 +892,45 @@ export function Chat({
   const groupOf = (tool: Tool) => tool.server_name ?? (local ? 'On this device' : 'Built in');
   const toolGroups = [...new Set(offeredTools.map(groupOf))];
 
-  return <KeyboardScreen>
-    <View style={styles.topBar}>
-      <IconButton icon={PanelLeft} label="Conversations" onPress={() => { Keyboard.dismiss(); setShowDrawer(true); }} />
-      {location?.(selected?.title ?? 'New chat', !!busy)
-        ?? <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>{selected?.title ?? (workspace ? 'New task' : 'New chat')}</Text>}
-      <Pressable accessibilityRole="button" accessibilityLabel="Choose model" disabled={!!busy}
-        hitSlop={6} style={[styles.chip, styles.modelPicker, !!busy && styles.disabled]} onPress={() => setShowModels(true)}>
-        <Text numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.chipText}>{modelName(model) || 'Choose model'}</Text><Glyph icon={ChevronDown} size={14} />
-      </Pressable>
-      <IconButton icon={SquarePen} label={workspace ? 'New task' : 'New chat'} disabled={!!busy} onPress={() => discardThen(newChat)} />
-    </View>
-    {workspace ? <View style={[styles.row, { paddingHorizontal: 14, paddingVertical: 6 }]}>
-      <Pressable accessibilityRole="button" hitSlop={6} onPress={onOpenAgent}>
-        <Text style={[styles.chipText, { color: palette.accent }]}>Chat</Text>
-      </Pressable>
-      <Text style={[styles.listMeta, styles.flex]}>Device agent · Web {enabledTools.some((tool) => tool.network) ? 'on' : 'off'}</Text>
-      <Pressable style={[styles.chip, !!busy && styles.disabled]} accessibilityRole="button"
-        disabled={!!busy} onPress={() => void openWorkspace()}>
-        <Text style={styles.chipText}>Files & terminal</Text>
-      </Pressable>
-    </View> : null}
+  const openDrawer = () => { Keyboard.dismiss(); setShowDrawer(true); };
+  const extraModes: Mode[] = [
+    ...(voiceHost?.features.voice_enabled && !hiddenModes.includes('Voice')
+      ? [{ id: 'voice', label: 'Voice', icon: Mic, disabled: !idle, onPress: () => setVoiceSetup(true) }] : []),
+  ];
+  // A chat that has not begun offers to be a private one; after that the button starts another.
+  const fresh = !selected && blank && !workspace;
+
+  return <KeyboardScreen onEdgeSwipe={openDrawer}>
+    <Header left={<IconButton filled icon={Menu} label="Menu" onPress={openDrawer} />}
+      title={selected?.title ?? (workspace ? 'New task' : 'New chat')} subtitle={modelName(model) || 'Choose model'}
+      titleLabel={`Choose model. ${modelName(model) || 'None chosen'}`} titleDisabled={!!busy} onTitle={() => setShowModels(true)}
+      right={fresh ? <IconButton filled icon={Ghost} label="Start an incognito chat" disabled={!!busy} onPress={() => { const typed = draft; newChat(true); setDraft(typed); }} />
+        : <IconButton filled icon={SquarePen} size={19} label={workspace ? 'New task' : incognito ? 'Leave incognito' : 'New chat'} disabled={!!busy}
+          onPress={() => discardThen(newChat)} />} />
     {workspace && selected && showWorkspace ? <AgentWorkspaceSheet key={selected.id} api={workspace} id={selected.id}
       close={() => setShowWorkspace(false)} /> : null}
-    {incognito ? <View style={[styles.row, { paddingHorizontal: 14, paddingVertical: 6, borderBottomWidth: 1, borderColor: palette.line }]}>
-      <Text accessibilityLiveRegion="polite" style={[styles.listMeta, styles.flex]}>Incognito. Nothing is saved, and memory is off.</Text>
-      <Pressable accessibilityRole="button" accessibilityLabel="Leave incognito" accessibilityState={{ disabled: !!busy }} disabled={!!busy}
-        hitSlop={10} style={!!busy && styles.disabled} onPress={() => discardThen(newChat)}>
-        <Text style={[styles.chipText, { color: palette.accent }]}>Leave</Text>
-      </Pressable>
+    {incognito && !blank ? <View style={[styles.inline, { justifyContent: 'center', paddingBottom: 6 }]}>
+      <Glyph icon={Ghost} size={14} color={palette.muted} />
+      <Text accessibilityLiveRegion="polite" style={styles.listMeta}>Incognito. Nothing is saved, and memory is off.</Text>
     </View> : null}
-    {error ? <ErrorText message={error} style={{ margin: 10 }} /> : null}
-    {blank && !streamed && !thinking && !running.length && !queued.length ? <Pressable accessible={false} style={styles.empty} onPress={Keyboard.dismiss}>
-      <Text style={styles.brand}>{workspace ? 'Device agent' : incognito ? 'Incognito chat' : 'Brazier'}</Text>
-      <Text style={styles.emptyText}>{workspace
+    {error ? <ErrorText message={error} style={{ marginHorizontal: 16, marginVertical: 6 }} /> : null}
+    {blank && !streamed && !thinking && !running.length && !queued.length ? <EmptyState icon={incognito ? Ghost : workspace ? Bot : undefined}
+      title={workspace ? 'Device agent' : incognito ? 'Incognito chat' : 'What can I help with?'}>
+      {(model ? workspace || incognito : !busy) ? <Text style={styles.emptyText}>{workspace
         ? (model ? 'Give the agent a task. It can calculate and work with text files. Choose Tools to allow web requests.'
           : 'Choose a tool-calling GGUF model. Tasks and workspace files stay on this device.')
-        : model ? (incognito ? 'Nothing here is saved, and memory is off.'
-        : local ? 'Replies are generated on this device.' : `Connected to ${hostName}.`)
-        : local && !models.length && !busy ? 'Add a model to chat on this device.' : 'Choose a chat model to start.'}</Text>
-      {!model && !busy ? (local && !models.length
+        : incognito && model ? 'Nothing here is saved, and memory is off.'
+        : local && !models.length && !busy ? 'Add a model to chat on this device.' : 'Choose a model to start.'}</Text> : null}
+      {!model && !busy ? <View style={{ marginVertical: 6 }}>{local && !models.length
         ? <Action label="Add a model" onPress={onOpenModels!} />
-        : <Action label="Choose model" onPress={() => setShowModels(true)} />) : null}
-    </Pressable> : <ScrollView style={styles.flex} contentContainerStyle={styles.messages} ref={scroll}
+        : <Action label="Choose model" onPress={() => setShowModels(true)} />}</View> : null}
+      {navigation.host(!!busy, true)}
+    </EmptyState> : <View style={styles.flex}><ScrollView style={styles.flex} contentContainerStyle={styles.messages} ref={scroll}
       onContentSizeChange={() => { if (follower.following()) scroll.current?.scrollToEnd({ animated: false }); }}
-      scrollEventThrottle={64} onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) =>
-        follower.scrolled({ top: contentOffset.y, contentHeight: contentSize.height, viewHeight: layoutMeasurement.height })} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
+      scrollEventThrottle={64} onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) => {
+        follower.scrolled({ top: contentOffset.y, contentHeight: contentSize.height, viewHeight: layoutMeasurement.height });
+        setAtBottom(follower.following());
+      }} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
       {messages.map((message) => {
         const calls = savedCalls.get(message.id);
         const reasoning = thoughts.get(message.id);
@@ -947,21 +949,21 @@ export function Chat({
               </View>)}
             </View> : null}
             {media && credential ? <MediaList credential={credential} blobs={media} /> : null}
-            <View style={{ flexDirection: 'row', alignSelf: 'flex-end', alignItems: 'center', gap: 14 }}>
-              {editable ? <Pressable accessibilityRole="button" accessibilityLabel="Edit and resend as a new branch" hitSlop={10}
-                onPress={() => edit(message)}><View style={styles.inline}><Glyph icon={Pencil} size={14} /><Text style={styles.listMeta}>Edit</Text></View></Pressable> : null}
+            <View style={[{ flexDirection: 'row', alignSelf: 'flex-end', alignItems: 'center', gap: 4 }, editable && { marginTop: -6, marginRight: -8, marginBottom: -14 }]}>
               {branchSwitch(message.id)}
+              {editable ? <IconButton icon={Pencil} size={15} color={palette.muted} label="Edit and resend as a new branch" onPress={() => edit(message)} /> : null}
             </View>
           </View>;
         }
         // Under the last message of a reply: the switch between replies, and for the newest reply, writing it again.
         const last = root && message.id === messages.at(-1)?.id;
-        const under = root ? <View key={`${message.id}-branch`} style={{ flexDirection: 'row', alignItems: 'center', gap: 14 }}>
-          {last && redo && idle ? <Pressable accessibilityRole="button" accessibilityLabel="Regenerate reply"
-            hitSlop={6} onPress={() => void send({ text: messageText(redo.user.content), attachments: [] }, redo)}>
-            <View style={styles.inline}><Glyph icon={RotateCw} size={14} /><Text style={styles.listMeta}>Regenerate</Text></View>
-          </Pressable> : null}
+        const under = root ? <View key={`${message.id}-branch`} style={{ flexDirection: 'row', alignItems: 'center', gap: 4, marginLeft: -11, marginTop: -10 }}>
+          {message.role === 'assistant' && text && text !== 'Non-text message' ? <IconButton icon={ShareIcon} size={16} color={palette.muted} label="Copy or share reply"
+            onPress={() => void Share.share({ message: text }).catch(() => undefined)} /> : null}
+          {last && redo && idle ? <IconButton icon={RotateCw} size={16} color={palette.muted} label="Regenerate reply"
+            onPress={() => void send({ text: messageText(redo.user.content), attachments: [] }, redo)} /> : null}
           {branchSwitch(root)}
+          {last && stats?.label && idle ? <Text numberOfLines={1} style={[styles.listMeta, styles.flex, { marginLeft: 6 }]}>{stats.label}</Text> : null}
         </View> : null;
         if ((!text && !media && !calls?.length && !reasoning) || !written || (!media && savedMedia.moved.has(message.id))) return under;
         if (message.role === 'user') {
@@ -986,11 +988,12 @@ export function Chat({
       </View> : null}
       {unanswered ? <View style={{ gap: 6, alignItems: 'flex-start' }}>
         <Text style={styles.listMeta}>This message has no reply.</Text>
-        <Action label="Retry" quiet disabled={!model} onPress={() => void send(null)} />
+        <Action small icon={RotateCw} label="Retry" quiet disabled={!model} onPress={() => void send(null)} />
       </View> : null}
-      {stats?.label && messages.some(m => m.id === stats.user) ? <Text style={styles.listMeta}>{stats.label}</Text> : null}
       <Queued messages={queued.map(outgoingLabel)} onRemove={(index) => setQueue(queued.filter((_, at) => at !== index))} />
-    </ScrollView>}
+    </ScrollView>
+      {atBottom ? null : <JumpToLatest onPress={() => { followBottom(); scroll.current?.scrollToEnd({ animated: true }); }} />}
+    </View>}
     {busy ? <Busy inline label={generating && status ? status : busy} /> : attaching ? <Busy inline label={attaching} /> : null}
     {editing ? <View style={[styles.row, { paddingHorizontal: 16, paddingTop: 4 }]}>
       <Text style={[styles.listMeta, styles.flex]}>Editing a message. Sending it starts a new branch.</Text>
@@ -1005,19 +1008,29 @@ export function Chat({
         <Glyph icon={attachmentIcon(file.type)} size={15} /><Text numberOfLines={1} style={styles.chipText}>{file.name}</Text><Glyph icon={X} size={14} />
       </Pressable>)}
     </View> : null}
-    <View style={styles.composer}>
-      {api.uploadAttachment || local ? <IconButton icon={Paperclip} label="Attach files" disabled={!!attaching} onPress={() => setShowAttach(true)} /> : null}
-      {offeredTools.length ? <IconButton icon={enabledTools.length ? Wrench : CircleOff}
-        disabled={!!workspace && !!busy} label={`Tools, ${enabledTools.length} of ${offeredTools.length} on`} onPress={() => setShowTools(true)} /> : null}
-      {voiceHost ? <VoiceButton host={voiceHost} mode="dictate" disabled={!idle} insert={insert} /> : null}
-      <TextInput accessibilityLabel="Message" placeholder={workspace ? 'Describe a task' : local ? 'Message a model on this device' : `Message ${hostName}`}
-        style={styles.composeInput} value={draft} onChangeText={setDraft} multiline />
-      {generating ? <Pressable accessibilityRole="button" accessibilityLabel="Stop" hitSlop={6} style={styles.send}
-        onPress={stop}><Square size={15} color={palette.onAccent} fill={palette.onAccent} /></Pressable> : null}
-      {launch && voiceHost ? <VoiceButton host={voiceHost} mode="voice" insert={insert} /> : !generating || sendable ? <Pressable accessibilityRole="button" accessibilityLabel={busy ? 'Queue message' : 'Send'} hitSlop={6}
-        disabled={!sendable || !!attaching || (!model && !busy)} style={[styles.send, (!sendable || !!attaching || (!model && !busy)) && styles.disabled]}
-        onPress={submit}><ArrowUp size={21} color={palette.onAccent} /></Pressable> : null}
-    </View>
+    <Composer input={<TextInput accessibilityLabel="Message" placeholder={workspace ? 'Describe a task' : local ? 'Message this device' : `Message ${hostName}`}
+      style={styles.composeInput} value={draft} onChangeText={setDraft} multiline />}
+      tools={<>
+        {api.uploadAttachment || local ? <IconButton icon={Plus} label="Attach files" disabled={!!attaching} onPress={() => setShowAttach(true)} /> : null}
+        {offeredTools.length ? <Pressable accessibilityRole="button" accessibilityLabel={`Tools, ${enabledTools.length} of ${offeredTools.length} on`}
+          accessibilityState={{ disabled: !!workspace && !!busy }} disabled={!!workspace && !!busy} hitSlop={4} onPress={() => setShowTools(true)}
+          style={({ pressed }) => [styles.chip, pressed && { opacity: 0.6 }, !!workspace && !!busy && styles.disabled]}>
+          <Glyph icon={Wrench} size={15} color={enabledTools.length ? palette.soft : palette.muted} />
+          <Text style={styles.chipText}>{enabledTools.length || 'Off'}</Text>
+        </Pressable> : null}
+        {workspace ? <Pressable style={({ pressed }) => [styles.chip, pressed && { opacity: 0.6 }, !!busy && styles.disabled]} accessibilityRole="button"
+          accessibilityState={{ disabled: !!busy }} disabled={!!busy} hitSlop={4} onPress={() => void openWorkspace()}>
+          <Glyph icon={FolderOpen} size={15} /><Text style={styles.chipText}>Files & terminal</Text>
+        </Pressable> : null}
+        {workspace && enabledTools.some((tool) => tool.network) ? <View accessible accessibilityLabel="Web access is on" style={styles.inline}>
+          <Glyph icon={Globe} size={15} color={palette.accent} /></View> : null}
+      </>}
+      actions={<>
+        {voiceHost ? <VoiceButton host={voiceHost} mode="dictate" disabled={!idle} insert={insert} /> : null}
+        {generating ? <StopButton onPress={stop} /> : null}
+        {launch && voiceHost ? <VoiceButton host={voiceHost} mode="voice" insert={insert} /> : !generating || sendable
+          ? <SendButton label={busy ? 'Queue message' : 'Send'} disabled={!sendable || !!attaching || (!model && !busy)} onPress={submit} /> : null}
+      </>} />
 
     {voiceHost && voiceSetup ? <VoiceSheet host={voiceHost} mode="setup" close={() => setVoiceSetup(false)} insert={insert} /> : null}
     {chatSettings && voiceHost?.manage ? <HostPreferences client={voiceHost.client} initial="Chat"
@@ -1026,107 +1039,77 @@ export function Chat({
           if (typeof id === 'string' && models.some(m => m.id === id) && !selected) setModel(id);
           setDefault(typeof id === 'string' ? id : '');
         }, () => {})} /> : null}
-    <Sheet title="Chat models" visible={showModels} onClose={() => setShowModels(false)} onDismiss={dismissed}>
-      <ScrollView>
-        {models.length === 0 ? <Text style={[styles.emptyText, { padding: 18 }]}>
+    <Sheet title="Models" visible={showModels} onClose={() => setShowModels(false)} onDismiss={dismissed}>
+      <ScrollView contentContainerStyle={styles.sheetBody}>
+        {models.length === 0 ? <Text style={[styles.emptyText, { paddingVertical: 12 }]}>
           {workspace ? 'Add a GGUF model that supports tool calling.' : local ? 'No models on this device yet.' : 'No chat models on this host. Add one on the host, then refresh.'}</Text> : null}
-        {models.map(({ id }) => <Pressable key={id} accessibilityRole="button" accessibilityState={{ selected: id === model }}
-          style={[styles.listItem, id === model && styles.listItemOn]} onPress={() => void chooseModel(id)}>
-          <SelectionMark selected={id === model} />
-          <Text style={styles.listText}>{modelName(id)}</Text>
-        </Pressable>)}
-        <View style={{ padding: 18 }}>{local
-          ? <Action label="Manage models" quiet onPress={() => leave(onOpenModels!)} />
-          : <Action label="Refresh" quiet disabled={!!busy} onPress={() => void refresh()} />}</View>
+        <Group>
+          {models.map((entry) => <Row key={entry.id} title={modelName(entry.id)} detail={modelDetail(entry)} checked={entry.id === model}
+            onPress={() => void chooseModel(entry.id)} />)}
+        </Group>
+        <Group>
+          {local ? <Row icon={Plus} title="Add or manage models" onPress={() => leave(onOpenModels!)} />
+            : <Row icon={RotateCw} title="Refresh list" trailing={<View />} disabled={!!busy} onPress={() => void refresh()} />}
+          {voiceHost?.manage && !workspace ? <Row icon={SlidersHorizontal} title="Chat defaults" detail="The model, prompt and sampling new chats start with"
+            onPress={() => leave(() => setChatSettings(true))} /> : null}
+        </Group>
       </ScrollView>
     </Sheet>
 
-    <Sheet title="Attach files" visible={showAttach} onClose={() => setShowAttach(false)} onDismiss={dismissed}>
-      {local ? null : <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => attach(pickLibraryMedia)}>
-        <Glyph icon={Images} size={19} />
-        <View style={styles.flex}>
-          <Text style={styles.listText}>Photos</Text>
-          <Text style={styles.listMeta}>{support.image ? (support.video ? 'Photos and videos' : 'Photos') + ' from your library.'
-            : 'The chosen model does not read images.'}</Text>
-        </View>
-      </Pressable>}
-      <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => attach(pickFiles)}>
-        <Glyph icon={FileText} size={19} />
-        <View style={styles.flex}>
-          <Text style={styles.listText}>Files</Text>
-          <Text style={styles.listMeta}>{local ? 'Text files, and the text of Word (.docx), RTF and HTML documents. A long file is cut short.'
-            : `Documents such as PDF, Word, text and CSV${support.audio ? ', and audio' : ''}.`}</Text>
-        </View>
-      </Pressable>
+    <Sheet title="Attach" visible={showAttach} onClose={() => setShowAttach(false)} onDismiss={dismissed}>
+      <View style={styles.sheetBody}><Group>
+        {local ? null : <Row icon={Images} title="Photos" trailing={<View />} onPress={() => attach(pickLibraryMedia)}
+          detail={support.image ? (support.video ? 'Photos and videos' : 'Photos') + ' from your library' : 'The chosen model does not read images'} />}
+        <Row icon={FileText} title="Files" trailing={<View />} onPress={() => attach(pickFiles)}
+          detail={local ? 'Text files, and the text of Word (.docx), RTF and HTML documents. A long file is cut short.'
+            : `Documents such as PDF, Word, text and CSV${support.audio ? ', and audio' : ''}`} />
+      </Group></View>
     </Sheet>
 
-    <Sheet title={`Tools · ${enabledTools.length} of ${offeredTools.length} on`} visible={showTools} onClose={() => setShowTools(false)}>
-      <ScrollView>
-        {local ? <Text style={[styles.listMeta, { paddingHorizontal: 18, paddingBottom: 8 }]}>
+    <Sheet title="Tools" visible={showTools} onClose={() => setShowTools(false)}>
+      <ScrollView contentContainerStyle={styles.sheetBody}>
+        <View style={[styles.row, { flexWrap: 'nowrap' }]}>
+          <Text style={[styles.listMeta, styles.flex]}>{enabledTools.length} of {offeredTools.length} on. The model decides when to use them.</Text>
+          <Action small quiet label="All" onPress={() => onDisabledTools([])} />
+          <Action small quiet label="None" onPress={() => onDisabledTools(offeredTools.map(({ name }) => name))} />
+        </View>
+        {local ? <Text style={styles.listMeta}>
           {workspace ? 'Enabling web access allows the agent to include task and file contents in requests. Only enable it for trusted tasks. ' : ''}
           These run on this phone. Tools with a globe icon send the search or the address to the web when the model uses them.</Text> : null}
-        <View style={[styles.row, { paddingHorizontal: 18, paddingBottom: 8 }]}>
-          <Action label="All" quiet onPress={() => onDisabledTools([])} />
-          <Action label="None" quiet onPress={() => onDisabledTools(offeredTools.map(({ name }) => name))} />
-        </View>
-        {toolGroups.map((group) => <View key={group}>
-          <Text style={[styles.section, { paddingHorizontal: 18 }]}>{group}</Text>
+        {toolGroups.map((group) => <Group key={group} title={group}>
           {offeredTools.filter((tool) => groupOf(tool) === group).map((tool) => {
             const on = !disabledTools.includes(tool.name);
-            return <Pressable key={tool.name} accessibilityRole="switch" accessibilityState={{ checked: on }}
-              accessibilityHint={tool.network ? "Uses the internet" : undefined}
-              style={styles.listItem} onPress={() => toggleTool(tool.name)}>
-              <SelectionMark selected={on} />
-              <View style={styles.flex}>
-                <View style={styles.inline}><Text style={styles.listText}>{tool.title || tool.name}</Text>{tool.network ? <Glyph icon={Globe} size={15} /> : null}</View>
+            return <Pressable key={tool.name} accessibilityRole="switch" accessibilityState={{ checked: on }} accessibilityLabel={tool.title || tool.name}
+              accessibilityHint={tool.network ? 'Uses the internet' : undefined}
+              style={({ pressed }) => [styles.groupRow, pressed && styles.raisedCard]} onPress={() => toggleTool(tool.name)}>
+              <View style={[styles.flex, { gap: 1 }]}>
+                <View style={styles.inline}><Text style={[styles.listText, { flex: 0, flexShrink: 1 }]}>{tool.title || tool.name}</Text>{tool.network ? <Glyph icon={Globe} size={14} color={palette.muted} /> : null}</View>
                 {tool.description ? <Text numberOfLines={2} style={styles.listMeta}>{tool.description}</Text> : null}
               </View>
+              <View pointerEvents="none"><SettingSwitch accessible={false} value={on} /></View>
             </Pressable>;
           })}
-        </View>)}
+        </Group>)}
       </ScrollView>
     </Sheet>
 
-    <Modal transparent visible={showDrawer} animationType="fade" onRequestClose={() => setShowDrawer(false)} onDismiss={dismissed}>
-      <View style={styles.backdrop}>
-        <SafeAreaView style={styles.drawer}>
-          <DrawerHeader subtitle={hostName} />
-          <View style={{ paddingHorizontal: 18, gap: 8 }}>
-            <Action label={workspace ? 'New task' : 'New chat'} disabled={!!busy} onPress={() => discardThen(newChat)} />
-            {workspace ? null : <Action label={incognito ? 'Leave incognito' : 'Incognito chat'} quiet disabled={!!busy}
-              onPress={() => incognito ? discardThen(newChat) : newChat(true)} />}
-          </View>
-          <Text style={[styles.section, { paddingHorizontal: 18 }]}>{workspace ? 'Tasks' : 'Conversations'}</Text>
-          <Conversations task={!!workspace} api={api} conversations={conversations} selectedId={selected?.id} disabled={!!busy}
-            loading={busy === 'Refreshing…'} onOpen={(chat) => discardThen(() => void openConversation(chat))}
-            onRenamed={(chat) => {
-              setConversations((current) => current.map((entry) => entry.id === chat.id ? chat : entry));
-              setSelected((current) => current?.id === chat.id ? chat : current);
-            }}
-            onDeleted={(id) => {
-              setConversations((current) => current.filter((entry) => entry.id !== id));
-              if (selected?.id === id) { resetWeb(); setSelected(null); setEditing(null); show([], []); }
-            }}
-            onUnauthorized={(cause) => {
-              if (!(cause instanceof DaemonError && cause.status === 401)) return false;
-              onUnauthorized(cause);
-              return true;
-            }} />
-          <View style={styles.drawerLinks}>
-            {workspace || !hiddenModes.includes('Agent') ? <DrawerLink icon={workspace ? MessagesSquare : Bot}
-              label={workspace ? 'Chat' : 'Agent'} onPress={() => leave(onOpenAgent)} /> : null}
-            {!hiddenModes.includes('Generate') ? <DrawerLink icon={Sparkles} label="Generate" onPress={() => leave(onOpenGenerate)} /> : null}
-            {onOpenZots && !hiddenModes.includes('Zots') ? <DrawerLink icon={Orbit} label="Zots" count={zotUnreadCount}
-              onPress={() => leave(onOpenZots)} /> : null}
-            {voiceHost?.features.voice_enabled && !hiddenModes.includes('Voice') ? <DrawerLink icon={Mic} label="Voice"
-              disabled={!idle} onPress={() => leave(() => setVoiceSetup(true))} /> : null}
-            {local ? <DrawerLink icon={Library} label="Models" onPress={() => leave(onOpenModels!)} /> : null}
-            {voiceHost?.manage ? <DrawerLink icon={SlidersHorizontal} label="Chat settings" onPress={() => leave(() => setChatSettings(true))} /> : null}
-            <DrawerLink icon={Settings2} label="Settings" onPress={() => leave(onOpenSettings)} />
-          </View>
-        </SafeAreaView>
-        <Pressable style={styles.flex} accessibilityLabel="Close conversations" onPress={() => setShowDrawer(false)} />
-      </View>
-    </Modal>
+    <WorkspaceDrawer open={showDrawer} onClose={() => setShowDrawer(false)} navigation={navigation} extra={extraModes} current={workspace ? 'agent' : 'chat'}
+      busy={!!busy} title={workspace ? 'Tasks' : 'Chats'} newLabel={workspace ? 'New task' : 'New chat'} newDisabled={!!busy} onNew={() => discardThen(newChat)}>
+      <Conversations task={!!workspace} api={api} conversations={conversations} selectedId={selected?.id} disabled={!!busy}
+        loading={busy === 'Refreshing…'} onOpen={(chat) => discardThen(() => void openConversation(chat))}
+        onRenamed={(chat) => {
+          setConversations((current) => current.map((entry) => entry.id === chat.id ? chat : entry));
+          setSelected((current) => current?.id === chat.id ? chat : current);
+        }}
+        onDeleted={(id) => {
+          setConversations((current) => current.filter((entry) => entry.id !== id));
+          if (selected?.id === id) { resetWeb(); setSelected(null); setEditing(null); show([], []); }
+        }}
+        onUnauthorized={(cause) => {
+          if (!(cause instanceof DaemonError && cause.status === 401)) return false;
+          onUnauthorized(cause);
+          return true;
+        }} />
+    </WorkspaceDrawer>
   </KeyboardScreen>;
 }

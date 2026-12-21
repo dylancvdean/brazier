@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronLeft, X } from 'lucide-react-native';
+import { ChevronDown, ChevronRight, ImagePlus, Menu, Sparkles, X } from 'lucide-react-native';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, Image, Keyboard, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 import { DaemonError, waitingForTurn, type Model } from './api.ts';
@@ -13,7 +13,8 @@ import {
 import { MediaView } from './Media.tsx';
 import { pickPhoto } from './photos.ts';
 import { useTheme } from './theme.ts';
-import { SelectionMark, Glyph, Action, barTextScale, dragDismiss, errorText, IconButton, KeyboardScreen, Sheet, TextInput, useStyles } from './ui.tsx';
+import { WorkspaceDrawer, type Navigation } from './WorkspaceDrawer.tsx';
+import { Glyph, Action, dragDismiss, ErrorText, errorText, Group, Header, IconButton, KeyboardScreen, Row, Segmented, Sheet, TextInput, useStyles } from './ui.tsx';
 
 const blank = (modality: Modality): GenerateForm => ({
   modality, modelId: '', prompt: '', negative: '', steps: '', seed: '', frames: '',
@@ -27,8 +28,8 @@ const blank = (modality: Modality): GenerateForm => ({
 // Polls, a second apart, of a host that has gone idle before a request still open is given up for the host's history.
 const ORPHAN_POLLS = 15;
 
-export function Generate({ generator: api, hostName, visible, onClose, onUnauthorized, onOpenModels, onBackgroundComplete }: {
-  generator: Generator; hostName: string; visible: boolean; onClose: () => void; onUnauthorized: (error: unknown) => void;
+export function Generate({ generator: api, hostName, visible, navigation, onUnauthorized, onOpenModels, onBackgroundComplete }: {
+  generator: Generator; hostName: string; visible: boolean; navigation: Navigation; onUnauthorized: (error: unknown) => void;
   /** On this device: where image models are added. */
   onOpenModels?: () => void;
   /** Fires when a generation finishes in foreground while another tab is visible. */
@@ -49,6 +50,8 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState('');
   const [showModels, setShowModels] = useState(false);
+  const [showDrawer, setShowDrawer] = useState(false);
+  const [more, setMore] = useState(false);
   // Photos for a video model that starts from one: shown from the phone's copy, sent as the host's id for it.
   const [photos, setPhotos] = useState<Partial<Record<FrameSlot, { uri: string; sha256: string }>>>({});
   const [uploading, setUploading] = useState<FrameSlot | null>(null);
@@ -310,6 +313,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
     setError('');
     setShown(null);
     scroll.current?.scrollTo({ y: 0, animated: true });
+    setMore(!!entry.negativePrompt || entry.steps != null || entry.seed != null || entry.frames != null);
     setForm({
       modality: entry.modality, prompt: entry.prompt, negative: entry.negativePrompt, width, height,
       modelId: generationModels(models ?? [], entry.modality).some(({ id }) => id === entry.modelId)
@@ -331,66 +335,67 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
         placeholder={placeholder} keyboardType="number-pad" editable={!running} />
     </View>;
 
-  return <KeyboardScreen>
-    <View style={styles.topBar}>
-      <IconButton icon={ChevronLeft} label="Back to chat" onPress={onClose} />
-      <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>Generate</Text>
-      <Pressable accessibilityRole="button" accessibilityLabel="Choose generation model" disabled={running}
-        style={[styles.chip, styles.modelPicker, running && styles.disabled]} onPress={() => setShowModels(true)}>
-        <Text numberOfLines={1} style={styles.chipText}>{form.modelId ? label(form.modelId) : 'Choose model'}</Text><Glyph icon={ChevronDown} size={14} />
-      </Pressable>
-    </View>
+  const openDrawer = () => { Keyboard.dismiss(); setShowDrawer(true); };
+  const extras = [form.negative.trim(), form.steps, form.seed, form.modality === 'video' ? form.frames : ''].filter(Boolean).length;
+
+  return <KeyboardScreen onEdgeSwipe={openDrawer}>
+    <Header left={<IconButton filled icon={Menu} label="Menu" onPress={openDrawer} />} title="Generate"
+      subtitle={form.modelId ? label(form.modelId) : 'Choose model'} titleLabel="Choose generation model" titleDisabled={running}
+      onTitle={() => setShowModels(true)} />
     <ScrollView ref={scroll} style={styles.flex} contentContainerStyle={[styles.panel, keyboard ? { paddingBottom: keyboard } : null]} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
-      {!modalities ? null : <View style={styles.segment}>
-        {(['image', 'video'] as const).map((modality) => <Pressable key={modality} accessibilityRole="button"
-          accessibilityState={{ selected: form.modality === modality }} disabled={running}
-          style={[styles.segmentItem, form.modality === modality && styles.segmentOn]} onPress={() => switchModality(modality)}>
-          <Text style={[styles.segmentText, form.modality === modality && styles.segmentTextOn]}>
-            {modality === 'image' ? 'Image' : 'Video'}
-          </Text>
-        </Pressable>)}
-      </View>}
-      {models && !choices.length && !unlisted ? <Text style={styles.emptyText}>
-        {api.local ? `No ${form.modality} model is on this device. Add one in Models${form.modality === 'image' ? ' from a Hugging Face repository' : ''}.`
-          : `No ${form.modality} model is installed on ${hostName}. Add one in the desktop app’s Models view.`}
-      </Text> : null}
-      {models && !choices.length && !unlisted && onOpenModels ? <Action label="Add a model" onPress={onOpenModels} /> : null}
-      <TextInput accessibilityLabel="Prompt" style={[styles.input, styles.invite]} multiline value={form.prompt}
+      {!modalities ? null : <Segmented label="Kind" disabled={running} value={form.modality} onChange={switchModality} options={[['image', 'Image'], ['video', 'Video']]} />}
+      {models && !choices.length && !unlisted ? <View style={[styles.card, { gap: 12 }]}>
+        <Text style={styles.body}>
+          {api.local ? `No ${form.modality} model is on this device. Add one in Models${form.modality === 'image' ? ' from a Hugging Face repository' : ''}.`
+            : `No ${form.modality} model is installed on ${hostName}. Add one in Settings → Models, or in the desktop app.`}
+        </Text>
+        {onOpenModels ? <Action label="Add a model" onPress={onOpenModels} /> : null}
+      </View> : null}
+      <TextInput accessibilityLabel="Prompt" style={[styles.input, styles.invite, { minHeight: 112, borderRadius: 18, padding: 15, paddingTop: 14, fontSize: 17, backgroundColor: palette.card }]} multiline value={form.prompt}
         onChangeText={(prompt) => set({ prompt })} editable={!running}
         placeholder={form.modality === 'image' ? 'Describe the image' : 'Describe the video'} />
-      <TextInput accessibilityLabel="Negative prompt" style={styles.input} value={form.negative}
-        onChangeText={(negative) => set({ negative })} editable={!running}
-        placeholder="Negative prompt (optional)" />
-      <Text style={styles.label}>Size</Text>
-      <View style={styles.row}>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled" style={{ marginHorizontal: -16 }}
+        contentContainerStyle={{ gap: 8, paddingHorizontal: 16 }} accessibilityRole="radiogroup" accessibilityLabel="Size">
         {sizes.map(([width, height]) => {
           const on = form.width === width && form.height === height;
-          return <Pressable key={`${width}x${height}`} accessibilityRole="button" accessibilityState={{ selected: on }}
-            disabled={running} style={[styles.chip, on && { backgroundColor: palette.accentSoft, borderColor: palette.accent }]}
-            onPress={() => set({ width, height })}>
+          const scale = 15 / Math.max(width, height);
+          return <Pressable key={`${width}x${height}`} accessibilityRole="radio" accessibilityState={{ checked: on, disabled: running }}
+            accessibilityLabel={`${width} by ${height}`} disabled={running} style={[styles.chip, on && styles.chipOn, running && styles.disabled]} onPress={() => set({ width, height })}>
+            <View style={{ width: width * scale, height: height * scale, borderRadius: 2.5, borderWidth: 1.5, borderColor: on ? palette.accent : palette.muted }} />
             <Text style={[styles.chipText, on && { color: palette.accent }]}>{width}×{height}</Text>
           </Pressable>;
         })}
-      </View>
-      <View style={{ flexDirection: 'row', gap: 10 }}>
-        {field('Steps', form.steps, (steps) => set({ steps }), 'Default')}
-        {field('Seed', form.seed, (seed) => set({ seed }), 'Random')}
-        {form.modality === 'video' ? field('Frames', form.frames, (frames) => set({ frames }), 'Default') : null}
-      </View>
+      </ScrollView>
+      <Pressable accessibilityRole="button" accessibilityState={{ expanded: more }} hitSlop={6} onPress={() => setMore(!more)} style={[styles.inline, { paddingHorizontal: 4 }]}>
+        <Text style={[styles.label, { fontSize: 14 }]}>More options{!more && extras ? `  ·  ${extras} set` : ''}</Text>
+        <Glyph icon={more ? ChevronDown : ChevronRight} size={16} color={palette.muted} />
+      </Pressable>
+      {more ? <View style={[styles.card, { gap: 12 }]}>
+        <View style={styles.field}>
+          <Text style={styles.label}>Leave out</Text>
+          <TextInput accessibilityLabel="Negative prompt" style={styles.input} value={form.negative}
+            onChangeText={(negative) => set({ negative })} editable={!running} placeholder="Negative prompt" />
+        </View>
+        <View style={{ flexDirection: 'row', gap: 10 }}>
+          {field('Steps', form.steps, (steps) => set({ steps }), 'Default')}
+          {field('Seed', form.seed, (seed) => set({ seed }), 'Random')}
+          {form.modality === 'video' ? field('Frames', form.frames, (frames) => set({ frames }), 'Default') : null}
+        </View>
+      </View> : null}
       {slots.map(({ slot, label }) => {
         const photo = photos[slot];
         return <View key={slot} style={styles.row}>
           {photo ? <Image accessibilityLabel={label} source={{ uri: photo.uri }}
             style={{ width: 56, height: 56, borderRadius: 8, backgroundColor: palette.raised }} /> : null}
           <View style={styles.flex}>
-            <Action label={uploading === slot ? `Sending to ${hostName}…` : photo ? `Change ${label.toLowerCase()}` : label}
+            <Action icon={ImagePlus} label={uploading === slot ? `Sending to ${hostName}…` : photo ? `Change ${label.toLowerCase()}` : label}
               quiet disabled={running || !!uploading} onPress={() => void attach(slot)} />
           </View>
           {photo ? <IconButton icon={X} label={`Remove ${label.toLowerCase()}`} disabled={running}
             onPress={() => setPhotos(({ [slot]: _, ...rest }) => rest)} /> : null}
         </View>;
       })}
-      {error ? <Text selectable accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
+      {error ? <ErrorText message={error} /> : null}
       {busy ? <View style={styles.card}>
         <Text accessibilityRole="progressbar" style={styles.listText}>
           {cancelling ? 'Stopping…' : running && !active && queued ? waitingForTurn(hostName) : progress.label}
@@ -398,11 +403,9 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
         {active && !running ? <Text numberOfLines={2} style={styles.listMeta}>
           {active.origin === 'model' ? 'Started by a chat' : 'Started elsewhere'}: {active.prompt}
         </Text> : null}
-        <View style={{ height: 4, borderRadius: 2, backgroundColor: palette.raised, overflow: 'hidden' }}>
-          <View style={{ height: 4, width: `${Math.round((progress.fraction ?? 0) * 100)}%`, backgroundColor: palette.accent }} />
-        </View>
+        <View style={styles.track}><View style={[styles.trackFill, { width: `${Math.round((progress.fraction ?? 0) * 100)}%` }]} /></View>
         <Action label="Cancel" quiet disabled={cancelling} onPress={() => void cancel()} />
-      </View> : <Action label={form.modality === 'image' ? 'Generate image' : 'Generate video'}
+      </View> : <Action icon={Sparkles} label={form.modality === 'image' ? 'Generate image' : 'Generate video'}
         disabled={!form.modelId || !form.prompt.trim() || !!uploading} onPress={() => void generate()} />}
       {shown ? <View style={{ gap: 8 }}>
         <MediaView credential={api} blob={shown.blob} />
@@ -411,7 +414,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
           {[label(shown.modelId), entryDetails(shown), whenLabel(shown.createdAt)].filter(Boolean).join(' · ')}
         </Text>
       </View> : null}
-      <Text style={styles.section} onLayout={(event) => { galleryTop.current = event.nativeEvent.layout.y; }}>History</Text>
+      <Text accessibilityRole="header" style={[styles.heading, { marginTop: 12 }]} onLayout={(event) => { galleryTop.current = event.nativeEvent.layout.y; }}>History</Text>
       <Gallery source={api} history={history} label={label} reuseDisabled={running} onReuse={reuse} onRemove={remove}
         onSearchFocus={(focused) => { searching.current = focused; showSearch(); }}
         emptyText={api.local ? 'Images and videos you generate here are kept on this phone.'
@@ -419,17 +422,14 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
     </ScrollView>
     <Sheet title={form.modality === 'image' ? 'Image model' : 'Video model'} visible={showModels}
       onClose={() => setShowModels(false)}>
-      <ScrollView>
-        {choices.map(({ id }) => <Pressable key={id} accessibilityRole="button" accessibilityState={{ selected: id === form.modelId }}
-          style={[styles.listItem, id === form.modelId && styles.listItemOn]}
-          onPress={() => { set({ modelId: id }); setShowModels(false); }}>
-          <SelectionMark selected={id === form.modelId} />
-          <Text style={styles.listText}>{label(id)}</Text>
-        </Pressable>)}
-        {!choices.length ? <Text style={[styles.emptyText, { padding: 18 }]}>
+      <ScrollView contentContainerStyle={styles.sheetBody}>
+        <Group>{choices.map(({ id, engine }) => <Row key={id} title={label(id)} detail={engine} checked={id === form.modelId}
+          onPress={() => { set({ modelId: id }); setShowModels(false); }} />)}</Group>
+        {!choices.length ? <Text style={[styles.emptyText, { paddingVertical: 12 }]}>
           {unlisted ? `Could not read the models on ${hostName}.` : models ? `No ${form.modality} model is installed on ${hostName}.` : 'Loading models…'}
         </Text> : null}
       </ScrollView>
     </Sheet>
+    <WorkspaceDrawer open={showDrawer} onClose={() => setShowDrawer(false)} navigation={navigation} current="generate" busy={running} />
   </KeyboardScreen>;
 }

@@ -1,7 +1,7 @@
-import { ChevronLeft, ExternalLink } from 'lucide-react-native';
+import { ExternalLink } from 'lucide-react-native';
 import { useState } from 'react';
 import { FlatList, Linking, Pressable, Text, View } from 'react-native';
-import { barTextScale, Glyph, IconButton, useStyles } from './ui.tsx';
+import { Glyph, useStyles, Header, Page } from './ui.tsx';
 
 type Component = { name: string; version: string; license: string; source: string };
 /** Components that share one licence text. Written by `scripts/third-party-licenses.mjs` before the app is bundled. */
@@ -16,11 +16,8 @@ export function Licenses({ onClose }: { onClose: () => void }) {
   // Read on first open: the texts are large and most sessions never show them.
   const [notices] = useState(() => require('./licenses.generated.json') as Notice[]);
   const [open, setOpen] = useState<number | null>(null);
-  return <View style={styles.container}>
-    <View style={styles.topBar}>
-      <IconButton icon={ChevronLeft} label="Back" onPress={onClose} />
-      <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>Licences</Text>
-    </View>
+  return <Page onBack={onClose}>
+    <Header title="Licences" onBack={onClose} />
     <FlatList data={notices} keyExtractor={(_, index) => String(index)} contentContainerStyle={styles.panel} initialNumToRender={20}
       extraData={open}
       ListHeaderComponent={<Text style={styles.listMeta}>Brazier is MIT licensed and is built with the open-source software
@@ -40,5 +37,5 @@ export function Licenses({ onClose }: { onClose: () => void }) {
           <Text selectable style={styles.listMeta}>{item.text}</Text>
         </> : null}
       </View>} />
-  </View>;
+  </Page>;
 }

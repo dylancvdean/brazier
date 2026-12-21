@@ -1,11 +1,11 @@
-import { Download, X } from 'lucide-react-native';
+import { Bot, ChevronRight, Download, Library, MessageCircle, Orbit, Sparkles, WifiOff, X } from 'lucide-react-native';
 import { downloadGroups, isModelJob, jobIsOpen, transferLabel } from './hostModels.ts';
 import type { AudioFeatures } from './voice.ts';
 import { fetch } from 'expo/fetch';
 import { Agent, AgentUnavailable } from './Agent.tsx';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { withReconnect } from './reconnect.ts';
-import { Alert, Appearance, AppState, BackHandler, Pressable, ScrollView, Share, Text, useColorScheme, View } from 'react-native';
+import { Alert, Appearance, AppState, BackHandler, Image, Pressable, ScrollView, Share, Text, useColorScheme, View } from 'react-native';
 import { daemonClient, DaemonError, UnreachableError, type AutomationsOverview, type Credential, type Host } from './api.ts';
 import {
   cancelAllCompletionNotices, consumePendingNotificationTap, onNotificationTap,
@@ -34,6 +34,7 @@ import {
 } from './storage.ts';
 import { resolvePalette, ThemeContext, useTheme } from './theme.ts';
 import { pinCertificate } from './tlsPinning';
+import type { Mode, Navigation } from './WorkspaceDrawer.tsx';
 import { Glyph, Action, Busy, ErrorText, errorText, KeyboardScreen, Screen, useStyles } from './ui.tsx';
 
 type Access = { message: string; pairAgain: boolean };
@@ -390,12 +391,16 @@ function Shell({ preferences, onPreferences }: {
   if (starting) return <View style={styles.empty}><Busy label="Starting…" /></View>;
 
   if (view === 'pairing' || (!credential && !onDevice)) {
-    return <KeyboardScreen>
-      <Pairing header={<>
-        <View><Text accessibilityRole="header" style={styles.brand}>Brazier</Text>
-          <Text style={styles.subtitle}>Your own AI, on the go</Text></View>
+    const first = !credential && !onDevice;
+    return <KeyboardScreen onEdgeSwipe={first ? undefined : () => setView('settings')}>
+      <Pairing header={first || storageError ? <>
+        {first ? <View style={{ alignItems: 'center', gap: 4, paddingTop: 36, paddingBottom: 22 }}>
+          <Image accessible={false} source={require('../../../assets/brazier-icon.png')} style={{ width: 84, height: 84, borderRadius: 21, marginBottom: 12 }} />
+          <Text accessibilityRole="header" style={[styles.brand, { fontSize: 32 }]}>Brazier</Text>
+          <Text style={[styles.subtitle, { fontSize: 16 }]}>Your own AI, on the go</Text>
+        </View> : null}
         {storageError ? <ErrorText message={storageError} /> : null}
-      </>} footer={!credential && !onDevice ? <Action label="Use models on this device instead" quiet
+      </> : null} footer={!credential && !onDevice ? <Action label="Use models on this device instead" quiet
         onPress={() => { void applyIndex(selectHost(saved.index, DEVICE_ID)); setView('chat'); }} /> : null}
         onCancel={credential || onDevice ? () => setView('settings') : undefined} onPaired={async (issued, name, user) => {
         const index = await saveHost(saved.index, issued, name, user && { id: user.id, name: user.name, role: user.role });
@@ -436,8 +441,25 @@ function Shell({ preferences, onPreferences }: {
     hostName={name} blocked={host ? null : access?.message ?? null} onChanged={() => setModelsRevision((value) => value + 1)}
     onUnauthorized={reportAccess} onClose={() => setView('settings')} />;
   const choose = (id: string) => { void applyIndex(selectHost(saved.index, id)); setAgent('unopened'); setZotsOpened(false); setView('chat'); };
-  const location = (title?: string, busy?: boolean) => <HostSwitch saved={saved} title={title} busy={busy}
+  const location = (busy = false, wide = false) => <HostSwitch saved={saved} busy={busy} wide={wide}
+    status={onDevice ? 'On this phone' : access ? 'Reconnecting…' : 'Connected'} online={onDevice || !access}
     onSelect={choose} onManage={() => setView('settings')} />;
+  const open = {
+    chat: () => { setAgent((current) => current === 'shown' ? 'hidden' : current); setView('chat'); },
+    agent: () => { setAgent('shown'); setView('chat'); },
+    generate: () => { setGenerateOpened(true); setView('generate'); },
+    zots: () => { setZotsOpened(true); setView('zots'); },
+  };
+  const offered = (mode: string) => !preferences.hiddenModes?.includes(mode);
+  const modes: Mode[] = [
+    { id: 'chat', label: 'Chat', icon: MessageCircle, onPress: open.chat },
+    ...(offered('Agent') ? [{ id: 'agent', label: 'Agent', icon: Bot, onPress: open.agent }] : []),
+    ...(offered('Generate') ? [{ id: 'generate', label: 'Generate', icon: Sparkles, onPress: open.generate }] : []),
+    ...(zotsEnabled && offered('Zots') ? [{ id: 'zots', label: 'Zots', icon: Orbit, onPress: open.zots,
+      count: Object.values(automations?.unread_counts ?? {}).reduce((sum, n) => sum + Math.max(n, 0), 0) }] : []),
+    ...(onDevice ? [{ id: 'models', label: 'Models', icon: Library, onPress: () => setView('models') }] : []),
+  ];
+  const navigation: Navigation = { modes, host: (busy, pill) => location(busy, !pill), onSettings: () => setView('settings') };
   const licenses = <Licenses onClose={() => setView('settings')} />;
   const identity = credential ? saved.index.hosts.find(({ id }) => id === hostId(credential))?.user : undefined;
   if (credential) keepMediaFor(credential, userKey(identity));
@@ -447,16 +469,13 @@ function Shell({ preferences, onPreferences }: {
     hostName={name} onChanged={() => setRevision((value) => value + 1)} onClose={() => setView('settings')} />;
   const memory = <Memories client={onDevice || access || !host ? null : hostBackend} onDevice={onDevice} hostName={name} onClose={() => setView('settings')} />;
 
-
-  const zotUnreadTotal = Object.values(automations?.unread_counts ?? {}).reduce((sum, n) => sum + (n > 0 ? n : 0), 0);
   const completionBanner = banner ? <View style={{
-    flexDirection: 'row', alignItems: 'center', gap: 10, marginHorizontal: 10, marginTop: 6, marginBottom: 2,
-    paddingHorizontal: 12, paddingVertical: 10, borderRadius: 12,
-    backgroundColor: palette.panel, borderWidth: 1, borderColor: palette.accent,
+    flexDirection: 'row', alignItems: 'center', gap: 10, marginHorizontal: 12, marginTop: 6, marginBottom: 2,
+    paddingHorizontal: 15, paddingVertical: 11, borderRadius: 18, backgroundColor: palette.accentSoft,
   }}>
     <Pressable accessibilityRole="button" accessibilityLabel={`${banner.title}. Tap to view`} style={styles.flex}
       onPress={() => { const target = banner.target; setBanner(null); setPendingTarget(target); }}>
-      <Text numberOfLines={1} style={[styles.listText, { fontWeight: '700', color: palette.accent }]}>{banner.title}</Text>
+      <Text numberOfLines={1} style={[styles.listText, { flex: 0, fontWeight: '600', color: palette.accent }]}>{banner.title}</Text>
       <Text numberOfLines={1} style={styles.listMeta}>{banner.body} · Tap to view</Text>
     </Pressable>
     <Pressable accessibilityRole="button" accessibilityLabel="Dismiss notification" hitSlop={10}
@@ -476,23 +495,20 @@ function Shell({ preferences, onPreferences }: {
       {generateOpened ? <View style={showGenerate ? styles.flex : { display: 'none' }}>
         <Generate key={DEVICE_ID} generator={deviceGenerator} hostName="This device" visible={showGenerate}
           onBackgroundComplete={(notice) => setBanner({ ...notice, target: { screen: 'generate', targetId: 'active' } })}
-          onUnauthorized={() => undefined} onClose={() => setView('chat')} onOpenModels={() => setView('models')} />
+          navigation={navigation} onUnauthorized={() => undefined} onOpenModels={() => setView('models')} />
       </View> : null}
       {agent === 'unopened' ? null : <View style={showMain && agentShown ? styles.flex : { display: 'none' }}>
         <Chat hiddenModes={preferences.hiddenModes} key="device-agent" backend={agentBackend} workspace={agentBackend.workspace} credential={null}
           hostName="This device · Agent" modelsRevision={modelsRevision} disabledTools={disabledAgentTools}
           onDisabledTools={setDisabledAgentTools} onUnauthorized={() => undefined}
-          onOpenSettings={() => setView('settings')} onOpenModels={() => setView('models')}
-          onOpenGenerate={() => { setAgent('hidden'); setGenerateOpened(true); setView('generate'); }}
-          onOpenAgent={() => setAgent('hidden')} />
+          navigation={navigation} onOpenModels={() => setView('models')} />
       </View>}
       <View style={showMain && !agentShown ? styles.flex : { display: 'none' }}>
         <Chat hiddenModes={preferences.hiddenModes} key={DEVICE_ID} backend={deviceBackend} credential={null} hostName="This device" modelsRevision={modelsRevision}
           disabledTools={preferences.disabledLocalTools}
           onDisabledTools={(disabledLocalTools) => onPreferences({ disabledLocalTools })} onUnauthorized={() => undefined}
           requestedConversation={requestedChat}
-          onOpenSettings={() => setView('settings')} onOpenModels={() => setView('models')}
-          onOpenGenerate={() => { setGenerateOpened(true); setView('generate'); }} onOpenAgent={() => setAgent('shown')} location={location} />
+          navigation={navigation} onOpenModels={() => setView('models')} />
       </View>
     </>;
   }
@@ -511,8 +527,7 @@ function Shell({ preferences, onPreferences }: {
   if (blocked) {
     const access = blocked;
     return <ScrollView contentContainerStyle={[styles.panel, styles.accessPanel]}>
-      <Text style={styles.brand}>Brazier</Text>
-      <Text accessibilityRole="header" style={styles.heading}>
+      <Text accessibilityRole="header" style={styles.brand}>
         {access.pairAgain ? `Pair with ${name} again` : `Can’t reach ${name}`}</Text>
       <Text accessibilityRole="alert" style={styles.body}>{access.pairAgain && identity?.role === 'member'
         ? `This phone no longer has access to ${name} as ${identity.name}. The host’s owner removed this device or ${identity.name}’s account. Ask them for a new invitation, then pair again.`
@@ -543,19 +558,22 @@ function Shell({ preferences, onPreferences }: {
   const main = overlay || showGenerate || showZots ? null : agent === 'shown' ? 'agent' : 'chat';
   return <>
     {completionBanner}
-    {downloads && main === 'chat' ? <Pressable style={styles.topBar} accessibilityRole="button" onPress={() => setView('hostModels')}>
-      <Glyph icon={Download} size={18} /><Text numberOfLines={1} style={styles.listText}>{downloads}</Text>
-    </Pressable> : null}
     {offline ? <Pressable accessibilityRole="button" accessibilityLabel={`Can’t reach ${name}. Retry now`}
-      style={{ paddingHorizontal: 12, paddingVertical: 6 }} onPress={() => setRevision((value) => value + 1)}>
-      <Text accessibilityLiveRegion="polite" style={styles.listMeta}>Can’t reach {name}. Reconnecting… Tap to retry now.</Text>
+      style={[styles.strip, { backgroundColor: palette.dangerSoft }]} onPress={() => setRevision((value) => value + 1)}>
+      <Glyph icon={WifiOff} size={15} color={palette.danger} />
+      <Text accessibilityLiveRegion="polite" numberOfLines={2} style={[styles.listMeta, styles.flex, { color: palette.danger }]}>Can’t reach {name}. Reconnecting…</Text>
+      <Text style={[styles.label, { color: palette.danger }]}>Retry</Text>
+    </Pressable> : null}
+    {downloads && main === 'chat' ? <Pressable style={styles.strip} accessibilityRole="button" onPress={() => setView('hostModels')}>
+      <Glyph icon={Download} size={15} /><Text numberOfLines={1} style={[styles.listMeta, styles.flex]}>{downloads}</Text>
+      <Glyph icon={ChevronRight} size={15} color={palette.muted} />
     </Pressable> : null}
     {overlay}
     {/* Stays mounted once opened so a running generation is not lost on returning to the chat. */}
     {generateOpened ? <View style={showGenerate ? styles.flex : { display: 'none' }}>
       <Generate key={hostId(credential) + userKey(identity)} generator={generator} hostName={name} visible={showGenerate}
         onBackgroundComplete={(notice) => setBanner({ ...notice, target: { screen: 'generate', targetId: 'active' } })}
-        onUnauthorized={reportAccess} onClose={() => setView('chat')} />
+        navigation={navigation} onUnauthorized={reportAccess} />
     </View> : null}
     {/* Stays mounted once opened so a running Zot reply survives switching back to Chat. */}
     {zotsOpened && zotsEnabled ? <View style={showZots ? styles.flex : { display: 'none' }}>
@@ -563,16 +581,12 @@ function Shell({ preferences, onPreferences }: {
         initialOverview={automations} requestedAgent={requestedZot}
         onOverview={setAutomations}
         onBackgroundComplete={({ title, body, agentId }) => setBanner({ title, body, target: { screen: 'zots', targetId: agentId } })}
-        onUnauthorized={reportAccess} onClose={() => setView('chat')} />
+        navigation={navigation} onUnauthorized={reportAccess} />
     </View> : null}
     <View style={main === 'chat' ? styles.flex : { display: 'none' }}>
       <Chat hiddenModes={preferences.hiddenModes} titles={preferences.titles} voiceHost={main === 'chat' ? voiceHost : undefined} key={hostId(credential) + userKey(identity)} backend={hostBackend} onModel={setChatModel} credential={credential} hostName={name} modelsRevision={modelsRevision}
         disabledTools={preferences.disabledTools} onDisabledTools={(disabledTools) => onPreferences({ disabledTools })}
-        onUnauthorized={reportAccess} onOpenSettings={() => setView('settings')} onOpenAgent={() => setAgent('shown')}
-        onOpenZots={zotsEnabled ? () => { setZotsOpened(true); setView('zots'); } : undefined}
-        zotUnreadCount={zotUnreadTotal}
-        requestedConversation={requestedChat}
-        onOpenGenerate={() => { setGenerateOpened(true); setView('generate'); }} location={location} />
+        onUnauthorized={reportAccess} navigation={navigation} requestedConversation={requestedChat} />
     </View>
     {agent === 'unopened' ? null : <View style={main === 'agent' ? styles.flex : { display: 'none' }}>
       {host.scopes.includes('agent')
@@ -580,7 +594,7 @@ function Shell({ preferences, onPreferences }: {
           visible={main === 'agent'}
           requestedSession={requestedAgent}
           onBackgroundComplete={({ title, body, sessionId }) => setBanner({ title, body, target: { screen: 'agent', targetId: sessionId } })}
-          onOpenChat={() => setAgent('hidden')} onOpenSettings={() => setView('settings')} />
+          navigation={navigation} />
         : <AgentUnavailable hostName={name} userName={host.user?.role === 'member' && !host.user.agent_allowed ? host.user.name : undefined}
           onRetry={() => setRevision((value) => value + 1)} onBack={() => setAgent('hidden')} />}
     </View>}

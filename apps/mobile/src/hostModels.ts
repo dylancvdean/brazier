@@ -1,5 +1,6 @@
 /** The model library of a paired host: what the phone lists, sorts and words the way the desktop app does. */
 import type { DownloadJob } from './api.ts';
+import { friendlyName } from './modelNames.ts';
 import type { ModelKind, ModelProfile } from './modelSettings.ts';
 
 export type HostModel = {
@@ -132,7 +133,7 @@ export function modelEngine(model: Pick<HostModel, 'id' | 'engine' | 'owned_by'>
 
 const ENGINE_LABELS: Record<string, string> = {
   'mlx-lm': 'MLX · text', 'mlx-vlm': 'MLX · vision', 'llama.cpp': 'GGUF', 'whisper.cpp': 'ASR · whisper',
-  'streaming-asr': 'ASR · streaming', 'stable-diffusion.cpp': 'Gen · sd.cpp', 'vllm-omni': 'Voice · vLLM-Omni', 'fish-mlx': 'Voice · Fish MLX', remote: 'Remote',
+  'streaming-asr': 'ASR · streaming', 'stable-diffusion.cpp': 'Gen · sd.cpp', 'vllm-omni': 'Voice · vLLM-Omni', 'fish-mlx': 'Voice · Fish MLX', remote: 'Remote', apple: 'Built in',
 };
 export const engineLabel = (engine: string) => ENGINE_LABELS[engine] ?? engine;
 
@@ -191,9 +192,9 @@ export const LIBRARY_SORTS: readonly (readonly [LibrarySort, string])[] =
 /** The models matching what was typed, in the chosen order. */
 export function selectLibrary(models: readonly HostModel[], query: string, sort: LibrarySort): HostModel[] {
   const needle = query.trim().toLowerCase();
-  const byName = (left: HostModel, right: HostModel) => modelName(left).name.localeCompare(modelName(right).name);
+  const byName = (left: HostModel, right: HostModel) => friendlyName(left.id).localeCompare(friendlyName(right.id));
   return models.filter((model) => !needle || [
-    model.id, model.library_label, model.engine, model.repo_id, ...(model.projectors ?? []).map(({ name }) => name),
+    model.id, friendlyName(model.id), model.library_label, model.engine, model.repo_id, ...(model.projectors ?? []).map(({ name }) => name),
   ].filter(Boolean).join(' ').toLowerCase().includes(needle)).sort((left, right) => sort === 'name' ? byName(left, right)
     : ((sort === 'largest' ? footprint(right) - footprint(left) : footprint(left) - footprint(right)) || byName(left, right)));
 }
@@ -372,13 +373,6 @@ export function managementNotice(hostName: string): string {
     'management scope ticked, then pair this phone again.';
 }
 
-export function friendlyName(id: string, label?: string) {
-  const file = modelName({ id }).name.replace(/\.gguf$/i, '');
-  const quant = file.match(/(?:^|[. _-])((?:I?Q\d[A-Z0-9_]*|BF16|F16|F32|\d+bit))$/i)?.[1];
-  const name = label && label !== id ? label : file;
-  return quant && !name.toLowerCase().includes(quant.toLowerCase()) ? name + ' · ' + quant : name;
-}
-
 /** Only group files explicitly queued together. Preserve per-file recovery controls. */
 export function downloadGroups(jobs: DownloadJob[]) {
   const groups = new Map<string, DownloadJob[]>();
@@ -391,11 +385,20 @@ export function downloadGroups(jobs: DownloadJob[]) {
   return [...groups.values()];
 }
 
+/** The model a transfer brings, named by its weights rather than a projector queued with them. */
+export function transferTitle(jobs: DownloadJob[]): string {
+  const job = jobs.find(({ filename }) => !/mmproj/i.test(filename)) ?? jobs[0];
+  // The host labels a plain file download with its file name.
+  if (job.label && !/\.gguf$/i.test(job.label)) return job.label;
+  return /\.gguf$/i.test(job.filename) && !/mmproj/i.test(job.filename)
+    ? friendlyName(`gguf:${job.repo_id}/${job.filename}`) : jobTitle(job);
+}
+
 export function transferLabel(jobs: DownloadJob[]) {
   const total = jobs.reduce((sum, job) => sum + (job.total_bytes ?? 0), 0);
   const bytes = jobs.reduce((sum, job) => sum + (job.bytes_downloaded || 0), 0);
-  const progress = total && jobs.every(j => j.total_bytes) ? ' · ' + Math.min(100, Math.floor(bytes * 100 / total)) + '%' : '';
-  return jobTitle(jobs[0]) + (jobs.length > 1 ? ' · ' + jobs.length + ' files' : '') + progress;
+  const progress = jobs.every(({ status }) => status === 'completed') ? ' · Done' : total && jobs.every(j => j.total_bytes) ? ' · ' + Math.min(100, Math.floor(bytes * 100 / total)) + '%' : '';
+  return transferTitle(jobs) + (jobs.length > 1 ? ' · ' + jobs.length + ' files' : '') + progress;
 }
 
 // This ID correlates independent queue requests. It grants no access.

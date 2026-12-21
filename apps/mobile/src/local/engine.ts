@@ -2,6 +2,7 @@ import { DaemonError, type Attachment, type AttachmentSupport, type ChatEvents, 
 import type { ToolResult } from './tools.ts';
 import type { NewMessage } from './conversations.ts';
 import type { RuntimeId } from './huggingface.ts';
+import { installedName } from './catalogue.ts';
 import type { InstalledModel } from './models.ts';
 
 /** What Chat needs to produce a reply. A paired host and this device both provide it. */
@@ -334,7 +335,7 @@ export function localEngine(
       const usable = await availableRuntimes(runtimes);
       const builtIn = (await Promise.all(usable.map((runtime) => runtime.builtIn?.() ?? []))).flat();
       const downloaded = (await installed()).filter((model) => usable.some(({ id }) => id === model.runtime))
-        .map((model): Model => ({ id: model.id, name: model.name, engine: model.runtime }));
+        .map((model): Model => ({ id: model.id, name: installedName(model), engine: model.runtime }));
       return [...builtIn, ...downloaded];
     },
     prepare: (modelId, signal) => queued(() => load(modelId, signal)),

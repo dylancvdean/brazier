@@ -1,6 +1,7 @@
 import { modelChoices, type ModelChoice, type RepoFile, type RuntimeId, type VideoFamily } from './huggingface.ts';
 import { IMAGE_WORKING, memoryBudget, memoryNeeded, VIDEO_WORKING, type DeviceMemory } from './memory.ts';
-import { modelId } from './models.ts';
+import { modelId, type InstalledModel } from './models.ts';
+import { friendlyName } from '../modelNames.ts';
 
 /**
  * A model the app suggests. `entry` is the file to download, or '' for a whole MLX repository. `size` is the
@@ -218,4 +219,12 @@ export function fitNote(fit: Fit, space: boolean): { text: string; problem: bool
   if (fit === 'too-large') return { text: 'Too large for this device\'s memory', problem: true };
   if (fit === 'tight') return { text: 'Fits, with little memory to spare', problem: false };
   return fit === 'fits' ? { text: 'Fits this device', problem: false } : null;
+}
+
+/** The name to show for a model on this device: its Recommended name, or one read from its file. */
+export function installedName({ slug, entry, runtime }: Pick<InstalledModel, 'slug' | 'entry' | 'runtime'>): string {
+  const label = catalogue.find((item) => item.slug === slug && item.entry === entry && item.runtime === runtime)?.name;
+  // Image and video files keep their own names, as on the desktop: a dash there is often part of a version.
+  if (runtime === 'sd.cpp') return label ?? (entry.split('/').at(-1) ?? entry).replace(/\.(gguf|safetensors)$/i, '');
+  return friendlyName(runtime === 'mlx' ? `mlx:${slug}` : `gguf:${slug}/${entry}`, label);
 }

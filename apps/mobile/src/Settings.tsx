@@ -1,18 +1,16 @@
-import { ChevronLeft } from 'lucide-react-native';
+import { AudioLines, Bell, BookOpen, Brain, Ellipsis, Library, Monitor, Pencil, Plus, Scale, Smartphone, Trash2, Undo2, Users, Wrench } from 'lucide-react-native';
 import { HostPreferences } from './HostPreferences.tsx';
-import { VoiceButton, type VoiceHost } from './Voice.tsx';
+import { VoiceSheet, type VoiceHost } from './Voice.tsx';
 import type { daemonClient } from './api.ts';
-import { SettingSwitch, SettingDescription, SettingsCard, SettingsSection } from './SettingsUI.tsx';
-import { useEffect, useState } from 'react';
-import { Alert, BackHandler, Pressable, ScrollView, Text, View } from 'react-native';
+import { SettingSwitch } from './SettingsUI.tsx';
+import { useState } from 'react';
+import { Alert, Pressable, ScrollView, Text, View } from 'react-native';
 import { DEVICE_ID, identityName, type HostIndex, type Preferences } from './hosts.ts';
 import type { SavedHosts } from './storage.ts';
 import { accentChoices, useTheme, type ThemePreference } from './theme.ts';
-import { Action, barTextScale, dragDismiss, ErrorText, IconButton, KeyboardScreen, TextInput, useStyles } from './ui.tsx';
+import { Action, dragDismiss, ErrorText, Group, Header, IconButton, KeyboardScreen, Row, Segmented, Sheet, TextInput, useStyles } from './ui.tsx';
 
-const themes: { value: ThemePreference; label: string }[] = [
-  { value: 'system', label: 'System' }, { value: 'dark', label: 'Dark' }, { value: 'light', label: 'Light' },
-];
+const themes = [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']] as const satisfies readonly (readonly [ThemePreference, string])[];
 
 export function hostLabel(index: HostIndex, id: string, origin: string): string {
   return index.hosts.find((host) => host.id === id)?.name || new URL(origin).host;
@@ -43,156 +41,108 @@ export function Settings({
 }) {
   const styles = useStyles();
   const palette = useTheme();
-  const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
+  /** The host whose actions are open, and the name being typed for it. */
+  const [managing, setManaging] = useState<string | null>(null);
+  const [name, setName] = useState<string | null>(null);
+  const [voiceSetup, setVoiceSetup] = useState(false);
+  const { active, hosts } = saved.index;
+  const onDevice = active === DEVICE_ID;
+  const labelOf = (id: string) => hostLabel(saved.index, id, saved.credentials[id]?.origin ?? 'https://host');
+  const managed = hosts.find(({ id }) => id === managing);
+  const closeHost = () => { setManaging(null); setName(null); };
+  const dictation = voiceHost?.features.audio_interfaces;
 
-  // Back leaves a rename before it leaves Settings.
-  const editing = renaming !== null;
-  useEffect(() => {
-    if (!editing) return undefined;
-    const listener = BackHandler.addEventListener('hardwareBackPress', () => { setRenaming(null); return true; });
-    return () => listener.remove();
-  }, [editing]);
-
-  return <KeyboardScreen>
-    <View style={styles.topBar}>
-      {onClose ? <IconButton icon={ChevronLeft} label="Back" onPress={onClose} /> : null}
-      <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale}
-        style={[styles.topTitle, !onClose && { paddingLeft: 10 }]}>Settings</Text>
-    </View>
-    <ScrollView contentContainerStyle={styles.panel} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
+  return <KeyboardScreen onEdgeSwipe={onClose}>
+    <Header title="Settings" onBack={onClose} />
+    <ScrollView contentContainerStyle={[styles.panel, { gap: 22 }]} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
       {error ? <ErrorText message={error} /> : null}
-      <SettingsSection>Appearance</SettingsSection>
-      <View accessibilityRole="radiogroup" accessibilityLabel="Appearance" style={styles.segment}>
-        {themes.map(({ value, label }) => <Pressable key={value} accessibilityRole="radio"
-          accessibilityState={{ checked: theme === value }}
-          style={[styles.segmentItem, theme === value && styles.segmentOn]} onPress={() => onTheme(value)}>
-          <Text style={[styles.segmentText, theme === value && styles.segmentTextOn]}>{label}</Text>
-        </Pressable>)}
+
+      <Group title="Run models on">
+        <Row icon={Smartphone} title="This device" detail="No host needed" checked={onDevice} onPress={() => { if (!onDevice) onSelect(DEVICE_ID); }} />
+        {hosts.filter(({ id }) => saved.credentials[id]).map(({ id, user }) => {
+          const as = identityName(user);
+          return <Row key={id} icon={Monitor} title={labelOf(id)} checked={active === id} onPress={() => { if (active !== id) onSelect(id); }}
+            detail={[new URL(saved.credentials[id]!.origin).host, as ? `as ${as}${user?.role === 'admin' ? ', owner' : ''}` : ''].filter(Boolean).join('  ·  ')}
+            trailing={<IconButton icon={Ellipsis} size={18} color={palette.muted} label={`Rename or remove ${labelOf(id)}`} onPress={() => setManaging(id)} />} />;
+        })}
+        <Row icon={Plus} title={hosts.length ? 'Pair another host' : 'Pair a host'} onPress={onAdd} />
+      </Group>
+
+      <Group title={onDevice || !active ? 'On this device' : `On ${labelOf(active)}`}>
+        <Row icon={Library} title="Models" onPress={onDevice ? onModels : onHostModels} />
+        <Row icon={Brain} title="Memory" detail="Facts a host remembers from past conversations" onPress={onMemory} />
+        <Row icon={BookOpen} title="Knowledge" detail="Offline archives for chat and the agent" onPress={onKnowledge} />
+        {voiceHost?.features.voice_enabled ? <Row icon={AudioLines} title="Voice" onPress={() => setVoiceSetup(true)} /> : null}
+        {onUsers ? <Row icon={Users} title="Users" onPress={onUsers} /> : null}
+      </Group>
+
+      {client ? <HostPreferences client={client} onSaved={onDefaults} /> : voiceHost
+        ? <Text style={[styles.listMeta, { paddingHorizontal: 4 }]}>Changing host defaults requires host management access.</Text> : null}
+
+      <View style={{ gap: 7 }}>
+        <Text accessibilityRole="header" style={styles.section}>Appearance</Text>
+        <View style={[styles.card, { gap: 14 }]}>
+          <Segmented label="Theme" options={themes} value={theme} onChange={onTheme} />
+          <View accessibilityRole="radiogroup" accessibilityLabel="Accent color" style={[styles.distributed, { flexDirection: 'row' }]}>
+            {accentChoices.map(choice => <Pressable key={choice.id} accessibilityRole="radio" accessibilityLabel={choice.name} hitSlop={3}
+              accessibilityState={{ checked: (accent ?? 'ember') === choice.id }} onPress={() => onAccent(choice.id)}>
+              <View style={[styles.accentRing, { borderColor: (accent ?? 'ember') === choice.id ? palette.text : 'transparent' }]}>
+                <View style={[styles.accentSwatch, { backgroundColor: palette.dark ? choice.dark : choice.light }]} />
+              </View>
+            </Pressable>)}
+          </View>
+        </View>
       </View>
 
-      <Text style={styles.label}>Accent color</Text>
-      <View style={styles.row}>
-        {accentChoices.map(choice => <Pressable key={choice.id} accessibilityRole="radio" accessibilityLabel={choice.name}
-          accessibilityState={{ checked: (accent ?? 'ember') === choice.id }} style={styles.iconButton} onPress={() => onAccent(choice.id)}>
-          <View style={[styles.accentRing, { borderColor: (accent ?? 'ember') === choice.id ? palette.text : 'transparent' }]}>
-            <View style={[styles.accentSwatch, { backgroundColor: palette.dark ? choice.dark : choice.light }]} />
-          </View>
-        </Pressable>)}
-      </View>
-      {voiceHost ? <>
-        <Text style={styles.label}>Automatic chat titles</Text>
-        <Text style={styles.listMeta}>Ask the selected model for a title after the first reply. Incognito chats are excluded.</Text>
-        <View style={styles.segment}>
-          {(['always', 'fast', 'never'] as const).map(choice => <Pressable key={choice} accessibilityRole="radio"
-            accessibilityState={{ checked: (titles ?? 'never') === choice }} style={[styles.segmentItem, (titles ?? 'never') === choice && styles.segmentOn]}
-            onPress={() => onTitles(choice)}><Text style={styles.segmentText}>
-              {choice === 'fast' ? '≥20 tok/s' : choice === 'always' ? 'Always' : 'Never'}
-            </Text></Pressable>)}
-        </View>
-      </> : null}
-      {voiceHost?.features.audio_interfaces?.batch_asr?.available && voiceHost.features.audio_interfaces.streaming_asr?.available ? <>
-        <Text style={styles.label}>Preferred dictation engine</Text>
-        <View style={styles.row}>
-          <Action label="Batch" quiet={voiceHost.asr === 'streaming'} onPress={() => onAsr('batch')} />
-          <Action label="Streaming" quiet={voiceHost.asr !== 'streaming'} onPress={() => onAsr('streaming')} />
-        </View>
-      </> : null}
-      {voiceHost?.features.voice_enabled ? <VoiceButton mode="setup" host={voiceHost} insert={() => {}} /> : null}
-      {client ? <HostPreferences client={client} onSaved={onDefaults} /> : voiceHost ?
-        <Text style={styles.listMeta}>Changing host defaults requires host management access.</Text> : null}
-      <SettingsSection>Workspace modes</SettingsSection>
-      <SettingsCard>
-        <Text style={styles.listMeta}>Choose shortcuts for this device. Chat is always available.</Text>
-        {['Generate', 'Agent', ...(voiceHost ? ['Zots', 'Voice'] : [])].map(name =>
-          <View key={name} style={styles.row}>
-            <Text style={[styles.body, styles.flex]}>{name}</Text>
-            <SettingSwitch accessibilityLabel={'Show ' + name} value={!hiddenModes.includes(name)}
-              onValueChange={on => onHiddenModes(on ? hiddenModes.filter(mode => mode !== name) : [...hiddenModes, name])} />
-          </View>)}
-      </SettingsCard>
-      <SettingsSection>Notifications</SettingsSection>
-      <SettingsCard>
-        <View style={[styles.row, styles.distributed]}>
-          <View style={styles.flex}>
-            <SettingDescription title="Completion alerts">Notify when a chat reply, generation, or Zot turn finishes in the background.</SettingDescription>
-          </View>
-          <SettingSwitch
-            accessibilityLabel="Completion alerts"
-            value={completionNotifications}
-            onValueChange={(next) => onCompletionNotifications?.(next)}
-          />
-        </View>
-      </SettingsCard>
+      {voiceHost ? <View style={{ gap: 7 }}>
+        <Text accessibilityRole="header" style={styles.section}>Automatic chat titles</Text>
+        <Segmented label="Automatic chat titles" value={titles ?? 'never'} onChange={onTitles}
+          options={[['always', 'Always'], ['fast', 'Fast models'], ['never', 'Never']]} />
+        <Text style={[styles.listMeta, { paddingHorizontal: 4 }]}>Asks the selected model for a title after the first reply. Fast models write
+          at least 20 tokens a second. Incognito chats are excluded.</Text>
+      </View> : null}
+      {dictation?.batch_asr?.available && dictation.streaming_asr?.available ? <View style={{ gap: 7 }}>
+        <Text accessibilityRole="header" style={styles.section}>Preferred dictation engine</Text>
+        <Segmented label="Preferred dictation engine" value={voiceHost?.asr ?? 'batch'} onChange={onAsr} options={[['batch', 'Batch'], ['streaming', 'Streaming']]} />
+      </View> : null}
 
-      <SettingsSection>Knowledge bases</SettingsSection>
-      <SettingsCard>
-        <SettingDescription title="Wikipedia">Text-only archives for offline lookup in chat and the agent.</SettingDescription>
-        <Action label="Manage archives" quiet onPress={onKnowledge} />
-      </SettingsCard>
+      <Group title="Show in the menu" footer="Chat is always there.">
+        {['Agent', 'Generate', ...(voiceHost ? ['Zots', 'Voice'] : [])].map(mode => <Row key={mode} title={mode}
+          trailing={<SettingSwitch accessibilityLabel={'Show ' + mode} value={!hiddenModes.includes(mode)}
+            onValueChange={on => onHiddenModes(on ? hiddenModes.filter(other => other !== mode) : [...hiddenModes, mode])} />} />)}
+      </Group>
 
-      <SettingsSection>Memory</SettingsSection>
-      <SettingsCard>
-        <SettingDescription title="What your host remembers">Facts saved from past conversations, used in chats with a paired host.</SettingDescription>
-        <Action label="View memories" quiet onPress={onMemory} />
-      </SettingsCard>
-
-      <SettingsSection>Tool rounds</SettingsSection>
-      <SettingsCard>
-        <SettingDescription title="Round limit on this device">How many times a model on this phone may call tools in one reply. Empty for no limit. A host has its own setting.</SettingDescription>
-        <TextInput accessibilityLabel="Tool round limit" style={styles.input} keyboardType="number-pad" maxLength={3}
-          value={toolRounds ? String(toolRounds) : ''} placeholder="No limit"
-          returnKeyType="done"
-          onChangeText={(text) => { const rounds = Number.parseInt(text, 10); onToolRounds(rounds > 0 ? rounds : undefined); }} />
-      </SettingsCard>
-
-      <SettingsSection>Hosts</SettingsSection>
-      <SettingsCard selected={saved.index.active === DEVICE_ID}>
-        <SettingDescription title={<>This device{saved.index.active === DEVICE_ID ? '  ·  In use' : ''}</>}>Models run on this phone, with no host needed.</SettingDescription>
-        <View style={styles.row}>
-          {saved.index.active !== DEVICE_ID ? <Action label="Use this device" onPress={() => onSelect(DEVICE_ID)} /> : null}
-          <Action label="Models" quiet onPress={onModels} />
-        </View>
-      </SettingsCard>
-      {saved.index.hosts.map(({ id, user, renamed }) => {
-        const credential = saved.credentials[id];
-        if (!credential) return null;
-        const active = saved.index.active === id;
-        const label = hostLabel(saved.index, id, credential.origin);
-        return <SettingsCard key={id} selected={active}>
-          {renaming?.id === id ? <>
-            <TextInput accessibilityLabel="Host name" autoFocus selectTextOnFocus style={styles.input} value={renaming.name}
-              placeholder="Host name"
-              returnKeyType="done" maxLength={60} onChangeText={(name) => setRenaming({ id, name })}
-              onSubmitEditing={() => { if (renaming.name.trim()) { onRename(id, renaming.name); setRenaming(null); } }} />
-            <View style={styles.row}>
-              <Action label="Save" disabled={!renaming.name.trim()} onPress={() => {
-                onRename(id, renaming.name); setRenaming(null);
-              }} />
-              {renamed ? <Action label="Use host’s name" quiet onPress={() => { onRename(id, ''); setRenaming(null); }} /> : null}
-              <Action label="Cancel" quiet onPress={() => setRenaming(null)} />
-            </View>
-          </> : <>
-            <Text style={styles.body}>{label}{active ? '  ·  In use' : ''}</Text>
-            <Text selectable style={styles.listMeta}>{credential.origin}</Text>
-            {identityName(user) ? <Text style={styles.listMeta}>
-              Signed in as {user?.name}{user?.role === 'admin' ? '  ·  Owner' : ''}</Text> : null}
-            <View style={styles.row}>
-              {active ? <Action label="Models" quiet onPress={onHostModels} />
-                : <Action label="Use this host" onPress={() => onSelect(id)} />}
-              <Action label="Rename" quiet onPress={() => setRenaming({ id, name: label })} />
-              {active && onUsers ? <Action label="Users" quiet onPress={onUsers} /> : null}
-              <Action label="Remove" danger onPress={() => Alert.alert(
-                `Remove ${label}?`, 'This device forgets the host. Revoke the device on the host to end its access.',
-                [{ text: 'Cancel', style: 'cancel' }, { text: 'Remove', style: 'destructive', onPress: () => onRemove(id) }],
-              )} />
-            </View>
-          </>}
-        </SettingsCard>;
-      })}
-      <Action label={saved.index.hosts.length ? 'Pair another host' : 'Pair a host'} quiet onPress={onAdd} />
-
-      <SettingsSection>About</SettingsSection>
-      <Action label="Open-source licences" quiet onPress={onLicenses} />
+      <Group title="This phone">
+        <Row icon={Bell} title="Completion alerts" detail="When a reply, generation or Zot turn finishes in the background"
+          trailing={<SettingSwitch accessibilityLabel="Completion alerts" value={completionNotifications}
+            onValueChange={(next) => onCompletionNotifications?.(next)} />} />
+        <Row icon={Wrench} title="Tool rounds" detail="Limit per reply for models on this phone" trailing={<TextInput accessibilityLabel="Tool round limit"
+          style={[styles.input, { minWidth: 88, minHeight: 38, paddingVertical: 6, textAlign: 'center' }]} keyboardType="number-pad" maxLength={3}
+          value={toolRounds ? String(toolRounds) : ''} placeholder="No limit" returnKeyType="done"
+          onChangeText={(text) => { const rounds = Number.parseInt(text, 10); onToolRounds(rounds > 0 ? rounds : undefined); }} />} />
+        {onDevice ? null : <Row icon={Library} title="Models on this device" onPress={onModels} />}
+        <Row icon={Scale} title="Open-source licences" onPress={onLicenses} />
+      </Group>
     </ScrollView>
+
+    <Sheet title={managed ? labelOf(managed.id) : ''} visible={!!managed} onClose={closeHost}>
+      {managed ? <View style={styles.sheetBody}>
+        <Text selectable style={styles.listMeta}>{saved.credentials[managed.id]?.origin}</Text>
+        {name !== null ? <>
+          <TextInput accessibilityLabel="Host name" autoFocus selectTextOnFocus style={styles.input} value={name} placeholder="Host name"
+            returnKeyType="done" maxLength={60} onChangeText={setName}
+            onSubmitEditing={() => { if (name.trim()) { onRename(managed.id, name); closeHost(); } }} />
+          <Action label="Save" disabled={!name.trim()} onPress={() => { onRename(managed.id, name); closeHost(); }} />
+        </> : <Group>
+          <Row icon={Pencil} title="Rename" trailing={<View />} onPress={() => setName(labelOf(managed.id))} />
+          {managed.renamed ? <Row icon={Undo2} title="Use the host’s own name" trailing={<View />} onPress={() => { onRename(managed.id, ''); closeHost(); }} /> : null}
+          <Row icon={Trash2} title="Remove" danger onPress={() => Alert.alert(
+            `Remove ${labelOf(managed.id)}?`, 'This device forgets the host. Revoke the device on the host to end its access.',
+            [{ text: 'Cancel', style: 'cancel' }, { text: 'Remove', style: 'destructive', onPress: () => { closeHost(); onRemove(managed.id); } }],
+          )} />
+        </Group>}
+      </View> : null}
+    </Sheet>
+    {voiceHost && voiceSetup ? <VoiceSheet host={voiceHost} mode="setup" close={() => setVoiceSetup(false)} insert={() => {}} /> : null}
   </KeyboardScreen>;
 }

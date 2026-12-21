@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { DownloadJob } from './api.ts';
 import {
-  bundleBytes, capabilityTags, defaultDiscoverEngine, deleteWarning, discoverEngines, engineLabel, fit, groupQuants,
+  transferLabel, transferTitle, bundleBytes, capabilityTags, defaultDiscoverEngine, deleteWarning, discoverEngines, engineLabel, fit, groupQuants,
   heldJobs, isExternalModel, isModelJob, jobIsOpen, jobPercent, jobStatus, jobTitle, libraryDiskBytes, managementNotice, modelEngine,
   modelLibraryKey, modelName, repoCards, resolveBundle, selectLibrary, setupRequest, variantChoices, variantInstalled,
   type Bundle, type HostModel, type RepoRecommendation,
@@ -105,6 +105,21 @@ const job = (rest: Partial<DownloadJob>): DownloadJob => ({
   bytes_downloaded: 500, total_bytes: 2000, error: null, label: null, ...rest,
 });
 const bytes = (value: number) => `${value} B`;
+
+test('a transfer is named after its model, not its files', () => {
+  const weights = job({ repo_id: 'org/Muse-Glimmer-1.5-30B-GGUF', filename: 'Muse-Glimmer-1.5-30B-Q8_0-00001-of-00002.gguf' });
+  const projector = job({ repo_id: weights.repo_id, filename: 'mmproj-F16.gguf' });
+  assert.equal(transferLabel([projector, weights]), 'Muse Glimmer 1.5 30B · Q8_0 · 2 files · 25%');
+  assert.equal(transferLabel([{ ...weights, status: 'completed' }]), 'Muse Glimmer 1.5 30B · Q8_0 · Done');
+  assert.equal(transferTitle([{ ...weights, label: weights.filename }]), 'Muse Glimmer 1.5 30B · Q8_0');
+  assert.equal(transferTitle([projector]), 'mmproj-F16.gguf');
+  assert.equal(transferTitle([job({ kind: 'mlx', filename: '', label: 'Fish S2' })]), 'Fish S2');
+});
+
+test('the library filter matches the name on screen', () => {
+  const models = [{ id: 'gguf:org/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-Q8_0.gguf' }, { id: 'gguf:org/Other-GGUF/Other-Q4_0.gguf' }];
+  assert.deepEqual(selectLibrary(models, 'muse glimmer', 'name'), [models[0]]);
+});
 
 test('the queue shows model downloads, worded by their state', () => {
   assert.ok(isModelJob(job({})) && isModelJob(job({ kind: 'sdcpp-bundle' })));

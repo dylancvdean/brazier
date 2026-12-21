@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { Alert, Text, View } from 'react-native';
+import { Alert, ScrollView, Text, View } from 'react-native';
 import type { daemonClient, Integration } from './api.ts';
-import { Action, Busy, ErrorText, errorText, TextInput, useStyles } from './ui.tsx';
+import { Action, Busy, ErrorText, errorText, Group, Row, Sheet, TextInput, useStyles } from './ui.tsx';
 import { SettingSwitch } from './SettingsUI.tsx';
 
 export function Integrations({ name, client, onSaved }: {
@@ -15,6 +15,7 @@ export function Integrations({ name, client, onSaved }: {
   const [draft, edit] = useState<Integration>();
   const [error, report] = useState('');
   const [busy, wait] = useState(false);
+  const [open, setOpen] = useState(false);
 
   async function load(change?: () => Promise<void>) {
     wait(true);
@@ -59,38 +60,41 @@ export function Integrations({ name, client, onSaved }: {
         onChangeText={text => edit({ ...draft, [key]: key === 'args' ? (text ? text.split('\n') : []) : text })} />
     </View>;
   }
+  const close = () => { if (!busy) { setOpen(false); list(undefined); edit(undefined); report(''); } };
   return <>
-    <Action quiet label={name} disabled={busy} onPress={() => {
-      if (rows) { list(undefined); edit(undefined); report(''); } else void load();
-    }} />
-    {busy ? <Busy inline label="Contacting host…" /> : null}
-    {error ? <ErrorText message={error} /> : null}
-    {!rows ? null : !draft ? <>
-      {rows.map(entry => <Action key={entry.id} disabled={busy} quiet label={(entry.name || entry.label || entry.id)
-        + (entry.enabled ? '' : ' · Off')} onPress={() => begin(entry)} />)}
-      <Action label={mcp ? 'Add MCP server' : 'Add provider'} disabled={busy} onPress={() => begin()} />
-    </> : <>
-      {field('id', 'Connection ID')}
-      {mcp ? <>
-        {field('name', 'Server name')}{field('command', 'Executable on the host')}{field('args', 'Arguments, one per line')}
-      </> : <>
-        {field('label', 'Name')}{field('base_url', 'Base URL')}
-        {field('api_key', old?.has_api_key ? 'API key · saved' : 'API key')}
-        {old?.has_api_key ? <Action quiet label={draft.api_key === '' ? 'Keep saved key' : 'Clear saved key on save'}
-          onPress={() => edit({ ...draft, api_key: draft.api_key === '' ? undefined : '' })} /> : null}
-        <View style={styles.row}><Text style={styles.body}>llama.cpp compatible</Text>
-          <SettingSwitch accessibilityLabel="llama.cpp compatible" value={!!draft.llama_cpp_compatible}
-            onValueChange={value => edit({ ...draft, llama_cpp_compatible: value })} /></View>
-      </>}
-      <View style={styles.row}><Text style={styles.body}>Enabled</Text>
-        <SettingSwitch accessibilityLabel="Enabled" value={draft.enabled} onValueChange={enabled => edit({ ...draft, enabled })} /></View>
-      <View style={styles.row}>
-        <Action label="Save" disabled={busy} onPress={save} />
-        <Action label="Cancel" quiet disabled={busy} onPress={() => edit(undefined)} />
-        {old ? <Action danger label="Remove" disabled={busy} onPress={() => Alert.alert('Remove ' + old.id + ' from this host?',
-          'This affects everyone using the host.', [{ text: 'Cancel', style: 'cancel' },
-            { text: 'Remove', style: 'destructive', onPress: () => void load(() => client.changeIntegration(path, old)) }])} /> : null}
-      </View>
-    </>}
+    <Row title={name} onPress={() => { setOpen(true); void load(); }} />
+    <Sheet title={draft ? (old ? old.name || old.label || old.id : mcp ? 'Add MCP server' : 'Add provider') : name} visible={open} onClose={close}>
+      <ScrollView contentContainerStyle={styles.sheetBody} keyboardShouldPersistTaps="handled">
+        {busy ? <Busy inline label="Contacting host…" /> : null}
+        {error ? <ErrorText message={error} /> : null}
+        {!rows ? null : !draft ? <>
+          <Group>{rows.map(entry => <Row key={entry.id} disabled={busy} title={entry.name || entry.label || entry.id}
+            value={entry.enabled ? 'On' : 'Off'} onPress={() => begin(entry)} />)}</Group>
+          <Action quiet label={mcp ? 'Add MCP server' : 'Add provider'} disabled={busy} onPress={() => begin()} />
+        </> : <>
+          {field('id', 'Connection ID')}
+          {mcp ? <>
+            {field('name', 'Server name')}{field('command', 'Executable on the host')}{field('args', 'Arguments, one per line')}
+          </> : <>
+            {field('label', 'Name')}{field('base_url', 'Base URL')}
+            {field('api_key', old?.has_api_key ? 'API key · saved' : 'API key')}
+            {old?.has_api_key ? <Action small quiet label={draft.api_key === '' ? 'Keep saved key' : 'Clear saved key on save'}
+              onPress={() => edit({ ...draft, api_key: draft.api_key === '' ? undefined : '' })} /> : null}
+          </>}
+          <Group>
+            {mcp ? null : <Row title="llama.cpp compatible" trailing={<SettingSwitch accessibilityLabel="llama.cpp compatible" value={!!draft.llama_cpp_compatible}
+              onValueChange={value => edit({ ...draft, llama_cpp_compatible: value })} />} />}
+            <Row title="Enabled" trailing={<SettingSwitch accessibilityLabel="Enabled" value={draft.enabled} onValueChange={enabled => edit({ ...draft, enabled })} />} />
+          </Group>
+          <Action label="Save" disabled={busy} onPress={save} />
+          <View style={{ flexDirection: 'row', gap: 8 }}>
+            <View style={styles.flex}><Action label="Cancel" quiet disabled={busy} onPress={() => edit(undefined)} /></View>
+            {old ? <Action danger label="Remove" disabled={busy} onPress={() => Alert.alert('Remove ' + old.id + ' from this host?',
+              'This affects everyone using the host.', [{ text: 'Cancel', style: 'cancel' },
+                { text: 'Remove', style: 'destructive', onPress: () => void load(() => client.changeIntegration(path, old)) }])} /> : null}
+          </View>
+        </>}
+      </ScrollView>
+    </Sheet>
   </>;
 }

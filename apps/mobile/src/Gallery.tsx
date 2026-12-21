@@ -5,11 +5,11 @@ import { historyDays, searchHistory, whenLabel, type HistoryFilter } from './his
 import { entryDetails, type HistoryEntry } from './media.ts';
 import { MediaThumb, MediaView, type MediaSource } from './Media.tsx';
 import { useTheme } from './theme.ts';
-import { Action, barTextScale, errorText, IconButton, Screen, TextInput, useStyles } from './ui.tsx';
+import { Action, errorText, Group, Header, IconButton, Screen, TextInput, useStyles } from './ui.tsx';
 
 const page = 24;
 const columns = 3;
-const gap = 6;
+const gap = 4;
 const filters: readonly (readonly [HistoryFilter, string])[] = [['all', 'All'], ['image', 'Images'], ['video', 'Videos']];
 
 /**
@@ -39,8 +39,8 @@ export function Gallery({ source, history, label, emptyText, reuseDisabled, onRe
   const days = useMemo(() => historyDays(found.slice(0, limit)), [found, limit]);
   const index = openId ? found.findIndex(({ id }) => id === openId) : -1;
   const open = index >= 0 ? found[index]! : null;
-  // 18 is the panel's padding on each side.
-  const size = Math.floor((Math.min(width, 720) - 36 - gap * (columns - 1)) / columns);
+  // The panel is at most 640 wide, with 16 of padding on each side.
+  const size = Math.floor((Math.min(width, 640) - 32 - gap * (columns - 1)) / columns);
 
   useEffect(() => { setLimit(page); }, [query, filter]);
   // The entry was deleted on another device, or a search no longer matches it.
@@ -78,7 +78,7 @@ export function Gallery({ source, history, label, emptyText, reuseDisabled, onRe
     {mixed ? <View style={styles.row}>
       {filters.map(([value, name]) => <Pressable key={value} accessibilityRole="button"
         accessibilityState={{ selected: filter === value }} onPress={() => setFilter(value)}
-        style={[styles.chip, filter === value && { backgroundColor: palette.accentSoft, borderColor: palette.accent }]}>
+        style={[styles.chip, filter === value && styles.chipOn]}>
         <Text style={[styles.chipText, filter === value && { color: palette.accent }]}>{name}</Text>
       </Pressable>)}
     </View> : null}
@@ -100,28 +100,27 @@ export function Gallery({ source, history, label, emptyText, reuseDisabled, onRe
 
     <Modal visible={!!open} animationType="slide" onRequestClose={() => setOpenId(null)}>
       <Screen>
-        <View style={styles.topBar}>
-          <IconButton icon={X} label="Close" onPress={() => setOpenId(null)} />
-          <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>{index + 1} of {found.length}</Text>
-          <IconButton icon={ChevronLeft} label="Newer" disabled={index <= 0} onPress={() => show(found[index - 1])} />
-          <IconButton icon={ChevronRight} label="Older" disabled={index >= found.length - 1} onPress={() => show(found[index + 1])} />
-        </View>
+        <Header title={`${index + 1} of ${found.length}`} left={<IconButton filled icon={X} label="Close" onPress={() => setOpenId(null)} />}
+          right={<View style={{ flexDirection: 'row', gap: 6 }}>
+            <IconButton filled icon={ChevronLeft} label="Newer" disabled={index <= 0} onPress={() => show(found[index - 1])} />
+            <IconButton filled icon={ChevronRight} label="Older" disabled={index >= found.length - 1} onPress={() => show(found[index + 1])} />
+          </View>} />
         {open ? <ScrollView contentContainerStyle={styles.panel}>
           <MediaView key={open.id} credential={source} blob={open.blob} />
-          <Text style={styles.listMeta}>{whenLabel(open.createdAt)}</Text>
           <Text selectable style={styles.body}>{open.prompt || 'No prompt was recorded.'}</Text>
-          {open.negativePrompt ? <>
-            <Text style={styles.label}>Negative prompt</Text>
-            <Text selectable style={styles.body}>{open.negativePrompt}</Text>
-          </> : null}
-          <Text style={styles.label}>Model</Text>
-          <Text selectable style={styles.body}>{open.modelId ? label(open.modelId) : 'Unknown'}</Text>
-          <Text style={styles.label}>Settings</Text>
-          <Text selectable style={styles.body}>{entryDetails(open) || 'Not recorded'}</Text>
+          <Group>
+            {([
+              ['Leave out', open.negativePrompt], ['Model', open.modelId ? label(open.modelId) : 'Unknown'],
+              ['Settings', entryDetails(open) || 'Not recorded'], ['Made', whenLabel(open.createdAt)],
+            ] as const).map(([name, value]) => value ? <View key={name} style={[styles.groupRow, { alignItems: 'flex-start' }]}>
+              <Text style={[styles.listMeta, { width: 74, fontSize: 15, lineHeight: 21 }]}>{name}</Text>
+              <Text selectable style={[styles.body, styles.flex, { fontSize: 15, lineHeight: 21 }]}>{value}</Text>
+            </View> : null)}
+          </Group>
           {error ? <Text selectable accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
-          <View style={styles.row}>
-            <Action label="Reuse settings" quiet disabled={reuseDisabled || !open.prompt}
-              onPress={() => { onReuse(open); setOpenId(null); }} />
+          <View style={{ flexDirection: 'row', gap: 8 }}>
+            <View style={styles.flex}><Action label="Reuse settings" quiet disabled={reuseDisabled || !open.prompt}
+              onPress={() => { onReuse(open); setOpenId(null); }} /></View>
             <Action label={removing ? 'Deleting…' : 'Delete'} danger disabled={removing} onPress={() => remove(open)} />
           </View>
         </ScrollView> : null}

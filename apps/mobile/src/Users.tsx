@@ -1,11 +1,10 @@
-import { ChevronLeft } from 'lucide-react-native';
 import { useCallback, useEffect, useState } from 'react';
 import { Alert, ScrollView, Share, Text, View } from 'react-native';
 import type { PairingScope } from '../../../packages/pairing/src/invite.ts';
 import type { ManagedUser, PairingWarning } from './api.ts';
 import { agentBlock, inviteScopes, inviteText, type CreatedPairing, type InviteHost } from './invites.ts';
 import { SettingSwitch } from './SettingsUI.tsx';
-import { Action, barTextScale, Busy, ErrorText, errorText, IconButton, TextInput, useStyles } from './ui.tsx';
+import { Action, Busy, ErrorText, errorText, TextInput, useStyles, Header, Page } from './ui.tsx';
 
 export type UsersClient = {
   users(): Promise<{ data: ManagedUser[]; agent_access_warning?: string }>;
@@ -169,11 +168,8 @@ export function Users({ client, hostName, invite, onChanged, onClose }: {
       { text: 'Remove', style: 'destructive', onPress: () => { if (client) change(() => client.removeUser(user.id)); } },
     ]);
 
-  return <View style={styles.container}>
-    <View style={styles.topBar}>
-      <IconButton icon={ChevronLeft} label="Back" onPress={onClose} />
-      <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>Users</Text>
-    </View>
+  return <Page onBack={onClose}>
+    <Header title="Users" onBack={onClose} />
     {!client ? <View style={styles.panel}>
       <Text style={styles.body}>Users are managed by the owner of {hostName}, from a device with host management access.</Text>
     </View> : <ScrollView contentContainerStyle={styles.panel} keyboardShouldPersistTaps="handled">
@@ -187,12 +183,12 @@ export function Users({ client, hostName, invite, onChanged, onClose }: {
             placeholder="Name"
             maxLength={60} onChangeText={(next) => setRenaming({ id: user.id, name: next })} />
           <View style={styles.row}>
-            <Action label="Save" disabled={busy || !renaming.name.trim()} onPress={() => {
+            <Action small label="Save" disabled={busy || !renaming.name.trim()} onPress={() => {
               const next = renaming.name.trim();
               setRenaming(null);
               if (client && next !== user.name) change(() => client.updateUser(user.id, { name: next }));
             }} />
-            <Action label="Cancel" quiet onPress={() => setRenaming(null)} />
+            <Action small label="Cancel" quiet onPress={() => setRenaming(null)} />
           </View>
         </> : inviting?.userId === user.id && invite ? inviteCard(user) : <>
           <Text style={styles.body}>{user.name}{user.role === 'admin' ? '  ·  Owner (you)' : ''}</Text>
@@ -209,10 +205,10 @@ export function Users({ client, hostName, invite, onChanged, onClose }: {
               onValueChange={(allowed) => { if (client) change(() => client.updateUser(user.id, { remote_computer_use: allowed })); }} />
           </View>}
           <View style={styles.row}>
-            {invite ? <Action label="Invite a device" quiet disabled={busy || !!inviting?.created}
+            {invite ? <Action small label="Invite a device" quiet disabled={busy || !!inviting?.created}
               onPress={() => setInviting({ userId: user.id, device: '', agent: false, management: false })} /> : null}
-            <Action label="Rename" quiet disabled={busy} onPress={() => setRenaming({ id: user.id, name: user.name })} />
-            {user.role === 'admin' ? null : <Action label="Remove" danger disabled={busy} onPress={() => remove(user)} />}
+            <Action small label="Rename" quiet disabled={busy} onPress={() => setRenaming({ id: user.id, name: user.name })} />
+            {user.role === 'admin' ? null : <Action small label="Remove" danger disabled={busy} onPress={() => remove(user)} />}
           </View>
         </>}
       </View>)}
@@ -224,5 +220,5 @@ export function Users({ client, hostName, invite, onChanged, onClose }: {
         <Action label="Add user" disabled={busy || !name.trim()} onPress={add} />
       </View> : null}
     </ScrollView>}
-  </View>;
+  </Page>;
 }

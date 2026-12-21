@@ -1,4 +1,4 @@
-import { ArrowUp, Check, ChevronLeft, RefreshCw, Settings2, Square, X } from 'lucide-react-native';
+import { Bell, Check, Menu, Orbit, RefreshCw, X } from 'lucide-react-native';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AppState, Keyboard, Pressable, ScrollView, Text, View } from 'react-native';
 import {
@@ -17,8 +17,10 @@ import { Markdown } from './Markdown.tsx';
 import { withReconnect } from './reconnect.ts';
 import { useTheme } from './theme.ts';
 import {
-  Action, Glyph, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Sheet, TextInput, useStyles,
+  Action, Badge, Busy, Composer, dragDismiss, EmptyState, ErrorText, errorText, Glyph, Header, IconButton, KeyboardScreen, Segmented,
+  SendButton, Sheet, StopButton, TextInput, useStyles,
 } from './ui.tsx';
+import { WorkspaceDrawer, type Navigation } from './WorkspaceDrawer.tsx';
 
 export type ZotClient = {
   automationsOverview(): Promise<AutomationsOverview>;
@@ -103,7 +105,7 @@ function ToolChips({ events }: { events: readonly ZotToolEvent[] }) {
 
 export function Zots({
   client, hostName, visible, initialOverview = null, requestedAgent = null,
-  onOverview, onBackgroundComplete, onUnauthorized, onClose,
+  onOverview, onBackgroundComplete, onUnauthorized, navigation,
 }: {
   client: ZotClient;
   hostName: string;
@@ -113,12 +115,13 @@ export function Zots({
   onOverview?: (overview: AutomationsOverview) => void;
   onBackgroundComplete?: (notice: { title: string; body: string; agentId: string }) => void;
   onUnauthorized: (error: unknown) => void;
-  onClose: () => void;
+  navigation: Navigation;
 }) {
   const styles = useStyles();
   const palette = useTheme();
   const [overview, setOverview] = useState<AutomationsOverview | null>(initialOverview);
   const [selectedId, setSelectedId] = useState<string>(() => activeZotsOf(initialOverview)[0]?.id ?? '');
+  const [showDrawer, setShowDrawer] = useState(false);
   const [tab, setTab] = useState<'chat' | 'tasks'>('chat');
   const [messages, setMessages] = useState<ZotMessage[]>([]);
   const [draft, setDraft] = useState('');
@@ -444,61 +447,22 @@ export function Zots({
     }
   }
 
-  return <KeyboardScreen>
-    <View style={styles.topBar}>
-      <IconButton icon={ChevronLeft} label="Back to chat" onPress={onClose} />
-      <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>
-        {selectedAgent ? selectedAgent.name : 'Zots'}
-      </Text>
-      <IconButton icon={Settings2} label="Zot notifications" onPress={() => {
+  const openDrawer = () => { Keyboard.dismiss(); setShowDrawer(true); };
+  const pick = (id: string) => { setSelectedId(id); setRespondingId(null); setRespondingNote(''); };
+  const unreadElsewhere = agents.some(({ id }) => id !== selectedAgent?.id && (unreadCounts[id] ?? 0) > 0);
+
+  return <KeyboardScreen onEdgeSwipe={openDrawer}>
+    <Header left={<View>
+      <IconButton filled icon={Menu} label={unreadElsewhere ? 'Menu, unread messages' : 'Menu'} onPress={openDrawer} />
+      {unreadElsewhere ? <View pointerEvents="none" style={{ position: 'absolute', top: 1, right: 1, width: 10, height: 10, borderRadius: 5, backgroundColor: palette.accent }} /> : null}
+    </View>} title={selectedAgent ? selectedAgent.name : 'Zots'}
+      right={<IconButton filled icon={Bell} size={19} label="Zot notifications" onPress={() => {
         setWebhookDraft(overview?.settings.notify_webhook_url ?? '');
         setShowSettings(true);
-      }} />
-      <IconButton icon={RefreshCw} label="Refresh Zots" disabled={!!busy} onPress={() => {
-        void refreshOverview();
-        if (selectedAgent) void loadMessages(selectedAgent.id, true).catch(report);
-      }} />
-    </View>
+      }} />} />
 
-    {agents.length > 0 ? <ScrollView horizontal showsHorizontalScrollIndicator={false}
-      style={{ flexGrow: 0, borderBottomWidth: 1, borderColor: palette.line }}
-      contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 8, gap: 8, alignItems: 'center' }}>
-      {agents.map((agent) => {
-        const on = agent.id === selectedAgent?.id;
-        const unread = unreadCounts[agent.id] ?? 0;
-        return <Pressable key={agent.id} accessibilityRole="button" accessibilityState={{ selected: on }}
-          style={[styles.chip, on && { backgroundColor: palette.accentSoft, borderColor: palette.accent }]}
-          onPress={() => {
-            setSelectedId(agent.id);
-            setRespondingId(null);
-            setRespondingNote('');
-          }}>
-          <Text numberOfLines={1} style={[styles.chipText, on && { color: palette.accent }]}>
-            {agent.name}{agent.is_primary ? '' : ' · Zot'}
-          </Text>
-          {unread > 0 ? <View style={{
-            marginLeft: 6, minWidth: 18, height: 18, borderRadius: 9, paddingHorizontal: 5,
-            backgroundColor: palette.accent, alignItems: 'center', justifyContent: 'center',
-          }}>
-            <Text style={{ color: palette.onAccent, fontSize: 11, fontWeight: '700' }}>{unread}</Text>
-          </View> : null}
-        </Pressable>;
-      })}
-    </ScrollView> : null}
-
-    <View style={{ paddingHorizontal: 14, paddingTop: 10, paddingBottom: 4 }}>
-      <View style={styles.segment}>
-        <Pressable accessibilityRole="button" accessibilityState={{ selected: tab === 'chat' }}
-          style={[styles.segmentItem, tab === 'chat' && styles.segmentOn]} onPress={() => setTab('chat')}>
-          <Text style={[styles.segmentText, tab === 'chat' && styles.segmentTextOn]}>Chat</Text>
-        </Pressable>
-        <Pressable accessibilityRole="button" accessibilityState={{ selected: tab === 'tasks' }}
-          style={[styles.segmentItem, tab === 'tasks' && styles.segmentOn]} onPress={() => setTab('tasks')}>
-          <Text style={[styles.segmentText, tab === 'tasks' && styles.segmentTextOn]}>
-            Tasks{activeGoalCount > 0 ? ` (${activeGoalCount})` : ''}
-          </Text>
-        </Pressable>
-      </View>
+    <View style={{ paddingHorizontal: 16, paddingTop: 2, paddingBottom: 6 }}>
+      <Segmented label="View" value={tab} onChange={setTab} options={[['chat', 'Chat'], ['tasks', `Tasks${activeGoalCount > 0 ? `  ${activeGoalCount}` : ''}`]]} />
     </View>
 
     {error ? <ErrorText message={error} style={{ marginHorizontal: 14, marginTop: 6 }} /> : null}
@@ -507,12 +471,10 @@ export function Zots({
     </Text> : null}
     {busy ? <Busy inline label={busy} /> : null}
 
-    {!selectedAgent ? <View style={styles.empty}>
-      <Text style={styles.heading}>No active Zots</Text>
+    {!selectedAgent ? <EmptyState icon={Orbit} title="No active Zots">
       <Text style={styles.emptyText}>Enable Zots on {hostName} in the desktop app to chat with them here.</Text>
-    </View> : tab === 'chat' ? <>
-      {messages.length === 0 && !sending ? <Pressable accessible={false} style={styles.empty} onPress={Keyboard.dismiss}>
-        <Text style={styles.heading}>{selectedAgent.name}</Text>
+    </EmptyState> : tab === 'chat' ? <>
+      {messages.length === 0 && !sending ? <EmptyState icon={Orbit} title={selectedAgent.name}>
         <Text style={styles.emptyText}>
           {selectedAgent.role_description || `Connected to ${selectedAgent.name} on ${hostName}.`}
         </Text>
@@ -525,7 +487,7 @@ export function Zots({
               : 'Summarize the tasks you are currently tracking',
           )}
         />
-      </Pressable> : <ScrollView ref={scroll} style={styles.flex} contentContainerStyle={styles.messages}
+      </EmptyState> : <ScrollView ref={scroll} style={styles.flex} contentContainerStyle={styles.messages}
         onContentSizeChange={() => { if (follower.following()) scroll.current?.scrollToEnd({ animated: false }); }}
         scrollEventThrottle={64}
         onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) =>
@@ -549,40 +511,18 @@ export function Zots({
           return <View key={msg.id} style={styles.assistant}>
             <View style={[styles.row, { gap: 6 }]}>
               <Text style={[styles.label, { color: palette.text }]}>{selectedAgent.name}</Text>
-              {isPendingInput ? <View style={{
-                paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999,
-                backgroundColor: palette.accentSoft, borderWidth: 1, borderColor: palette.accent,
-              }}>
-                <Text style={{ fontSize: 11, fontWeight: '700', color: palette.accent }}>Needs your input</Text>
-              </View> : null}
-              {isResolvedInput ? <View style={{
-                paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999,
-                backgroundColor: palette.raised, borderWidth: 1, borderColor: palette.line,
-              }}>
-                <Text style={[styles.listMeta, { fontWeight: '600' }]}>Input resolved</Text>
-              </View> : null}
-              {isProactive && msg.kind !== 'needs_input' ? <View style={{
-                paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999,
-                backgroundColor: palette.accentSoft,
-              }}>
-                <Text style={{ fontSize: 11, fontWeight: '600', color: palette.accent }}>Proactive update</Text>
-              </View> : null}
+              {isPendingInput ? <Badge label="Needs your input" tone="accent" /> : isResolvedInput ? <Badge label="Input resolved" />
+                : isProactive ? <Badge label="Proactive update" tone="accent" /> : null}
             </View>
 
             <ToolChips events={msg.tool_events} />
 
-            <View style={[
-              styles.card,
-              isPendingInput && { borderColor: palette.accent, backgroundColor: palette.accentSoft },
-              isResolvedInput && { opacity: 0.78 },
-              isProactive && msg.kind !== 'needs_input' && { borderColor: palette.accent },
-            ]}>
-              <Markdown text={msg.content} />
-            </View>
+            {isPendingInput ? <View style={[styles.card, { borderColor: palette.accent }]}><Markdown text={msg.content} /></View>
+              : <View style={isResolvedInput && { opacity: 0.78 }}><Markdown text={msg.content} /></View>}
 
             {isPendingInput && linkedGoal ? <View style={{ gap: 8 }}>
               <View style={styles.row}>
-                <Action
+                <Action small
                   label={respondingId === msg.id ? 'Cancel' : 'Respond & Resume'}
                   disabled={!!busy}
                   onPress={() => {
@@ -595,7 +535,7 @@ export function Zots({
                     }
                   }}
                 />
-                <Action
+                <Action small
                   label="Resume & Run Now"
                   quiet
                   disabled={!!busy}
@@ -614,7 +554,7 @@ export function Zots({
                   value={respondingNote}
                   onChangeText={setRespondingNote}
                 />
-                <Action
+                <Action small
                   label="Send"
                   disabled={!respondingNote.trim() || !!busy}
                   onPress={() => void mutateGoal(`Steering ${linkedGoal.title}…`, async () => {
@@ -636,26 +576,15 @@ export function Zots({
         {sending ? <View style={styles.assistant}>
           <Text style={[styles.label, { color: palette.text }]}>{selectedAgent.name}</Text>
           <ToolChips events={streamTools} />
-          {streamed ? <View style={styles.card}><Markdown text={streamed} /></View> : null}
+          {streamed ? <Markdown text={streamed} /> : null}
           <Busy inline label={`${selectedAgent.name} is replying…`} />
         </View> : null}
       </ScrollView>}
 
-      <View style={styles.composer}>
-        <TextInput
-          accessibilityLabel={`Message ${selectedAgent.name}`}
-          placeholder={`Message ${selectedAgent.name}`}
-          style={styles.composeInput}
-          value={draft}
-          onChangeText={setDraft}
-          multiline
-        />
-        {sending ? <Pressable accessibilityRole="button" accessibilityLabel="Stop reply" hitSlop={6} style={styles.send}
-          onPress={stopReply}><Square size={15} color={palette.onAccent} fill={palette.onAccent} /></Pressable>
-          : <Pressable accessibilityRole="button" accessibilityLabel="Send message" hitSlop={6}
-            disabled={!draft.trim()} style={[styles.send, !draft.trim() && styles.disabled]}
-            onPress={() => void sendMessage()}><ArrowUp size={21} color={palette.onAccent} /></Pressable>}
-      </View>
+      <Composer input={<TextInput accessibilityLabel={`Message ${selectedAgent.name}`} placeholder={`Message ${selectedAgent.name}`}
+        style={styles.composeInput} value={draft} onChangeText={setDraft} multiline />}
+        actions={sending ? <StopButton label="Stop reply" onPress={stopReply} />
+          : <SendButton label="Send message" disabled={!draft.trim()} onPress={() => void sendMessage()} />} />
     </> : <ScrollView style={styles.flex} contentContainerStyle={styles.panel} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
       {agentGoals.length === 0 ? <View style={styles.card}>
         <Text style={styles.body}>No ongoing tasks yet</Text>
@@ -669,15 +598,7 @@ export function Zots({
         return <View key={goal.id} style={[styles.card, needsInput && { borderColor: palette.accent }]}>
           <View style={[styles.row, { justifyContent: 'space-between' }]}>
             <Text style={[styles.body, styles.flex, { fontWeight: '600' }]}>{goal.title}</Text>
-            <View style={{
-              paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999,
-              backgroundColor: needsInput ? palette.accentSoft : palette.raised,
-              borderWidth: 1, borderColor: needsInput ? palette.accent : palette.line,
-            }}>
-              <Text style={{ fontSize: 11, fontWeight: '700', color: needsInput ? palette.accent : palette.muted }}>
-                {needsInput ? 'Needs input' : goal.status}
-              </Text>
-            </View>
+            <Badge label={needsInput ? 'Needs input' : goal.status} tone={needsInput ? 'accent' : 'plain'} />
           </View>
           {goal.progress_summary ? <Text style={styles.listMeta}>{goal.progress_summary}</Text> : null}
           {goal.steering_note ? <Text style={[styles.listMeta, { color: palette.soft }]}>Note: {goal.steering_note}</Text> : null}
@@ -692,7 +613,7 @@ export function Zots({
             </Text>
           ) : null}
           {!isCompleted ? <View style={styles.row}>
-            <Action
+            <Action small
               label={respondingId === steerKey ? 'Cancel' : needsInput ? 'Respond & Resume' : 'Steer'}
               quiet={!needsInput}
               disabled={!!busy}
@@ -706,7 +627,7 @@ export function Zots({
                 }
               }}
             />
-            <Action
+            <Action small
               label="Run now"
               quiet
               disabled={!!busy}
@@ -718,7 +639,7 @@ export function Zots({
                 setNotice(`Started ${goal.title}.`);
               })}
             />
-            <Action
+            <Action small
               label={isPaused || needsInput ? 'Resume' : 'Pause'}
               quiet
               disabled={!!busy}
@@ -735,7 +656,7 @@ export function Zots({
               value={respondingNote}
               onChangeText={setRespondingNote}
             />
-            <Action
+            <Action small
               label="Save"
               disabled={!respondingNote.trim() || !!busy}
               onPress={() => void mutateGoal(`Updating ${goal.title}…`, async () => {
@@ -796,5 +717,24 @@ export function Zots({
         </View>
       </ScrollView>
     </Sheet>
+    <WorkspaceDrawer open={showDrawer} onClose={() => setShowDrawer(false)} navigation={navigation} current="zots" busy={sending} title="Your Zots">
+      <ScrollView style={styles.flex} contentContainerStyle={{ paddingHorizontal: 12, paddingTop: 6, paddingBottom: 12, gap: 2 }}>
+        {agents.map((agent) => {
+          const on = agent.id === selectedAgent?.id;
+          const unread = unreadCounts[agent.id] ?? 0;
+          return <Pressable key={agent.id} accessibilityRole="button" accessibilityState={{ selected: on }}
+            accessibilityLabel={unread ? `${agent.name}, ${unread} unread` : agent.name}
+            style={({ pressed }) => [{ flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 46, paddingHorizontal: 12, borderRadius: 13 }, (on || pressed) && styles.raisedCard]}
+            onPress={() => { pick(agent.id); setShowDrawer(false); }}>
+            <Text numberOfLines={1} style={[styles.listText, on && { fontWeight: '600' }]}>{agent.name}</Text>
+            {unread > 0 ? <Text style={[styles.badge, { color: palette.onAccent, backgroundColor: palette.accent }]}>{unread}</Text> : null}
+          </Pressable>;
+        })}
+        <Pressable accessibilityRole="button" disabled={!!busy} style={({ pressed }) => [{ flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 46, paddingHorizontal: 12, borderRadius: 13 }, pressed && styles.raisedCard, !!busy && styles.disabled]}
+          onPress={() => { void refreshOverview(); if (selectedAgent) void loadMessages(selectedAgent.id, true).catch(report); }}>
+          <Glyph icon={RefreshCw} size={16} color={palette.muted} /><Text style={styles.listMeta}>{busy || 'Refresh'}</Text>
+        </Pressable>
+      </ScrollView>
+    </WorkspaceDrawer>
   </KeyboardScreen>;
 }

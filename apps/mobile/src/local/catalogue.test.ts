@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  catalogue, catalogueChoice, fitNote, memoryFit, quantisation, recommend, suggestedChoice, type CatalogueEntry,
+  catalogue, catalogueChoice, fitNote, installedName, memoryFit, quantisation, recommend, suggestedChoice, type CatalogueEntry,
 } from './catalogue.ts';
 import type { ModelChoice } from './huggingface.ts';
 import { IMAGE_WORKING, memoryBudget, memoryNeeded, VIDEO_WORKING } from './memory.ts';
@@ -184,4 +184,12 @@ test('a video entry resolves to its own file and the parts from other repositori
   assert.deepEqual(parseInstalled(JSON.stringify([installed])), [installed]);
   // It is a different model from the image model whose file it shares.
   assert.notEqual(installed.id, modelId('second-state/stable-diffusion-v1-5-GGUF', { runtime: 'sd.cpp', entry: entry.parts![0]!.path }));
+});
+
+test('models on this device are shown by name, not by file', () => {
+  const name = (runtime: 'llama.cpp' | 'mlx' | 'sd.cpp', slug: string, entry: string) => installedName({ runtime, slug, entry });
+  assert.equal(name('llama.cpp', 'unsloth/Qwen3.5-0.8B-GGUF', 'Qwen3.5-0.8B-Q4_K_M.gguf'), 'Qwen3.5 0.8B · Q4_K_M');
+  assert.equal(name('llama.cpp', 'someone/My-Model-GGUF', 'My-Model-Q8_0.gguf'), 'My Model · Q8_0');
+  assert.equal(name('mlx', 'someone/My-Model-4bit', ''), 'My Model · 4-bit');
+  assert.equal(name('sd.cpp', 'someone/sd-gguf', 'v1-5-Q4_0.gguf'), 'v1-5-Q4_0');
 });

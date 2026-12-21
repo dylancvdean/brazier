@@ -1,11 +1,11 @@
-import { Ellipsis } from 'lucide-react-native';
+import { Ellipsis, Pencil, Trash2 } from 'lucide-react-native';
 import { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, ScrollView, Text, View } from 'react-native';
 import type { Conversation } from './api.ts';
 import { conversationDay } from './conversationDates.ts';
 import type { ChatBackend } from './local/engine.ts';
 import { useTheme } from './theme.ts';
-import { dragDismiss, errorText, IconButton, TextInput, useStyles } from './ui.tsx';
+import { Action, dragDismiss, errorText, ErrorText, Group, IconButton, Row, Sheet, TextInput, useStyles } from './ui.tsx';
 
 /**
  * The drawer's conversations: search by title or message text, open, rename and delete. The same for a host's
@@ -26,8 +26,8 @@ export function Conversations({ task, api, conversations, selectedId, disabled, 
   const [query, setQuery] = useState('');
   const [found, setFound] = useState<Conversation[] | null>(null);
   const [searching, setSearching] = useState(false);
-  const [menu, setMenu] = useState<string | null>(null);
-  const [renaming, setRenaming] = useState<string | null>(null);
+  const [menu, setMenu] = useState<Conversation | null>(null);
+  const [renaming, setRenaming] = useState(false);
   const [title, setTitle] = useState('');
   const [working, setWorking] = useState(false);
   const [error, setError] = useState('');
@@ -53,7 +53,7 @@ export function Conversations({ task, api, conversations, selectedId, disabled, 
   // Results show the titles as they are now, and nothing deleted since the search ran.
   const listed = found && words ? found.flatMap((chat) => known.get(chat.id) ?? []) : conversations;
 
-  function closeMenu() { setMenu(null); setRenaming(null); setError(''); }
+  function closeMenu() { setMenu(null); setRenaming(false); setError(''); }
 
   async function rename(chat: Conversation) {
     if (!title.trim() || title.trim() === chat.title) { closeMenu(); return; }
@@ -82,52 +82,48 @@ export function Conversations({ task, api, conversations, selectedId, disabled, 
     ], { cancelable: true });
   }
 
-  const link = (text: string, onPress: () => void, danger = false) => <Pressable accessibilityRole="button"
-    disabled={working || disabled} onPress={onPress} hitSlop={8} style={(working || disabled) && styles.disabled}>
-    <Text style={[styles.chipText, { color: danger ? palette.danger : palette.accent }]}>{text}</Text>
-  </Pressable>;
+  const openMenu = (chat: Conversation) => { setError(''); setRenaming(false); setTitle(chat.title); setMenu(chat); };
+  const noun = task ? 'task' : 'conversation';
 
   return <View style={styles.flex}>
-    {conversations.length ? <View style={{ paddingHorizontal: 18, paddingTop: 8 }}>
-      <TextInput accessibilityLabel="Search conversations" style={styles.input} value={query} onChangeText={setQuery}
-        placeholder="Search conversations" autoCapitalize="none"
+    {conversations.length ? <View style={{ paddingHorizontal: 12, paddingTop: 8, paddingBottom: 4 }}>
+      <TextInput accessibilityLabel={`Search ${noun}s`} style={[styles.input, { minHeight: 40, paddingVertical: 8 }]} value={query} onChangeText={setQuery}
+        placeholder="Search" autoCapitalize="none"
         autoCorrect={false} clearButtonMode="while-editing" returnKeyType="search" />
     </View> : null}
-    <ScrollView style={styles.flex} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
+    <ScrollView style={styles.flex} contentContainerStyle={{ paddingHorizontal: 12, paddingBottom: 12 }} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
       {loading || searching ? <ActivityIndicator style={{ padding: 8 }} color={palette.accent} /> : null}
-      {error && !menu ? <Text selectable accessibilityRole="alert" style={[styles.error, { margin: 18 }]}>{error}</Text> : null}
-      {!listed.length && !loading && !searching ? <Text style={[styles.listMeta, { padding: 18 }]}>
-        {words ? 'No conversation matches.' : 'No saved conversations yet.'}</Text> : null}
-      {listed.map((chat) => {
+      {error && !menu ? <ErrorText message={error} style={{ marginVertical: 10 }} /> : null}
+      {!listed.length && !loading && !searching ? <Text style={[styles.listMeta, { paddingHorizontal: 12, paddingVertical: 14 }]}>
+        {words ? 'Nothing matches.' : `Your ${noun}s will be listed here.`}</Text> : null}
+      {listed.map((chat, index) => {
         const day = conversationDay(chat.updated_at);
-        return <View key={chat.id} style={[styles.drawerItem, chat.id === selectedId && styles.listItemOn]}>
-          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-            <Pressable accessibilityRole="button" disabled={disabled} onPress={() => onOpen(chat)}
-              style={[styles.flex, { paddingLeft: 10, paddingVertical: 10 }]}>
-              <Text numberOfLines={1} style={{ fontSize: 15, color: palette.text }}>{chat.title}</Text>
-              {day ? <Text style={styles.listMeta}>{day}</Text> : null}
-            </Pressable>
-            <IconButton icon={Ellipsis} label={`Rename or delete ${chat.title}`} disabled={disabled}
-              onPress={() => { if (menu === chat.id) closeMenu(); else { closeMenu(); setMenu(chat.id); } }} />
-          </View>
-          {menu === chat.id ? <View style={{ paddingHorizontal: 18, paddingBottom: 12, gap: 8 }}>
-            {renaming === chat.id ? <TextInput accessibilityLabel="Conversation title" style={styles.input} value={title}
-              onChangeText={setTitle} autoFocus selectTextOnFocus maxLength={72} returnKeyType="done"
-              editable={!working} onSubmitEditing={() => void rename(chat)} /> : null}
-            <View style={[styles.row, { gap: 20 }]}>
-              {renaming === chat.id ? <>
-                {link('Save', () => void rename(chat))}
-                {link('Cancel', closeMenu)}
-              </> : <>
-                {link('Rename', () => { setTitle(chat.title); setRenaming(chat.id); })}
-                {link('Delete', () => remove(chat), true)}
-              </>}
-              {working ? <ActivityIndicator color={palette.muted} /> : null}
-            </View>
-            {error ? <Text selectable accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
-          </View> : null}
+        const heading = day && (index === 0 || day !== conversationDay(listed[index - 1]!.updated_at));
+        return <View key={chat.id}>
+          {heading ? <Text style={[styles.label, { paddingHorizontal: 12, paddingTop: index ? 16 : 10, paddingBottom: 4 }]}>{day}</Text> : null}
+          <Pressable accessibilityRole="button" accessibilityState={{ selected: chat.id === selectedId, disabled: !!disabled }} disabled={disabled}
+            onPress={() => onOpen(chat)} onLongPress={() => openMenu(chat)}
+            style={({ pressed }) => [{ flexDirection: 'row', alignItems: 'center', minHeight: 44, paddingLeft: 12, borderRadius: 13 },
+              chat.id === selectedId || pressed ? styles.raisedCard : null, disabled && styles.disabled]}>
+            <Text numberOfLines={1} style={[styles.listText, chat.id === selectedId && { fontWeight: '600' }]}>{chat.title}</Text>
+            <IconButton icon={Ellipsis} size={17} color={palette.muted} label={`Rename or delete ${chat.title}`} disabled={disabled} onPress={() => openMenu(chat)} />
+          </Pressable>
         </View>;
       })}
     </ScrollView>
+    <Sheet title={renaming ? 'Rename chat' : menu?.title ?? ''} visible={!!menu} onClose={closeMenu}>
+      <View style={{ paddingHorizontal: 16, gap: 12 }}>
+        {error ? <ErrorText message={error} /> : null}
+        {menu && renaming ? <>
+          <TextInput accessibilityLabel="Title" style={styles.input} value={title}
+            onChangeText={setTitle} autoFocus selectTextOnFocus maxLength={72} returnKeyType="done"
+            editable={!working} onSubmitEditing={() => void rename(menu)} />
+          <Action label={working ? 'Saving…' : 'Save'} disabled={working || !title.trim()} onPress={() => void rename(menu)} />
+        </> : <Group>
+          <Row icon={Pencil} title="Rename" disabled={working} trailing={<View />} onPress={() => setRenaming(true)} />
+          <Row icon={Trash2} title={working ? 'Deleting…' : 'Delete'} danger disabled={working} onPress={() => { if (menu) remove(menu); }} />
+        </Group>}
+      </View>
+    </Sheet>
   </View>;
 }

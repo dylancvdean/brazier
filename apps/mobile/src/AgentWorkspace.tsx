@@ -43,7 +43,7 @@ export function AgentWorkspaceSheet({ api, id, close }: {
           <TextInput style={[styles.input, styles.flex, styles.mono]} accessibilityLabel="Shell command"
             placeholder="ls" autoCorrect={false} autoCapitalize="none"
             editable={!busy} value={command} maxLength={8192} onChangeText={setCommand} onSubmitEditing={() => void run()} />
-          <Action label="Run" disabled={busy || !command.trim()} onPress={() => void run()} />
+          <Action small label="Run" disabled={busy || !command.trim()} onPress={() => void run()} />
         </View>
         <Text style={styles.listMeta}>{SHELL_HELP}</Text>
         <Text style={styles.section}>Files · {shell.files().length}</Text>
@@ -56,7 +56,7 @@ export function AgentWorkspaceSheet({ api, id, close }: {
         {selected || text ? <View style={styles.card}>
           {selected ? <Text style={styles.label}>{selected}</Text> : null}
           <Text selectable style={styles.mono}>{text || '(empty)'}</Text>
-          {text ? <Action label="Share text" quiet onPress={() => {
+          {text ? <Action small label="Share text" quiet onPress={() => {
             void Share.share({ message: text }).catch((cause) => setError(errorText(cause)));
           }} /> : null}
         </View> : null}

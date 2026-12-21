@@ -5,23 +5,30 @@ import { useTheme } from './theme.ts';
 
 const mono = Platform.select({ ios: 'Menlo', default: 'monospace' });
 
+const plain = (nodes: Inline[]): string => nodes.map((node) => 'children' in node ? plain(node.children) : node.text).join('');
+
+/** One width per column, from its longest cell, so that rows line up although each lays itself out. */
+const columnWidths = (rows: Inline[][][]): number[] => rows[0].map((_cell, col) =>
+  Math.min(240, Math.max(72, 28 + 8 * Math.max(...rows.map((row) => plain(row[col] ?? []).length)))));
+
 export function Markdown({ text }: { text: string }) {
   const p = useTheme();
   const blocks = useMemo(() => parseMarkdown(text), [text]);
   const styles = useMemo(() => StyleSheet.create({
     body: { fontSize: 16, lineHeight: 24, color: p.text },
-    code: { fontFamily: mono, fontSize: 14, color: p.soft, backgroundColor: p.raised },
+    code: { fontFamily: mono, fontSize: 14, color: p.text, backgroundColor: p.fill },
     link: { color: p.accent, textDecorationLine: 'underline' },
-    pre: { borderRadius: 10, borderWidth: 1, borderColor: p.line, backgroundColor: p.panel },
-    preText: { fontFamily: mono, fontSize: 13, lineHeight: 19, color: p.soft, padding: 11 },
+    pre: { borderRadius: 14, backgroundColor: p.card, overflow: 'hidden' },
+    language: { fontSize: 12, fontWeight: '600', color: p.muted, paddingHorizontal: 13, paddingTop: 10 },
+    preText: { fontFamily: mono, fontSize: 13, lineHeight: 19, color: p.soft, padding: 13 },
     quote: { borderLeftWidth: 3, borderColor: p.line, paddingLeft: 11 },
     rule: { height: StyleSheet.hairlineWidth, backgroundColor: p.line, marginVertical: 4 },
     item: { flexDirection: 'row', gap: 8 },
     marker: { fontSize: 16, lineHeight: 24, color: p.muted, minWidth: 14 },
-    tableWrap: { borderRadius: 10, borderWidth: 1, borderColor: p.line, backgroundColor: p.panel, overflow: 'hidden' },
+    tableWrap: { borderRadius: 14, backgroundColor: p.card, overflow: 'hidden' },
     tableRow: { flexDirection: 'row', borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: p.line },
-    tableHeaderRow: { backgroundColor: p.raised },
-    tableCell: { minWidth: 96, maxWidth: 240, paddingHorizontal: 10, paddingVertical: 8, borderRightWidth: StyleSheet.hairlineWidth, borderRightColor: p.line },
+    tableHeaderRow: { backgroundColor: p.fill },
+    tableCell: { flexGrow: 1, flexShrink: 0, paddingHorizontal: 12, paddingVertical: 8, borderRightWidth: StyleSheet.hairlineWidth, borderRightColor: p.line },
     tableCellText: { fontSize: 14, lineHeight: 20, color: p.text },
   }), [p]);
 
@@ -38,21 +45,23 @@ export function Markdown({ text }: { text: string }) {
     </Text>;
   });
 
-  return <View style={{ gap: 9 }}>
+  return <View style={{ gap: 11 }}>
     {blocks.map((block, index) => {
       const key = String(index);
       if (block.type === 'rule') return <View key={key} style={styles.rule} />;
       if (block.type === 'code') {
-        return <ScrollView key={key} horizontal style={styles.pre}>
-          <Text selectable style={styles.preText}>{block.text}</Text>
-        </ScrollView>;
+        return <View key={key} style={styles.pre}>
+          {block.language ? <Text style={styles.language}>{block.language}</Text> : null}
+          <ScrollView horizontal><Text selectable style={styles.preText}>{block.text}</Text></ScrollView>
+        </View>;
       }
       if (block.type === 'table') {
-        return <ScrollView key={key} horizontal style={styles.tableWrap}>
-          <View>
+        const widths = columnWidths([block.headers, ...block.rows]);
+        return <ScrollView key={key} horizontal style={styles.tableWrap} contentContainerStyle={{ minWidth: '100%' }}>
+          <View style={{ flexGrow: 1 }}>
             <View style={[styles.tableRow, styles.tableHeaderRow]}>
               {block.headers.map((cell, col) => (
-                <View key={`${key}.h.${col}`} style={[styles.tableCell, col === block.headers.length - 1 && { borderRightWidth: 0 }]}>
+                <View key={`${key}.h.${col}`} style={[styles.tableCell, { flexBasis: widths[col] }, col === block.headers.length - 1 && { borderRightWidth: 0 }]}>
                   <Text selectable style={[styles.tableCellText, { fontWeight: '700', textAlign: block.alignments[col] }]}>
                     {inline(cell, `${key}.h.${col}`)}
                   </Text>
@@ -62,7 +71,7 @@ export function Markdown({ text }: { text: string }) {
             {block.rows.map((row, rowIndex) => (
               <View key={`${key}.r.${rowIndex}`} style={[styles.tableRow, rowIndex === block.rows.length - 1 && { borderBottomWidth: 0 }]}>
                 {row.map((cell, col) => (
-                  <View key={`${key}.r.${rowIndex}.${col}`} style={[styles.tableCell, col === row.length - 1 && { borderRightWidth: 0 }]}>
+                  <View key={`${key}.r.${rowIndex}.${col}`} style={[styles.tableCell, { flexBasis: widths[col] }, col === row.length - 1 && { borderRightWidth: 0 }]}>
                     <Text selectable style={[styles.tableCellText, { textAlign: block.alignments[col] }]}>
                       {inline(cell, `${key}.r.${rowIndex}.${col}`)}
                     </Text>

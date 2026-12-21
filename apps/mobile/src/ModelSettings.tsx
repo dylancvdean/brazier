@@ -1,17 +1,18 @@
-import { ChevronDown, ChevronLeft, ChevronRight } from 'lucide-react-native';
+import { ChevronDown, ChevronRight } from 'lucide-react-native';
 import { SettingSwitch, SettingDescription, SettingsCard } from './SettingsUI.tsx';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, BackHandler, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 import { type daemonClient, DaemonError, UnreachableError } from './api.ts';
-import { engineLabel, modelEngine, modelName, type ChatTemplate, type DraftOptions, type HostModel } from './hostModels.ts';
+import { engineLabel, modelEngine, type ChatTemplate, type DraftOptions, type HostModel } from './hostModels.ts';
 import {
   defaultLabel, emptyProfile, fieldGroups, groupCount, KIND_BLURB, listText, modelKindFor, numberText, parseList, parseNumber,
   profileIsEmpty, sameProfile, withField, type Adapter, type ControlNetBinding, type Field, type FieldGroup,
   type HostDefaults, type HostField, type LoraBinding, type ModelKind, type ModelProfile, type NumberField,
 } from './modelSettings.ts';
+import { friendlyName } from './modelNames.ts';
 import { withReconnect } from './reconnect.ts';
 import { useTheme } from './theme.ts';
-import { SelectionMark, Glyph, Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Sheet, TextInput, useStyles } from './ui.tsx';
+import { SelectionMark, Glyph, Action, Busy, dragDismiss, ErrorText, errorText, KeyboardScreen, Sheet, TextInput, useStyles, Header } from './ui.tsx';
 
 type Client = ReturnType<typeof daemonClient>;
 type Choice = { value: string; label: string };
@@ -126,7 +127,7 @@ export function ModelSettings({ client, model, kind, profile, defaults, models, 
       { text: 'Reset', style: 'destructive', onPress: () => void send(() => client.resetModelProfile(model.id), () => emptyProfile(kind)) },
     ]);
 
-  const { name } = modelName(model);
+  const name = friendlyName(model.id);
   const input = { autoCapitalize: 'none' as const, autoCorrect: false };
   const label = (field: Field) => <Text style={styles.label}>{field.label}</Text>;
   const hint = (field: Field) => field.hint ? <Text style={styles.listMeta}>{field.hint}</Text> : null;
@@ -204,10 +205,10 @@ export function ModelSettings({ client, model, kind, profile, defaults, models, 
         const current = typeof value === 'string' ? value : '';
         const research = field.key === 'research_model';
         const others = models.filter((other) => (research || other.id !== model.id) && modelKindFor(other.id) === 'text')
-          .map((other) => ({ value: other.id, label: modelName(other).name })).sort((a, b) => a.label.localeCompare(b.label));
+          .map((other) => ({ value: other.id, label: friendlyName(other.id) })).sort((a, b) => a.label.localeCompare(b.label));
         // A model that has since been removed stays listed, so the saved choice is never changed silently.
         const choices = [{ value: '', label: research ? 'Use subagent model' : 'This model' }, ...others,
-          ...(current && !others.some((other) => other.value === current) ? [{ value: current, label: modelName({ id: current }).name }] : [])];
+          ...(current && !others.some((other) => other.value === current) ? [{ value: current, label: friendlyName(current) }] : [])];
         return choiceRow(field, choices.find((choice) => choice.value === current)?.label ?? 'This model', choices, current,
           (next) => set(field.key, next || null));
       }
@@ -237,7 +238,7 @@ export function ModelSettings({ client, model, kind, profile, defaults, models, 
           <Text style={styles.listMeta}>{custom ? 'Custom override. It restarts the model when saved.'
             : !loaded ? 'Loading…' : loaded.source === 'gguf' ? 'Using the template bundled in the GGUF.'
               : loaded.source === 'unsupported' ? 'Chat templates are only read from GGUF files.' : 'This GGUF has no embedded chat template.'}</Text>
-          {custom ? <Action label="Reset to bundled" quiet onPress={() => set(field.key, null)} /> : null}
+          {custom ? <Action small label="Reset to bundled" quiet onPress={() => set(field.key, null)} /> : null}
         </View>;
       }
       case 'loras': case 'control_nets':
@@ -276,7 +277,7 @@ export function ModelSettings({ client, model, kind, profile, defaults, models, 
             <SettingSwitch accessibilityLabel="Run on the CPU" value={!!binding.cpu} onValueChange={(cpu) => change(index, { cpu })} />
           </View>
         </>}
-        <Action label="Remove" quiet danger onPress={() => {
+        <Action small label="Remove" quiet danger onPress={() => {
           setBad((current) => ({ ...current, [`${field.key}.${binding.adapter_id}`]: false }));
           set(field.key, bound.filter((_, at) => at !== index));
         }} />
@@ -284,7 +285,7 @@ export function ModelSettings({ client, model, kind, profile, defaults, models, 
       {adapters === null ? <Busy inline label={`Loading adapters on ${hostName}…`} />
         : !compatible.length && !bound.length ? <Text style={styles.listMeta}>
           No {lora ? 'LoRA' : 'ControlNet'} for this model is installed on {hostName}. Add one from the desktop app, then choose it here.</Text>
-          : unused.length && !full ? <Action label={lora ? 'Add LoRA' : 'Add ControlNet'} quiet onPress={() => setPicker({
+          : unused.length && !full ? <Action small label={lora ? 'Add LoRA' : 'Add ControlNet'} quiet onPress={() => setPicker({
             title: lora ? 'Add LoRA' : 'Add ControlNet', current: '', choices: unused.map((adapter) => ({ value: adapter.id, label: adapter.name })),
             onPick: (id) => set(field.key, [...bound, lora ? { adapter_id: id, scale: 1, enabled: true }
               : { adapter_id: id, strength: 1, cpu: false, enabled: true }]),
@@ -293,11 +294,8 @@ export function ModelSettings({ client, model, kind, profile, defaults, models, 
     </View>;
   }
 
-  return <KeyboardScreen>
-    <View style={styles.topBar}>
-      <IconButton icon={ChevronLeft} label="Back" onPress={leave} />
-      <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>Configure {name}</Text>
-    </View>
+  return <KeyboardScreen onEdgeSwipe={leave}>
+    <Header title={`Configure ${name}`} onBack={leave} />
     <ScrollView contentContainerStyle={styles.panel} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
       <Text style={styles.listMeta}>{engineLabel(engine)} · {KIND_BLURB[kind]}</Text>
       <Text style={styles.listMeta}>

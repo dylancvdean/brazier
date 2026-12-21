@@ -7,7 +7,8 @@ import { decode, wav } from './pcm.ts';
 import { canDictate, voiceUrl, type AudioFeatures, type VoiceSession } from './voice.ts';
 import { useTheme } from './theme.ts';
 import { SettingSwitch } from './SettingsUI.tsx';
-import { Action, ErrorText, IconButton, Sheet, errorText, TextInput, useStyles } from './ui.tsx';
+import { friendlyName } from './modelNames.ts';
+import { Action, ErrorText, Group, IconButton, Row, Sheet, errorText, TextInput, useStyles } from './ui.tsx';
 
 type Client = ReturnType<typeof daemonClient>;
 export type VoiceHost = { client: Client; features: AudioFeatures; origin: string; manage: boolean; name: string; asr?: 'batch' | 'streaming' };
@@ -184,13 +185,11 @@ export function VoiceSheet({ host, mode, close, insert }: {
       {phase === 'idle' && !dictating ? <>
         <Text style={styles.listMeta}>Starts a separate conversation. Chat history stays in Chat. Audio goes to this host.</Text>
         {!realtime?.available ? <Text style={styles.body}>Set up a compatible voice model and engine on the host first.</Text> : null}
-        {['', ...models].map(id => <Action key={id} quiet={model !== id} label={id || 'Host default'} onPress={() => setModel(id)} />)}
+        <Group title="Voice model">{['', ...models].map(id => <Row key={id} checked={model === id} title={id ? friendlyName(id) : 'Host default'} onPress={() => setModel(id)} />)}</Group>
         <TextInput multiline style={styles.input} accessibilityLabel="Voice persona" placeholder="Use the default persona"
           value={persona} onChangeText={setPersona} />
-        {realtime?.native_tools ? <View style={styles.row}>
-          <Text style={[styles.body, styles.flex]}>Allow host tools to run without confirmation</Text>
-          <SettingSwitch accessibilityLabel="Allow host tools" value={tools} onValueChange={setTools} />
-        </View> : null}
+        {realtime?.native_tools ? <Group><Row title="Allow host tools" detail="They run without asking first"
+          trailing={<SettingSwitch accessibilityLabel="Allow host tools" value={tools} onValueChange={setTools} />} /></Group> : null}
       </> : null}
       {turns.map((turn, i) => <View key={i} style={styles.field}>
         <Text style={styles.label}>{turn.label}</Text><Text selectable style={styles.body}>{turn.text}</Text>
@@ -198,17 +197,17 @@ export function VoiceSheet({ host, mode, close, insert }: {
     </ScrollView>
     <View style={styles.settingsFooter}>
       {phase === 'idle' ? <Action label={dictating ? 'Record' : 'Start voice'} disabled={!dictating && !realtime?.available} onPress={() => void start()} />
-        : <Text accessibilityLiveRegion="polite" style={styles.body}>{phase === 'starting' ? 'Connecting…' :
+        : <Text accessibilityLiveRegion="polite" style={[styles.body, { textAlign: 'center', fontWeight: '600' }]}>{phase === 'starting' ? 'Connecting…' :
           phase === 'transcribing' ? 'Transcribing…' : dictating ? 'Recording…' : muted ? 'Muted' : 'Listening'}</Text>}
       {phase === 'live' && !dictating ? <>
         <View style={styles.track}><View style={[styles.trackFill, { width: `${level * 100}%` }]} /></View>
-        <View style={styles.row}>
-          <Action quiet label={muted ? 'Unmute' : 'Mute'} onPress={() => controls.current?.mute(!muted)} />
-          <Action quiet label="Interrupt" onPress={() => controls.current?.interrupt()} />
+        <View style={[styles.row, { justifyContent: 'center' }]}>
+          <Action small quiet label={muted ? 'Unmute' : 'Mute'} onPress={() => controls.current?.mute(!muted)} />
+          <Action small quiet label="Interrupt" onPress={() => controls.current?.interrupt()} />
         </View>
       </> : null}
       {dictating && phase === 'live' ? <Action label="Insert transcript" onPress={() => void finishDictation()} /> : null}
-      <Action quiet danger label={!dictating && phase === 'live' ? 'End call' : 'Cancel'} onPress={leave} />
+      <Action quiet danger={!dictating && phase === 'live'} label={!dictating && phase === 'live' ? 'End call' : 'Cancel'} onPress={leave} />
     </View>
   </Sheet>;
 }

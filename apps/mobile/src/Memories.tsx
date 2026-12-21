@@ -1,10 +1,9 @@
-import { ChevronLeft } from 'lucide-react-native';
 import { useEffect, useState } from 'react';
 import { Alert, FlatList, Text, View } from 'react-native';
 import { DaemonError } from './api.ts';
 import type { Memory, MemoryPreference } from './memories.ts';
 import { SettingSwitch } from './SettingsUI.tsx';
-import { Action, barTextScale, Busy, ErrorText, errorText, IconButton, TextInput, useStyles } from './ui.tsx';
+import { Action, Busy, ErrorText, errorText, TextInput, useStyles, Header, Page } from './ui.tsx';
 
 export type MemoryClient = {
   memories(query?: string, limit?: number): Promise<Memory[]>;
@@ -67,11 +66,8 @@ export function Memories({ client, onDevice, hostName, onClose }: {
     } },
   ]);
 
-  return <View style={styles.container}>
-    <View style={styles.topBar}>
-      <IconButton icon={ChevronLeft} label="Back" onPress={onClose} />
-      <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>Memory</Text>
-    </View>
+  return <Page onBack={onClose}>
+    <Header title="Memory" onBack={onClose} />
     {!client ? <View style={styles.panel}>
       <Text style={styles.body}>{onDevice ? 'Memory is kept by a host. Chats on this device do not use it.'
         : `Memories are shown once ${hostName} is connected.`}</Text>
@@ -100,7 +96,7 @@ export function Memories({ client, onDevice, hostName, onClose }: {
         <Text selectable style={styles.body}>{item.text}</Text>
         <Text style={styles.listMeta}>{[item.pinned ? 'Pinned' : '', item.kind ?? '', item.updated_at?.slice(0, 10) ?? '']
           .filter(Boolean).join('  ·  ')}</Text>
-        <Action label="Forget" quiet danger onPress={() => forget(item)} />
+        <Action small label="Forget" quiet danger onPress={() => forget(item)} />
       </View>} />}
-  </View>;
+  </Page>;
 }

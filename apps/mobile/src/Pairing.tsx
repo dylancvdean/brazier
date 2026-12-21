@@ -1,8 +1,9 @@
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { fetch } from 'expo/fetch';
 import * as Device from 'expo-device';
+import { ChevronDown, ChevronRight, QrCode } from 'lucide-react-native';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { BackHandler, Platform, ScrollView, Text, View } from 'react-native';
+import { BackHandler, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 import type { TextInput as NativeTextInput } from 'react-native';
 import { parsePairingInvite } from '../../../packages/pairing/src/invite.ts';
 import {
@@ -13,7 +14,7 @@ import { checkLocalNetwork } from './localNetwork';
 import { pinCertificate } from './tlsPinning';
 import { useTheme } from './theme.ts';
 import { describeScopes } from './navigation.ts';
-import { Action, Busy, dragDismiss, ErrorText, errorText, TextInput, useStyles } from './ui.tsx';
+import { Action, Busy, dragDismiss, ErrorText, errorText, Glyph, Group, Header, TextInput, useStyles } from './ui.tsx';
 
 const androidEmulator = __DEV__ && Platform.OS === 'android';
 const emptyInvite = { origin: '', pairingId: '', code: '' };
@@ -43,6 +44,7 @@ export function Pairing({ onPaired, onCancel, header, footer }: {
   const [inviteText, setInviteText] = useState('');
   const [input, setInput] = useState<InviteInput>(emptyInvite);
   const [review, setReview] = useState<{ input: InviteInput; preview: Preview } | null>(null);
+  const [manual, setManual] = useState(false);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const inputs = useRef<Partial<Record<typeof fields[number]['field'], NativeTextInput | null>>>({});
@@ -65,7 +67,8 @@ export function Pairing({ onPaired, onCancel, header, footer }: {
   }, [nested, review, busy]);
 
   function parse(text: string) {
-    const invite = parsePairingInvite(text);
+    // The iOS keyboard curls the quotes of an invite that is typed or dictated.
+    const invite = parsePairingInvite(text) ?? parsePairingInvite(text.replace(/[“”]/g, '"'));
     if (!invite) throw new Error('This is not a supported Brazier invite. Use the host’s QR or Copy invite.');
     if (invite.version === 1 && invite.expiresAt <= Date.now() / 1000) {
       throw new Error('This invite expired. Ask the host for a fresh invite.');
@@ -126,24 +129,30 @@ export function Pairing({ onPaired, onCancel, header, footer }: {
     }
   }
 
-  return <ScrollView contentContainerStyle={styles.panel} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
-    {header}
-    <Text accessibilityRole="header" style={styles.heading}>{!review ? 'Pair with your host'
-      : review.preview.user ? `Joining ${review.preview.daemon.display_name} as ${review.preview.user.name}` : 'Review pairing'}</Text>
+  // An older invite without an address needs one typed in.
+  const showFields = manual || (!input.origin && !!input.pairingId);
+  const title = !review ? 'Pair with your host'
+    : review.preview.user ? `Joining ${review.preview.daemon.display_name} as ${review.preview.user.name}` : 'Review pairing';
+  const back = busy ? undefined : review ? cancelReview : scanning ? () => setScanning(false) : onCancel;
+
+  return <>{back || onCancel ? <Header title="" onBack={back ?? (() => undefined)} /> : null}
+  <ScrollView contentContainerStyle={[styles.panel, { paddingBottom: 40 }]} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
+    {review || scanning ? null : header}
+    <Text accessibilityRole="header" style={header && !review && !scanning ? styles.heading : styles.brand}>{title}</Text>
     {error ? <ErrorText message={error} /> : null}
     {review ? <>
       <Text style={styles.body}>{review.preview.user?.role === 'member'
         ? `This phone will see ${review.preview.user.name}’s conversations, files and memories on this host, and nobody else’s. Check that these match what the host shows, then confirm.`
         : 'Check that these match what the host shows, then confirm.'}</Text>
-      <View style={styles.card}>
+      <Group>
         {([
           ['Host', review.preview.daemon.display_name], ['Address', review.input.origin],
           ['This device', review.preview.pairing.client_name || deviceName], ['Access', describeScopes(review.preview.pairing.scopes)],
-        ] as const).map(([label, value]) => <View key={label} accessible>
-          <Text style={styles.label}>{label}</Text>
-          <Text style={styles.body}>{value}</Text>
+        ] as const).map(([label, value]) => <View key={label} accessible style={[styles.groupRow, { alignItems: 'flex-start', paddingVertical: 13 }]}>
+          <Text style={[styles.listMeta, { width: 88, fontSize: 15, lineHeight: 22 }]}>{label}</Text>
+          <Text style={[styles.body, styles.flex, { fontSize: 15, lineHeight: 22 }]}>{value}</Text>
         </View>)}
-      </View>
+      </Group>
       {review.preview.warnings?.map(({ code, message }) => <View key={code + message} accessible accessibilityRole="alert"
         style={[styles.card, { borderColor: palette.danger }]}>
         <Text style={styles.label}>{code === 'agent_host_access' ? 'Agent access' : 'Before you confirm'}</Text>
@@ -169,14 +178,14 @@ export function Pairing({ onPaired, onCancel, header, footer }: {
             setError(errorText(cause));
           }
         }} />
-      <Action label="Cancel scan" quiet onPress={() => setScanning(false)} />
+      <Text style={[styles.listMeta, { textAlign: 'center' }]}>Manage → Connections → Create invite</Text>
     </> : <>
-      <Text style={styles.body}>On your Brazier host, open Manage → Connections and create an invite. Then scan its QR code or paste it here.</Text>
-      <Action label="Scan QR code" disabled={!!busy} onPress={() => void scan()} />
+      <Text style={[styles.body, { color: palette.soft }]}>On your Brazier host, open Manage → Connections and create an invite. Then scan its QR code or paste it here.</Text>
+      <Action icon={QrCode} label="Scan QR code" quiet={!!inviteText.trim()} disabled={!!busy} onPress={() => void scan()} />
       <TextInput accessibilityLabel="Pairing invite" placeholder="Paste pairing invite" value={inviteText}
         style={[styles.input, styles.invite]} editable={!busy} onChangeText={setInviteText} multiline
         autoCapitalize="none" autoCorrect={false} />
-      <Action label="Review invite" disabled={!!busy || !inviteText.trim()} onPress={() => {
+      <Action label="Review invite" quiet={!inviteText.trim()} disabled={!!busy || !inviteText.trim()} onPress={() => {
         try {
           const invite = parse(inviteText);
           const candidate = { origin: invite.origin ?? input.origin, pairingId: invite.pairingId, code: invite.code,
@@ -188,8 +197,12 @@ export function Pairing({ onPaired, onCancel, header, footer }: {
           setError(errorText(cause));
         }
       }} />
-      <Text accessibilityRole="header" style={styles.section}>Or enter the invite details</Text>
-      {fields.map(({ field, label, placeholder }, index) => {
+      <Pressable accessibilityRole="button" accessibilityState={{ expanded: showFields }} hitSlop={8} style={[styles.inline, { paddingVertical: 8, paddingHorizontal: 4 }]}
+        onPress={() => setManual(!manual)}>
+        <Text style={[styles.label, { fontSize: 14 }]}>Enter the invite details instead</Text>
+        <Glyph icon={showFields ? ChevronDown : ChevronRight} size={16} color={palette.muted} />
+      </Pressable>
+      {showFields ? <>{fields.map(({ field, label, placeholder }, index) => {
         const next = fields[index + 1]?.field;
         const complete = !!input.origin && !!input.pairingId && !!input.code;
         return <View key={field} style={styles.field}>
@@ -207,10 +220,9 @@ export function Pairing({ onPaired, onCancel, header, footer }: {
         </View>;
       })}
       <Action label="Review details" disabled={!!busy || !input.origin || !input.pairingId || !input.code}
-        quiet onPress={() => void inspect(input)} />
+        quiet onPress={() => void inspect(input)} /></> : null}
       {busy ? <Busy label={busy} /> : null}
     </>}
-    {onCancel && !review && !scanning ? <Action label="Back" quiet disabled={!!busy} onPress={onCancel} /> : null}
     {!review && !scanning ? footer : null}
-  </ScrollView>;
+  </ScrollView></>;
 }

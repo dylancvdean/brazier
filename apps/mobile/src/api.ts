@@ -128,8 +128,9 @@ export type TranscriptMessage = {
 export type GenerationStats = { prompt_tokens?: number; cached_tokens?: number; completion_tokens?: number; decode_duration_ms?: number };
 export function generationLabel(stats: GenerationStats) {
   const { prompt_tokens: prompt, cached_tokens: cached, completion_tokens: generated, decode_duration_ms: ms } = stats;
-  return [prompt != null && prompt + ' prompt', cached != null && cached + ' cached',
-    generated != null && generated + ' generated', ms && generated ? (1000 * generated / ms).toFixed(1) + ' tok/s' : ''].filter(Boolean).join(' · ');
+  // Speed first: the line is cut at one row on a phone.
+  return [ms && generated ? (1000 * generated / ms).toFixed(1) + ' tok/s' : '', generated != null && generated + ' generated',
+    prompt != null && prompt + ' prompt', !!cached && cached + ' cached'].filter(Boolean).join(' · ');
 }
 export type ChatEvents = {
   onGeneration?: (stats: GenerationStats) => void;

@@ -7,7 +7,7 @@ import { canDictate, offerVoice, sessionUpdate, voiceUrl, type VoiceSession } fr
 import { consumeChatStream, daemonClient, generationLabel, type DownloadJob } from './api.ts';
 import { groups, mergeSettings, parseSetting } from './hostFields.ts';
 import { decode, encode, packetizer, wav } from './pcm.ts';
-import { downloadGroups, downloadGroupId, friendlyName } from './hostModels.ts';
+import { downloadGroups, downloadGroupId } from './hostModels.ts';
 
 const id = '21623a5f-6e44-4a58-b89b-d3fd5839b98d';
 const credential = { origin: 'https://example.org:9123', instanceId: 'test', apiKey: 'mock' };
@@ -88,15 +88,14 @@ test('generation statistics stay separate from reply text', async () => {
   assert.equal(await consumeChatStream(body, new AbortController().signal, {
     onToken: () => assert.fail(), onGeneration: value => { label = generationLabel(value); },
   }), '');
-  assert.equal(label, '100 prompt · 40 cached · 20 generated · 40.0 tok/s');
+  assert.equal(label, '40.0 tok/s · 20 generated · 100 prompt · 40 cached');
 });
 
-test('explicit download groups keep independent transfers separate and labels preserve quantization', () => {
+test('explicit download groups keep independent transfers separate', () => {
   const group = downloadGroupId();
   assert.match(group, /^[a-f0-9-]{36}$/);
   const jobs = [{ id: 'a', download_group: group }, { id: 'b' }, { id: 'c', download_group: group }] as DownloadJob[];
   assert.deepEqual(downloadGroups(jobs), [[jobs[0], jobs[2]], [jobs[1]]]);
-  assert.equal(friendlyName('gguf:owner/repo/test-Q4_K_M-00001-of-00002.gguf', 'Test'), 'Test · Q4_K_M');
 });
 
 test('changing Advanced updates the full, latest host document without losing unedited fields', async () => {

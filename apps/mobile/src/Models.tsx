@@ -1,9 +1,9 @@
-import { ChevronDown, ChevronLeft, ChevronRight, ExternalLink } from 'lucide-react-native';
+import { ChevronDown, ChevronRight, ExternalLink } from 'lucide-react-native';
 import { useEffect, useRef, useState } from 'react';
 import { Alert, Keyboard, KeyboardAvoidingView, Linking, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 import type { Model } from './api.ts';
 import {
-  catalogue, choiceFit, fitNote, quantisation, recommend, suggestedChoice, type CatalogueEntry, type Recommendation,
+  catalogue, choiceFit, fitNote, installedName, quantisation, recommend, suggestedChoice, type CatalogueEntry, type Recommendation,
 } from './local/catalogue.ts';
 import {
   activeDownload, builtInModels, cancelDownload, deleteModel, DownloadCancelled, downloadModel, freeSpace, installedModels,
@@ -18,7 +18,7 @@ import {
   type SearchFormat, type SearchPage, type SearchRequest, type SearchResult, type SearchSort,
 } from './local/search.ts';
 import { useTheme } from './theme.ts';
-import { Glyph, Action, barTextScale, dragDismiss, errorText, IconButton, TextInput, useStyles } from './ui.tsx';
+import { Glyph, Action, dragDismiss, errorText, TextInput, useStyles, Header } from './ui.tsx';
 
 const runtimeNames: Record<RuntimeId, string> = { 'llama.cpp': 'llama.cpp', mlx: 'MLX', apple: 'Apple Intelligence', 'sd.cpp': 'stable-diffusion.cpp · images',
 };
@@ -62,6 +62,8 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
   const [searchError, setSearchError] = useState('');
   const [opened, setOpened] = useState<Record<string, Opened>>({});
   const [active, setActive] = useState(activeDownload);
+  // A download already running when this screen opened: its card can be far down the list, so it is also shown on top.
+  const [resumed] = useState(() => activeDownload()?.id);
   const [error, setError] = useState('');
   // The search field moves to the top when it is used, so its results show above the keyboard. Android does
   // not resize this screen for the keyboard, so the list is padded by its height to stay scrollable.
@@ -188,7 +190,7 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
     }
   }
 
-  const remove = (model: InstalledModel) => Alert.alert(`Delete ${model.name}?`,
+  const remove = (model: InstalledModel) => Alert.alert(`Delete ${installedName(model)}?`,
     `Frees ${formatBytes(model.size)}. Conversations are kept.`, [
       { text: 'Cancel', style: 'cancel' },
       { text: 'Delete', style: 'destructive', onPress: () => {
@@ -215,15 +217,23 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
   </Pressable>;
   const chip = (label: string, on: boolean, onPress: () => void) => <Pressable key={label} accessibilityRole="button"
     accessibilityState={{ selected: on }} onPress={onPress}
-    style={[styles.chip, on && { borderColor: palette.accent, backgroundColor: palette.accentSoft }]}>
+    style={[styles.chip, on && styles.chipOn]}>
     <Text style={[styles.chipText, on && { color: palette.accent }]}>{label}</Text>
   </Pressable>;
+  const progress = active ? <>
+    <View accessibilityRole="progressbar" accessibilityLabel={`Downloading ${active.name}`}
+      accessibilityValue={{ min: 0, max: 100, now: Math.floor(percent) }} style={styles.track}>
+      <View style={[styles.trackFill, { width: `${percent}%` }]} />
+    </View>
+    <Text style={styles.listMeta}>{Math.floor(percent)}%  ·  {formatBytes(active.bytes)} of {formatBytes(active.size)}</Text>
+    <View style={styles.row}><Action small label="Cancel download" quiet onPress={cancelDownload} /></View>
+  </> : null;
   /** The line under a download: its progress, that it is here already, or the button. */
   const state = (id: string, slugs: readonly string[], blocked: boolean, download: () => Promise<unknown>, label: string) =>
-    active?.id === id || starting === id ? <Text style={styles.listMeta}>Downloading…</Text>
+    active?.id === id ? progress : starting === id ? <Text style={styles.listMeta}>Starting…</Text>
       : installed.some((model) => model.id === id) ? <Text style={styles.listMeta}>On this device</Text>
       : blocked ? null
-      : <View style={styles.row}><Action label={label} disabled={busy} onPress={() => void start(id, slugs, download)} /></View>;
+      : <View style={styles.row}><Action small label={label} disabled={busy} onPress={() => void start(id, slugs, download)} /></View>;
 
   const recommended = recommend(catalogue, { runtimes: usable, memory, free, video, installed: installed.map(({ id }) => id) });
   const budget = memoryBudget(memory);
@@ -257,10 +267,10 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
           <Text style={[styles.body, styles.flex]}>{result.slug}</Text>
           <Glyph icon={files ? ChevronDown : ChevronRight} />
         </View>
-        <Text style={styles.listMeta}>{'named' in result ? 'Open this repository' : [
+        {'named' in result && files ? null : <Text style={styles.listMeta}>{'named' in result ? 'Open this repository' : [
           `${formatCount(result.downloads)} downloads`, `${formatCount(result.likes)} likes`, formatAge(result.updated, Date.now()),
           result.files === 1 ? '1 download' : `${result.files} sizes`,
-        ].filter(Boolean).join('  ·  ')}</Text>
+        ].filter(Boolean).join('  ·  ')}</Text>}
       </Pressable>
       {!files ? null : 'loading' in files ? <Text style={styles.listMeta}>Listing files…</Text>
         : 'error' in files ? <Text style={[styles.listMeta, { color: palette.danger }]}>{files.error} Tap to try again.</Text>
@@ -286,22 +296,15 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
   };
 
   return <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.container}>
-    <View style={styles.topBar}>
-      <IconButton icon={ChevronLeft} label="Back" onPress={onClose} />
-      <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>Models on this device</Text>
-    </View>
+    <Header title="Models on this device" onBack={onClose} />
     <ScrollView ref={scroll} contentContainerStyle={[styles.panel, keyboard > 0 && { paddingBottom: keyboard }]} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
       {error ? <Text selectable accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
       <Text style={styles.listMeta}>{formatBytes(free)} free on this device
         {budget ? `  ·  about ${formatBytes(budget)} of memory for a model` : ''}</Text>
 
-      {active ? <View style={styles.card}>
+      {active && active.id === resumed ? <View style={styles.card}>
         <Text style={styles.body}>Downloading {active.name}</Text>
-        <View accessibilityRole="progressbar" style={{ height: 6, borderRadius: 3, backgroundColor: palette.raised, overflow: 'hidden' }}>
-          <View style={{ height: 6, backgroundColor: palette.accent, width: `${percent}%` }} />
-        </View>
-        <Text style={styles.listMeta}>{Math.floor(percent)}%  ·  {formatBytes(active.bytes)} of {formatBytes(active.size)}</Text>
-        <View style={styles.row}><Action label="Cancel download" quiet onPress={cancelDownload} /></View>
+        {progress}
       </View> : null}
 
       {kinds.map(([kind, title]) => {
@@ -343,12 +346,12 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
       {installed.length === 0 && builtIn.length === 0
         ? <Text style={styles.emptyText}>No models yet. Add one above to chat or make images on this device.</Text> : null}
       {installed.map((model) => <View key={model.id} style={styles.card}>
-        <Text style={styles.body}>{model.name}</Text>
+        <Text style={styles.body}>{installedName(model)}</Text>
         <Text style={styles.listMeta}>{model.slug}</Text>
         <Text style={styles.listMeta}>{runtimeNames[model.runtime]}  ·  {formatBytes(model.size)}
           {usable.length && !usable.includes(model.runtime) ? '  ·  cannot run on this device' : ''}</Text>
         {tooLarge(model.size, contexts[model.id])}
-        <View style={styles.row}><Action label="Delete" danger onPress={() => remove(model)} /></View>
+        <View style={styles.row}><Action small label="Delete" danger onPress={() => remove(model)} /></View>
       </View>)}
     </ScrollView>
   </KeyboardAvoidingView>;
