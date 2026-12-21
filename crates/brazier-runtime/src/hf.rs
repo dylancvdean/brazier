@@ -377,6 +377,38 @@ fn representative_gguf_sibling_bytes(value: &Value) -> Option<u64> {
     Some(ggufs[ggufs.len() / 2].1)
 }
 
+/// Estimate the safetensors weights from the Hub's parameter counts per dtype;
+/// search results carry no file sizes.
+///
+/// MLX packs quantized weights into `U32` tensors, which the Hub counts as
+/// unpacked parameters, so those cost the configured bits each, not four bytes.
+fn safetensors_weight_bytes(value: &Value) -> Option<u64> {
+    let quantization = value
+        .pointer("/config/quantization_config")
+        .or_else(|| value.pointer("/config/quantization"));
+    let packed_bits = quantization
+        .and_then(|config| config.get("bits"))
+        .and_then(Value::as_u64)
+        .filter(|bits| (1..=32).contains(bits));
+    let bits: u128 = value
+        .pointer("/safetensors/parameters")?
+        .as_object()?
+        .iter()
+        .filter_map(|(dtype, count)| {
+            let bits = match dtype.as_str() {
+                "U32" => packed_bits.unwrap_or(32),
+                "F64" | "I64" | "U64" => 64,
+                "F32" | "I32" => 32,
+                "F16" | "BF16" | "I16" | "U16" => 16,
+                "F4" | "I4" | "U4" => 4,
+                _ => 8,
+            };
+            Some(u128::from(count.as_u64()?) * u128::from(bits))
+        })
+        .sum();
+    u64::try_from(bits / 8).ok().filter(|bytes| *bytes > 0)
+}
+
 pub async fn search(
     client: &reqwest::Client,
     data_dir: &std::path::Path,
@@ -400,13 +432,19 @@ pub async fn search(
             ("expand[]", "pipeline_tag".to_owned()),
             ("expand[]", "safetensors".to_owned()),
             ("expand[]", "gguf".to_owned()),
-            ("expand[]", "usedStorage".to_owned()),
+            ("expand[]", "config".to_owned()),
             ("expand[]", "siblings".to_owned()),
         ]),
         data_dir,
     );
     if let Some(q) = trimmed_q {
         request = request.query(&[("search", q)]);
+        // GGUF and MLX engines need their format's tag, so let the Hub narrow
+        // to it: few of the top matches for a plain name are in either format.
+        // Other engines accept more than one tag and are only filtered below.
+        if let Some(tag @ ("gguf" | "mlx")) = query.engine.as_deref().and_then(engine_filter_tag) {
+            request = request.query(&[("filter", tag)]);
+        }
     } else {
         // No query: surface trending models — HF's trendingScore blends
         // popularity and recency — pre-narrowed by a representative tag so the
@@ -418,12 +456,16 @@ pub async fn search(
             request = request.query(&[("filter", tag)]);
         }
     }
-    let values: Vec<Value> = request
-        .send()
-        .await
-        .context("contact Hugging Face")?
-        .error_for_status()
-        .context("Hugging Face search failed")?
+    let response = request.send().await.context("contact Hugging Face")?;
+    let status = response.status();
+    if !status.is_success() {
+        // The Hub explains a rejected query in the body, e.g. a field it no
+        // longer accepts. Callers log only the outermost message, so say it here.
+        let body = response.text().await.unwrap_or_default();
+        let reason: String = body.trim().chars().take(1_000).collect();
+        anyhow::bail!("Hugging Face search failed with {status}: {reason}");
+    }
+    let values: Vec<Value> = response
         .json()
         .await
         .context("decode Hugging Face response")?;
@@ -471,11 +513,7 @@ pub async fn search(
                         .or_else(|| sibling.pointer("/lfs/size").and_then(Value::as_u64))
                 })
                 .sum();
-            let size_bytes = value
-                .get("usedStorage")
-                .and_then(Value::as_u64)
-                .filter(|size| *size > 0)
-                .or_else(|| (sibling_bytes > 0).then_some(sibling_bytes));
+            let size_bytes = (sibling_bytes > 0).then_some(sibling_bytes);
             // A GGUF repo often contains many alternatives. Prefer an explicit
             // Q4/representative GGUF sibling size or estimate one Q4 variant at
             // ~0.625 bytes/parameter including block overhead.
@@ -486,7 +524,9 @@ pub async fn search(
                     .map(|n| n / 8)
                     .or_else(|| representative_gguf_sibling_bytes(&value))
             } else {
-                size_bytes.or_else(|| parameter_count.and_then(|count| count.checked_mul(2)))
+                size_bytes
+                    .or_else(|| safetensors_weight_bytes(&value))
+                    .or_else(|| parameter_count.and_then(|count| count.checked_mul(2)))
             };
             let capabilities = infer_hub_capabilities(&tags);
             let preferred_quantizer = author.eq_ignore_ascii_case("unsloth")
@@ -1047,6 +1087,52 @@ mod tests {
         assert!(summary.starts_with("This model is a fine-tune"));
         assert!(!summary.contains('#'));
         assert!(!summary.contains("license"));
+    }
+
+    #[test]
+    fn weight_estimates_follow_dtypes_and_packed_quantization() {
+        let half = json!({ "safetensors": { "parameters": { "BF16": 1_000, "F32": 10 } } });
+        assert_eq!(safetensors_weight_bytes(&half), Some(2_040));
+        for key in ["quantization_config", "quantization"] {
+            let packed = json!({
+                "config": { key: { "bits": 4 } },
+                "safetensors": { "parameters": { "U32": 1_000, "BF16": 10 } }
+            });
+            assert_eq!(safetensors_weight_bytes(&packed), Some(520));
+        }
+        assert_eq!(safetensors_weight_bytes(&json!({})), None);
+        assert_eq!(
+            safetensors_weight_bytes(&json!({ "safetensors": { "parameters": {} } })),
+            None
+        );
+    }
+
+    /// Talks to the real Hub, which has rejected fields it once accepted.
+    #[tokio::test]
+    #[ignore = "needs network access"]
+    async fn live_search_returns_models_for_each_engine() {
+        let client = reqwest::Client::new();
+        let dir = tempfile::tempdir().unwrap();
+        for engine in ["mlx-lm", "mlx-vlm", "llama.cpp", "whisper.cpp"] {
+            let term = if engine == "whisper.cpp" {
+                "whisper"
+            } else {
+                "qwen"
+            };
+            for q in [None, Some(term.to_owned())] {
+                let query = SearchQuery {
+                    q: q.clone(),
+                    engine: Some(engine.to_owned()),
+                    limit: None,
+                };
+                let models = search(&client, dir.path(), query).await.unwrap();
+                println!("{engine} {q:?}: {} models", models.len());
+                for model in models.iter().take(2) {
+                    println!("  {} {:?}", model.id, model.estimated_memory_bytes);
+                }
+                assert!(!models.is_empty(), "{engine} {q:?}");
+            }
+        }
     }
 
     #[test]
