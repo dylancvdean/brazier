@@ -167,7 +167,8 @@ impl Database {
         if removed {
             kept.insert(
                 0,
-                json!({"role":"system","text":state["summary"],"timestamp":timestamp,"activeGoal":state["activeGoal"]}),
+                json!({"role":"system","text":state["summary"],"timestamp":timestamp,"activeGoal":state["activeGoal"],
+                    "narrative":state["narrative"],"carriedRequests":state["carriedRequests"]}),
             );
         }
         let changed = sqlx::query(
@@ -216,6 +217,34 @@ impl Database {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Drop the streaming fragments of completed runs. Their text is already in
+    /// committed messages, yet the fragments made up most of the database.
+    /// Unfinished runs keep theirs: that can be the only copy.
+    pub async fn prune_completed_run_streams(&self) -> anyhow::Result<u64> {
+        // An untouched run still has every sequence it ever allocated.
+        let runs: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM agent_runs r WHERE status = 'completed' AND next_sequence = (
+                 SELECT COUNT(*) FROM agent_run_events e WHERE e.run_id = r.id
+             )",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut removed = 0;
+        for run in runs {
+            // One run per transaction, so live agents are never blocked for long.
+            removed += sqlx::query(
+                "DELETE FROM agent_run_events WHERE run_id = ?
+                 AND json_extract(payload, '$.type')
+                     IN ('text-delta', 'prefill-progress', 'model-loading')",
+            )
+            .bind(run)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        }
+        Ok(removed)
     }
 
     pub async fn create_agent_run(

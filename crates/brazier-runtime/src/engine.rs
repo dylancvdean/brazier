@@ -296,6 +296,9 @@ type SlotLease<'a> = (
 );
 
 impl LlamaStreams {
+    /// Conversations ask for the slot holding their cached prompt. One-shot
+    /// internal requests pass `None` and search from the far end: taking slot 0
+    /// would evict the main agent's prompt, which can take minutes to re-read.
     async fn acquire(&self, model: &str, count: u32, preferred: Option<u32>) -> SlotLease<'_> {
         let count = count.max(1) as usize;
         let profile = self.profile.read().await;
@@ -312,11 +315,15 @@ impl LlamaStreams {
         };
         // Poll the preferred KV cache first. Each Tokio mutex queues in FIFO
         // order. Dropping the losing futures cancels their places in line.
-        let start = preferred.unwrap_or(0) as usize % count;
-        let locks =
-            (0..count).map(|i| Box::pin(profile.1[(start + i) % count].clone().lock_owned()));
-        let (lease, offset, _) = futures::future::select_all(locks).await;
-        (profile, lease, ((start + offset) % count) as u32)
+        let order: Vec<usize> = match preferred {
+            Some(slot) => (0..count).map(|i| (slot as usize + i) % count).collect(),
+            None => (0..count).rev().collect(),
+        };
+        let locks = order
+            .iter()
+            .map(|&slot| Box::pin(profile.1[slot].clone().lock_owned()));
+        let (lease, index, _) = futures::future::select_all(locks).await;
+        (profile, lease, order[index] as u32)
     }
 }
 
@@ -3121,9 +3128,14 @@ impl Runtime {
         } else {
             return None;
         };
+        let preferred = if request.skip_profile_system_prompt {
+            request.llama_slot
+        } else {
+            Some(request.llama_slot.unwrap_or(0))
+        };
         let lease = self
             .llama_streams
-            .acquire(&request.model, count, request.llama_slot)
+            .acquire(&request.model, count, preferred)
             .await;
         request.llama_slot = Some(lease.2);
         Some(lease)
@@ -4278,6 +4290,17 @@ mod tests {
         assert!(futures::poll!(&mut other).is_pending());
         drop((parent, child));
         assert_eq!(other.await.2, 0);
+    }
+
+    #[tokio::test]
+    async fn internal_requests_leave_the_main_agents_cache_alone() {
+        let streams = LlamaStreams::default();
+        assert_eq!(streams.acquire("a", 3, None).await.2, 2);
+        let child = streams.acquire("a", 3, Some(2)).await;
+        let review = streams.acquire("a", 3, None).await;
+        assert_eq!((child.2, review.2), (2, 1));
+        drop((child, review));
+        assert_eq!(streams.acquire("a", 1, None).await.2, 0);
     }
 
     #[test]

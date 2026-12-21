@@ -1282,7 +1282,8 @@ pub fn system_prompt_components(
     let sandbox_line = if sandbox.isolated {
         format!(
             "Commands run inside a {} sandbox: writes are limited to the workspace and \
-             credential paths are unreadable.",
+             $TMPDIR (use it for logs and scratch files, not /tmp), and credential paths \
+             are unreadable.",
             sandbox.backend
         )
     } else {
@@ -1394,6 +1395,15 @@ pub fn system_prompt_components(
         )
     } else {
         format!("<cwd>\n{}\n</cwd>", workspace.replace('\\', "/"))
+    };
+    let cwd_section = match session.workspace_path.as_deref().map(std::path::Path::new) {
+        // Models assume a repository and burn turns on failing git commands.
+        Some(path) if path.is_dir() && !path.ancestors().any(|dir| dir.join(".git").exists()) => {
+            format!(
+                "{cwd_section}\nThis folder is not in a git repository, so git commands will fail here."
+            )
+        }
+        _ => cwd_section,
     };
     let request_line = if tool_names.iter().any(|name| name == "request_permission") {
         " When you need access you do not have, call request_permission and say why."

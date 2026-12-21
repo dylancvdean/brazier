@@ -609,7 +609,9 @@ impl Supervisor {
             self.mailbox
                 .send_modify(|m| m.status = current.status.clone());
             tokio::select! {
-                _=notify=>{},
+                // Every streaming run shares this signal. Pause so a burst of
+                // text costs one poll instead of one per event.
+                _=async { notify.await; tokio::time::sleep(Duration::from_millis(100)).await }=>{},
                 _ = stop.wait_for(|m| m.stopped), if !*cancel_on_drop.0.borrow() => {
                     cancel_on_drop.0.send_replace(true);
                 }

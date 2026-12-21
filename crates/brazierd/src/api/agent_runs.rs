@@ -605,6 +605,7 @@ fn launch(
     state.agent_runs.changed.notify_waiters();
     let worker: futures::future::BoxFuture<'static, ()> = Box::pin(async move {
         let mut runner = Runner {
+            pending_delta: None,
             state: &state,
             auth,
             run,
@@ -720,7 +721,22 @@ async fn current_auth(state: &AppState, auth: &AuthContext) -> ApiResult<AuthCon
     Ok(auth)
 }
 
+/// Streamed text reaches clients in batches this long. Every event is a durable
+/// write that wakes each follower, so one per token is far too many.
+const DELTA_BATCH: Duration = Duration::from_millis(50);
+/// Give up on an internal summary only once the model goes quiet. A busy local
+/// model may need minutes just to read the prompt.
+const SUMMARY_IDLE: Duration = Duration::from_secs(90);
+const SUMMARY_LIMIT: Duration = Duration::from_secs(300);
+
+struct PendingDelta {
+    channel: String,
+    text: String,
+    since: Instant,
+}
+
 struct Runner<'a> {
+    pending_delta: Option<PendingDelta>,
     state: &'a AppState,
     auth: AuthContext,
     run: AgentRunRecord,
@@ -761,6 +777,23 @@ enum ApprovalReviewOutcome {
 enum ReviewWait {
     Completed(Result<String, String>),
     UserDecided,
+}
+
+/// A one-shot internal question that is not part of the conversation.
+fn utility_request(model: &str, system: &str, text: &str, max_tokens: u32) -> Value {
+    json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": text},
+        ],
+        "stream": true,
+        "brazier_mode": "agent",
+        "max_tokens": max_tokens,
+        "temperature": 0.2,
+        "enable_reasoning": false,
+        "skip_profile_system_prompt": true,
+    })
 }
 
 fn concurrent_tool(call: &Call, catalog: &[&Value]) -> bool {
@@ -808,7 +841,7 @@ impl Runner<'_> {
                     .agent_messages(&self.run.session_id)
                     .await
                     .map_err(ApiError::internal)?;
-                self.compact(&transcript, false, true).await?;
+                self.compact(&transcript, None, false, true).await?;
                 Ok(None)
             }
         }
@@ -819,19 +852,8 @@ impl Runner<'_> {
         text: &str,
         max_tokens: u32,
     ) -> anyhow::Result<String> {
-        let request: ChatCompletionRequest = serde_json::from_value(json!({
-            "model": self.run.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": text},
-            ],
-            "stream": true,
-            "brazier_mode": "agent",
-            "max_tokens": max_tokens,
-            "temperature": 0.2,
-            "enable_reasoning": false,
-            "skip_profile_system_prompt": true,
-        }))?;
+        let request: ChatCompletionRequest =
+            serde_json::from_value(utility_request(&self.run.model, system, text, max_tokens))?;
         let mut tokens = queued_model_stream(self.state, &self.auth.user_id, request, true)
             .await
             .map_err(|error| anyhow::anyhow!(error.message))?;
@@ -846,9 +868,47 @@ impl Runner<'_> {
         anyhow::bail!("agent model stream closed early")
     }
 
+    /// Prose for a compaction. Whatever was written before a stall still beats
+    /// dropping the whole summary.
+    async fn summarize(&self, input: &str) -> Option<String> {
+        let request: ChatCompletionRequest = serde_json::from_value(utility_request(
+            &self.run.model,
+            compaction::SUMMARY_PROMPT,
+            input,
+            1200,
+        ))
+        .ok()?;
+        let mut prose = String::new();
+        let outcome = tokio::time::timeout(SUMMARY_LIMIT, async {
+            let mut tokens = queued_model_stream(self.state, &self.auth.user_id, request, true)
+                .await
+                .map_err(|error| anyhow::anyhow!(error.message))?;
+            loop {
+                match tokio::time::timeout(SUMMARY_IDLE, tokens.recv()).await? {
+                    Some(event) => match event? {
+                        StreamEvent::Content(delta) => prose.push_str(&delta),
+                        StreamEvent::End => return anyhow::Ok(()),
+                        _ => {}
+                    },
+                    None => anyhow::bail!("stream closed early"),
+                }
+            }
+        })
+        .await;
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, run_id = %self.run.id, "compaction summary cut short")
+            }
+            Err(_) => tracing::warn!(run_id = %self.run.id, "compaction summary took too long"),
+        }
+        (!prose.trim().is_empty()).then_some(prose)
+    }
+
     async fn compact(
         &self,
         transcript: &[crate::agent_types::AgentMessageRecord],
+        context: Option<u32>,
         clip_tail: bool,
         manual: bool,
     ) -> ApiResult<bool> {
@@ -858,28 +918,41 @@ impl Runner<'_> {
             .list_tool_executions(&self.run.session_id)
             .await
             .map_err(ApiError::internal)?;
-        let plan = compaction::plan(transcript, &ledger, clip_tail);
+        let roster = self
+            .state
+            .db
+            .session_delegations(&self.run.session_id)
+            .await
+            .map_err(ApiError::internal)?;
+        let plan = compaction::plan(
+            transcript,
+            &ledger,
+            &roster,
+            compaction::keep_budget(context),
+            clip_tail,
+        );
         if plan.removed == 0 && !plan.clipped && !manual {
             return Ok(false);
         }
         let narrative = if plan.removed > 0 {
-            tokio::time::timeout(
-                Duration::from_secs(30),
-                self.model_text(compaction::SUMMARY_PROMPT, &plan.narrative_input, 600),
+            self.emit_event(
+                "model-loading",
+                json!({"phase":"compacting","message":"Compacting context…"}),
             )
-            .await
-            .ok()
-            .and_then(Result::ok)
+            .await?;
+            self.summarize(&plan.narrative_input).await
         } else {
             None
         };
-        let (summary, source) = compaction::merge(narrative.as_deref(), &plan.facts);
+        let (summary, narrative, source) =
+            compaction::merge(narrative.as_deref(), plan.previous.as_deref(), &plan.facts);
         self.state
             .db
             .compact_agent_run(
                 &self.run,
                 json!({
                     "activeGoal": goal::active(transcript), "summary": summary, "removedMessages": plan.removed, "summarySource": source,
+                    "narrative": narrative, "carriedRequests": plan.requests,
                 }),
                 plan.kept,
             )
@@ -1144,10 +1217,63 @@ impl Runner<'_> {
         // Hold both text and reasoning deltas so clients never display a
         // discarded draft or leak stale reasoning into reconciliation.
         if !self.team.has_unread() {
-            self.emit_event("text-delta", json!({"channel":channel, "delta":delta}))
-                .await?;
+            if self
+                .pending_delta
+                .as_ref()
+                .is_some_and(|pending| pending.channel != channel)
+            {
+                self.flush_delta().await?;
+            }
+            let pending = self.pending_delta.get_or_insert_with(|| PendingDelta {
+                channel: channel.to_owned(),
+                text: String::new(),
+                since: Instant::now(),
+            });
+            pending.text.push_str(delta);
+            if pending.since.elapsed() >= DELTA_BATCH {
+                self.flush_delta().await?;
+            }
         }
         Ok(())
+    }
+
+    async fn flush_delta(&mut self) -> ApiResult<()> {
+        if let Some(pending) = self.pending_delta.take() {
+            self.emit_event(
+                "text-delta",
+                json!({"channel":pending.channel, "delta":pending.text}),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// The next stream item. Text already received is published on time even
+    /// when the model pauses, and always before any other kind of event.
+    async fn next_item(
+        &mut self,
+        tokens: &mut mpsc::Receiver<anyhow::Result<StreamEvent>>,
+    ) -> ApiResult<Option<anyhow::Result<StreamEvent>>> {
+        let item = match self.pending_delta.as_ref().map(|pending| pending.since) {
+            None => tokens.recv().await,
+            Some(since) => {
+                let wait = DELTA_BATCH.saturating_sub(since.elapsed());
+                match tokio::time::timeout(wait, tokens.recv()).await {
+                    Ok(item) => item,
+                    Err(_) => {
+                        self.flush_delta().await?;
+                        tokens.recv().await
+                    }
+                }
+            }
+        };
+        if !matches!(
+            item,
+            Some(Ok(StreamEvent::Content(_) | StreamEvent::Reasoning(_)))
+        ) {
+            self.flush_delta().await?;
+        }
+        Ok(item)
     }
 
     fn pause_reasoning_timer(&mut self) {
@@ -1411,7 +1537,10 @@ impl Runner<'_> {
                 )
             {
                 already_compacted = true;
-                if self.compact(&transcript, false, false).await? {
+                if self
+                    .compact(&transcript, Some(context), false, false)
+                    .await?
+                {
                     continue;
                 }
             }
@@ -1427,7 +1556,7 @@ impl Runner<'_> {
             let mut splitter = agent_harness::stream::Splitter::default();
             let mut calls = Vec::new();
             let mut ended = false;
-            while let Some(item) = tokens.recv().await {
+            while let Some(item) = self.next_item(&mut tokens).await? {
                 let item = match item {
                     Ok(item) => item,
                     Err(error) if compaction::context_overflow(&error.to_string()) => {
@@ -1438,7 +1567,7 @@ impl Runner<'_> {
                             drop(tokens);
                             overflow_retried = true;
                             already_compacted = true;
-                            if self.compact(&transcript, true, false).await? {
+                            if self.compact(&transcript, None, true, false).await? {
                                 continue 'turn;
                             }
                         }
@@ -1527,6 +1656,7 @@ impl Runner<'_> {
             } else if calls.is_empty() {
                 self.emit_delta("text", &held).await?;
             }
+            self.flush_delta().await?;
             if exhausted {
                 calls.clear();
             }
@@ -1664,6 +1794,13 @@ impl Runner<'_> {
                     } else {
                         output
                     };
+                    let delivered_edits = (call.name == subagent::TOOL
+                        || delegation::is_control(&call.name))
+                        && serde_json::from_str::<Value>(&output)
+                            .is_ok_and(|result| !delegation::report_ids(&result).is_empty());
+                    if delivered_edits || (!error && agent_harness::changes_files(&call.name)) {
+                        guard.workspace_changed();
+                    }
                     self.commit_tool(call, &output, error).await?;
                 }
             }
@@ -1830,8 +1967,9 @@ impl Runner<'_> {
             if decided.status != ApprovalStatus::Approved {
                 let error = match &review {
                     ApprovalReviewOutcome::AutoDeclined(reason) => format!(
-                        "Approve for me declined this action: {reason}. \n\
-                         Do not retry or rephrase this action; adapt or explain the blocker."
+                        "Approve for me declined this action: {}.\n\
+                         Do not retry or rephrase this action; adapt or explain the blocker.",
+                        reason.trim_end_matches('.')
                     ),
                     _ if decided.status == ApprovalStatus::Denied => {
                         "The user denied this action.".to_owned()

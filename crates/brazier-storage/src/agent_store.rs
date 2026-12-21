@@ -1213,6 +1213,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pruning_only_touches_fragments_of_completed_runs() {
+        use crate::agent_run_store::RunUpdate;
+        let (_dir, db) = database().await;
+        for (id, status) in [("done", "completed"), ("stopped", "cancelled")] {
+            let session = db
+                .create_agent_session(session_request(None))
+                .await
+                .unwrap();
+            let run = db
+                .create_agent_run(&session.id, &session.user_id, id, None, None)
+                .await
+                .unwrap()
+                .unwrap();
+            for kind in ["text-delta", "tool-completed", "prefill-progress"] {
+                db.append_agent_run_event(&run, kind, json!({}), None, RunUpdate::Event)
+                    .await
+                    .unwrap();
+            }
+            let update = RunUpdate::Terminal {
+                status,
+                error: None,
+            };
+            db.append_agent_run_event(&run, "run-ended", json!({}), None, update)
+                .await
+                .unwrap();
+        }
+        let stopped = db.agent_run_events("stopped", 0).await.unwrap().len();
+        assert_eq!(db.prune_completed_run_streams().await.unwrap(), 2);
+        let kinds: Vec<_> = db
+            .agent_run_events("done", 0)
+            .await
+            .unwrap()
+            .iter()
+            .map(|event| event["type"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(kinds, ["run-started", "tool-completed", "run-ended"]);
+        assert_eq!(
+            db.agent_run_events("stopped", 0).await.unwrap().len(),
+            stopped
+        );
+        assert_eq!(db.prune_completed_run_streams().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn agent_compaction_waits_for_another_writer() {
         let (_dir, db) = database().await;
         let session = db

@@ -723,8 +723,9 @@ pub fn translate_chat_request(
     }
     // Prefix-cache the prompt and pin a slot so multi-round tool loops (and
     // concurrent subagents on their own slots) reuse KV state predictably.
-    // One-shot internal utility calls (approval review, compaction) opt out so
-    // they never evict the agent's cached prompt on slot 0.
+    // One-shot internal utility calls (approval review, compaction) must never
+    // evict the agent's cached prompt on slot 0. The runtime leases them a slot
+    // from the far end; without a lease, let the server choose.
     if dialect == SamplerDialect::LlamaCpp {
         if request.skip_profile_system_prompt && request.llama_slot.is_none() {
             body["cache_prompt"] = serde_json::json!(false);
@@ -2750,6 +2751,52 @@ pub async fn probe_server(client: &reqwest::Client, base_url: &str) -> serde_jso
 const TRANSIENT_503_BACKOFF_MS: &[u64] = &[500, 1_000, 2_000, 4_000, 4_000, 4_000];
 const STREAM_INITIAL_TIMEOUT: Duration = Duration::from_secs(300);
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Ceiling on waiting behind other requests on a live server.
+const STREAM_BUSY_LIMIT: Duration = Duration::from_secs(60 * 60);
+
+/// Silence alone does not mean a stream failed. llama.cpp fills one long prompt
+/// at a time, so a sibling on another slot can hear nothing for many minutes.
+/// The server answers `/slots` between batches, which a wedged one cannot do.
+async fn server_is_working(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> bool {
+    let mut request = client
+        .get(format!("{base_url}/slots"))
+        .timeout(Duration::from_secs(20));
+    if let Some(key) = api_key {
+        request = request.bearer_auth(key);
+    }
+    let Ok(response) = request.send().await else {
+        return false;
+    };
+    if !response.status().is_success() {
+        return false;
+    }
+    response
+        .json::<Vec<serde_json::Value>>()
+        .await
+        .is_ok_and(|slots| slots.iter().any(|slot| slot["is_processing"] == true))
+}
+
+/// Wait for `work`, extending each `limit` while the server is busy elsewhere.
+async fn wait_while_working<T>(
+    work: impl Future<Output = T>,
+    limit: Duration,
+    working: impl Fn() -> futures::future::BoxFuture<'static, bool>,
+) -> Option<T> {
+    tokio::pin!(work);
+    let started = tokio::time::Instant::now();
+    loop {
+        if let Ok(output) = tokio::time::timeout(limit, &mut work).await {
+            return Some(output);
+        }
+        if started.elapsed() >= STREAM_BUSY_LIMIT || !working().await {
+            return None;
+        }
+    }
+}
 
 /// Send one non-streamed chat completion to a running llama-server and return
 /// the full response body.
@@ -2812,6 +2859,21 @@ pub async fn open_chat_stream(
     api_key: Option<&str>,
     body: &serde_json::Value,
 ) -> anyhow::Result<tokio::sync::mpsc::Receiver<anyhow::Result<StreamChunk>>> {
+    // Only a local llama.cpp request names a slot; other servers have no probe.
+    let local = body["id_slot"].is_number();
+    let probe = {
+        let (client, base_url, api_key) = (
+            client.clone(),
+            base_url.to_owned(),
+            api_key.map(str::to_owned),
+        );
+        move || -> futures::future::BoxFuture<'static, bool> {
+            let (client, base_url, api_key) = (client.clone(), base_url.clone(), api_key.clone());
+            Box::pin(async move {
+                local && server_is_working(&client, &base_url, api_key.as_deref()).await
+            })
+        }
+    };
     let mut attempt = 0usize;
     let response = loop {
         let mut request = client
@@ -2820,10 +2882,13 @@ pub async fn open_chat_stream(
         if let Some(key) = api_key {
             request = request.bearer_auth(key);
         }
-        let mut response = tokio::time::timeout(STREAM_INITIAL_TIMEOUT, request.send())
+        let mut response = wait_while_working(request.send(), STREAM_INITIAL_TIMEOUT, &probe)
             .await
-            .map_err(|_| {
-                anyhow::anyhow!("llama-server stream timed out waiting for response headers")
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "llama-server stream timed out: the model did not start responding within {} minutes",
+                    STREAM_INITIAL_TIMEOUT.as_secs() / 60
+                )
             })?
             .context("llama-server stream request")?;
         if response.status().is_success() {
@@ -2865,14 +2930,14 @@ pub async fn open_chat_stream(
             };
             let next = tokio::select! {
                 _ = tx.closed() => return,
-                result = tokio::time::timeout(idle_limit, byte_stream.next()) => result,
+                result = wait_while_working(byte_stream.next(), idle_limit, &probe) => result,
             };
             let chunk = match next {
-                Ok(Some(Ok(bytes))) => {
+                Some(Some(Ok(bytes))) => {
                     saw_first_chunk = true;
                     bytes
                 }
-                Ok(Some(Err(error))) => {
+                Some(Some(Err(error))) => {
                     let _ = tx
                         .send(Err(anyhow::anyhow!(
                             "llama-server stream read failed: {error}"
@@ -2880,8 +2945,8 @@ pub async fn open_chat_stream(
                         .await;
                     return;
                 }
-                Ok(None) => break,
-                Err(_) => {
+                Some(None) => break,
+                None => {
                     let _ = tx
                         .send(Err(anyhow::anyhow!(
                             "llama-server stream stalled with no output for {}s",
@@ -4697,6 +4762,25 @@ llama_kv_cache_init:   ROCm_Host KV buffer size = 2048.00 MiB
         assert_eq!(messages[1]["reasoning_content"], "prior tool thought");
         assert_eq!(body["cache_prompt"], true);
         assert_eq!(body["id_slot"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_quiet_stream_outlasts_its_timeout_only_while_the_server_works() {
+        let slow = || async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            "reply"
+        };
+        let limit = Duration::from_millis(40);
+        assert_eq!(
+            wait_while_working(slow(), limit, || Box::pin(async { true })).await,
+            Some("reply")
+        );
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            wait_while_working(slow(), limit, || Box::pin(async { false })).await,
+            None
+        );
+        assert!(started.elapsed() < Duration::from_millis(200));
     }
 
     #[test]

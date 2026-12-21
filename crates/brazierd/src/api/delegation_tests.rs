@@ -195,6 +195,25 @@ async fn exercise_background_agent(cancel: bool, auto_join: bool, stall: bool) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await.unwrap_or_else(|_| panic!("Restart timed out"));
+        // A compacted parent must still know its children exist.
+        let id = session["id"].as_str().unwrap();
+        let (status, result) = json_request(&app, "POST",
+            &format!("/api/v1/agent/sessions/{id}/compact"), json!({})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{result}");
+        let child = state.db.delegations("restart-run").await.unwrap()[0]["agent_id"]
+            .as_str().unwrap().to_owned();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let messages = state.db.agent_messages(id).await.unwrap();
+                if let Some(summary) = messages.first().filter(|m| m.role == "system") {
+                    let text = summary.payload["text"].as_str().unwrap();
+                    assert!(text.contains(&format!("Investigator (agent_id {child}, completed)")), "{text}");
+                    assert!(text.contains("Delegate task 417"), "{text}");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap_or_else(|_| panic!("Compaction timed out"));
     }
     mock.abort();
     let stream = std::str::from_utf8(&stream).unwrap();

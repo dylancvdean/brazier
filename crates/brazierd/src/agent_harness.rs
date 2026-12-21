@@ -132,6 +132,22 @@ pub(crate) struct LoopGuard {
     blocked: HashSet<String>,
 }
 
+/// File tools that alter the workspace. Shell commands are left out: they are
+/// what gets repeated, and most of them only observe.
+pub(crate) fn changes_files(tool: &str) -> bool {
+    matches!(
+        tool,
+        "edit"
+            | "write"
+            | "fs_write"
+            | "fs_patch"
+            | "fs_copy"
+            | "fs_move"
+            | "fs_delete"
+            | "fs_mkdir"
+    )
+}
+
 pub(crate) enum LoopDecision {
     Allow,
     Skip,
@@ -145,6 +161,16 @@ impl LoopGuard {
         let mut canonical = arguments.clone();
         canonical.sort_all_objects();
         format!("{tool}:{canonical}")
+    }
+
+    /// Files changed, so re-running a test or re-reading a file is progress, not
+    /// a loop. Edits keep their own counts: undoing and redoing one still trips.
+    pub fn workspace_changed(&mut self) {
+        let edit = |key: &str| key.split(':').next().is_some_and(changes_files);
+        self.outcomes.retain(|key, _| edit(key));
+        self.latest.retain(|key, _| edit(key));
+        self.blocked.retain(|key| edit(key));
+        self.error_streak = self.error_streak.take().filter(|((key, ..), _)| edit(key));
     }
 
     pub fn before(&mut self, tool: &str, arguments: &Value) -> LoopDecision {
@@ -197,7 +223,7 @@ impl LoopGuard {
             output.to_owned()
         } else {
             format!(
-                "{output}\n\n[harness notice: `{tool}` has returned the same {} {count} times. Do not repeat this call.]",
+                "{output}\n\n[harness notice: `{tool}` has returned the same {} {count} times with no file changes in between. Repeating it will not help; use this result or try something different.]",
                 if error { "error" } else { "result" },
             )
         }
@@ -584,6 +610,24 @@ impl RunSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loop_guard_allows_retesting_after_an_edit() {
+        let mut guard = LoopGuard::default();
+        let test = json!({"command":"cargo test"});
+        let edit = json!({"path":"a.rs"});
+        for _ in 0..6 {
+            assert!(matches!(guard.before("bash", &test), LoopDecision::Allow));
+            assert_eq!(guard.after("bash", &test, false, "ok"), "ok");
+            guard.workspace_changed();
+        }
+        // Repeating the edit itself is still a loop.
+        for _ in 0..4 {
+            guard.after("edit", &edit, false, "done");
+            guard.workspace_changed();
+        }
+        assert!(matches!(guard.before("edit", &edit), LoopDecision::Skip));
+    }
 
     #[test]
     fn loop_guard_warns_then_blocks_and_halts() {

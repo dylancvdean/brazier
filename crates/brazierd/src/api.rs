@@ -238,6 +238,8 @@ impl ApiError {
             || message.contains("exited during startup")
             || message.contains("ran out of memory while starting")
             || message.contains("health check timed out")
+            || message.starts_with("llama-server ")
+            || message.starts_with("upstream stream ended")
         {
             return Self::engine_failure(message);
         }
@@ -16456,7 +16458,7 @@ mod tests {
                     let upstream_attempts = upstream_attempts.clone();
                     async move {
                     assert_eq!(request["model"], "gguf:upstream");
-                    let chunk = if request["max_tokens"] == 600 {
+                    let chunk = if request["messages"][0]["content"] == crate::agent_harness::compaction::SUMMARY_PROMPT {
                         json!({"choices":[{"index":0,"delta":{"content":"Earlier conversation"},"finish_reason":"stop"}]})
                     } else if upstream_attempts.fetch_add(1, Ordering::Relaxed) < overflow_rounds {
                         json!({
@@ -17530,7 +17532,9 @@ mod tests {
         assert!(resolved.contains("<tools>\n- read: Read file contents\n"));
         assert!(resolved.contains("</permissions>\n\n<model>"));
         assert!(resolved.contains("</model>\n\n<cwd>\n"));
-        assert!(resolved.contains("</cwd>\n\nLocal date: "));
+        assert!(resolved.contains(
+            "</cwd>\nThis folder is not in a git repository, so git commands will fail here.\n\nLocal date: "
+        ));
         // The pi-shaped sections, and the older shortcuts a stored workspace
         // prompt may still use.
         let components: Vec<&str> = default["components"]
