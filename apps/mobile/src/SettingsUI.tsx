@@ -22,10 +22,10 @@ export function SettingDescription({ title, children }: { title: ReactNode; chil
 
 export function SettingSwitch(props: SwitchProps) {
   const palette = useTheme();
-  const off = palette.dark ? palette.thumb : '#c9c9cf';
+  const off = palette.track;
   return <Switch
     trackColor={{ false: off, true: palette.accent }}
-    thumbColor="#ffffff"
+    thumbColor={palette.knob}
     // The track does not quite cover this, so while the switch is on it would show as a rim.
     ios_backgroundColor={props.value ? palette.accent : off}
     // iOS switches otherwise pin themselves to the top of their row.

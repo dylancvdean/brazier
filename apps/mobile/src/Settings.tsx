@@ -54,7 +54,7 @@ export function Settings({
 
   return <KeyboardScreen onEdgeSwipe={onClose}>
     <Header title="Settings" onBack={onClose} />
-    <ScrollView contentContainerStyle={[styles.panel, { gap: 22 }]} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
+    <ScrollView contentContainerStyle={[styles.panel, styles.settingsPanel]} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
       {error ? <ErrorText message={error} /> : null}
 
       <Group title="Run models on">
@@ -79,9 +79,9 @@ export function Settings({
       {client ? <HostPreferences client={client} onSaved={onDefaults} /> : voiceHost
         ? <Text style={[styles.listMeta, { paddingHorizontal: 4 }]}>Changing host defaults requires host management access.</Text> : null}
 
-      <View style={{ gap: 7 }}>
+      <View style={styles.settingsGroup}>
         <Text accessibilityRole="header" style={styles.section}>Appearance</Text>
-        <View style={[styles.card, { gap: 14 }]}>
+        <View style={[styles.card, styles.settingsCard]}>
           <Segmented label="Theme" options={themes} value={theme} onChange={onTheme} />
           <View accessibilityRole="radiogroup" accessibilityLabel="Accent color" style={[styles.distributed, { flexDirection: 'row' }]}>
             {accentChoices.map(choice => <Pressable key={choice.id} accessibilityRole="radio" accessibilityLabel={choice.name} hitSlop={3}
@@ -94,14 +94,14 @@ export function Settings({
         </View>
       </View>
 
-      {voiceHost ? <View style={{ gap: 7 }}>
+      {voiceHost ? <View style={styles.settingsGroup}>
         <Text accessibilityRole="header" style={styles.section}>Automatic chat titles</Text>
         <Segmented label="Automatic chat titles" value={titles ?? 'never'} onChange={onTitles}
           options={[['always', 'Always'], ['fast', 'Fast models'], ['never', 'Never']]} />
         <Text style={[styles.listMeta, { paddingHorizontal: 4 }]}>Asks the selected model for a title after the first reply. Fast models write
           at least 20 tokens a second. Incognito chats are excluded.</Text>
       </View> : null}
-      {dictation?.batch_asr?.available && dictation.streaming_asr?.available ? <View style={{ gap: 7 }}>
+      {dictation?.batch_asr?.available && dictation.streaming_asr?.available ? <View style={styles.settingsGroup}>
         <Text accessibilityRole="header" style={styles.section}>Preferred dictation engine</Text>
         <Segmented label="Preferred dictation engine" value={voiceHost?.asr ?? 'batch'} onChange={onAsr} options={[['batch', 'Batch'], ['streaming', 'Streaming']]} />
       </View> : null}

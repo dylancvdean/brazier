@@ -74,7 +74,7 @@ export function HostPreferences({ client, initial, onSaved, onClose }: {
   }
 
   return <>
-    {!initial ? <View style={{ gap: 7 }}>
+    {!initial ? <View style={styles.settingsGroup}>
       <Text accessibilityRole="header" style={styles.section}>Host defaults</Text>
       <TextInput style={styles.input} placeholder="Search host settings" accessibilityLabel="Search host settings"
         value={query} onChangeText={search} clearButtonMode="while-editing" autoCorrect={false} />
