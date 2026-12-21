@@ -856,7 +856,10 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
         .route("/api/v1/adapters/forget", post(forget_adapter))
         .route("/api/v1/adapters/delete", post(delete_adapter))
         .route("/api/v1/adapters/download", post(download_adapter))
-        .route("/api/v1/models/prepare", post(prepare_model))
+        .route(
+            "/api/v1/models/prepare",
+            post(prepare_model).delete(cancel_model_load),
+        )
         .route(
             "/api/v1/models/loaded",
             get(loaded_model).delete(unload_model),
@@ -897,6 +900,11 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
         .route(
             "/api/v1/auth/pairings/{id}/preview",
             post(preview_pairing_request),
+        )
+        .route("/api/v1/auth/pairing-code/start", post(start_pairing_code))
+        .route(
+            "/api/v1/auth/pairing-code/finish",
+            post(finish_pairing_code),
         )
         .merge(protected)
         .with_state(state)
@@ -997,6 +1005,10 @@ fn auth_requirement(path: &str) -> Option<AuthRequirement> {
         .is_some_and(|session_id| !session_id.is_empty() && !session_id.contains('/'));
     if path == "/health"
         || ticketed_voice_stream
+        || matches!(
+            path,
+            "/api/v1/auth/pairing-code/start" | "/api/v1/auth/pairing-code/finish"
+        )
         || path
             .strip_prefix("/api/v1/auth/pairings/")
             .and_then(|tail| tail.split_once('/'))
@@ -1397,19 +1409,25 @@ fn pairing_data_scope(
 
 /// A best-effort preview of how another device might reach this host's network
 /// listener, so an invite screen can warn before the invite is shared.
-async fn preview_reachability() -> Value {
-    let (listener_available, status) = match crate::remote_access::controller() {
-        Some(controller) => (true, Some(controller.status().await)),
-        None => (false, None),
-    };
-    let listening = status.as_ref().is_some_and(|status| status.listening);
-    let port = status
-        .as_ref()
-        .and_then(|status| status.port)
-        .unwrap_or(crate::remote_access::DEFAULT_PORT);
-    let certificate_sha256 = status
-        .as_ref()
-        .and_then(|status| status.tls_certificate_sha256.clone());
+async fn preview_reachability(state: &AppState) -> Value {
+    let (listener_available, listening, port, certificate_sha256) =
+        match crate::remote_access::controller() {
+            Some(controller) => {
+                let status = controller.status().await;
+                (
+                    true,
+                    status.listening,
+                    status.port,
+                    status.tls_certificate_sha256,
+                )
+            }
+            // Started with its own network listener, as a service is.
+            None => match state.pairing_codes.served().await {
+                Some((port, sha256)) => (true, true, Some(port), Some(sha256)),
+                None => (false, false, None, None),
+            },
+        };
+    let port = port.unwrap_or(crate::remote_access::DEFAULT_PORT);
     let addresses: Vec<Value> = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
@@ -1692,10 +1710,21 @@ async fn create_pairing_request(
         )
         .await
         .map_err(ApiError::bad_request)?;
-    let reachability = preview_reachability().await;
+    let reachability = preview_reachability(&state).await;
+    // Typed codes prove this host's own certificate, so they need a listener
+    // that serves it. A device behind a proxy uses the full invitation.
+    let short_code = match reachability["listening"] == true {
+        true => state.pairing_codes.issue(
+            &created.request.id,
+            &created.code,
+            created.request.expires_at,
+        ),
+        false => None,
+    };
     Ok(pairing_response(json!({
         "pairing": created.request,
         "code": created.code,
+        "short_code": short_code.map(|code| code.to_string()),
         "user": user_json(&user),
         "data_scope": pairing_data_scope(&user, &created.request.scopes),
         "warnings": pairing_warnings(&user, &created.request.scopes),
@@ -1745,6 +1774,7 @@ async fn cancel_pairing_request(
             "pairing request does not exist or is no longer pending",
         ));
     }
+    state.pairing_codes.forget(&id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1797,7 +1827,7 @@ async fn preview_pairing_request(
         .map_err(ApiError::internal)?;
     // Enough for the receiving device to say "Joining <host> as <user>".
     let user = user_or_not_found(&state, &pairing.user_id).await?;
-    let reachability = preview_reachability().await;
+    let reachability = preview_reachability(&state).await;
     Ok(pairing_response(json!({
         "pairing": pairing,
         "daemon": {
@@ -1813,6 +1843,97 @@ async fn preview_pairing_request(
         "warnings": pairing_warnings(&user, &pairing.scopes),
         "preview_reachability": reachability,
         "previewReachability": reachability,
+    })))
+}
+
+#[derive(Deserialize)]
+struct StartPairingCode {
+    slot: u8,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct FinishPairingCode {
+    exchange: String,
+    proof: String,
+}
+
+fn pairing_code_refused() -> ApiError {
+    ApiError::coded(
+        StatusCode::BAD_REQUEST,
+        "pairing_code_refused",
+        "That code was not accepted. Check the digits, or create a new invitation on the host.",
+        Value::Null,
+    )
+}
+
+/// Refused before a guess is spent, so strangers cannot use a code up either.
+fn require_nearby_device(client: &ClientAddr, headers: &HeaderMap) -> ApiResult<()> {
+    if client
+        .0
+        .is_some_and(|peer| crate::pairing_codes::may_try(peer.ip()))
+        && !is_forwarded(headers)
+    {
+        return Ok(());
+    }
+    Err(ApiError::coded(
+        StatusCode::FORBIDDEN,
+        "pairing_code_not_nearby",
+        "Typed codes work only on the same network or over Tailscale. Use the full invitation instead.",
+        Value::Null,
+    ))
+}
+
+/// First half of exchanging a short typed code for its invitation. Public like
+/// the claim: the code is the authority, and each call spends one of its few
+/// guesses.
+async fn start_pairing_code(
+    State(state): State<AppState>,
+    client: ClientAddr,
+    headers: HeaderMap,
+    Json(request): Json<StartPairingCode>,
+) -> ApiResult<impl IntoResponse> {
+    require_nearby_device(&client, &headers)?;
+    let (_, certificate) = state
+        .pairing_codes
+        .served()
+        .await
+        .ok_or_else(pairing_code_refused)?;
+    let (exchange, message) = state
+        .pairing_codes
+        .begin(request.slot, &request.message, &certificate)
+        .ok_or_else(pairing_code_refused)?;
+    Ok(pairing_response(
+        json!({ "exchange": exchange, "message": message }),
+    ))
+}
+
+/// Second half: the device's proof buys the full invitation, which it then
+/// previews and claims as if it had been scanned.
+async fn finish_pairing_code(
+    State(state): State<AppState>,
+    client: ClientAddr,
+    headers: HeaderMap,
+    Json(request): Json<FinishPairingCode>,
+) -> ApiResult<impl IntoResponse> {
+    require_nearby_device(&client, &headers)?;
+    let (proof, invitation) = state
+        .pairing_codes
+        .finish(&request.exchange, &request.proof)
+        .ok_or_else(pairing_code_refused)?;
+    let pairing = state
+        .db
+        .pairing_request(&invitation.pairing_id)
+        .await
+        .map_err(ApiError::internal)?
+        .filter(|pairing| pairing.consumed_at.is_none())
+        .ok_or_else(pairing_code_refused)?;
+    Ok(pairing_response(json!({
+        "proof": proof,
+        "pairing_id": pairing.id,
+        "code": invitation.invite_code,
+        "scopes": pairing.scopes,
+        "expires_at": pairing.expires_at,
     })))
 }
 
@@ -1847,6 +1968,7 @@ async fn claim_pairing_request(
         .claim_pairing_request_named(&id, &request.code, request.client_name.as_deref())
         .await
         .map_err(pairing_error)?;
+    state.pairing_codes.forget(&id);
     let user = user_or_not_found(&state, &issued.client.user_id).await?;
     Ok(pairing_response(json!({
         "client": issued.client,
@@ -2316,6 +2438,7 @@ async fn set_remote_access(
     let status = if body.enabled {
         controller.enable_from_connections(port).await
     } else {
+        state.pairing_codes.forget_all();
         controller.disable_from_connections(&state.db).await
     }
     .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
@@ -2340,6 +2463,7 @@ async fn repair_devices(
         .repair(&state.db, &state.client_requests, &state.runtime)
         .await
         .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
+    state.pairing_codes.forget_all();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -5363,11 +5487,15 @@ fn client_is_loopback(client: &ClientAddr) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a proxy says it is passing on someone else's request.
+fn is_forwarded(headers: &HeaderMap) -> bool {
+    ["forwarded", "x-forwarded-for", "x-real-ip"]
+        .iter()
+        .any(|name| headers.contains_key(*name))
+}
+
 fn is_direct_loopback(client: &ClientAddr, headers: &HeaderMap) -> bool {
-    client_is_loopback(client)
-        && !["forwarded", "x-forwarded-for", "x-real-ip"]
-            .iter()
-            .any(|name| headers.contains_key(*name))
+    client_is_loopback(client) && !is_forwarded(headers)
 }
 
 fn require_elevated_permission_step_up(
@@ -7975,18 +8103,59 @@ struct PrepareModelRequest {
     mode: Option<String>,
 }
 
-async fn check_model_change(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
-    if !headers
+/// Ask before a model change that would cut something off. Another user's
+/// request is never cut off: the change waits in line behind it. Choosing the
+/// model that is already serving changes nothing, so it needs no answer.
+async fn check_model_change(
+    state: &AppState,
+    auth: &AuthContext,
+    headers: &HeaderMap,
+    next: Option<&str>,
+) -> ApiResult<()> {
+    if headers
         .get("x-brazier-confirm-interrupt")
         .is_some_and(|value| value == "true")
-        && (state.gpu_queue.active_user().is_some()
-            || !state.agent_runs.active.lock().await.is_empty())
     {
-        return Err(ApiError::conflict(
-            "Changing models will interrupt running tasks. Confirm to continue.",
-        ));
+        return Ok(());
     }
-    Ok(())
+    let interrupts = state.gpu_queue.active_user().as_deref() == Some(auth.user_id.as_str())
+        || !state.agent_runs.active.lock().await.is_empty();
+    if !interrupts {
+        return Ok(());
+    }
+    if let Some(model_id) = next
+        && !state.model_loads.active()
+        && !state.runtime.prepare_would_reload(model_id).await
+    {
+        return Ok(());
+    }
+    Err(ApiError::coded(
+        StatusCode::CONFLICT,
+        "model_change_interrupts",
+        "Changing models will interrupt running tasks. Confirm to continue.",
+        Value::Null,
+    ))
+}
+
+const LOAD_CANCELLED: &str = "Model loading was cancelled.";
+
+#[derive(Debug, Default, Deserialize)]
+struct CancelModelLoad {
+    model_id: Option<String>,
+}
+
+/// Stop the caller's own load of this model, or of any model, whether it is
+/// running or still waiting for a turn. Answers once the GPU is free of it.
+async fn cancel_model_load(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(query): Query<CancelModelLoad>,
+) -> Json<Value> {
+    let cancelled = state
+        .model_loads
+        .cancel(&auth.user_id, query.model_id.as_deref())
+        .await;
+    Json(json!({ "cancelled": cancelled }))
 }
 
 async fn unload_model(
@@ -7994,7 +8163,7 @@ async fn unload_model(
     headers: HeaderMap,
     Extension(auth): Extension<AuthContext>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    check_model_change(&state, &headers).await?;
+    check_model_change(&state, &auth, &headers, None).await?;
     let _turn = state.gpu_queue.enter(&auth.user_id).await;
     state.runtime.unload_chat_model().await;
     Ok(Json(json!({ "status": "unloaded" })))
@@ -8002,8 +8171,8 @@ async fn unload_model(
 
 /// Load a model in the caller's GPU turn. Loading replaces the model in use,
 /// so it waits like the requests it would otherwise cut off, sending the
-/// `queued` phase meanwhile. The turn is held until the load itself ends,
-/// whether or not the client is still listening.
+/// `queued` phase meanwhile. The turn is held until the load itself ends or
+/// its user cancels it, whether or not the client is still listening.
 async fn prepare_in_turn(
     state: &AppState,
     auth: &AuthContext,
@@ -8011,13 +8180,29 @@ async fn prepare_in_turn(
     agent_mode: bool,
 ) -> ApiResult<mpsc::Receiver<anyhow::Result<StreamEvent>>> {
     let (tx, rx) = mpsc::channel(64);
+    // Declared before the permit so the GPU is free by the time a caller
+    // waiting on the cancellation hears that it is over.
+    let mut loading = state.model_loads.begin(&auth.user_id, model_id);
     let drain = |mut source: mpsc::Receiver<anyhow::Result<StreamEvent>>,
+                 mut loading: crate::model_loads::Loading,
                  permit: crate::fair_queue::Permit,
                  tx: mpsc::Sender<anyhow::Result<StreamEvent>>| async move {
         let _permit = permit;
-        while let Some(item) = source.recv().await {
+        loop {
+            let item = tokio::select! {
+                item = source.recv() => item,
+                () = loading.cancelled() => {
+                    // Closing the source is what stops the engine.
+                    drop(source);
+                    let _ = tx.send(Err(anyhow::anyhow!(LOAD_CANCELLED))).await;
+                    break;
+                }
+            };
+            let Some(item) = item else { break };
             let _ = tx.send(item).await;
         }
+        drop(_permit);
+        drop(loading);
     };
     match state.gpu_queue.try_enter(&auth.user_id) {
         // Free host: start now, so a model that cannot load answers with an
@@ -8028,7 +8213,7 @@ async fn prepare_in_turn(
                 .prepare_model_stream_for_user(model_id, agent_mode, Some(auth.user_id.clone()))
                 .await
                 .map_err(ApiError::from_anyhow)?;
-            tokio::spawn(drain(source, permit, tx));
+            tokio::spawn(drain(source, loading, permit, tx));
         }
         Err(ticket) => {
             let (state, user_id, model_id) =
@@ -8044,6 +8229,10 @@ async fn prepare_in_turn(
                 let permit = tokio::select! {
                     permit = ticket.wait() => permit,
                     () = tx.closed() => return,
+                    () = loading.cancelled() => {
+                        let _ = tx.send(Err(anyhow::anyhow!(LOAD_CANCELLED))).await;
+                        return;
+                    }
                 };
                 // Removed from the host while waiting: nothing is loaded.
                 if !matches!(state.db.get_user(&user_id).await, Ok(Some(_))) {
@@ -8055,7 +8244,7 @@ async fn prepare_in_turn(
                     .prepare_model_stream_for_user(&model_id, agent_mode, Some(user_id.clone()))
                     .await
                 {
-                    Ok(source) => drain(source, permit, tx).await,
+                    Ok(source) => drain(source, loading, permit, tx).await,
                     Err(error) => {
                         let _ = tx.send(Err(error)).await;
                     }
@@ -8074,11 +8263,14 @@ async fn prepare_model(
     Json(request): Json<PrepareModelRequest>,
 ) -> ApiResult<Response> {
     let agent_mode = request.mode.as_deref() == Some("agent");
-    check_model_change(&state, &headers).await?;
+    check_model_change(&state, &auth, &headers, Some(&request.model_id)).await?;
     if !query.stream {
         let mut rx = prepare_in_turn(&state, &auth, &request.model_id, agent_mode).await?;
         while let Some(item) = rx.recv().await {
             if let Err(error) = item {
+                if error.to_string() == LOAD_CANCELLED {
+                    return Err(ApiError::cancelled(LOAD_CANCELLED));
+                }
                 return Err(ApiError::from_anyhow(error));
             }
         }
@@ -15165,6 +15357,8 @@ mod tests {
             video_requests: Arc::default(),
             automations: Arc::default(),
             client_requests: Arc::default(),
+            pairing_codes: Arc::default(),
+            model_loads: Arc::default(),
         }
     }
 
@@ -15172,7 +15366,8 @@ mod tests {
     async fn changing_models_requires_confirmation_during_another_clients_turn() {
         let dir = tempdir().unwrap();
         let state = test_state(dir.path()).await;
-        let permit = state.gpu_queue.enter("other").await;
+        let auth = AuthContext::owner("owner");
+        let own = state.gpu_queue.enter(ADMIN).await;
         let app = router(state.clone());
         for (method, path) in [
             ("POST", "/api/v1/models/prepare"),
@@ -15183,9 +15378,139 @@ mod tests {
         }
         let mut headers = HeaderMap::new();
         headers.insert("x-brazier-confirm-interrupt", "true".parse().unwrap());
-        assert!(check_model_change(&state, &headers).await.is_ok());
-        drop(permit);
-        assert!(check_model_change(&state, &HeaderMap::new()).await.is_ok());
+        let ask = async |headers: &HeaderMap| {
+            check_model_change(&state, &auth, headers, Some("next"))
+                .await
+                .is_ok()
+        };
+        assert!(ask(&headers).await);
+        drop(own);
+        assert!(ask(&HeaderMap::new()).await);
+        // Another person's reply is waited for, never cut off, so there is
+        // nothing to confirm.
+        let _other = state.gpu_queue.enter("other").await;
+        assert!(ask(&HeaderMap::new()).await);
+    }
+
+    #[tokio::test]
+    async fn a_load_waiting_behind_another_user_can_be_cancelled() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let other = state.gpu_queue.enter("other").await;
+        let auth = AuthContext::owner("owner");
+        let mut events = prepare_in_turn(&state, &auth, "next", false).await.unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Some(Ok(StreamEvent::Load { phase, .. })) if phase == "queued"
+        ));
+        let app = router(state.clone());
+        let cancel = "/api/v1/models/prepare?model_id=";
+        let (_, body) = json_request(&app, "DELETE", &format!("{cancel}else"), json!({})).await;
+        assert_eq!(body["cancelled"], false);
+        let (status, body) =
+            json_request(&app, "DELETE", &format!("{cancel}next"), json!({})).await;
+        assert_eq!((status, &body["cancelled"]), (StatusCode::OK, &json!(true)));
+        let error = events.recv().await.unwrap().err().unwrap();
+        assert_eq!(error.to_string(), LOAD_CANCELLED);
+        assert_eq!(state.gpu_queue.status(ADMIN).queued, 0, "its place is free");
+        drop(other);
+        assert_eq!(state.gpu_queue.active_user(), None);
+    }
+
+    #[tokio::test]
+    async fn a_typed_code_fetches_an_invitation_that_can_be_claimed() {
+        use brazier_protocol::pairing_code::{Code, Device};
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
+        let invite = json!({"scopes":["inference"]});
+        let (_, body) = json_request(&app, "POST", "/api/v1/auth/pairings", invite.clone()).await;
+        assert!(body["short_code"].is_null(), "nothing serves other devices");
+
+        let certificate = "ab".repeat(32);
+        state
+            .pairing_codes
+            .set_launch_listener(7614, certificate.clone());
+        let (status, created) = json_request(&app, "POST", "/api/v1/auth/pairings", invite).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let code = Code::parse(created["short_code"].as_str().unwrap()).unwrap();
+        let exchange = async |seen: &str| {
+            let (device, message) = Device::start(&code);
+            let (_, reply) = json_request(
+                &app,
+                "POST",
+                "/api/v1/auth/pairing-code/start",
+                json!({"slot":code.slot(),"message":message}),
+            )
+            .await;
+            let agreement = device
+                .finish(reply["message"].as_str().unwrap(), seen)
+                .unwrap();
+            let (status, body) = json_request(
+                &app,
+                "POST",
+                "/api/v1/auth/pairing-code/finish",
+                json!({"exchange":reply["exchange"],"proof":agreement.device_proof()}),
+            )
+            .await;
+            (agreement, status, body)
+        };
+        // More tries than a code has, from a forwarded port and through a
+        // proxy: refused, and none of the code's guesses are spent.
+        for (peer, proxied) in [([203, 0, 113, 7], false), ([127, 0, 0, 1], true)] {
+            for path in ["start", "finish"].repeat(crate::pairing_codes::MAX_ATTEMPTS) {
+                let (_, message) = Device::start(&code);
+                let body = if path == "start" {
+                    json!({"slot":code.slot(),"message":message})
+                } else {
+                    json!({"exchange":"any","proof":"00"})
+                };
+                let mut request = Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/auth/pairing-code/{path}"))
+                    .header("content-type", "application/json")
+                    .extension(ConnectInfo(SocketAddr::from((peer, 42_000))));
+                if proxied {
+                    request = request.header("x-forwarded-for", "203.0.113.7");
+                }
+                let response = app
+                    .clone()
+                    .oneshot(request.body(Body::from(body.to_string())).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            }
+        }
+
+        let (_, status, body) = exchange(&"cd".repeat(32)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "pairing_code_refused");
+
+        let (agreement, status, body) = exchange(&certificate).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            agreement
+                .verify_host(body["proof"].as_str().unwrap())
+                .is_ok()
+        );
+        let id = body["pairing_id"].as_str().unwrap();
+        let (status, claimed) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v1/auth/pairings/{id}/claim"),
+            json!({"code":body["code"],"client_name":"Laptop"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{claimed}");
+        assert_eq!(claimed["client"]["name"], "Laptop");
+        let (status, _) = json_request(
+            &app,
+            "POST",
+            "/api/v1/auth/pairing-code/start",
+            json!({"slot":code.slot(),"message":"00"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a claimed code is gone");
     }
 
     #[tokio::test]

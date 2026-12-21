@@ -123,6 +123,8 @@ pub enum Action {
     Profile(String, Value, Value),
     Voice(crate::domains::voice::types::VoiceAction),
     CheckInvite(String),
+    /// A short typed code, and the origins its host may be at.
+    CheckCode(String, Vec<String>),
     Claim(Value, bool),
     Reconnect(String),
     Access(bool),
@@ -182,6 +184,8 @@ pub enum Action {
     Install(String),
     ConfirmModel(Option<String>),
     Load(String),
+    /// Stop loading this model. The host keeps loading it otherwise.
+    CancelLoad(String),
     Unload,
     Memory(String),
     Pin(String, bool),

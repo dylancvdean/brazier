@@ -53,14 +53,14 @@ register_domains! {
             Page::Archives(_), Page::Knowledge, Page::Runtimes, Page::Discover, Page::Files(_)],
         actions: [Action::Profile(..), Action::Build(_), Action::CancelBuild(_), Action::Bundle(_),
             Action::Recommended(..), Action::FindKnowledge(_), Action::InstallArchive(..),
-            Action::Search(..), Action::Download(..), Action::Transfer(..), Action::Load(_),
+            Action::Search(..), Action::Download(..), Action::Transfer(..), Action::Load(_), Action::CancelLoad(_),
             Action::ConfirmModel(_), Action::Unload, Action::Runtime(..), Action::Install(_), Action::ModelManage(_),
             #[cfg(voice_enabled)] Action::Snapshot(..)]
     },
     platform => {
         pages: [Page::Host, Page::Devices, Page::Users, Page::Updates, Page::Preferences(_),
             Page::Customization, Page::Modes, Page::Support],
-        actions: [Action::Configure(_), Action::CheckInvite(_), Action::Claim(..),
+        actions: [Action::Configure(_), Action::CheckInvite(_), Action::CheckCode(..), Action::Claim(..),
             Action::Reconnect(_), Action::Forget(_), Action::SetModes(_), Action::SupportBundle(_),
             Action::Access(_), Action::RepairDevices, Action::Invite(_), Action::Revoke(..), Action::EditUser(..),
             Action::IssueKey(_), Action::AddUser(_), Action::RenameHost(_), Action::RenameUser(..),

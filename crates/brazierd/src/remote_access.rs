@@ -24,6 +24,8 @@ use crate::{db::Database, local_daemon::DiscoveryPublisher, tls};
 
 pub const DEFAULT_PORT: u16 = 7614;
 const STATE_FILE: &str = "remote-access.json";
+/// Told whenever the listener for other devices opens, closes or changes.
+pub(crate) static LISTENER_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Saved {
@@ -709,6 +711,7 @@ impl RemoteAccess {
     }
 
     async fn republish(&self) {
+        LISTENER_CHANGED.notify_one();
         let Some(discovery) = &self.discovery else {
             return;
         };

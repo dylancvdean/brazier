@@ -1074,6 +1074,16 @@ impl Desktop {
                         .border_color(cx.theme().primary.opacity(0.25))
                         .child(crate::ember::spinner(cx))
                         .child(div().flex_1().min_w_0().text_size(px(12.5)).child(label))
+                        .when(matches!(self.model_operation, Some(Command::Load(_))), |d| {
+                            d.child(
+                                control("cancel-model-load", "Cancel", false, cx)
+                                    .disabled(self.model_load.stopping && self.model_load.next.is_none())
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.cancel_model_load();
+                                        cx.notify();
+                                    })),
+                            )
+                        })
                 ))
             })
             .child(self.composer(window, cx))
@@ -1089,7 +1099,13 @@ impl Desktop {
     fn chat_loading_label(&self) -> Option<String> {
         match &self.model_operation {
             Some(Command::Load(id)) => {
-                Some(format!("Preparing {}…", crate::domains::models::picker_name(id)))
+                let name = crate::domains::models::picker_name;
+                Some(match (&self.model_load.next, &self.model_load.message) {
+                    (Some((next, _)), _) => format!("Switching to {}…", name(next)),
+                    _ if self.model_load.stopping => format!("Stopping {}…", name(id)),
+                    (_, Some(message)) => format!("{} · {message}", name(id)),
+                    _ => format!("Preparing {}…", name(id)),
+                })
             }
             Some(Command::Unload) => Some("Unloading model…".into()),
             _ if self.streaming_here() && !self.stopping => self.chat_load.clone(),
@@ -1609,7 +1625,7 @@ impl Desktop {
             format!("{name}\n{model} · Loaded")
         };
         let disabled = self.busy || !self.can_manage()
-            || self.streaming || self.model_operation.is_some()
+            || self.streaming || matches!(self.model_operation, Some(Command::Unload))
             || matches!(self.page, Page::Agent(_)) && !self.can_change_agent_model();
         let residency_dot = (!empty && !loading).then(|| {
             div()

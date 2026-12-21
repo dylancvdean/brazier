@@ -172,6 +172,7 @@ impl Job {
                 A::Claim(..)
                 | A::Reconnect(_)
                 | A::CheckInvite(_)
+                | A::CheckCode(..)
                 | A::Forget(_)
                 | A::Configure(_)
                 | A::Profile(..) => JobKind::Exclusive,
@@ -274,6 +275,7 @@ fn action_key(action: &crate::workspace::Action) -> String {
         A::Download(kind, id) => format!("download:{kind}:{id}"),
         A::Transfer(src, dst) => format!("transfer:{src}:{dst}"),
         A::Configure(_) => "configure".into(),
+        A::CancelLoad(_) => "cancel-load".into(),
         _ => "work".into(),
     }
 }
@@ -289,6 +291,8 @@ pub enum TranscriptTarget {
 pub enum Event {
     Downloads(Vec<Value>),
     ModelResidency(Value),
+    /// What the host is doing for the model load in progress.
+    ModelProgress(String),
     Invitation(Value, std::sync::Arc<gpui_kit::Image>),
     Devices(Value),
     SupportBundleSaved(std::path::PathBuf),
@@ -2644,6 +2648,7 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                     crate::workspace::Action::Claim(..)
                         | crate::workspace::Action::Reconnect(_)
                         | crate::workspace::Action::CheckInvite(_)
+                        | crate::workspace::Action::CheckCode(..)
                 )
         );
         let exclusive_kind = job.kind();
@@ -2700,6 +2705,13 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                 }
                 Job::Work(Action::CheckInvite(raw)) => {
                     let data = crate::pairing::preview(raw).await?;
+                    events.unbounded_send(Event::Panel(Page::Host, data, String::new()))?;
+                    return Ok(());
+                }
+                Job::Work(Action::CheckCode(code, origins)) => {
+                    let code = brazier_protocol::pairing_code::Code::parse(code)
+                        .context("Enter the 9-digit code shown on the host")?;
+                    let data = crate::pairing::preview_code(&code, origins).await?;
                     events.unbounded_send(Event::Panel(Page::Host, data, String::new()))?;
                     return Ok(());
                 }

@@ -1,6 +1,10 @@
 //! The sidebar sheet and Manage pages use the same connection forms. Keep their
 //! server responses separate from the chat, model or agent panel under the sheet.
 use super::*;
+use brazier_protocol::{
+    nearby::{Browser, Host as Nearby},
+    pairing_code::Code,
+};
 use pairing::{Connection, Invitation, Profile, Route, remaining};
 use std::sync::Arc;
 
@@ -27,6 +31,12 @@ pub struct Connections {
     editing_profile: Option<Profile>,
     allow_private_http: bool,
     code: Entity<InputState>,
+    /// Where the typed code is from, when the host is not found by itself.
+    host_address: Entity<InputState>,
+    /// Hosts with an invitation waiting, while the Pair form is open.
+    pub(crate) nearby: Vec<Nearby>,
+    nearby_choice: Option<String>,
+    search: Option<Task<()>>,
     pub review: Value,
     device: Entity<InputState>,
     address: Entity<InputState>,
@@ -72,6 +82,21 @@ fn input(label: &'static str, field: &Entity<InputState>, cx: &App) -> Div {
 
 impl Connections {
     pub fn new(w: &mut Window, cx: &mut Context<Desktop>) -> Self {
+        let code = cx.new(|cx| {
+            InputState::new(w, cx).placeholder("Code from the host, such as 123-456-789")
+        });
+        cx.subscribe_in(&code, w, |v, code, event: &InputEvent, w, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                v.review_invitation(cx);
+            } else if matches!(event, InputEvent::Change) {
+                // A pasted invitation carries a longer secret than the short
+                // code on the host's screen, so do not show it.
+                let secret = code.read(cx).value().len() > 24;
+                code.update(cx, |s, cx| s.set_masked(secret, w, cx));
+            }
+            cx.notify();
+        })
+        .detach();
         let mut field = |label: &'static str, secret: bool| {
             let input = cx.new(|cx| InputState::new(w, cx).masked(secret).placeholder(label));
             cx.subscribe(&input, |_, _, _: &InputEvent, cx| cx.notify())
@@ -87,7 +112,11 @@ impl Connections {
             editing: None,
             editing_profile: None,
             allow_private_http: false,
-            code: field("Paste a one-time pairing invitation", true),
+            code,
+            host_address: field("Only if it is not listed, such as 192.168.1.20", false),
+            nearby: Vec::new(),
+            nearby_choice: None,
+            search: None,
             review: Value::Null,
             device: field("Device name (optional)", false),
             address: field("https://host.example", false),
@@ -168,6 +197,18 @@ impl Connections {
         self.name.read(cx).focus_handle(cx).focus(w, cx);
     }
 
+    /// The host a typed code is for: the chosen one, or the only one.
+    fn nearby_host(&self) -> Option<&Nearby> {
+        match &self.nearby_choice {
+            Some(id) => self.nearby.iter().find(|host| host.instance_id == *id),
+            None => None,
+        }
+        .or(match self.nearby.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        })
+    }
+
     fn device_allowed_scopes(&self) -> Option<Vec<&'static str>> {
         let scopes = self.devices["session"]["access"]["allowed_scopes"].as_array()?;
         Some(
@@ -213,6 +254,134 @@ impl Desktop {
         } else {
             self.page == Page::Devices
         }
+    }
+
+    /// Watch the network for hosts with an invitation waiting, only for as
+    /// long as the form that lists them is on screen.
+    pub fn watch_nearby_hosts(&mut self, cx: &mut Context<Self>) {
+        let c = &mut self.connections;
+        let wanted = c.tab == Tab::Pair
+            && !c.review.is_object()
+            && (self.picker == Some(Picker::Connections) || self.page == Page::Host);
+        if !wanted {
+            c.search = None;
+            c.nearby.clear();
+            return;
+        }
+        // Tests must not depend on what is on the network around them.
+        if c.search.is_some() || cfg!(test) {
+            return;
+        }
+        let Ok(mut browser) = Browser::new() else {
+            return;
+        };
+        c.search = Some(cx.spawn(async move |view, cx| {
+            while let Some(hosts) = browser.changed().await {
+                let shown = view.update(cx, |v, cx| {
+                    v.connections.nearby = hosts
+                        .into_iter()
+                        .filter(|host| host.pairing_name.is_some())
+                        .collect();
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+
+    fn review_invitation(&mut self, cx: &mut Context<Self>) {
+        let c = &mut self.connections;
+        let entered = value(&c.code, cx);
+        if self.busy || entered.is_empty() {
+            return;
+        }
+        c.error = None;
+        let address = value(&c.host_address, cx);
+        let command = if Code::parse(&entered).is_some() {
+            let origins = if address.is_empty() {
+                c.nearby_host()
+                    .map(|host| host.origins.clone())
+                    .ok_or_else(|| {
+                        if c.nearby.is_empty() {
+                            "No host found yet. Create the invitation on the host first, or enter the host’s address."
+                        } else {
+                            "Choose the host that shows this code."
+                        }
+                        .to_owned()
+                    })
+            } else {
+                crate::pairing::typed_origin(&address)
+                    .map(|origin| vec![origin])
+                    .map_err(|error| format!("{error:#}"))
+            };
+            origins.map(|origins| Command::CheckCode(entered, origins))
+        } else if entered
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '-' || c.is_whitespace())
+        {
+            Err("The code has 9 digits. Check it on the host.".to_owned())
+        } else {
+            Ok(Command::CheckInvite(entered))
+        };
+        match command {
+            Ok(command) => self.start(Job::Work(command)),
+            Err(error) => c.error = Some(error),
+        }
+        cx.notify();
+    }
+
+    /// Where a typed code goes: nearby hosts first, an address for the rest.
+    fn nearby_hosts(&self, cx: &Context<Self>) -> Div {
+        let c = &self.connections;
+        let typed = !value(&c.host_address, cx).is_empty();
+        let chosen = c
+            .nearby_host()
+            .filter(|_| !typed)
+            .map(|host| host.instance_id.as_str());
+        let mut list = column().gap_1();
+        for (i, host) in c.nearby.iter().enumerate() {
+            let id = host.instance_id.clone();
+            let name = host.pairing_name.clone().unwrap_or_default();
+            let address = host.origins.first().cloned().unwrap_or_default();
+            let selected = chosen == Some(id.as_str());
+            list = list.child(
+                control(
+                    ("nearby-host", i),
+                    format!("{name} · {}", address.trim_start_matches("https://")),
+                    selected,
+                    cx,
+                )
+                .icon(if selected {
+                    Glyph::CircleCheck
+                } else {
+                    Glyph::Cloud
+                })
+                .toggled(selected)
+                .disabled(self.busy)
+                .on_click(cx.listener(move |v, _, w, cx| {
+                    let c = &mut v.connections;
+                    c.nearby_choice = Some(id.clone());
+                    c.error = None;
+                    c.host_address.update(cx, |s, cx| s.set_value("", w, cx));
+                    c.code.read(cx).focus_handle(cx).focus(w, cx);
+                    cx.notify();
+                })),
+            );
+        }
+        column()
+            .gap_2()
+            .child(caption(
+                match c.nearby.len() {
+                    0 => "Looking for hosts with an invitation waiting on this network…",
+                    1 => "Found on this network",
+                    _ => "Choose the host that shows the code",
+                },
+                cx,
+            ))
+            .when(!c.nearby.is_empty(), |d| d.child(list))
+            .child(input("Host address", &c.host_address, cx))
     }
 
     pub fn profile_actions(
@@ -292,6 +461,7 @@ impl Desktop {
                             Tab::Pair => v.connections.code.read(cx).focus_handle(cx).focus(w, cx),
                             Tab::Invite => v.start(Job::Work(Command::Visit(Page::Devices))),
                         }
+                        v.watch_nearby_hosts(cx);
                         cx.notify();
                     })),
             );
@@ -508,17 +678,13 @@ impl Desktop {
                 }));
             let review = control("review-invite", "Review Invitation", true, cx)
                 .disabled(self.busy || value(&c.code, cx).is_empty())
-                .on_click(cx.listener(|v, _, _, cx| {
-                    v.start(Job::Work(Command::CheckInvite(value(
-                        &v.connections.code,
-                        cx,
-                    ))));
-                    cx.notify();
-                }));
+                .on_click(cx.listener(|v, _, _, cx| v.review_invitation(cx)));
+            let pasted = value(&c.code, cx).len() > 24;
             section_card(cx)
                 .child(heading("Pair with a Host"))
-                .child("Use an invitation from a trusted host. Review sends the one-time code to that host to check its identity and permissions.")
-                .child(crate::ember::field(&c.code, cx))
+                .child("On the other computer, open Connections → Invite Devices and create an invitation. Then enter the code it shows, or paste the full invitation.")
+                .child(crate::ember::field(&c.code, cx).aria_label("Pairing code"))
+                .when(!pasted, |d| d.child(self.nearby_hosts(cx)))
                 .child(actions.child(paste).child(review))
         } else {
             let expires_at = review["pairing"]["expires_at"]
@@ -729,13 +895,29 @@ impl Desktop {
             ));
         }
         if let Some((invite, image)) = &c.invite {
-            let encoded = format!("brazier-pairing:{invite}");
+            let encoded = crate::pairing::encode(invite);
+            let short_code = text(&invite["shortCode"]);
             let seconds = seconds_left(&invite["expiresAt"]);
             if seconds > 0 {
                 body=body.child(heading("Scan with the Other Device"))
                     .child(row().gap_3().child(img(image.clone()).size(px(210.)).flex_shrink_0())
                         .child(column().gap_2().flex_1().min_w_0()
-                            .child(div().truncate().child(text(&invite["origin"])))
+                            .when(!short_code.is_empty(), |d| {
+                                d.child(caption("Or type this code on the other computer", cx))
+                                    .child(
+                                        div()
+                                            .id("pairing-code")
+                                            .role(Role::Status)
+                                            .aria_label(format!("Pairing code {short_code}"))
+                                            .text_size(px(28.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(short_code.clone()),
+                                    )
+                            })
+                            .child(div().truncate().child(
+                                // As it is typed on the other computer.
+                                text(&invite["origin"]).trim_start_matches("https://").to_owned(),
+                            ))
                             .child(caption(format!("Expires in {}m {}s",seconds/60,seconds%60),cx))
                             .child(
                                 crate::ember::copy_button(
@@ -748,7 +930,7 @@ impl Desktop {
                                 )
                                 .map(|b| crate::ember::accent_tint(b, cx)),
                             )
-                            .child("Open Connections → Pair on the other device. Keep this invitation private.")));
+                            .child("On the other device, open Connections → Pair. Keep this invitation private.")));
             }
             if let Some(reach) = invite.get("previewReachability").filter(|r| r.is_object()) {
                 if let Some(advice) = reach["advice"].as_str().filter(|a| !a.is_empty()) {

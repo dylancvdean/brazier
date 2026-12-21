@@ -451,7 +451,7 @@ impl Desktop {
                             .flex_wrap()
                             .when(loading_this, |r| {
                                 r.child(crate::ember::badge(
-                                    "Loading…",
+                                    self.model_load.message.clone().unwrap_or_else(|| "Loading…".into()),
                                     crate::ember::Tone::Info,
                                     cx,
                                 ))

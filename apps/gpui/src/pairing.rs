@@ -5,6 +5,10 @@ use crate::{
     session::text,
 };
 use anyhow::{Context, Result, ensure};
+use brazier_protocol::{
+    nearby::Browser,
+    pairing_code::{Code, Device},
+};
 use reqwest::{Client, Method};
 use rustls::{
     DigitallySignedStruct, SignatureScheme,
@@ -16,12 +20,18 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::{
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+/// Which self-signed certificate to accept.
 #[derive(Debug)]
-struct Leaf([u8; 32]);
+enum Leaf {
+    Pinned([u8; 32]),
+    /// Whichever the host shows first, then only that one. Used before a typed
+    /// code is checked, which is what proves the certificate is the host's.
+    First(Arc<OnceLock<[u8; 32]>>),
+}
 impl ServerCertVerifier for Leaf {
     fn verify_server_cert(
         &self,
@@ -31,7 +41,12 @@ impl ServerCertVerifier for Leaf {
         _: &[u8],
         _: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        if Sha256::digest(leaf).as_slice() != self.0 {
+        let seen: [u8; 32] = Sha256::digest(leaf).into();
+        let expected = match self {
+            Self::Pinned(hash) => hash,
+            Self::First(first) => first.get_or_init(|| seen),
+        };
+        if seen != *expected {
             return Err(rustls::Error::General("Brazier certificate changed".into()));
         }
         Ok(ServerCertVerified::assertion())
@@ -70,20 +85,27 @@ impl ServerCertVerifier for Leaf {
 }
 
 fn client(pin: &Value) -> Result<Client> {
+    if pin.is_null() {
+        return client_trusting(None);
+    }
+    let mut hash = [0; 32];
+    hex::decode_to_slice(pin.as_str().context("Invalid certificate pin")?, &mut hash)?;
+    client_trusting(Some(Leaf::Pinned(hash)))
+}
+
+fn client_trusting(leaf: Option<Leaf>) -> Result<Client> {
     let mut builder = Client::builder()
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10));
-    if !pin.is_null() {
-        let mut hash = [0; 32];
-        hex::decode_to_slice(pin.as_str().context("Invalid certificate pin")?, &mut hash)?;
+    if let Some(leaf) = leaf {
         let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
             crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Leaf(hash)))
+        .with_custom_certificate_verifier(Arc::new(leaf))
         .with_no_client_auth();
         builder = builder.use_preconfigured_tls(tls);
     }
@@ -145,6 +167,8 @@ fn manual_client(origin: &str, pin: &Value) -> Result<Client> {
     client(pin)
 }
 const PAIRS: &str = "/api/v1/auth/pairings";
+/// Reserved ID that answers with the host's identity instead of an invitation.
+const PROBE: &str = "00000000-0000-0000-0000-000000000000";
 fn validate(invite: &Value) -> Result<String> {
     let id_ok = |v: &Value| {
         v.as_str().is_some_and(|s| {
@@ -188,6 +212,123 @@ pub async fn preview(input: &str) -> Result<Value> {
         "Unexpected pairing response"
     );
     Ok(json!({"invite":invite,"preview":data,"origin":origin}))
+}
+
+const HOST_PORT: u16 = 7614;
+
+/// The origin meant by an address someone typed, such as `192.168.1.20`.
+pub fn typed_origin(input: &str) -> Result<String> {
+    let input = input.trim().trim_end_matches('/');
+    if input.contains("://") {
+        return remote_origin(input);
+    }
+    let mut url = reqwest::Url::parse(&format!("https://{input}"))
+        .map_err(|_| anyhow::anyhow!("Enter the host’s address, such as 192.168.1.20"))?;
+    // `Url` drops an explicit :443, so look at what was typed.
+    if url.port().is_none() && !input.ends_with(":443") {
+        url.set_port(Some(HOST_PORT))
+            .map_err(|()| anyhow::anyhow!("Enter the host’s address, such as 192.168.1.20"))?;
+    }
+    remote_origin(url.as_str())
+}
+
+/// Exchange a short code for the host's full invitation, then preview it. The
+/// code itself never leaves this computer; the host proves it knew it too.
+pub async fn preview_code(code: &Code, origins: &[String]) -> Result<Value> {
+    ensure!(!origins.is_empty(), "Choose a host or enter its address");
+    // A host can have several addresses and this computer may reach only some.
+    // Asking who is there costs none of the code's few tries.
+    let probes = origins.iter().map(|origin| {
+        Box::pin(async move {
+            let seen = Arc::new(OnceLock::new());
+            let client = client_trusting(Some(Leaf::First(seen.clone())))?;
+            checked(
+                client
+                    .post(format!("{origin}{PAIRS}/{PROBE}/preview"))
+                    .timeout(Duration::from_secs(8))
+                    .json(&json!({"code":""})),
+            )
+            .await?;
+            let certificate = seen.get().context("The host showed no certificate")?;
+            anyhow::Ok((origin.clone(), client, hex::encode(certificate)))
+        })
+    });
+    let ((origin, client, certificate), _) = futures::future::select_ok(probes).await.context(
+        if cfg!(target_os = "macos") {
+            "Could not reach that host. Check that both computers are on the same network, the host’s firewall allows Brazier, and System Settings > Privacy & Security > Local Network allows it on this Mac"
+        } else {
+            "Could not reach that host. Check that both computers are on the same network and the host’s firewall allows Brazier"
+        },
+    )?;
+    let post = |step: &str, body: Value| {
+        checked(
+            client
+                .post(format!("{origin}/api/v1/auth/pairing-code/{step}"))
+                .timeout(Duration::from_secs(15))
+                .json(&body),
+        )
+    };
+    let (device, message) = Device::start(code);
+    let reply = post("start", json!({"slot":code.slot(),"message":message}))
+        .await
+        .map_err(code_error)?
+        .json::<Value>()
+        .await?;
+    let agreement = device.finish(&text(&reply["message"]), &certificate)?;
+    let found = post(
+        "finish",
+        json!({"exchange":reply["exchange"],"proof":agreement.device_proof()}),
+    )
+    .await
+    .map_err(code_error)?
+    .json::<Value>()
+    .await?;
+    agreement.verify_host(&text(&found["proof"]))?;
+    preview(&encode(&json!({
+        "version": 1, "origin": origin, "pairingId": found["pairing_id"],
+        "code": found["code"], "scopes": found["scopes"],
+        "expiresAt": found["expires_at"], "certificateSha256": certificate,
+    })))
+    .await
+}
+
+/// Say what to do about a refused code, not which HTTP status refused it.
+fn code_error(error: anyhow::Error) -> anyhow::Error {
+    let detail = format!("{error:#}");
+    if detail.contains("That code was not accepted") {
+        anyhow::anyhow!(
+            "That code was not accepted. Check the digits, or create a new invitation on the host."
+        )
+    } else if detail.contains("Typed codes work only") {
+        anyhow::anyhow!(
+            "Typed codes work only on the same network or over Tailscale. Copy the full invitation from the host and paste it here instead."
+        )
+    } else if detail.starts_with("404") || detail.starts_with("401") {
+        anyhow::anyhow!(
+            "That host runs an older Brazier without typed codes. Update it, or paste its full invitation."
+        )
+    } else {
+        error
+    }
+}
+
+/// The text behind the QR code and Copy Invitation. Only what the receiving
+/// device needs: every extra field makes the QR code denser and harder to scan.
+pub fn encode(invite: &Value) -> String {
+    let fields: serde_json::Map<_, _> = [
+        "version",
+        "origin",
+        "hostName",
+        "pairingId",
+        "code",
+        "scopes",
+        "expiresAt",
+        "certificateSha256",
+    ]
+    .into_iter()
+    .filter_map(|key| Some((key.to_owned(), invite.get(key)?.clone())))
+    .collect();
+    format!("brazier-pairing:{}", Value::Object(fields))
 }
 
 /// Only public profile information crosses into GPUI. The ID distinguishes
@@ -698,21 +839,114 @@ pub async fn connect(form: &Connection) -> Result<Connected> {
     })
 }
 
+/// How long the saved address may stay silent before looking elsewhere too.
+const MOVED_AFTER: Duration = Duration::from_millis(1500);
+const SEARCH_FOR: Duration = Duration::from_secs(6);
+
 pub async fn reconnect(id: &str) -> Result<Connected> {
-    let p = lookup(id).await?;
-    let profile = Profile::from_shared(&p).context("Invalid host profile")?;
-    let (candidate, _) = Daemon::verified(
-        manual_client(&profile.origin, &p["certificateSha256"])?,
-        profile.origin.clone(),
-        text(&p["apiKey"]),
-        p["daemonInstanceId"].as_str(),
-    )
-    .await?;
+    let saved = lookup(id).await?;
+    let mut profile = Profile::from_shared(&saved).context("Invalid host profile")?;
+    let (daemon, origin) = locate(&saved, &profile.origin).await?;
+    if origin != profile.origin {
+        // The next connection searches again if this cannot be stored.
+        if let Err(error) = moved(id, &profile.origin, &origin).await {
+            eprintln!("Could not save the host's new address: {error:#}");
+        }
+        profile.origin = origin;
+    }
     Ok(Connected {
-        daemon: candidate,
+        daemon,
         profile: Some(profile),
         warning: None,
     })
+}
+
+/// Store a new address, unless the profile was edited or forgotten meanwhile.
+async fn moved(id: &str, from: &str, to: &str) -> Result<()> {
+    let mut saved = lookup(id).await?;
+    if saved["baseUrl"] == from {
+        saved["baseUrl"] = json!(to);
+        shared(json!({"operation":"save","profile":saved})).await?;
+    }
+    Ok(())
+}
+
+/// The host at its saved address, or wherever it is on this network now.
+async fn locate(saved: &Value, origin: &str) -> Result<(Daemon, String)> {
+    use futures::future::{Either, select};
+    let direct = async {
+        Daemon::verified(
+            manual_client(origin, &saved["certificateSha256"])?,
+            origin.to_owned(),
+            text(&saved["apiKey"]),
+            saved["daemonInstanceId"].as_str(),
+        )
+        .await
+        .map(|(daemon, _)| (daemon, origin.to_owned()))
+    };
+    let search = async {
+        tokio::time::sleep(MOVED_AFTER).await;
+        find_moved(saved).await
+    };
+    // Slow is not gone: whichever answers first wins.
+    match select(Box::pin(direct), Box::pin(search)).await {
+        Either::Left((Err(error), _)) if unreachable(&error) => {
+            find_moved(saved).await.ok_or(error)
+        }
+        Either::Left((result, _)) => result,
+        Either::Right((Some(found), _)) => Ok(found),
+        Either::Right((None, direct)) => direct.await,
+    }
+}
+
+/// Nothing there, or something that is not the host this computer paired with.
+fn unreachable(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<reqwest::Error>()
+        .is_some_and(|e| e.is_connect() || e.is_timeout())
+}
+
+/// A paired host whose address changed, found by its instance ID. The saved
+/// certificate must match before the credential is sent, so another machine
+/// announcing the same ID learns nothing. Hosts without a pinned certificate
+/// are reached by name or proxy and do not move this way.
+async fn find_moved(profile: &Value) -> Option<(Daemon, String)> {
+    let instance = profile["daemonInstanceId"].as_str()?;
+    let pin = &profile["certificateSha256"];
+    pin.as_str().filter(|pin| !pin.is_empty())?;
+    let saved = profile["baseUrl"].as_str().unwrap_or_default();
+    let mut browser = Browser::new().ok()?;
+    let search = async {
+        loop {
+            let hosts = browser.changed().await?;
+            let attempts: Vec<_> = hosts
+                .into_iter()
+                .filter(|host| host.instance_id == instance)
+                .flat_map(|host| host.origins)
+                .filter(|origin| origin != saved)
+                .filter_map(|origin| {
+                    let client = client(pin).ok()?;
+                    Some(Box::pin(async move {
+                        Daemon::verified(
+                            client,
+                            origin.clone(),
+                            text(&profile["apiKey"]),
+                            Some(instance),
+                        )
+                        .await
+                        .map(|(daemon, _)| (daemon, origin))
+                    }))
+                })
+                .collect();
+            if attempts.is_empty() {
+                continue;
+            }
+            if let Ok((found, _)) = futures::future::select_ok(attempts).await {
+                return Some(found);
+            }
+        }
+    };
+    tokio::time::timeout(SEARCH_FOR, search).await.ok()?
 }
 
 pub const USERS: &str = "/api/v1/auth/users";
@@ -887,9 +1121,7 @@ pub async fn invite(api: &Daemon, form: Invitation) -> Result<Value> {
     // Prove the advertised endpoint reaches this daemon before issuing any code.
     let probe = checked(
         client(&pin)?
-            .post(format!(
-                "{origin}{PAIRS}/00000000-0000-0000-0000-000000000000/preview"
-            ))
+            .post(format!("{origin}{PAIRS}/{PROBE}/preview"))
             .timeout(Duration::from_secs(10))
             .json(&json!({"code":""})),
     )
@@ -921,7 +1153,9 @@ pub async fn invite(api: &Daemon, form: Invitation) -> Result<Value> {
         "expiresAt": p["expires_at"], "certificateSha256": pin,
         "previewReachability": created["previewReachability"].clone(),
         "warnings": created["warnings"].clone(),
-        "dataScope": created["data_scope"].clone()
+        "dataScope": created["data_scope"].clone(),
+        // Proves the host's own certificate, so it is no use behind a proxy.
+        "shortCode": if pin.is_null() { Value::Null } else { created["short_code"].clone() }
     });
     validate(&invite)?;
     Ok(invite)
@@ -997,6 +1231,113 @@ pub async fn scan_qr() -> Option<String> {
 mod tests {
     use super::*;
 
+    /// A host with its own data and port: an installed Brazier may hold the
+    /// usual one. Returns it with its instance ID and an invitation.
+    async fn live_host(dir: &std::path::Path) -> Result<(tokio::process::Child, Daemon, Value)> {
+        let bin = std::env::current_exe()?
+            .ancestors()
+            .map(|dir| dir.join(format!("brazierd{}", std::env::consts::EXE_SUFFIX)))
+            .find(|path| path.is_file())
+            .context("Build brazierd first")?;
+        let port = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port();
+        let child = tokio::process::Command::new(bin)
+            .args(["--service", "--host", "0.0.0.0", "--port"])
+            .arg(port.to_string())
+            .arg("--data-dir")
+            .arg(dir)
+            .env("BRAZIER_API_KEY", "live-test-owner")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        for _ in 0..100 {
+            let origin = format!("http://127.0.0.1:{port}");
+            match Daemon::verified(Client::new(), origin, "live-test-owner".into(), None).await {
+                Ok((host, info)) => {
+                    let mut created = checked(
+                        host.request(Method::POST, PAIRS)
+                            .json(&json!({"client_name":"Live test","scopes":["inference"]})),
+                    )
+                    .await?
+                    .json::<Value>()
+                    .await?;
+                    created["instance"] = info["instance_id"].clone();
+                    return Ok((child, host, created));
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+        anyhow::bail!("The host did not start")
+    }
+
+    #[tokio::test]
+    #[ignore = "requires built brazierd and loopback"]
+    async fn a_typed_code_pairs_with_a_live_host_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (_child, api, created) = live_host(dir.path()).await?;
+        let shown = text(&created["short_code"]);
+        let last = if shown.ends_with('1') { "2" } else { "1" };
+        let wrong = Code::parse(&format!("{}{last}", &shown[..shown.len() - 1])).unwrap();
+        let live = api.origin().replace("http://", "https://");
+        // One dead address among the host's must not hold up the rest.
+        let origins = ["https://127.0.0.1:1".to_owned(), live.clone()];
+        let refused = preview_code(&wrong, &origins).await.unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("not accepted"),
+            "{refused:#}"
+        );
+        let code = Code::parse(&shown).context("No code")?;
+        let review = preview_code(&code, &origins).await?;
+        assert_eq!(review["invite"]["pairingId"], created["pairing"]["id"]);
+        let connected = claim(review.clone(), false).await?;
+        assert_eq!(connected.daemon.origin(), live);
+        assert!(claim(review, false).await.is_err());
+        assert!(preview_code(&code, &origins).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires built brazierd and permission to use the local network"]
+    async fn a_live_host_is_discovered_and_found_again_after_moving() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (_child, _api, created) = live_host(dir.path()).await?;
+        let instance = text(&created["instance"]);
+        let mut browser = Browser::new()?;
+        let host = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let hosts = browser.changed().await.context("The search ended")?;
+                if let Some(host) = hosts
+                    .into_iter()
+                    .find(|host| host.instance_id == instance && host.pairing_name.is_some())
+                {
+                    return anyhow::Ok(host);
+                }
+            }
+        })
+        .await
+        .context("Not found. May this process use the local network?")??;
+        let code = Code::parse(&text(&created["short_code"])).context("No code")?;
+        let review = preview_code(&code, &host.origins).await?;
+        let mut saved = json!({
+            "daemonInstanceId":instance,"apiKey":"live-test-owner",
+            "certificateSha256":review["invite"]["certificateSha256"],
+            "baseUrl":"https://127.0.0.1:1"
+        });
+        // Refused at once, and never answering at all.
+        for gone in ["https://127.0.0.1:1", "https://192.0.2.1:7614"] {
+            let started = std::time::Instant::now();
+            let (_, origin) = locate(&saved, gone).await?;
+            println!("{gone}: found after {:?}", started.elapsed());
+            assert!(host.origins.contains(&origin));
+        }
+        // Announcing the right ID is not enough without the right certificate.
+        saved["certificateSha256"] = json!("00".repeat(32));
+        assert!(locate(&saved, "https://127.0.0.1:1").await.is_err());
+        Ok(())
+    }
+
     #[test]
     fn generated_pairing_qr_can_be_imported() -> Result<()> {
         let invite = "brazier-pairing:test-invitation";
@@ -1006,6 +1347,38 @@ mod tests {
         assert_eq!(decode_qr(image)?, invite);
         assert!(decode_qr(image::GrayImage::new(32, 32)).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn a_typed_address_means_the_hosts_https_port() {
+        for (typed, origin) in [
+            (" 192.168.1.20 ", "https://192.168.1.20:7614"),
+            ("192.168.1.20:9000", "https://192.168.1.20:9000"),
+            ("studio.local/", "https://studio.local:7614"),
+            ("host.example:443", "https://host.example"),
+            ("https://host.example", "https://host.example"),
+        ] {
+            assert_eq!(typed_origin(typed).unwrap(), origin);
+        }
+        for bad in ["", "http://192.168.1.20", "me@host", "host/path", "a b"] {
+            assert!(typed_origin(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_shared_invitation_leaves_out_what_the_receiver_does_not_need() {
+        let invite = json!({
+            "version":1,"origin":"https://192.168.1.20:7614","pairingId":"id","code":"secret",
+            "expiresAt":4102444800u64,"shortCode":"123-456-789",
+            "previewReachability":{"addresses":[]},"dataScope":{},"warnings":[]
+        });
+        let encoded = encode(&invite);
+        let read: Value =
+            serde_json::from_str(encoded.strip_prefix("brazier-pairing:").unwrap()).unwrap();
+        assert!(validate(&read).is_ok());
+        for extra in ["shortCode", "previewReachability", "dataScope", "warnings"] {
+            assert!(read.get(extra).is_none(), "{extra}");
+        }
     }
 
     #[test]

@@ -142,6 +142,13 @@ struct ApiClientRow {
 }
 
 #[derive(FromRow)]
+struct AuthenticatedRow {
+    #[sqlx(flatten)]
+    client: ApiClientRow,
+    last_used_recently: i64,
+}
+
+#[derive(FromRow)]
 struct PairingRow {
     id: String,
     user_id: String,
@@ -596,8 +603,10 @@ impl Database {
         api_key: &str,
     ) -> anyhow::Result<Option<ApiClient>> {
         let token_hash = digest(api_key);
-        let row = sqlx::query_as::<_, ApiClientRow>(
-            r#"SELECT id, user_id, name, scopes_json, created_at, last_used_at, revoked_at
+        let row = sqlx::query_as::<_, AuthenticatedRow>(
+            r#"SELECT id, user_id, name, scopes_json, created_at, last_used_at, revoked_at,
+                      COALESCE(last_used_at BETWEEN datetime('now', '-60 seconds')
+                                                AND datetime('now'), 0) AS last_used_recently
                FROM api_clients WHERE token_hash = ? AND revoked_at IS NULL"#,
         )
         .bind(token_hash)
@@ -606,11 +615,16 @@ impl Database {
         let Some(row) = row else {
             return Ok(None);
         };
-        sqlx::query("UPDATE api_clients SET last_used_at = datetime('now') WHERE id = ?")
-            .bind(&row.id)
-            .execute(&self.pool)
-            .await?;
-        client_from_row(row).map(Some)
+        // Every request authenticates, and a write takes the database's only
+        // writer. Minutes are all anyone reads from this, so skip the write
+        // entirely until the recorded time is a minute old.
+        if row.last_used_recently == 0 {
+            sqlx::query("UPDATE api_clients SET last_used_at = datetime('now') WHERE id = ?")
+                .bind(&row.client.id)
+                .execute(&self.pool)
+                .await?;
+        }
+        client_from_row(row.client).map(Some)
     }
 
     pub async fn revoke_api_client(&self, id: &str) -> anyhow::Result<bool> {
@@ -692,6 +706,38 @@ mod tests {
             .await
             .unwrap();
         (dir, db)
+    }
+
+    #[tokio::test]
+    async fn a_busy_device_records_its_use_at_most_once_a_minute() {
+        let (_dir, db) = database().await;
+        let key = db.create_app_key("Script").await.unwrap();
+        let id = &key.client.id;
+        // What requests find recorded, and whether they should replace it.
+        for (recorded, replaced) in [
+            (None, true),
+            (Some("-30 seconds"), false),
+            (Some("-2 minutes"), true),
+            // The clock was set back since.
+            (Some("+1 day"), true),
+        ] {
+            sqlx::query("UPDATE api_clients SET last_used_at = datetime('now', ?) WHERE id = ?")
+                .bind(recorded)
+                .bind(id)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            let before = db.api_client(id).await.unwrap().unwrap().last_used_at;
+            assert!(
+                db.authenticate_api_client(&key.api_key)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            let after = db.api_client(id).await.unwrap().unwrap().last_used_at;
+            assert!(after.is_some());
+            assert_eq!(before != after, replaced, "{recorded:?}");
+        }
     }
 
     #[tokio::test]

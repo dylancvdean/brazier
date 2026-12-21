@@ -2194,30 +2194,9 @@ impl Runtime {
     ) -> anyhow::Result<()> {
         let _op_guard = self.llama_op.lock().await;
         let settings = self.settings.lock().await.clone();
-        let harmony = model_id
-            .map(crate::harmony::is_harmony_model)
-            .unwrap_or_else(|| {
-                crate::harmony::is_harmony_model(&model_path.to_string_lossy())
-                    || models_store::model_id_for_path(
-                        &models_store::gguf_root(&self.data_dir),
-                        model_path,
-                    )
-                    .is_ok_and(|id| crate::harmony::is_harmony_model(&id))
-            });
-        let loras: Vec<(PathBuf, f32)> = profile
-            .map(|profile| {
-                crate::model_settings::resolve_loras(
-                    &self.data_dir,
-                    &profile.loras,
-                    runtimes::ENGINE,
-                )
-                .into_iter()
-                .map(|lora| (lora.path, lora.scale))
-                .collect()
-            })
-            .unwrap_or_default();
-        let wanted_key =
-            llama::launch_key(&settings, profile, loras.clone(), harmony, Some(model_path));
+        let harmony = self.is_harmony(model_id, model_path);
+        let loras = self.llama_loras(profile);
+        let wanted_key = self.llama_launch_key(&settings, profile, model_id, model_path);
         // Hold the llama mutex across binary resolution + the start decision so
         // a concurrent `activate_binary` cannot swap `guard.binary` or stop
         // `guard.server` between the two locked regions. Binary download is the
@@ -3261,14 +3240,86 @@ impl Runtime {
         };
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
-            if let Err(error) = runtime
-                .prepare_with_recovery(&request, Some(tx.clone()), true)
-                .await
-            {
+            // Dropping the receiver stops the load, as it does for a reply.
+            let result = tokio::select! {
+                biased;
+                () = tx.closed() => return,
+                result = runtime.prepare_with_recovery(&request, Some(tx.clone()), true) => result,
+            };
+            if let Err(error) = result {
                 let _ = tx.send(Err(error)).await;
             }
         });
         Ok(rx)
+    }
+
+    /// Whether preparing this model would stop or replace the engine now
+    /// serving. Answers `true` when unsure, and never waits for a load.
+    pub async fn prepare_would_reload(&self, model_id: &str) -> bool {
+        let extra = self.extra_library_paths().await;
+        let (path, model_id) = match self.resolve_model(model_id, &extra) {
+            Ok((ActiveBackend::Remote { .. }, _)) => return false,
+            Ok((ActiveBackend::Llama { path, .. }, id)) => (PathBuf::from(path), id),
+            _ => return true,
+        };
+        let profile = crate::model_settings::load(&self.data_dir)
+            .text(&model_id)
+            .cloned();
+        let settings = self.settings.lock().await.clone();
+        let wanted = self.llama_launch_key(&settings, profile.as_ref(), Some(&model_id), &path);
+        let Ok(mut guard) = self.llama.try_lock() else {
+            return true;
+        };
+        !guard.server.as_mut().is_some_and(|server| {
+            server.model_path == path && server.launch_key == wanted && server.is_running()
+        })
+    }
+
+    fn llama_launch_key(
+        &self,
+        settings: &crate::runtime_settings::RuntimeSettings,
+        profile: Option<&crate::model_settings::TextProfile>,
+        model_id: Option<&str>,
+        model_path: &std::path::Path,
+    ) -> String {
+        llama::launch_key(
+            settings,
+            profile,
+            self.llama_loras(profile),
+            self.is_harmony(model_id, model_path),
+            Some(model_path),
+        )
+    }
+
+    fn llama_loras(
+        &self,
+        profile: Option<&crate::model_settings::TextProfile>,
+    ) -> Vec<(PathBuf, f32)> {
+        profile
+            .map(|profile| {
+                crate::model_settings::resolve_loras(
+                    &self.data_dir,
+                    &profile.loras,
+                    runtimes::ENGINE,
+                )
+                .into_iter()
+                .map(|lora| (lora.path, lora.scale))
+                .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn is_harmony(&self, model_id: Option<&str>, model_path: &std::path::Path) -> bool {
+        model_id
+            .map(crate::harmony::is_harmony_model)
+            .unwrap_or_else(|| {
+                crate::harmony::is_harmony_model(&model_path.to_string_lossy())
+                    || models_store::model_id_for_path(
+                        &models_store::gguf_root(&self.data_dir),
+                        model_path,
+                    )
+                    .is_ok_and(|id| crate::harmony::is_harmony_model(&id))
+            })
     }
 
     /// Stop the resident local chat model without shutting down the daemon or

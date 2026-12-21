@@ -16,7 +16,7 @@ async-stream.workspace = true
 axum.workspace = true
 brazier-agent = { path = "../brazier-agent", features = ["execution"] }
 brazier-formats = { path = "../brazier-formats" }
-brazier-protocol = { path = "../brazier-protocol", features = ["sqlx"] }
+brazier-protocol = { path = "../brazier-protocol", features = ["pairing", "sqlx"] }
 brazier-runtime = { path = "../brazier-runtime" }
 brazier-storage = { path = "../brazier-storage" }
 clap.workspace = true

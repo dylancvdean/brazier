@@ -290,6 +290,11 @@ export class DaemonError extends Error {
   }
 }
 
+/** Whether a refused load only needs the person to agree to interrupt their own running work. */
+export function interruptsRunningWork(cause: unknown): boolean {
+  return cause instanceof DaemonError && cause.status === 409 && cause.message.includes('interrupt running tasks');
+}
+
 /** The request never got an answer from the host. */
 export class UnreachableError extends DaemonError {
   /** Keeps the system's reason, which tells a refused certificate from a dead route. */
@@ -516,9 +521,13 @@ export function daemonClient(fetch: Request, credential: Credential) {
     async models(): Promise<Model[]> {
       return (await json<{ data: Model[] }>('/v1/models')).data.filter(isChatModel);
     },
-    /** `onWaiting` hears when the load is held behind another user's request, and when its turn comes. */
-    async prepare(modelId: string, signal?: AbortSignal, onWaiting?: (waiting: boolean) => void): Promise<unknown> {
-      const load = json('/api/v1/models/prepare', post({ model_id: modelId, mode: 'chat' }, signal));
+    /** `onWaiting` hears when the load is held behind another user's request, and when its turn comes.
+     *  `interrupt` agrees to stop this user's own running work; see `interruptsRunningWork`. */
+    async prepare(modelId: string, signal?: AbortSignal, onWaiting?: (waiting: boolean) => void, interrupt = false): Promise<unknown> {
+      const load = json('/api/v1/models/prepare', {
+        ...post({ model_id: modelId, mode: 'chat' }, signal),
+        ...(interrupt ? { headers: { 'x-brazier-confirm-interrupt': 'true' } } : {}),
+      });
       if (!onWaiting) return load;
       let waiting = false;
       const poll = setInterval(() => {

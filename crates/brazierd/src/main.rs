@@ -62,6 +62,10 @@ struct Args {
     /// HTTPS certificate. Authentication does not encrypt bearer credentials.
     #[arg(long)]
     allow_insecure_remote: bool,
+    /// Do not announce this host on the local network. Devices then pair and
+    /// reconnect by address only. A loopback-only daemon never announces.
+    #[arg(long, env = "BRAZIER_NO_DISCOVERY")]
+    no_discovery: bool,
     #[arg(long, env = "BRAZIER_DATA_DIR")]
     data_dir: Option<PathBuf>,
     /// Human-readable name shown to paired clients and in remote execution
@@ -79,6 +83,18 @@ struct Args {
 enum Command {
     /// Read or update shared desktop profiles over private stdin/stdout pipes.
     DesktopConnections,
+    /// Invite another device to this running host and print a code to type there.
+    Pair {
+        /// What to call the device. It names itself when this is left out.
+        #[arg(long, default_value = "")]
+        name: String,
+        /// Also let the device manage models, runtimes and settings.
+        #[arg(long)]
+        management: bool,
+        /// Also let the device run Agent, which can act as this computer's user.
+        #[arg(long)]
+        agent: bool,
+    },
     /// Validate or exercise a local engine package.
     Engine {
         #[command(subcommand)]
@@ -236,6 +252,22 @@ fn main() -> anyhow::Result<()> {
     if let Some(command) = args.command.take() {
         return match command {
             Command::Engine { action } => engine_command(action),
+            Command::Pair {
+                name,
+                management,
+                agent,
+            } => {
+                use brazierd::client_auth::ClientScope;
+                let mut scopes = vec![ClientScope::Inference];
+                scopes.extend(management.then_some(ClientScope::Management));
+                scopes.extend(agent.then_some(ClientScope::Agent));
+                let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+                tokio::runtime::Runtime::new()?.block_on(brazierd::pair_command::run(
+                    &data_dir,
+                    args.api_key.into_iter().next(),
+                    brazierd::pair_command::Invite { name, scopes },
+                ))
+            }
             Command::DesktopConnections => {
                 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 {
@@ -377,6 +409,8 @@ async fn serve(
         video_requests: Arc::default(),
         automations: Arc::default(),
         client_requests: Arc::default(),
+        pairing_codes: Arc::default(),
+        model_loads: Arc::default(),
     };
     api::recover_delegations(&state).await?;
     let pruning = state.db.clone();
@@ -449,6 +483,11 @@ async fn serve(
         }
         tracing::info!(ready_file = %ready_path.display(), "wrote service readiness descriptor");
     }
+    if let Some(sha256) = &tls_certificate_sha256 {
+        state
+            .pairing_codes
+            .set_launch_listener(address.port(), sha256.clone());
+    }
     let app = api::router_with_origins(state.clone(), allowed_origins);
     let mut tls_certificate_sha256 = tls_certificate_sha256;
     if (args.desktop || identity_damaged) && !args.no_auth {
@@ -479,6 +518,10 @@ async fn serve(
         let controller = brazierd::remote_access::install(controller);
         controller.restore(&state.db).await;
         tls_certificate_sha256 = controller.certificate().await;
+    }
+    if !args.no_discovery {
+        // Detached: it holds nothing of its own, so it ends with the process.
+        brazierd::pairing_codes::spawn_advertiser(state.clone());
     }
     if args.desktop {
         data_lock.publish(

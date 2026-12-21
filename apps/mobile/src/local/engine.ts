@@ -10,7 +10,7 @@ export type ChatEngine = {
   models(): Promise<Model[]>;
   /** Load the model so the first reply does not wait for it. */
   /** A host says through `onWaiting` when the load is held behind another user's request. */
-  prepare(modelId: string, signal?: AbortSignal, onWaiting?: (waiting: boolean) => void): Promise<unknown>;
+  prepare(modelId: string, signal?: AbortSignal, onWaiting?: (waiting: boolean) => void, interrupt?: boolean): Promise<unknown>;
   /** On a host with users: whether this user's requests are waiting behind another user's. */
   queue?(): Promise<QueueStatus | null>;
   /** Streams the reply through `events`; aborting `signal` stops it. */

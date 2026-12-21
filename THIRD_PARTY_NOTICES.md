@@ -37,6 +37,8 @@ licensed under both (including `tokio`, `axum`, `sqlx`, `reqwest`, `serde`,
 under MIT), alongside the following permissive notice components:
 
 - **`subtle`** — BSD-3-Clause (Copyright (c) 2016-2024 Isis Agora Lovecruft, Henry de Valence)
+- **`curve25519-dalek`** (via `spake2`) — BSD-3-Clause (Copyright (c) 2016-2021 Isis Agora Lovecruft, Henry de Valence)
+- **`mdns-sd`**, **`spake2`** — MIT / Apache-2.0; host discovery and typed pairing codes.
 - **`librqbit`** — Apache-2.0 (Igor Katson and contributors); embedded BitTorrent engine. Source: https://github.com/ikatson/rqbit
 - **`fs2`** — MIT / Apache-2.0; filesystem space checks.
 - **`ring`** (via `rustls`) — ISC, MIT, and OpenSSL/SSLeay (BoringSSL / Eric Young / OpenSSL contributors)

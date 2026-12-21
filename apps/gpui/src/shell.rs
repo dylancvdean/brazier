@@ -1077,6 +1077,46 @@ impl Desktop {
         }
     }
 
+    /// Change one's mind while a model loads: stop it, then load the other.
+    fn switch_model_load(&mut self, id: String) {
+        let same = matches!(&self.model_operation, Some(Command::Load(current)) if *current == id);
+        if same && !self.model_load.stopping {
+            return;
+        }
+        self.model_load.next = Some((id, self.page.clone()));
+        self.stop_model_load();
+    }
+
+    pub(crate) fn cancel_model_load(&mut self) {
+        self.model_load.next = None;
+        self.stop_model_load();
+    }
+
+    fn stop_model_load(&mut self) {
+        let Some(Command::Load(id)) = &self.model_operation else {
+            return;
+        };
+        if !self.model_load.stopping {
+            self.model_load.stopping = self
+                .jobs
+                .send(Job::Work(Command::CancelLoad(id.clone())))
+                .is_ok();
+        }
+    }
+
+    /// Load the model chosen during the last load, once that has ended.
+    pub(crate) fn load_next_model(&mut self) {
+        if self.busy || self.model_operation.is_some() {
+            return;
+        }
+        if let Some((id, page)) = self.model_load.next.take() {
+            self.start(Job::Work(Command::Load(id)));
+            if self.model_operation.is_some() {
+                self.model_load_page = Some(page);
+            }
+        }
+    }
+
     pub(crate) fn apply_loaded_model(&mut self, destination: &Page, id: String) {
         match destination {
             Page::Computer => self.computer.model = id,
@@ -1538,7 +1578,10 @@ impl Desktop {
                 if !picking_model {
                     self.navigate(Page::Chat);
                 }
-                if self.busy || self.streaming || self.model_operation.is_some() {
+                if self.busy
+                    || self.streaming
+                    || matches!(self.model_operation, Some(Command::Unload))
+                {
                     return;
                 }
                 if matches!(self.page, Page::Agent(_)) && !self.can_change_agent_model() {
@@ -1547,7 +1590,9 @@ impl Desktop {
                     cx.notify();
                     return;
                 }
-                if self.residency["model_id"] != id.as_str() {
+                if matches!(self.model_operation, Some(Command::Load(_))) {
+                    self.switch_model_load(id.clone());
+                } else if self.residency["model_id"] != id.as_str() {
                     self.start(Job::Work(Command::Load(id.clone())));
                 } else {
                     self.apply_loaded_model(&self.page.clone(), id.clone());

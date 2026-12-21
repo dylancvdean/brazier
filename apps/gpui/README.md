@@ -56,11 +56,12 @@ Escape or Done returns to your draft. Switching hosts clears the current draft
 and attachments. An incognito chat requires confirmation before switching.
 
 - **Add Host** accepts an HTTPS origin, API key and optional certificate fingerprint. Connect once or verify and save. Only enable private-network HTTP for a trusted private IP address: HTTP sends credentials unencrypted. Saved credentials use macOS Keychain, Windows Credential Manager, or the Linux desktop keyring (Secret Service). Brazier removes the old private-file store after migrating its credentials; if the OS store is unavailable, unlock or start it, or connect once without saving.
-- **Pair** lets you paste a one-time invitation or open a PNG of its QR code. Camera scanning is not available in the desktop client. Review the address, account, data scope, warnings, reachability suggestions and expiry countdown before connecting.
+- **Pair** takes the nine-digit code shown on the host, and lists hosts on this network that are waiting to pair. Enter an address for one that is not listed. The same field accepts a full invitation, and you can open a PNG of its QR code or scan it with the camera on a Mac. Review the address, account, data scope, warnings, reachability suggestions and expiry countdown before connecting.
 - **Invite Devices** is also available under **Manage → Pairing**. Chat and generation are selected by default. Choose additional permissions only for trusted devices. Automatic prefers a local network address, then Tailscale. Use Advanced for a custom HTTPS endpoint.
 - Creating a local invitation with automatic addressing opens the HTTPS listener on all interfaces. Invitations expire after five minutes or a single use. The listener stays open until you disable network access. Cancel a pending invite or revoke a paired device separately.
 - **Users & Devices** lets administrators rename the host (or reset to the computer name), rename users, add or remove members, control Agent and remote computer access, and revoke individual devices or all devices for a user. Removing a member deletes their data on that host. Devices without the management scope or administrator grant see an identity/data-scope note instead of admin controls.
-- Saved hosts show a health status dot and advice from the host ping endpoint, with Test and Reconnect actions. Editing only a saved host's name works offline without reconnecting. Clearing a saved API key keeps the host profile.
+- Saved hosts show a health status dot and advice from the host ping endpoint, with Test and Reconnect actions. Editing only a saved host's name works offline without reconnecting. Clearing a saved API key keeps the host profile. A saved host whose address changed on the same network is found again automatically.
+- While a model loads, the chat shows what the host is doing. Cancel stops the load; choosing another model stops it and loads that one instead.
 
 ## Settings
 

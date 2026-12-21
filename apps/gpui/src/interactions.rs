@@ -1445,6 +1445,127 @@ async fn invitation_review_can_be_backed_out_without_pairing(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+async fn a_typed_code_goes_to_the_chosen_host(cx: &mut TestAppContext) {
+    use brazier_protocol::nearby::Host;
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| v.execute(&Entry::Connections, w, cx));
+        w.click("Pair", cx);
+        w.input("123-456", cx);
+        w.click("review-invite", cx);
+        assert!(view.read(cx).connections.error.is_some());
+        w.input("-789", cx);
+        w.click("review-invite", cx);
+        assert!(view.read(cx).connections.error.is_some());
+        assert!(requests.try_recv().is_err());
+        let host = |name: &str, address: &str| Host {
+            instance_id: name.into(),
+            pairing_name: Some(name.into()),
+            origins: vec![format!("https://{address}:7614")],
+        };
+        let (studio, laptop) = (
+            host("Studio", "192.168.1.9"),
+            host("Laptop", "192.168.1.10"),
+        );
+        // Two hosts wait: guessing would spend one of the wrong host's tries.
+        view.update(cx, |v, cx| {
+            v.connections.nearby = vec![studio, laptop];
+            cx.notify()
+        });
+        w.render_frame(cx);
+        w.click("review-invite", cx);
+        assert!(requests.try_recv().is_err());
+        w.click(("nearby-host", 1usize), cx);
+        w.click("review-invite", cx);
+        assert!(matches!(requests.try_recv(),
+            Ok(Job::Work(Command::CheckCode(code, origins)))
+                if code == "123-456-789" && origins == ["https://192.168.1.10:7614"]));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn a_loading_model_can_be_cancelled_or_replaced(cx: &mut TestAppContext) {
+    use crate::session::JobKind;
+    in_workspace(cx, |view, requests, w, cx| {
+        let finish = |v: &mut Desktop,
+                      key: &str,
+                      kind,
+                      result,
+                      w: &mut Window,
+                      cx: &mut gpui::Context<Desktop>| {
+            v.receive(
+                Event::OperationFinished(v.connection_generation, 1, kind, key.into(), result),
+                w,
+                cx,
+            );
+            cx.notify();
+        };
+        let cancelled = || Err(anyhow::anyhow!("Model loading was cancelled."));
+        view.update(cx, |v, cx| {
+            v.hosts.access = json!({"can_manage":true});
+            v.start(Job::Work(Command::Load("first".into())));
+            assert!(matches!(
+                requests.try_recv(),
+                Ok(Job::Work(Command::Load(_)))
+            ));
+            v.receive(Event::ModelProgress("Waiting".into()), w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("cancel-model-load", cx);
+        assert!(matches!(requests.try_recv(),
+            Ok(Job::Work(Command::CancelLoad(id))) if id == "first"));
+        view.update(cx, |v, cx| {
+            finish(v, "cancel-load", JobKind::Other, Ok(()), w, cx);
+            finish(v, "work", JobKind::Model, cancelled(), w, cx);
+            assert!(v.model_operation.is_none() && v.model_error.is_none());
+        });
+        assert!(requests.try_recv().is_err());
+
+        // Choosing another model stops the first, and only then loads.
+        view.update(cx, |v, cx| {
+            v.start(Job::Work(Command::Load("first".into())));
+            assert!(matches!(
+                requests.try_recv(),
+                Ok(Job::Work(Command::Load(_)))
+            ));
+            v.execute(&Entry::Model("second".into()), w, cx);
+            assert!(matches!(
+                requests.try_recv(),
+                Ok(Job::Work(Command::CancelLoad(_)))
+            ));
+            v.execute(&Entry::Model("third".into()), w, cx);
+            assert!(requests.try_recv().is_err());
+            finish(v, "work", JobKind::Model, cancelled(), w, cx);
+        });
+        assert!(matches!(requests.try_recv(),
+            Ok(Job::Work(Command::Load(id))) if id == "third"));
+
+        // A host that cannot stop a load finishes it first.
+        view.update(cx, |v, cx| {
+            v.execute(&Entry::Model("fourth".into()), w, cx);
+            assert!(matches!(
+                requests.try_recv(),
+                Ok(Job::Work(Command::CancelLoad(_)))
+            ));
+            finish(
+                v,
+                "cancel-load",
+                JobKind::Other,
+                Err(anyhow::anyhow!("too old")),
+                w,
+                cx,
+            );
+            finish(v, "work", JobKind::Model, Ok(()), w, cx);
+            v.load_next_model();
+        });
+        assert!(matches!(requests.try_recv(),
+            Ok(Job::Work(Command::Load(id))) if id == "fourth"));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn switching_from_incognito_waits_for_confirmation(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         w.click("new-incognito", cx);

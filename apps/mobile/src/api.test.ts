@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { encodePairingInvite, parsePairingInvite } from '../../../packages/pairing/src/invite.ts';
 import {
   attachmentsOf, branchPoints, branchSiblings, chatBranch, chatContext, latestBranchTip, toolCallsOf, userContent, viewedBranch, claimInvite, consumeChatStream, daemonClient, DaemonError,
-  hostUser, pairingOrigin, parseCredential, previewInvite, reasoningOf, regenerationPoint, UnreachableError,
+  hostUser, interruptsRunningWork, pairingOrigin, parseCredential, previewInvite, reasoningOf, regenerationPoint, UnreachableError,
 } from './api.ts';
 
 const origin = 'https://brazier.example';
@@ -127,6 +127,20 @@ test('prepares a selected text model for chat without management access', async 
   }, credential);
   assert.deepEqual((await client.models()).map(({ id }) => id), ['text']);
   assert.deepEqual(await client.prepare('text'), { status: 'ready' });
+});
+
+test('interrupts running work for a model change only once that is agreed', async () => {
+  const client = daemonClient(async (_url, init) => {
+    const headers = new Headers(init.headers as Record<string, string>);
+    assert.equal(headers.get('authorization'), `Bearer ${credential.apiKey}`);
+    return headers.get('x-brazier-confirm-interrupt') === 'true'
+      ? Response.json({ status: 'ready' })
+      : Response.json({ error: { message: 'Changing models will interrupt running tasks. Confirm to continue.' } }, { status: 409 });
+  }, credential);
+  const refused = await client.prepare('text').catch((cause: unknown) => cause);
+  assert.ok(interruptsRunningWork(refused));
+  assert.ok(!interruptsRunningWork(new DaemonError('The host changed after review.', 409)));
+  assert.deepEqual(await client.prepare('text', undefined, undefined, true), { status: 'ready' });
 });
 
 test('manages Wikipedia archives and their download jobs on the host', async () => {

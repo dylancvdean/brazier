@@ -43,7 +43,7 @@ pub(crate) async fn execute(
 ) -> Result<Option<Page>> {
     use Action::*;
     let page = match action {
-        CheckInvite(_) | Claim(..) | Reconnect(_) | Forget(_) => {
+        CheckInvite(_) | CheckCode(..) | Claim(..) | Reconnect(_) | Forget(_) => {
             anyhow::bail!("Use the connection worker")
         }
         SetModes(modes) => {
@@ -95,8 +95,7 @@ pub(crate) async fn execute(
                     return Err(error);
                 }
             };
-            let encoded = format!("brazier-pairing:{invite}");
-            let qr = crate::pairing::qr(&encoded)?;
+            let qr = crate::pairing::qr(&crate::pairing::encode(&invite))?;
             events.unbounded_send(Event::Invitation(invite, qr))?;
             Page::Devices
         }

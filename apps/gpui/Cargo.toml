@@ -33,7 +33,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 futures.workspace = true
-brazier-protocol = { path = "../../crates/brazier-protocol" }
+brazier-protocol = { path = "../../crates/brazier-protocol", features = ["pairing"] }
 uuid.workspace = true
 if-addrs = "0.14"
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "download-binaries"] }

@@ -67,6 +67,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>NSMicrophoneUsageDescription</key><string>Brazier uses your microphone when you dictate a message or start a voice call.</string>
 <key>NSCameraUsageDescription</key><string>Brazier uses the camera only when you scan a pairing QR code. Frames stay on this Mac.</string>
 <key>NSLocalNetworkUsageDescription</key><string>Brazier connects to paired devices and model hosts on your network.</string>
+<key>NSBonjourServices</key><array><string>_brazier._tcp</string></array>
 <key>NSHighResolutionCapable</key><true/>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 </dict></plist>

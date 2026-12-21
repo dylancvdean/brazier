@@ -877,16 +877,14 @@ pub(crate) async fn execute(
             Page::Downloads
         }
         Load(id) | ConfirmModel(Some(id)) => {
-            let mut body: Value = checked(
-                api.request(Method::POST, "/api/v1/models/prepare").header("x-brazier-confirm-interrupt", confirmed.to_string())
-                    .json(&json!({"model_id":id,"mode":"chat"})),
-            )
-            .await?
-            .json()
-            .await?;
+            let mut body = load_model(api, &id, confirmed, events).await?;
             let mut residency = body["residency"].take();
             residency["model_id"] = body["model_id"].take();
             events.unbounded_send(Event::ModelResidency(residency))?;
+            return Ok(None);
+        }
+        CancelLoad(id) => {
+            cancel_load(api, &id).await?;
             return Ok(None);
         }
         Unload | ConfirmModel(None) => {
@@ -922,6 +920,80 @@ pub(crate) async fn execute(
         _ => unreachable!(),
     };
     Ok(Some(page))
+}
+
+/// Ask the host to stop a load, and wait until it has.
+async fn cancel_load(api: &Daemon, id: &str) -> Result<()> {
+    // The request to load may still be on its way there.
+    for wait in [100, 400, 1000, 0] {
+        let mut request = api.request(Method::DELETE, "/api/v1/models/prepare");
+        request = request.query(&[("model_id", id)]);
+        let response = request.send().await?;
+        if matches!(response.status().as_u16(), 404 | 405) {
+            anyhow::bail!(
+                "This host cannot stop a model that is loading. Update Brazier on it to add that."
+            );
+        }
+        let answer: Value = response.error_for_status()?.json().await?;
+        if answer["cancelled"] == true {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+    }
+    Ok(())
+}
+
+/// The host sends a keep-alive every ten seconds, so this long a silence means
+/// the connection is gone, however long the model takes.
+const LOAD_SILENCE: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Load a model, passing on what the host says it is doing meanwhile.
+async fn load_model(
+    api: &Daemon,
+    id: &str,
+    confirmed: bool,
+    events: &UnboundedSender<Event>,
+) -> Result<Value> {
+    use futures::StreamExt;
+    let response = checked(
+        api.request(Method::POST, "/api/v1/models/prepare?stream=true")
+            .header("x-brazier-confirm-interrupt", confirmed.to_string())
+            .json(&json!({"model_id":id,"mode":"chat"})),
+    )
+    .await?;
+    let mut stream = response.bytes_stream();
+    let mut buffer = Vec::new();
+    loop {
+        let chunk = tokio::time::timeout(LOAD_SILENCE, stream.next())
+            .await
+            .map_err(|_| anyhow::anyhow!("Lost contact with the host while the model was loading"))?
+            .ok_or_else(|| anyhow::anyhow!("The host stopped before the model was ready"))??;
+        buffer.extend_from_slice(&chunk);
+        while let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = buffer.drain(..=end).collect();
+            if let Some(ready) = load_event(&line, events)? {
+                return Ok(ready);
+            }
+        }
+    }
+}
+
+/// One line of the load's event stream. The final body once the model is ready.
+fn load_event(line: &[u8], events: &UnboundedSender<Event>) -> Result<Option<Value>> {
+    let Some(data) = line.strip_prefix(b"data:") else {
+        return Ok(None);
+    };
+    let event: Value = serde_json::from_slice(data)?;
+    if let Some(error) = event["error"]["message"].as_str() {
+        anyhow::bail!("{error}");
+    }
+    if event["status"] == "ready" {
+        return Ok(Some(event));
+    }
+    if let Some(message) = event["message"].as_str() {
+        events.unbounded_send(Event::ModelProgress(message.to_owned()))?;
+    }
+    Ok(None)
 }
 
 pub(crate) fn setup(category: &str, entry: &Value) -> Result<Value> {

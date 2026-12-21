@@ -26,8 +26,10 @@ desktop for its local daemon carry it as `certificateSha256`. Desktop and mobile
 accept exactly that certificate for the invite's host and port, so LAN pairing
 on `https://<lan-ip>:<port>` works without a proxy or a CA. A desktop that
 pairs from such an invite keeps the certificate with the saved connection and
-accepts it for that address only; changing the address drops it, and pairing
-again replaces it. The listener accepts TLS 1.3 with the X25519MLKEM768 hybrid
+accepts it for that address only; changing the address by hand drops it, and
+pairing again replaces it. When the host merely got a new address on the same
+network, the desktop finds it again by itself; see
+[Discovery on the local network](#discovery-on-the-local-network). The listener accepts TLS 1.3 with the X25519MLKEM768 hybrid
 key exchange only, so a client whose TLS stack lacks it cannot connect. A data
 directory from before this requirement gets a new certificate on its next
 start and every paired device is revoked and must pair again:
@@ -47,6 +49,22 @@ it restarts the daemon on `0.0.0.0` at the configured server port with API keys
 required, even if the server settings say localhost only. It stays reachable while
 any paired client is active or an invite is pending, and returns to loopback at the
 next launch after the last client is revoked.
+
+### Discovery on the local network
+
+While its listener is open to other devices, a host announces itself over
+multicast DNS as `_brazier._tcp`. The record holds the port and the stable
+instance UUID. The host's name is added only while an invitation is waiting.
+Nothing else is announced, and a loopback-only daemon announces nothing.
+
+Desktops use this to list hosts that are waiting to pair, and to find a saved
+host whose address changed. A found address is used only if it presents the
+saved certificate; the credential is not sent before that. Remotes without a
+saved certificate, such as those behind a proxy, are not searched for.
+
+`--no-discovery` (or `BRAZIER_NO_DISCOVERY=true`) turns the announcement off.
+Devices then need the address. Networks that isolate clients or block multicast
+have the same effect, and macOS asks each app for Local Network access.
 
 Loopback callers can still use plaintext HTTP on the same port. Plaintext from
 other devices gets `426 Upgrade Required` unless `--allow-insecure-remote` is
@@ -205,7 +223,16 @@ silent:
 
 Loading a model (`POST /api/v1/models/prepare`) takes a turn too, so one user
 choosing a model cannot cut off another user's reply; its stream sends the same
-`queued` phase while it waits. `POST /api/v1/generate/cancel` stops the caller's
+`queued` phase while it waits. A load goes on when its request is dropped, so
+that a phone may sleep meanwhile. `DELETE /api/v1/models/prepare?model_id=<id>`
+stops the caller's own load, waiting or running, and answers
+`{ "cancelled": true }`; without `model_id` it stops all of the caller's loads.
+
+Changing or unloading the model answers `409` with code
+`model_change_interrupts` when that would stop the caller's own reply or a
+running agent. Ask the person, then repeat it with
+`x-brazier-confirm-interrupt: true`. Another user's activity never causes this:
+the load waits its turn instead. `POST /api/v1/generate/cancel` stops the caller's
 running generation and takes their waiting ones out of the line.
 
 None of these say who the other user is or what they asked for. Voice sessions
@@ -237,8 +264,8 @@ connections; paired devices can still use the pairing listener.
 
 ## Connect a desktop
 
-1. On a desktop connected to the host with management access, open **Manage → Connections**. Enter the daemon's reachable HTTPS origin and choose the device name and scopes. Create an invite to show a five-minute QR code and **Copy invite** fallback. Share either only with the intended device.
-2. On the receiving desktop, open **Manage → Connections** and paste the invite into the pairing ID field. Legacy copied text is also accepted; supply the reachable origin if the old text omits it. Choose **Review invite** to check the host, origin, and granted scopes before you send the claim.
+1. On a desktop connected to the host with management access, open **Manage → Connections**. Enter the daemon's reachable HTTPS origin and choose the device name and scopes. Create an invite to show a five-minute QR code, a nine-digit code to type on another computer, and a **Copy Invitation** fallback. Share them only with the intended device. On a host without the desktop app, `brazierd pair` prints a code; see `brazierd pair --help` for the permissions to grant.
+2. On the receiving desktop, open **Connections → Pair** and type the nine digits. A host found on the network is chosen by itself when it is the only one; otherwise pick it, or enter its address. Over Tailscale, always enter the address: hosts are not listed there. A full invitation can be pasted into the same field. Choose **Review Invitation** to check the host, origin, and granted scopes before you send the claim.
 3. Choose **Confirm and save**, then **Connect now**. The model library groups files on the active host separately from models served by each configured inference server. Changing the active connection in the library switches the entire desktop.
 
 ### Where work runs
@@ -315,6 +342,36 @@ attempts. The successful response contains `api_key` once; store it in the
 client's credential store. A paired management client can create another
 pairing only with a subset of its own scopes; only an owner credential can
 delegate arbitrary scopes. The claim response repeats `user` and `warnings`.
+
+### Typed codes
+
+When the daemon's listener is open to other devices, the pairing response also
+has `short_code`, such as `123-456-789`. The first digit names the invitation
+and the other eight are the secret. It is exchanged for the full invitation with
+SPAKE2, so the code itself is never sent, a listener learns nothing to guess
+from, and both sides prove they saw the same TLS certificate:
+
+- `POST /api/v1/auth/pairing-code/start` with `{ "slot", "message" }` answers
+  `{ "exchange", "message" }`;
+- `POST /api/v1/auth/pairing-code/finish` with `{ "exchange", "proof" }` answers
+  `{ "proof", "pairing_id", "code", "scopes", "expires_at" }`.
+
+The device checks the host's proof before it trusts the certificate, then
+previews and claims as above. A typed code stops working after five wrong
+guesses, when the invitation ends, and when the daemon restarts; the QR code and
+copied invitation are unaffected by wrong guesses. A wrong or ended code is
+refused with `400` and code `pairing_code_refused`.
+
+Both routes answer only this computer, private and link-local addresses, and
+Tailscale (`100.64.0.0/10` and IPv6 unique local addresses). Others get `403`
+with code `pairing_code_not_nearby` before a guess is spent, so a port forwarded
+from the internet does not expose typed codes. Requests a proxy marks as
+forwarded are refused too. An SSH tunnel, or a router that rewrites the source
+address, looks local and is limited only by the five guesses. QR codes, copied
+invitations and paired devices keep working through a forwarded port.
+
+Because the code vouches for the daemon's own certificate, it does not work
+through a proxy that terminates TLS.
 
 Management clients can inspect or cancel pairing requests and inspect or revoke
 clients with:

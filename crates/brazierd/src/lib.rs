@@ -8,6 +8,9 @@ pub mod automations;
 pub mod desktop_connections;
 pub mod fair_queue;
 pub mod local_daemon;
+pub mod model_loads;
+pub mod pair_command;
+pub mod pairing_codes;
 pub mod remote_access;
 pub mod service;
 pub mod support;
@@ -75,6 +78,10 @@ pub struct AppState {
     /// Background scheduler and cancellation registry for Zot, scheduled tasks, and dreaming.
     pub automations: Arc<automations::AutomationsRuntime>,
     pub client_requests: Arc<active_requests::ClientRequests>,
+    /// Invitations waiting to be claimed with a short typed code.
+    pub pairing_codes: Arc<pairing_codes::PairingCodes>,
+    /// Explicit model loads, which their user can stop.
+    pub model_loads: Arc<model_loads::ModelLoads>,
 }
 
 impl AppState {

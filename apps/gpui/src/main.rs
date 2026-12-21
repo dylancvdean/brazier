@@ -250,6 +250,16 @@ fn coordinator_messages(id: &str, values: &[Value]) -> Vec<coordinator::Conversa
         .collect()
 }
 
+/// The model load in progress, beyond which model it is.
+#[derive(Default)]
+pub(crate) struct ModelLoad {
+    /// The host's own words for what it is doing.
+    message: Option<String>,
+    stopping: bool,
+    /// Chosen while this one was loading, and where.
+    next: Option<(String, Page)>,
+}
+
 struct Desktop {
     tray: Option<background::TrayIcon>,
     updater: updates::Updater,
@@ -429,6 +439,8 @@ struct Desktop {
     chat_prefill: Option<String>,
     model_operation: Option<Command>,
     model_load_page: Option<Page>,
+    /// What the host says about the load, and what to do once it ends.
+    model_load: ModelLoad,
     model_picker_profiles: Value,
     model_picker_profiles_request: u64,
     placement: Value,
@@ -1085,6 +1097,8 @@ impl Desktop {
                     .update(cx, |view, cx| {
                         tick = tick.wrapping_add(1);
                         view.advance_queues();
+                        view.load_next_model();
+                        view.watch_nearby_hosts(cx);
                         if (view.page == Page::Downloads
                             || view.page == Page::Recommendations
                             || view.download_tracker.expanded
@@ -1403,6 +1417,7 @@ impl Desktop {
             chat_prefill: None,
             model_operation: None,
             model_load_page: None,
+            model_load: ModelLoad::default(),
             model_picker_profiles: Value::Null,
             model_picker_profiles_request: 0,
             placement: Value::Null,
@@ -1572,6 +1587,7 @@ impl Desktop {
             self.page = Page::Chat;
             self.model_operation = None;
             self.model_load_page = None;
+            self.model_load = ModelLoad::default();
             self.edit_parent = None;
             self.edit_snapshot = None;
             self.reply.clear();
@@ -3637,6 +3653,7 @@ impl Desktop {
             self.model_load_page =
                 matches!(model_operation, Some(Command::Load(_))).then(|| self.page.clone());
             self.model_operation = model_operation;
+            self.model_load = ModelLoad::default();
             self.model_error = None;
             self.residency_request = self.residency_request.wrapping_add(1);
         }
@@ -3791,6 +3808,16 @@ impl Desktop {
         use session::JobKind;
         let error_text = result.as_ref().err().map(|error| format!("{error:#}"));
         let failed = result.is_err();
+        if key == "cancel-load" {
+            // The load itself reports that it ended. Without that it goes on.
+            if let Some(error) = error_text
+                && matches!(self.model_operation, Some(Command::Load(_)))
+            {
+                self.model_load.stopping = false;
+                self.notice = error;
+            }
+            return;
+        }
         if kind == JobKind::Exclusive
             && self.chat_settings.saving
             && let Some(error) = error_text.clone()
@@ -3885,6 +3912,21 @@ impl Desktop {
                     }
                 }
             }
+            JobKind::Model
+                if self.model_load.stopping
+                    && error_text
+                        .as_deref()
+                        .is_some_and(|e| e.contains("Model loading was cancelled")) =>
+            {
+                self.model_operation = None;
+                self.model_load_page = None;
+                self.model_load.stopping = false;
+                self.model_load.message = None;
+                self.status.clear();
+                self.refresh_residency(cx);
+                self.load_next_model();
+                return;
+            }
             JobKind::Model => {
                 let destination = self
                     .model_load_page
@@ -3899,7 +3941,9 @@ impl Desktop {
                         Some(Command::Unload) => None,
                         _ => return,
                     };
-                    self.open_confirm(ConfirmAction::ChangeModel(target), window, cx);
+                    if self.model_load.next.is_none() {
+                        self.open_confirm(ConfirmAction::ChangeModel(target), window, cx);
+                    }
                     return;
                 }
                 if let Some(Command::Load(id)) = self.model_operation.take() {
@@ -4224,6 +4268,11 @@ impl Desktop {
             Event::ModelResidency(residency) => {
                 self.residency_request = self.residency_request.wrapping_add(1);
                 self.residency = residency;
+            }
+            Event::ModelProgress(message) => {
+                if matches!(self.model_operation, Some(Command::Load(_))) {
+                    self.model_load.message = Some(message);
+                }
             }
             Event::Downloads(downloads) => {
                 let completed = self.download_tracker.observe(
@@ -4948,6 +4997,7 @@ impl Desktop {
                 self.residency = Value::Null;
                 self.model_operation = None;
                 self.model_load_page = None;
+                self.model_load = ModelLoad::default();
                 self.model_picker_profiles = Value::Null;
                 self.placement = Value::Null;
                 self.dream_status = Value::Null;
@@ -5092,6 +5142,12 @@ impl Desktop {
                 self.drafts.clear();
                 self.draft_nonempty = false;
                 self.host = host;
+                // The host may have been found at a new address.
+                if let Some(profile) = &profile
+                    && let Some(saved) = self.hosts.saved.iter_mut().find(|p| p.id == profile.id)
+                {
+                    saved.origin.clone_from(&profile.origin);
+                }
                 self.hosts.current = profile;
                 self.underlying_connections = None;
                 self.hosts.error = None;

@@ -11,7 +11,7 @@ import {
   ActivityIndicator, Alert, AppState, Keyboard, Modal, Platform, Pressable, SafeAreaView, ScrollView, Text, View,
 } from 'react-native';
 import {
-  generationLabel, attachmentsOf, branchPoints, branchSiblings, chatBranch, chatContext, DaemonError, latestBranchTip, messageText, reasoningOf,
+  generationLabel, attachmentsOf, branchPoints, branchSiblings, chatBranch, chatContext, DaemonError, interruptsRunningWork, latestBranchTip, messageText, reasoningOf,
   regenerationPoint, toolCallsOf, turnPath, userContent, viewedBranch, waitingForTurn,
   type Attachment, type AttachmentSupport, type Conversation, type Credential, type Message, type Model, type Tool, type ToolCall,
   type TranscriptMessage,
@@ -494,8 +494,19 @@ export function Chat({
     setBusy('Preparing chat model…');
     setError('');
     try {
-      await api.prepare(id, undefined, (waiting) =>
-        setBusy((current) => current && (waiting ? waitingForTurn(hostName) : 'Preparing chat model…')));
+      const prepare = (interrupt: boolean) => api.prepare(id, undefined, (waiting) =>
+        setBusy((current) => current && (waiting ? waitingForTurn(hostName) : 'Preparing chat model…')), interrupt);
+      try {
+        await prepare(false);
+      } catch (cause) {
+        if (!interruptsRunningWork(cause)) throw cause;
+        if (!await new Promise<boolean>((resolve) => Alert.alert('Change the model?',
+          'You have a reply or an agent running on this host. Changing the model stops it.', [
+            { text: 'Cancel', style: 'cancel', onPress: () => resolve(false) },
+            { text: 'Change model', style: 'destructive', onPress: () => resolve(true) },
+          ], { cancelable: true, onDismiss: () => resolve(false) }))) return;
+        await prepare(true);
+      }
       setModel(id);
     } catch (cause) {
       report(cause);
