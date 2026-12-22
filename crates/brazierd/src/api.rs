@@ -17136,6 +17136,8 @@ mod tests {
         assert_eq!(read(), "old\n");
     }
 
+    // The agent's file tools refuse to write on Windows, so no edit starts a check.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_failing_workspace_check_sends_the_agent_back_to_work() {
         let dir = tempdir().unwrap();
@@ -17161,18 +17163,11 @@ mod tests {
         .await;
         let app = router(state);
         let folder = workspace.path().display().to_string();
-        // The check runs in the host's own shell, which is cmd.exe on Windows.
-        // There `;` does not separate commands.
-        let check = if cfg!(windows) {
-            " echo checked& findstr yes done.txt "
-        } else {
-            " echo checked; grep -q yes done.txt "
-        };
         let (status, saved) = json_request(
             &app,
             "PUT",
             "/api/v1/agent/workspaces/check",
-            json!({"workspace_path":folder,"command":check}),
+            json!({"workspace_path":folder,"command":" echo checked; grep -q yes done.txt "}),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{saved}");
