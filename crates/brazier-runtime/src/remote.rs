@@ -330,6 +330,7 @@ pub fn is_remote_model(model_id: &str) -> bool {
 /// so this advertises what an OpenAI-compatible endpoint is expected to do and
 /// nothing more. Claiming vision here would send image parts to a server that
 /// may reject them, and the honest failure is better than a silent one.
+/// The Vision switch in the model's settings is how the user says otherwise.
 pub fn capabilities() -> ModelCapabilities {
     ModelCapabilities {
         input_modalities: vec!["text".into()],

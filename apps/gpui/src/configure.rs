@@ -977,12 +977,55 @@ pub(crate) fn capability_patch(profile: &Value) -> Value {
     Value::Object(patch)
 }
 
-pub(crate) fn strip_capability_overrides(profile: &mut Value) {
-    if let Some(object) = profile.as_object_mut() {
-        for key in CAPABILITY_KEYS {
-            object.remove(key);
-        }
+/// The part of `patch` that a saved profile did not keep. Daemons from before
+/// capability overrides were stored there drop the fields without an error.
+pub(crate) fn unsaved_capabilities(patch: &Value, saved: &Value) -> Value {
+    let mut unsaved = capability_patch(patch);
+    if let Some(unsaved) = unsaved.as_object_mut() {
+        unsaved.retain(|key, _| saved[key.as_str()].is_null());
     }
+    unsaved
+}
+
+/// Give the daemon the overrides this app used to keep to itself, so that what
+/// the user already set also decides what the daemon sends to the model.
+///
+/// They stay here until the daemon has them: an older daemon cannot store them
+/// and a restricted one may refuse to.
+pub(crate) async fn hand_over_capability_overrides(api: &crate::daemon::Daemon) {
+    let scope = api.preference_scope();
+    let overrides = load_capability_overrides()[&scope].take();
+    if overrides.as_object().is_none_or(|models| models.is_empty()) {
+        return;
+    }
+    for id in hand_over(api, &overrides).await {
+        let _ = save_capability_overrides_for(&scope, &id, &json!({}));
+    }
+}
+
+/// Returns the models whose overrides the daemon now holds.
+async fn hand_over(api: &crate::daemon::Daemon, overrides: &Value) -> Vec<String> {
+    use crate::workspace::{PROFILES, get};
+    let Ok(settings) = get(api, PROFILES).await else {
+        return Vec::new();
+    };
+    if !settings["detected_capabilities"].is_object() {
+        return Vec::new();
+    }
+    let mut stored = Vec::new();
+    for (id, patch) in overrides.as_object().into_iter().flatten() {
+        let current = &settings["models"][id];
+        let merged = with_capabilities(current, patch);
+        if merged != *current
+            && crate::domains::models::requests::put_profile(api, id, &merged)
+                .await
+                .is_err()
+        {
+            continue;
+        }
+        stored.push(id.clone());
+    }
+    stored
 }
 
 pub(crate) fn save_capability_overrides_for(
@@ -1008,9 +1051,13 @@ pub(crate) fn save_capability_overrides_for(
 }
 
 pub(crate) fn merged_profile(scope: &str, model_id: &str, profile: &Value) -> Value {
-    let all = load_capability_overrides();
-    let patch = &all[scope][model_id];
-    if !patch.is_object() {
+    with_capabilities(profile, &load_capability_overrides()[scope][model_id])
+}
+
+/// Fill in the capabilities a daemon profile leaves unset.
+fn with_capabilities(profile: &Value, patch: &Value) -> Value {
+    let patch = unsaved_capabilities(patch, profile);
+    if patch.as_object().is_none_or(|patch| patch.is_empty()) {
         return profile.clone();
     }
     let mut merged = if profile.is_object() {
@@ -1018,10 +1065,8 @@ pub(crate) fn merged_profile(scope: &str, model_id: &str, profile: &Value) -> Va
     } else {
         json!({"kind":"text"})
     };
-    for key in CAPABILITY_KEYS {
-        if !patch[key].is_null() && merged[key].is_null() {
-            merged[key] = patch[key].clone();
-        }
+    for (key, value) in patch.as_object().into_iter().flatten() {
+        merged[key] = value.clone();
     }
     merged
 }
@@ -3091,14 +3136,128 @@ mod tests {
         assert_eq!(model["capabilities"]["input_modalities"], json!(["text"]));
         assert_eq!(model["capabilities"]["reasoning"], false);
         assert_eq!(model["capabilities"]["reasoning_modes"], json!([]));
-        let mut profile = json!({"kind": "text", "capability_vision": true, "temperature": 0.5});
+        let profile = json!({"kind": "text", "capability_vision": true, "temperature": 0.5});
         assert_eq!(
             super::capability_patch(&profile),
             json!({"capability_vision": true})
         );
-        super::strip_capability_overrides(&mut profile);
-        assert_eq!(profile, json!({"kind": "text", "temperature": 0.5}));
+        // The daemon's own answer wins over one this app still holds.
+        assert_eq!(
+            super::with_capabilities(
+                &profile,
+                &json!({"capability_vision": false, "capability_tools": true})
+            ),
+            json!({
+                "kind": "text",
+                "capability_vision": true,
+                "capability_tools": true,
+                "temperature": 0.5
+            })
+        );
+        assert_eq!(
+            super::with_capabilities(&Value::Null, &json!({})),
+            Value::Null
+        );
+        // Only what an older daemon dropped is still kept here.
+        assert_eq!(
+            super::unsaved_capabilities(&profile, &json!({"kind": "text"})),
+            json!({"capability_vision": true})
+        );
+        assert_eq!(super::unsaved_capabilities(&profile, &profile), json!({}));
     }
+
+    #[tokio::test]
+    async fn saved_capability_overrides_move_to_a_daemon_that_stores_them() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for supported in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            // Answers like the daemon, and reports each body it was sent.
+            let (sent, mut puts) = tokio::sync::mpsc::unbounded_channel::<Value>();
+            let server = tokio::spawn(async move {
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    let (header, body) = loop {
+                        assert!(stream.read_buf(&mut request).await.unwrap() > 0);
+                        let text = String::from_utf8_lossy(&request).into_owned();
+                        let Some((header, body)) = text.split_once("\r\n\r\n") else {
+                            continue;
+                        };
+                        let length = header
+                            .to_ascii_lowercase()
+                            .lines()
+                            .find_map(|line| {
+                                line.strip_prefix("content-length:")?.trim().parse().ok()
+                            })
+                            .unwrap_or(0usize);
+                        if body.len() >= length {
+                            break (header.to_owned(), body.to_owned());
+                        }
+                    };
+                    let response = if header.starts_with("PUT /api/v1/models/settings ") {
+                        let body: Value = serde_json::from_str(&body).unwrap();
+                        sent.send(body.clone()).unwrap();
+                        let id = body["model_id"].as_str().unwrap();
+                        json!({"models": {id: body["profile"]}})
+                    } else if header.starts_with("GET /api/v1/models/settings ") {
+                        let mut settings = json!({"models": {
+                            "remote:lab/set": {"kind": "text", "capability_vision": false},
+                            "remote:lab/tuned": {"kind": "text", "temperature": 0.5}
+                        }});
+                        if supported {
+                            settings["detected_capabilities"] = json!({});
+                        }
+                        settings
+                    } else {
+                        json!({"product":"brazier","management_api":{"major":1},"daemon":{}})
+                    }
+                    .to_string();
+                    stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                                response.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                }
+            });
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let (api, _) = crate::daemon::Daemon::verified(client, origin, "test-key".into(), None)
+                .await
+                .unwrap();
+            let moved = super::hand_over(
+                &api,
+                &json!({
+                    "remote:lab/set": {"capability_vision": true},
+                    "remote:lab/tuned": {"capability_vision": true}
+                }),
+            )
+            .await;
+            server.abort();
+            if supported {
+                assert_eq!(moved, ["remote:lab/set", "remote:lab/tuned"]);
+                assert_eq!(
+                    puts.try_recv().unwrap(),
+                    json!({
+                        "model_id": "remote:lab/tuned",
+                        "profile": {
+                            "kind": "text",
+                            "temperature": 0.5,
+                            "capability_vision": true
+                        }
+                    })
+                );
+            } else {
+                assert!(moved.is_empty());
+            }
+            assert!(puts.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn profile_capability_defaults_derive_from_daemon_capabilities() {
         let response = json!({

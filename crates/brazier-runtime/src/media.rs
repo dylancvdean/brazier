@@ -84,6 +84,8 @@ pub fn asr_missing_message() -> &'static str {
 
 #[derive(Clone)]
 pub struct MediaContext<'a> {
+    /// The model the messages are for, so a refusal can say what to change.
+    pub model_id: &'a str,
     pub data_dir: &'a Path,
     pub model_caps: &'a ModelCapabilities,
     pub features: PipelineFeatures,
@@ -103,6 +105,22 @@ fn left_out_notice(kind: &str, name: &str) -> Value {
         "type": "text",
         "text": format!("[Attached {kind} {name} is not shown: the selected model cannot read it.]")
     })
+}
+
+/// Why this model was not given a picture, and what would change that.
+///
+/// A local model lacks the files that let it see. A remote one may see
+/// perfectly well: its server does not say, so the user has to.
+fn vision_missing_message(model_id: &str, what: &str) -> String {
+    if crate::remote::is_remote_model(model_id) {
+        format!(
+            "{what} need a model that can see, and Vision is off for this remote model. If its server accepts images, turn on Vision under Capabilities in this model's settings."
+        )
+    } else {
+        format!(
+            "Selected model does not support vision. {what} need a model with an mmproj projector (llama.cpp) or an mlx-vlm snapshot."
+        )
+    }
 }
 
 /// Rewrite `brazier_blob` parts into engine-ready OpenAI content parts.
@@ -165,10 +183,7 @@ pub async fn prepare_messages(
                     next_parts.push(left_out_notice("image", name));
                     continue;
                 }
-                anyhow::ensure!(
-                    vision,
-                    "Selected model does not support vision. Choose a model with an mmproj projector (llama.cpp) or an mlx-vlm snapshot."
-                );
+                anyhow::ensure!(vision, "{}", vision_missing_message(ctx.model_id, "Images"));
                 emit("hydrate", &format!("Preparing image {name}…"));
                 next_parts.push(image_part_from_blob(ctx.data_dir, sha256, mime).await?);
             } else if mime.starts_with("audio/") {
@@ -207,7 +222,8 @@ pub async fn prepare_messages(
                 );
                 anyhow::ensure!(
                     vision,
-                    "Video attachments need a vision-capable chat model (llama.cpp + mmproj or mlx-vlm) so sampled frames can be understood."
+                    "{}",
+                    vision_missing_message(ctx.model_id, "Video attachments")
                 );
                 emit("extract_frames", &format!("Sampling frames from {name}…"));
                 let prepared = prepare_video(ctx, sha256, mime, name, progress.as_ref()).await?;
@@ -963,6 +979,7 @@ mod tests {
                 .unwrap();
         let caps = ModelCapabilities::default();
         let ctx = MediaContext {
+            model_id: "gguf:acme/demo.gguf",
             data_dir: dir.path(),
             model_caps: &caps,
             features: PipelineFeatures {
@@ -1047,6 +1064,7 @@ mod tests {
             computer_use: false,
         };
         let ctx = MediaContext {
+            model_id: "gguf:acme/demo.gguf",
             data_dir: dir.path(),
             model_caps: &caps,
             features: PipelineFeatures {
@@ -1097,6 +1115,7 @@ mod tests {
                 computer_use: false,
             };
             let ctx = MediaContext {
+                model_id: "gguf:acme/demo.gguf",
                 data_dir: dir.path(),
                 model_caps: &caps,
                 features: PipelineFeatures {
@@ -1146,6 +1165,7 @@ mod tests {
             computer_use: false,
         };
         let ctx = MediaContext {
+            model_id: "gguf:acme/demo.gguf",
             data_dir: dir.path(),
             model_caps: &caps,
             features: PipelineFeatures {
@@ -1218,6 +1238,7 @@ mod tests {
             computer_use: false,
         };
         let ctx = MediaContext {
+            model_id: "gguf:acme/demo.gguf",
             data_dir: dir.path(),
             model_caps: &caps,
             features: PipelineFeatures {
@@ -1268,6 +1289,7 @@ mod tests {
             computer_use: false,
         };
         let ctx = MediaContext {
+            model_id: "gguf:acme/demo.gguf",
             data_dir: dir.path(),
             model_caps: &caps,
             features: PipelineFeatures {

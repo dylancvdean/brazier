@@ -3609,6 +3609,7 @@ async fn prepare_private_file(
     let pref = settings.whisper_model.as_deref();
     let binary = settings.whisper_binary.as_deref();
     let ctx = media::MediaContext {
+        model_id: query.get("model").map_or("", String::as_str),
         data_dir: dir.path(),
         model_caps: &caps,
         features: media::detect_pipeline_features(&state.data_dir, binary, pref),
@@ -6735,18 +6736,29 @@ async fn update_model_binding(
 /// installed model takes so the interface knows which fields to offer.
 async fn model_settings_list(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let store = model_settings::load(&state.data_dir);
-    let kinds: std::collections::BTreeMap<String, &str> = state
-        .runtime
-        .models()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|model| {
-            let kind = model_settings::kind_for(&model.id);
-            (model.id, kind.as_str())
-        })
-        .collect();
-    Ok(Json(json!({ "models": store.models, "kinds": kinds })))
+    let models = state.runtime.detected_models().await.unwrap_or_default();
+    let mut kinds = std::collections::BTreeMap::new();
+    // What a capability returns to when its override is cleared. Everywhere
+    // else reports the override itself. Clients also take this field to mean
+    // that the daemon stores capability overrides.
+    let mut detected_capabilities = std::collections::BTreeMap::new();
+    for model in models {
+        if store
+            .text(&model.id)
+            .is_some_and(model_settings::TextProfile::overrides_capabilities)
+        {
+            detected_capabilities.insert(model.id.clone(), model.capabilities);
+        }
+        kinds.insert(
+            model.id.clone(),
+            model_settings::kind_for(&model.id).as_str(),
+        );
+    }
+    Ok(Json(json!({
+        "models": store.models,
+        "kinds": kinds,
+        "detected_capabilities": detected_capabilities,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -11924,6 +11936,7 @@ async fn audio_transcriptions(
         computer_use: false,
     };
     let ctx = media::MediaContext {
+        model_id: "",
         data_dir: &state.data_dir,
         model_caps: &caps,
         features: media::PipelineFeatures {
@@ -16693,6 +16706,186 @@ mod tests {
         }
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         mock.abort();
+    }
+
+    /// The Vision switch decides what a remote server is sent, whatever the
+    /// client: the server itself never says whether its model can see.
+    #[tokio::test]
+    async fn the_vision_switch_decides_whether_a_remote_model_is_sent_images() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (received, mut requests) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let inference = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"plain-name"}]})) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |Json(request): Json<Value>| {
+                    let received = received.clone();
+                    async move {
+                        received.send(request).unwrap();
+                        (
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Seen\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                        )
+                    }
+                }),
+            );
+        let mock = tokio::spawn(async move { axum::serve(listener, inference).await.unwrap() });
+        remote::upsert(
+            &state.data_dir,
+            remote::StoredConnection {
+                id: "lab".into(),
+                label: "Lab".into(),
+                base_url: format!("http://{address}"),
+                api_key: None,
+                enabled: true,
+                llama_cpp_compatible: false,
+                certificate_sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        let blob = blob_store::store_bytes(
+            &state.data_dir,
+            b"\x89PNG\r\n\x1a\nfake",
+            "image/png",
+            Some("screen.png"),
+        )
+        .await
+        .unwrap();
+        // The second is not in the server's list, as when it was asleep.
+        for model in ["remote:lab/plain-name", "remote:lab/unlisted"] {
+            let request = serde_json::from_value(json!({
+                "model": model,
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "What is on screen?"},
+                    {"type": "brazier_blob", "brazier_blob": {
+                        "sha256": blob.sha256, "mime_type": "image/png", "name": "screen.png"
+                    }}
+                ]}],
+                "stream": true,
+            }))
+            .unwrap();
+            for (vision, seen) in [(None, false), (Some(true), true), (Some(false), false)] {
+                let (status, body) = json_request(
+                    &app,
+                    "PUT",
+                    "/api/v1/models/settings",
+                    json!({"model_id": model, "profile": {
+                        "kind": "text", "capability_vision": vision
+                    }}),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+
+                let mut error = String::new();
+                match state.runtime.generate_agent_stream(&request).await {
+                    Ok(mut tokens) => {
+                        while let Some(event) = tokens.recv().await {
+                            if let Err(failure) = event {
+                                error = format!("{failure:#}");
+                            }
+                        }
+                    }
+                    Err(failure) => error = format!("{failure:#}"),
+                }
+                if seen {
+                    assert_eq!(error, "", "{model} {vision:?}");
+                    let sent = requests.try_recv().expect("the server was asked");
+                    let part = &sent["messages"][0]["content"][1];
+                    assert_eq!(part["type"], "image_url", "{sent}");
+                    assert!(
+                        part["image_url"]["url"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("data:image/png;base64,")
+                    );
+                } else {
+                    assert!(error.contains("turn on Vision"), "{vision:?}: {error}");
+                    assert!(!error.contains("mmproj"), "{error}");
+                    assert!(requests.try_recv().is_err(), "nothing may be sent");
+                }
+            }
+        }
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn capability_overrides_reach_every_client_and_keep_what_was_detected() {
+        let dir = tempdir().unwrap();
+        let app = router(test_state(dir.path()).await);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mock = Router::new().route(
+            "/v1/models",
+            get(|| async { Json(json!({"data":[{"id":"plain-name"}]})) }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+        remote::upsert(
+            dir.path(),
+            remote::StoredConnection {
+                id: "lab".into(),
+                label: "Lab".into(),
+                base_url: format!("http://{address}"),
+                api_key: None,
+                enabled: true,
+                llama_cpp_compatible: false,
+                certificate_sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        let id = "remote:lab/plain-name";
+        let listed = async || {
+            let (_, body) = json_request(&app, "GET", "/v1/models", json!({})).await;
+            body["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|model| model["id"] == id)
+                .unwrap()["capabilities"]
+                .clone()
+        };
+        let detected = listed().await;
+        assert_eq!(detected["input_modalities"], json!(["text"]));
+
+        json_request(
+            &app,
+            "PUT",
+            "/api/v1/models/settings",
+            json!({"model_id": id, "profile": {
+                "kind": "text",
+                "capability_vision": true,
+                "capability_reasoning": true,
+                "capability_tools": false,
+                "capability_computer_use": true
+            }}),
+        )
+        .await;
+        let overridden = listed().await;
+        assert_eq!(overridden["input_modalities"], json!(["text", "image"]));
+        assert_eq!(overridden["reasoning"], true);
+        assert_eq!(overridden["reasoning_modes"], json!(["off", "on"]));
+        assert_eq!(overridden["tools"], false);
+        assert_eq!(overridden["computer_use"], true);
+        let (_, settings) = json_request(&app, "GET", "/api/v1/models/settings", json!({})).await;
+        assert_eq!(settings["detected_capabilities"][id], detected);
+
+        json_request(
+            &app,
+            "POST",
+            "/api/v1/models/settings/reset",
+            json!({"model_id": id}),
+        )
+        .await;
+        assert_eq!(listed().await, detected);
+        server.abort();
     }
 
     #[tokio::test]
