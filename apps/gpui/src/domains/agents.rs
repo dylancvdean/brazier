@@ -3351,8 +3351,9 @@ impl Desktop {
                 .into_any_element()))
             .child(option_row("Model", crate::ember::button("agent-inference")
                 .label(format!("{} ▾", self.models.iter().find(|m| m["id"] == self.model)
-                    .map(|m| if self.model.starts_with("remote:") {
-                        text(&m["name"])
+                    // A remote model runs on its own server, so naming this host would mislead.
+                    .map(|_| if self.model.starts_with("remote:") {
+                        model_name(&self.model)
                     } else { format!("{} · {}", self.host_name(), model_name(&self.model)) })
                     .unwrap_or_else(|| "Choose a model".to_owned())))
                 .disabled(options_locked || !self.can_manage())
