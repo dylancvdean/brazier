@@ -4808,12 +4808,16 @@ impl Desktop {
                     .unwrap_or_default();
                 let completion = v["completion_tokens"].as_u64().unwrap_or(0);
                 let ms = v["decode_duration_ms"].as_f64().unwrap_or(0.);
-                let rate = if ms > 0. {
-                    format!(" · {:.1} tok/s", completion as f64 * 1000.0 / ms)
+                // Remote servers do not report how long they took.
+                let timing = if ms > 0. {
+                    format!(
+                        " · {ms:.0} ms · {:.1} tok/s",
+                        completion as f64 * 1000.0 / ms
+                    )
                 } else {
                     String::new()
                 };
-                self.stats = format!("{prompt}{completion} generated · {:.0} ms{rate}", ms)
+                self.stats = format!("{prompt}{completion} generated{timing}")
             }
             Event::AgentCreated(id) => {
                 self.abort_agent_stream();

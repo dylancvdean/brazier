@@ -5038,6 +5038,37 @@ startxref
         );
     }
 
+    /// Several distributions keep links in the certificate folders, so the
+    /// files they lead to have to be in the sandbox as well.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn network_sandbox_can_read_the_certificates_https_needs() {
+        let harness = Harness::new(AgentPermissionMode::SkipPermissions).await;
+        if !harness
+            .broker
+            .backend()
+            .enforces(SandboxProfile::WorkspaceNetwork)
+        {
+            return;
+        }
+        let bundles = [
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/ssl/cert.pem",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+        ]
+        .into_iter()
+        .filter(|path| Path::new(path).is_file())
+        .collect::<Vec<_>>();
+        if bundles.is_empty() {
+            return;
+        }
+        let command = format!("head -c 1 {}", bundles.join(" "));
+        let response = harness
+            .call("shell_run", json!({"command": command, "network": true}))
+            .await;
+        assert_eq!(response.exit_code, Some(0), "{}", response.output);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn shell_run_streams_output_before_returning_the_final_result() {

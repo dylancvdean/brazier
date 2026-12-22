@@ -410,6 +410,13 @@ impl QueueClient {
         });
     }
 
+    /// A turn refreshes the library over a client without desktop authority.
+    /// Report what the host allows, or the first reply would end desktop control.
+    fn adopt(&mut self, events: &Events, local_control: bool) {
+        self.events = events.clone();
+        self.local_control = local_control;
+    }
+
     #[cfg(all(test, not(sparkle)))]
     pub(crate) fn fixture(generation: u64, runtime: tokio::runtime::Handle) -> Box<Self> {
         let mut api = Daemon::test_daemon(None);
@@ -2570,11 +2577,9 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                     }
                 }
             }
-            let bg = remote
-                .as_ref()
-                .or(api.as_ref())
-                .unwrap()
-                .background_client();
+            let host = remote.as_ref().or(api.as_ref()).unwrap();
+            let bg = host.background_client();
+            let local_control = host.has_local_control();
             let computer_api = if computer {
                 api.as_ref().map(Daemon::computer_client)
             } else {
@@ -2586,7 +2591,7 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
             tokio::spawn(async move {
                 while let Some(mut event) = turn_rx.next().await {
                     if let Event::Library(_, _, _, _, _, client) = &mut event {
-                        client.events = output.clone();
+                        client.adopt(&output, local_control);
                     }
                     if output
                         .unbounded_send(Event::Turn(generation, turn, Box::new(event)))
@@ -3347,6 +3352,18 @@ mod tests {
         assert_eq!(body["brazier_memory"]["source_message_id"], "p");
         assert_eq!(body["max_tokens"], 512);
     }
+    #[tokio::test]
+    async fn a_library_refresh_after_a_turn_keeps_desktop_control() {
+        let host = Daemon::test_daemon(Some("proof"));
+        assert!(!host.background_client().has_local_control());
+        let mut client = QueueClient::fixture(0, tokio::runtime::Handle::current());
+        assert!(!client.local_control);
+        let (events, _) = futures::channel::mpsc::unbounded();
+        client.adopt(&events, host.has_local_control());
+        assert!(client.local_control);
+        assert!(!client.api().has_local_control());
+    }
+
     #[tokio::test]
     #[ignore = "requires adjacent built brazierd"]
     #[cfg(not(windows))]

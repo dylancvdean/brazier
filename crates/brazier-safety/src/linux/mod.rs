@@ -9,9 +9,10 @@ use anyhow::{Context as _, Result, bail};
 
 pub async fn run() -> Result<()> {
     let prepare = std::env::args().any(|argument| argument == "--prepare");
-    if std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland")
-    {
+    // The same test the desktop driver makes. XDG_SESSION_TYPE is no guide: it
+    // stays "tty" when the compositor was started from a console, and watching X11
+    // there would report ready while Escape on the Wayland desktop did nothing.
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         let emergency = match portal_shortcut::EscapeShortcut::open().await {
             Ok(shortcut) => EmergencyStop::Portal(shortcut),
             Err(portal_error) => match input_guard::InputGuard::open().await {
