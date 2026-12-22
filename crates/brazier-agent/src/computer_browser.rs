@@ -550,6 +550,18 @@ impl CdpBrowserSession {
     }
 
     async fn close(&mut self) {
+        // Chromium only deletes its own temporary folders when it quits by itself.
+        let _ = timeout(Duration::from_secs(2), async {
+            if self
+                .pipe
+                .call_browser("Browser.close", json!({}))
+                .await
+                .is_ok()
+            {
+                let _ = self.process.wait().await;
+            }
+        })
+        .await;
         let _ = self.process.kill().await;
         let _ = self.process.wait().await;
         remove_profile(&self.profile_dir);
