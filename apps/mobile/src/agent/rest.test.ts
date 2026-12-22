@@ -78,6 +78,26 @@ test('opening a stale mobile task cleans up the legacy run and offers Continue',
   assert.match(calls[2]!.url, /\/cancel\?legacy_only=true$/);
 });
 
+test('forks a task and undoes or restores its file changes', async () => {
+  const calls: Call[] = [];
+  const api = agentApi(host(200, { id: 'copy', session: { id: 's' }, changed_paths: ['a'] }, calls), credential);
+  assert.equal((await api.fork('s/1')).id, 'copy');
+  assert.deepEqual((await api.changeFiles('s/1', 'undo')).changed_paths, ['a']);
+  await api.changeFiles('s/1', 'redo');
+  assert.deepEqual(calls.map(({ url, init }) => [new URL(url).pathname, init.method, init.body]), [
+    ['/api/v1/agent/sessions/s%2F1/fork', 'POST', '{}'],
+    ['/api/v1/agent/sessions/s%2F1/undo', 'POST', undefined],
+    ['/api/v1/agent/sessions/s%2F1/redo', 'POST', undefined],
+  ]);
+});
+
+test('says when the host is too old to fork, and keeps other fork refusals', async () => {
+  for (const status of [404, 405]) {
+    await assert.rejects(agentApi(host(status, null), credential).fork('s'), /Update Brazier on the host/);
+  }
+  await assert.rejects(agentApi(host(404, { error: { message: 'agent session not found' } }), credential).fork('s'), /not found/);
+});
+
 test('says what to do when the host refuses a folder, and keeps other refusals verbatim', async () => {
   const refused = agentApi(host(403, { error: { message: 'the owner must authorize this workspace before a paired client can use it' } }), credential);
   await assert.rejects(refused.setWorkspace('s', '/w'), (error: DaemonError) =>

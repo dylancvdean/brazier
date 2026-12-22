@@ -10,7 +10,11 @@ import type {
 export type { AgentApproval, AgentEvent, AgentMessage, AgentPermissionMode, AgentRunSummary, Delegation };
 
 export type AgentSessionSummary = {
-  runtime_metadata?: { kind?: string; parent_session_id?: string } | null;
+  runtime_metadata?: {
+    kind?: string; parent_session_id?: string;
+    /** Turns whose file changes can be undone or restored. Absent on hosts without undo. */
+    undo?: unknown[]; redo?: unknown[];
+  } | null;
   id: string; title: string; workspace_path?: string | null; model: string; runtime_id: string;
   permission_mode: AgentPermissionMode; permission_settings: AgentPermissionSettings;
   enabled_tools?: string[] | null; last_run_status: string; created_at: string; updated_at: string;

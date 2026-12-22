@@ -172,6 +172,22 @@ export function agentApi(fetch: AgentFetch, credential: Credential) {
     setWorkspace: (id: string, workspace_path: string) =>
       call<AgentSessionSummary>(`/api/v1/agent/sessions/${encodeURIComponent(id)}`, 'PATCH', { workspace_path }),
     deleteSession: (id: string) => call<void>(`/api/v1/agent/sessions/${encodeURIComponent(id)}`, 'DELETE'),
+    /** Copies a task and its history so another direction can be tried. */
+    fork: async (id: string) => {
+      try {
+        return await call<AgentSessionSummary>(sessionPath(id) + '/fork', 'POST', {});
+      } catch (cause) {
+        // A host without this route answers with a bare status; a missing task comes with an explanation.
+        if (cause instanceof DaemonError && (cause.status === 404 || cause.status === 405)
+          && cause.message === `The host returned HTTP ${cause.status}.`) {
+          throw new DaemonError('Update Brazier on the host to fork tasks.', cause.status);
+        }
+        throw cause;
+      }
+    },
+    /** Puts files back as they were before the last turn that changed them, or restores what was undone. */
+    changeFiles: (id: string, step: 'undo' | 'redo') =>
+      call<{ session: AgentSessionSummary; changed_paths: string[] }>(`${sessionPath(id)}/${step}`, 'POST'),
     /** Checks the folder exists on the host and that its owner has opened it to paired devices. */
     decide: (approval: AgentApproval, decision: 'approve' | 'deny', scope?: 'once' | 'session') =>
       call<AgentApproval>(`/api/v1/agent/approvals/${encodeURIComponent(approval.id)}`, 'POST', {

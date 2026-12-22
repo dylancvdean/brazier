@@ -1,6 +1,6 @@
 import { subagentName } from './agent/state.ts';
 import { turnReasoning } from './turnReasoning.ts';
-import { Ban, Bot, Check, ChevronLeft, ChevronRight, Clock, Folder, LockKeyhole, Menu, Play, RotateCw, ScanSearch, ShieldCheck, ShieldQuestion, SquarePen, Trash2, TriangleAlert, Users, Wrench, X } from 'lucide-react-native';
+import { Ban, Bot, Check, ChevronLeft, ChevronRight, Clock, Folder, GitFork, LockKeyhole, Menu, Play, Redo2, RotateCw, ScanSearch, ShieldCheck, ShieldQuestion, SquarePen, Trash2, TriangleAlert, Undo2, Users, Wrench, X } from 'lucide-react-native';
 import { VoiceButton, type VoiceHost } from './Voice.tsx';
 import { fetch } from 'expo/fetch';
 import { allowCompletionNotice, cancelCompletionNotice, noticeWhenDone } from './backgroundWait.ts';
@@ -699,6 +699,28 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     });
   }
 
+  async function forkTask() {
+    if (!active) return;
+    const { id } = active;
+    const copies: AgentSessionSummary[] = [];
+    await attempt('Forking task…', async () => { copies.push(await api.fork(id)); });
+    if (copies[0]) await openSession(copies[0]);
+  }
+
+  async function changeFiles(step: 'undo' | 'redo') {
+    if (!active) return;
+    const { id } = active;
+    await attempt(step === 'undo' ? 'Undoing changes…' : 'Restoring changes…', async () => {
+      // Shown before the reload, so a failed reload can't leave a button that undoes one more turn.
+      replace((await api.changeFiles(id, step)).session);
+      const detail = await api.session(id);
+      if (activeId.current !== id) return;
+      replace(detail.session);
+      setView(viewFromDetail(detail));
+      followBottom();
+    });
+  }
+
   function removeSession(session: AgentSessionSummary) {
     Alert.alert('Delete this task?', `“${session.title}” and its history are removed from ${hostName}.`, [
       { text: 'Cancel', style: 'cancel' },
@@ -1065,6 +1087,13 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
           <Text style={styles.listMeta}>{view.error ? 'This task stopped before it finished.'
             : 'This task was interrupted before it finished.'}</Text>
           <Action small icon={Play} label="Continue" quiet onPress={() => void resume()} />
+        </View> : null}
+        {active && rows.length && !locked && !runningElsewhere ? <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+          {active.runtime_metadata?.undo?.length ?
+            <Action small icon={Undo2} label="Undo changes" quiet onPress={() => void changeFiles('undo')} /> : null}
+          {active.runtime_metadata?.redo?.length ?
+            <Action small icon={Redo2} label="Redo" quiet onPress={() => void changeFiles('redo')} /> : null}
+          <Action small icon={GitFork} label="Fork task" quiet onPress={() => void forkTask()} />
         </View> : null}
         <Queued messages={queued.map(task => task.text)} onSendNow={watch && !watch.stopping ? index => void stop(true, index) : undefined} onRemove={removeQueued} />
       </ScrollView>
