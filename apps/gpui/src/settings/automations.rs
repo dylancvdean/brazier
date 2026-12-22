@@ -1399,6 +1399,9 @@ impl Desktop {
         if let Some(load) = resources["cpu_load_ratio"].as_f64() {
             resource_parts.push(format!("CPU load: {}%", (load * 100.0).round()));
         }
+        if let Some(gpu) = resources["gpu_busy_percent"].as_u64() {
+            resource_parts.push(format!("GPU: {gpu}%"));
+        }
         if let Some(model) = resources["loaded_chat_model"]
             .as_str()
             .filter(|m| !m.is_empty())

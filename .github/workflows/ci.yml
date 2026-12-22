@@ -73,6 +73,36 @@ jobs:
       # The workspace suite already runs the non-ignored AppContainer tests.
       # Running that module again used to add another ~11 minutes on Windows.
 
+  # The default suite skips tests that need FFmpeg or a browser. Ubuntu 22.04
+  # has FFmpeg 4.4 and Homebrew the current release, which take different options.
+  external-tools:
+    name: FFmpeg and browser tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Install FFmpeg and build libraries
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg libasound2-dev libopus-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libxcb-shape0-dev libxcb-xfixes0-dev libfontconfig1-dev libwayland-dev libvulkan-dev
+          else
+            brew install ffmpeg
+          fi
+          ffmpeg -version | head -1
+      - name: Run FFmpeg tests
+        run: cargo test --locked -p brazier video -- --ignored
+      - name: Run browser tests
+        run: cargo test --locked -p brazier-agent -p brazierd --lib computer -- --ignored --test-threads=1
+
   qualification-contracts:
     runs-on: ubuntu-latest
     steps:

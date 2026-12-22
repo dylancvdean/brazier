@@ -453,6 +453,15 @@ pub async fn probe_host_resources(
             cpu_load_ratio: None,
             logical_cpus: 1,
         });
+    // Our own background run uses the GPU too, and must not hold back the next.
+    let gpu_busy_percent = if settings.idle_only && state.automations.active.lock().await.is_empty()
+    {
+        tokio::task::spawn_blocking(brazier_runtime::system_resources::gpu_busy_percent)
+            .await
+            .unwrap_or(None)
+    } else {
+        None
+    };
     let loaded = state.runtime.loaded_chat_model().await;
     let (loaded_chat_model, loaded_chat_model_bytes) = match loaded {
         Some((id, bytes)) => (Some(id), bytes),
@@ -464,6 +473,7 @@ pub async fn probe_host_resources(
         on_ac_power: snap.on_ac_power,
         battery_percent: snap.battery_percent,
         cpu_load_ratio: snap.cpu_load_ratio,
+        gpu_busy_percent,
         logical_cpus: snap.logical_cpus,
         loaded_chat_model,
         loaded_chat_model_bytes,
@@ -474,7 +484,7 @@ pub async fn probe_host_resources(
 }
 
 /// Evaluates whether automatic background runs should be deferred right now
-/// based on live host power, available RAM, and CPU load.
+/// based on live host power, available RAM, CPU load, and GPU use.
 pub fn check_host_launch_guard(
     settings: &AutomationSettings,
     resources: &HostResources,
@@ -513,6 +523,15 @@ pub fn check_host_launch_guard(
                 "Deferred: CPU load is {current_pct}% (limit {max_cpu}%)."
             ));
         }
+    }
+
+    if settings.idle_only
+        && let Some(gpu) = resources.gpu_busy_percent
+        && gpu >= brazier_runtime::system_resources::GPU_BUSY_PERCENT
+    {
+        return Some(format!(
+            "Deferred: the GPU is {gpu}% busy, and background work waits until it is idle."
+        ));
     }
 
     None
@@ -3598,6 +3617,7 @@ mod tests {
             on_ac_power: Some(false),
             battery_percent: Some(55),
             cpu_load_ratio: Some(0.25),
+            gpu_busy_percent: None,
             logical_cpus: 8,
             loaded_chat_model: None,
             loaded_chat_model_bytes: None,
@@ -3626,6 +3646,20 @@ mod tests {
         );
 
         res.cpu_load_ratio = Some(0.30);
+        assert!(check_host_launch_guard(&settings, &res).is_none());
+
+        // Another program holding the GPU defers work that waits for idle.
+        settings.idle_only = true;
+        res.gpu_busy_percent = Some(97);
+        assert!(
+            check_host_launch_guard(&settings, &res)
+                .unwrap()
+                .contains("GPU is 97% busy")
+        );
+        settings.idle_only = false;
+        assert!(check_host_launch_guard(&settings, &res).is_none());
+        settings.idle_only = true;
+        res.gpu_busy_percent = Some(12);
         assert!(check_host_launch_guard(&settings, &res).is_none());
 
         // `configured_only` defers when preferred local model exceeds budget (~6 GiB budget: 10 - 4 GiB).

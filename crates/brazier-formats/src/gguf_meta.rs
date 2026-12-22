@@ -33,6 +33,8 @@ const MAX_TENSOR_DIMS: u32 = 4;
 pub struct TensorLayout {
     pub tensors: Vec<TensorInfo>,
     pub block_count: Option<u32>,
+    /// Attention heads per layer; the most of any layer when they differ.
+    pub head_count: Option<u32>,
 }
 
 /// One tensor's GGUF name and byte length derived from neighboring offsets.
@@ -51,16 +53,19 @@ pub fn read_tensor_layout(path: &Path) -> anyhow::Result<TensorLayout> {
     let shards = shard_paths(path)?;
     let mut tensors = Vec::new();
     let mut block_count = None;
+    let mut head_count = None;
     for (index, shard) in shards.iter().enumerate() {
         let mut layout = read_single_tensor_layout(shard)?;
         if index == 0 {
             block_count = layout.block_count;
+            head_count = layout.head_count;
         }
         tensors.append(&mut layout.tensors);
     }
     Ok(TensorLayout {
         tensors,
         block_count,
+        head_count,
     })
 }
 
@@ -129,6 +134,7 @@ fn read_single_tensor_layout(path: &Path) -> anyhow::Result<TensorLayout> {
 
     let mut architecture = None;
     let mut block_counts = Vec::new();
+    let mut head_counts = Vec::new();
     let mut alignment = 32u64;
     for _ in 0..kv_count {
         let key = read_string(&mut file)?;
@@ -149,6 +155,9 @@ fn read_single_tensor_layout(path: &Path) -> anyhow::Result<TensorLayout> {
                     read_unsigned_value(&mut file, value_type)?
                         .and_then(|value| u32::try_from(value).ok()),
                 ));
+            }
+            _ if key.ends_with(".attention.head_count") => {
+                head_counts.push((key, read_largest_count(&mut file, value_type)?));
             }
             _ => skip_value(&mut file, value_type)?,
         }
@@ -197,6 +206,12 @@ fn read_single_tensor_layout(path: &Path) -> anyhow::Result<TensorLayout> {
             .find(|(key, _)| key == &format!("{architecture}.block_count"))
             .and_then(|(_, value)| value)
     });
+    let head_count = architecture.as_ref().and_then(|architecture| {
+        head_counts
+            .into_iter()
+            .find(|(key, _)| key == &format!("{architecture}.attention.head_count"))
+            .and_then(|(_, value)| value)
+    });
 
     tensors.sort_by_key(|(_, offset)| *offset);
     let data_len = file_len - data_start;
@@ -219,7 +234,34 @@ fn read_single_tensor_layout(path: &Path) -> anyhow::Result<TensorLayout> {
     Ok(TensorLayout {
         tensors: result,
         block_count,
+        head_count,
     })
+}
+
+/// A count stored once, or as an array with one entry per layer.
+fn read_largest_count(file: &mut File, value_type: u32) -> anyhow::Result<Option<u32>> {
+    if value_type != GGUF_TYPE_ARRAY {
+        return Ok(
+            read_unsigned_value(file, value_type)?.and_then(|value| u32::try_from(value).ok())
+        );
+    }
+    let element_type = read_u32(file)?;
+    let count = read_u64(file)?;
+    anyhow::ensure!(
+        count <= MAX_METADATA_COUNT,
+        "GGUF per-layer count exceeds {MAX_METADATA_COUNT}"
+    );
+    let mut largest = None;
+    for _ in 0..count {
+        // Converters write these as signed or unsigned; a count is never negative.
+        let value = if element_type == GGUF_TYPE_INT32 {
+            u32::try_from(read_u32(file)? as i32).ok()
+        } else {
+            read_unsigned_value(file, element_type)?.and_then(|value| u32::try_from(value).ok())
+        };
+        largest = largest.max(value);
+    }
+    Ok(largest)
 }
 
 fn read_unsigned_value(file: &mut File, value_type: u32) -> anyhow::Result<Option<u64>> {
@@ -512,6 +554,36 @@ mod tests {
             Some("{% raw %}hello{% endraw %}")
         );
     }
+    #[test]
+    fn reads_attention_heads_stored_once_or_per_layer() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("model.gguf");
+        let words = |values: &[u32]| {
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        for value in [
+            words(&[GGUF_TYPE_UINT32, 24]),
+            // Type, element type, 64-bit length, then one entry per layer.
+            words(&[GGUF_TYPE_ARRAY, GGUF_TYPE_INT32, 3, 0, 0, 24, 8]),
+        ] {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"GGUF");
+            out.extend_from_slice(&3u32.to_le_bytes());
+            out.extend_from_slice(&0u64.to_le_bytes());
+            out.extend_from_slice(&2u64.to_le_bytes());
+            write_string(&mut out, "general.architecture");
+            out.extend_from_slice(&GGUF_TYPE_STRING.to_le_bytes());
+            write_string(&mut out, "llama");
+            write_string(&mut out, "llama.attention.head_count");
+            out.extend_from_slice(&value);
+            File::create(&path).unwrap().write_all(&out).unwrap();
+            assert_eq!(read_tensor_layout(&path).unwrap().head_count, Some(24));
+        }
+    }
+
     #[test]
     fn missing_key_returns_none() {
         let dir = tempdir().unwrap();

@@ -40,6 +40,12 @@ fn needs_flash_attention(error: &str) -> bool {
     error.contains("v cache") && error.contains("requires flash")
 }
 
+/// Whether llama.cpp chose to run without flash attention, if it said.
+fn flash_attention_was_disabled(log: &str) -> bool {
+    log.to_ascii_lowercase()
+        .contains("flash attention not supported, set to disabled")
+}
+
 /// Cap stderr we surface so an OOM dump does not flood the UI.
 const STARTUP_STDERR_LIMIT: usize = 4_000;
 const STARTUP_TELEMETRY_LIMIT: usize = 256 * 1024;
@@ -1938,6 +1944,13 @@ impl LaunchPlan {
 
     /// A fingerprint of everything that can only be applied at spawn time.
     fn key(&self, harmony: bool) -> String {
+        // The budget only decides the layers, which are compared themselves. It
+        // moves when a load shows that flash attention is off, and that alone
+        // must not reload the model.
+        let placement = PlacementPlan {
+            gpu_budget_bytes: None,
+            ..self.placement.clone()
+        };
         let reasoning_format = if harmony { "auto" } else { "deepseek" };
         let template_fp = self
             .chat_template
@@ -1984,7 +1997,7 @@ impl LaunchPlan {
             self.gpu_memory_gib,
             self.ram_memory_gib,
             self.ssd_streaming,
-            self.placement,
+            placement,
         )
     }
 
@@ -2455,6 +2468,8 @@ impl LlamaServer {
         loras: Vec<(PathBuf, f32)>,
         cache_root: Option<&Path>,
     ) -> anyhow::Result<Self> {
+        let known = placement::lacks_flash_attention(model_path);
+        let planned = Self::planned_layers(model_path, settings, profile);
         let started = Self::launch(
             binary,
             model_path,
@@ -2476,8 +2491,44 @@ impl LlamaServer {
                 )
                 .await
             }
+            started if !known && placement::lacks_flash_attention(model_path) => {
+                // The model needs more GPU memory than planned for. Load it
+                // again only if that changes where its weights should go.
+                let revised = Self::planned_layers(model_path, settings, profile);
+                if revised.is_none() || revised == planned {
+                    return started;
+                }
+                tracing::warn!(
+                    "this model runs without flash attention; reloading it with room for the extra memory"
+                );
+                if let Ok(mut server) = started {
+                    server.stop().await?;
+                }
+                Self::launch(
+                    binary, model_path, settings, harmony, profile, loras, cache_root, false,
+                )
+                .await
+            }
             started => started,
         }
+    }
+
+    /// Where automatic placement would put this model's layers.
+    fn planned_layers(
+        model_path: &Path,
+        settings: &RuntimeSettings,
+        profile: Option<&TextProfile>,
+    ) -> Option<(i32, Option<u32>)> {
+        let hardware = crate::hardware::detect();
+        let target = if settings.target == RuntimeTarget::Auto {
+            hardware.recommended_target
+        } else {
+            settings.target
+        };
+        let summary = placement::summarize_path(model_path);
+        placement::plan_placement(&summary, &hardware, settings, profile, target)
+            .ok()
+            .map(|plan| (plan.gpu_layers, plan.n_cpu_moe))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2642,6 +2693,9 @@ impl LlamaServer {
                     .unwrap_or_else(|error| error.into_inner())
                     .clone();
                 let stderr = String::from_utf8_lossy(&stderr).into_owned();
+                if flash_attention_was_disabled(&stderr) {
+                    placement::note_flash_attention(model_path, false);
+                }
                 anyhow::bail!(describe_server_startup_failure(
                     "llama-server",
                     status,
@@ -2707,7 +2761,14 @@ impl LlamaServer {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        let memory_report = parse_memory_report(&String::from_utf8_lossy(&startup_stderr));
+        let startup_log = String::from_utf8_lossy(&startup_stderr);
+        if plan.flash_attention == FlashAttention::Auto {
+            placement::note_flash_attention(
+                model_path,
+                !flash_attention_was_disabled(&startup_log),
+            );
+        }
+        let memory_report = parse_memory_report(&startup_log);
         tracing::info!(
             elapsed_ms = load_started.elapsed().as_millis() as u64,
             ?memory_report,
@@ -4030,6 +4091,38 @@ mod tests {
     /// Every launch setting is fixed when the process starts, so a change to one
     /// has to be visible as a different fingerprint or the running server is
     /// mistaken for a current one.
+    #[test]
+    fn learning_that_flash_attention_is_off_does_not_reload_a_model_that_fits() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("model.gguf");
+        // One tensor-free layer count and 24 attention heads.
+        let text = |out: &mut Vec<u8>, value: &str| {
+            out.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            out.extend_from_slice(value.as_bytes());
+        };
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&2u64.to_le_bytes());
+        text(&mut bytes, "general.architecture");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        text(&mut bytes, "llama");
+        text(&mut bytes, "llama.attention.head_count");
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&24u32.to_le_bytes());
+        std::fs::write(&model, bytes).unwrap();
+        assert_eq!(placement::summarize_path(&model).head_count, Some(24));
+
+        let settings = RuntimeSettings {
+            gpu_layers: -2,
+            ..RuntimeSettings::default()
+        };
+        let key = || launch_key(&settings, None, Vec::new(), false, Some(&model));
+        let before = key();
+        placement::note_flash_attention(&model, false);
+        assert_eq!(key(), before);
+    }
+
     #[test]
     fn the_launch_key_changes_with_anything_applied_at_spawn() {
         let settings = RuntimeSettings::default();

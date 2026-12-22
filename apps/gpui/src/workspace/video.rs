@@ -271,6 +271,36 @@ fn decoder(source: &VideoSource, at: f64) -> Command {
     cmd
 }
 
+/// The option that keeps source frames as they are. FFmpeg 5.1 renamed
+/// `-vsync` to `-fps_mode`, and FFmpeg 9 no longer accepts the old name.
+fn frame_timing_option() -> &'static str {
+    static OPTION: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+    OPTION.get_or_init(|| {
+        let version = std::process::Command::new(executable("ffmpeg"))
+            .arg("-version")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default();
+        frame_timing_option_for(&version)
+    })
+}
+
+fn frame_timing_option_for(version: &str) -> &'static str {
+    let mut numbers = version
+        .strip_prefix("ffmpeg version ")
+        .unwrap_or_default()
+        .trim_start_matches('n')
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|part| part.parse::<u32>().ok());
+    // Development builds have no release number and are newer than 5.1.
+    match (numbers.next().flatten(), numbers.next().flatten()) {
+        (Some(major), minor) if (major, minor.unwrap_or(0)) < (5, 1) => "-vsync",
+        _ => "-fps_mode",
+    }
+}
+
 fn frames(source: &VideoSource, at: f64, paced: bool) -> Result<tokio::process::Child> {
     let scale = "scale=960:540:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=960:540:(ow-iw)/2:(oh-ih)/2";
     let filters = if paced {
@@ -287,7 +317,7 @@ fn frames(source: &VideoSource, at: f64, paced: bool) -> Result<tokio::process::
             "1",
             "-vf",
             &filters,
-            "-fps_mode",
+            frame_timing_option(),
             "passthrough",
             "-pix_fmt",
             "rgba",
@@ -1204,6 +1234,20 @@ mod tests {
         assert_eq!(volume.gain(), 0.);
         volume.muted = false;
         assert_eq!(volume.gain(), 0.4);
+    }
+
+    #[test]
+    fn frame_timing_option_follows_the_ffmpeg_version() {
+        for (version, option) in [
+            ("ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright", "-vsync"),
+            ("ffmpeg version 5.0.1 Copyright", "-vsync"),
+            ("ffmpeg version n5.1 Copyright", "-fps_mode"),
+            ("ffmpeg version 9.1 Copyright", "-fps_mode"),
+            ("ffmpeg version N-118000-gabcdef Copyright", "-fps_mode"),
+            ("", "-fps_mode"),
+        ] {
+            assert_eq!(frame_timing_option_for(version), option, "{version}");
+        }
     }
 
     #[tokio::test]

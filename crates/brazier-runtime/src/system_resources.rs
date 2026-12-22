@@ -1,8 +1,7 @@
 //! Live host resource probing (available memory, AC/battery power, CPU load)
 //! used by the automation scheduler for resource-aware launch and model selection.
 
-#[cfg(target_os = "macos")]
-use std::process::Command;
+use std::{process::Command, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
@@ -42,7 +41,94 @@ pub fn probe() -> HostResourceSnapshot {
     }
 }
 
+/// GPU use at or above this percentage counts as busy.
+pub const GPU_BUSY_PERCENT: u8 = 50;
+
+/// How busy the GPU is, whichever program is using it.
+///
+/// Drawing a window can push one reading close to 100%, so a high reading is
+/// taken again and the lowest one is returned. Only steady work stays high.
+/// Blocks for up to a second.
+pub fn gpu_busy_percent() -> Option<u8> {
+    steady_reading(gpu_utilization, || {
+        std::thread::sleep(Duration::from_millis(250));
+    })
+}
+
+fn steady_reading(mut read: impl FnMut() -> Option<u8>, mut wait: impl FnMut()) -> Option<u8> {
+    let mut lowest = read()?;
+    for _ in 0..4 {
+        if lowest < GPU_BUSY_PERCENT {
+            break;
+        }
+        wait();
+        lowest = lowest.min(read()?);
+    }
+    Some(lowest)
+}
+
 #[cfg(target_os = "macos")]
+fn gpu_utilization() -> Option<u8> {
+    let out = run_stdout("ioreg", &["-r", "-d", "1", "-c", "IOAccelerator"])?;
+    parse_macos_gpu_utilization(&out)
+}
+
+#[cfg(target_os = "linux")]
+fn gpu_utilization() -> Option<u8> {
+    let amd = std::fs::read_dir("/sys/class/drm")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            std::fs::read_to_string(entry.path().join("device/gpu_busy_percent")).ok()
+        })
+        .filter_map(|text| highest_percent(&text))
+        .max();
+    amd.max(nvidia_utilization())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn gpu_utilization() -> Option<u8> {
+    nvidia_utilization()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn nvidia_utilization() -> Option<u8> {
+    let out = run_stdout(
+        "nvidia-smi",
+        &[
+            "--query-gpu=utilization.gpu",
+            "--format=csv,noheader,nounits",
+        ],
+    )?;
+    highest_percent(&out)
+}
+
+/// The largest whole percentage in a list with one per line.
+#[cfg(any(test, not(target_os = "macos")))]
+fn highest_percent(text: &str) -> Option<u8> {
+    text.lines()
+        .filter_map(|line| line.trim().parse::<u8>().ok())
+        .max()
+        .map(|percent| percent.min(100))
+}
+
+/// The busiest GPU in `ioreg -r -d 1 -c IOAccelerator` output.
+#[cfg(any(test, target_os = "macos"))]
+fn parse_macos_gpu_utilization(output: &str) -> Option<u8> {
+    output
+        .split("\"Device Utilization %\"=")
+        .skip(1)
+        .filter_map(|rest| {
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            rest[..end].parse::<u8>().ok()
+        })
+        .max()
+        .map(|percent| percent.min(100))
+}
+
 fn run_stdout(program: &str, args: &[&str]) -> Option<String> {
     let output = Command::new(program).args(args).output().ok()?;
     if !output.status.success() {
@@ -300,6 +386,27 @@ pub fn parse_loadavg_1m(text: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_gpu_use_from_each_platform_tool() {
+        let ioreg = r#""PerformanceStatistics" = {"Tiler Utilization %"=0,"Device Utilization %"=95,"Renderer Utilization %"=62}
+            "PerformanceStatistics" = {"Device Utilization %"=7}"#;
+        assert_eq!(parse_macos_gpu_utilization(ioreg), Some(95));
+        assert_eq!(parse_macos_gpu_utilization("no GPU"), None);
+        assert_eq!(highest_percent("3\n88\n"), Some(88));
+        assert_eq!(highest_percent("[N/A]\n"), None);
+    }
+
+    #[test]
+    fn a_short_gpu_spike_is_not_busy() {
+        let lowest = |readings: &[u8]| {
+            let mut readings = readings.iter().copied();
+            steady_reading(|| readings.next(), || {})
+        };
+        assert_eq!(lowest(&[95, 0]), Some(0));
+        assert_eq!(lowest(&[99, 97, 92, 98, 96]), Some(92));
+        assert_eq!(lowest(&[]), None);
+    }
 
     #[test]
     fn parses_macos_vm_stat_and_clamps_to_total() {

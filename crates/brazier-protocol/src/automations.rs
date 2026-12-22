@@ -549,6 +549,9 @@ pub struct HostResources {
     pub on_ac_power: Option<bool>,
     pub battery_percent: Option<u8>,
     pub cpu_load_ratio: Option<f64>,
+    /// Steady GPU use by any program, when background work waits for an idle host.
+    #[serde(default)]
+    pub gpu_busy_percent: Option<u8>,
     pub logical_cpus: usize,
     pub loaded_chat_model: Option<String>,
     pub loaded_chat_model_bytes: Option<u64>,

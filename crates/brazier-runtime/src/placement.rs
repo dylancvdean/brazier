@@ -1,9 +1,9 @@
 //! Estimate where GGUF weights will live across GPU memory, RAM, and SSD.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{LazyLock, Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -13,8 +13,31 @@ use crate::{
     gguf_meta::{self, TensorLayout},
     hardware::HardwareInfo,
     model_settings::TextProfile,
-    runtime_settings::{RuntimeSettings, RuntimeTarget},
+    runtime_settings::{FlashAttention, RuntimeSettings, RuntimeTarget},
 };
+
+/// Models llama.cpp turned flash attention off for, which it only reports
+/// while loading. Kept until the daemon stops, as a new engine may differ.
+static NO_FLASH_ATTENTION: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+
+/// Remember whether llama.cpp could use flash attention for this model.
+pub(crate) fn note_flash_attention(model: &Path, available: bool) {
+    let mut models = NO_FLASH_ATTENTION
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if available {
+        models.remove(model);
+    } else {
+        models.insert(model.to_owned());
+    }
+}
+
+pub(crate) fn lacks_flash_attention(model: &Path) -> bool {
+    NO_FLASH_ATTENTION
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .contains(model)
+}
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
@@ -33,6 +56,9 @@ pub struct PlacementSummary {
     pub other_bytes: u64,
     pub engram_bytes: u64,
     pub block_count: Option<u32>,
+    pub head_count: Option<u32>,
+    /// llama.cpp was seen turning flash attention off for this model.
+    pub no_flash_attention: bool,
     pub layers: Vec<LayerBytes>,
     pub moe: bool,
     pub engram: bool,
@@ -64,6 +90,7 @@ pub fn summarize_layout(layout: &TensorLayout, model_name: impl Into<String>) ->
         block_count: layout
             .block_count
             .filter(|count| *count > 0 && *count <= 100_000),
+        head_count: layout.head_count,
         ..PlacementSummary::default()
     };
     let mut blocks = BTreeMap::<u32, LayerBytes>::new();
@@ -141,6 +168,7 @@ pub fn summarize_path(path: &Path) -> PlacementSummary {
         Some(layout) => {
             let mut summary = summarize_layout(&layout, name);
             summary.file_bytes = file_bytes;
+            summary.no_flash_attention = lacks_flash_attention(path);
             summary
         }
         None => {
@@ -161,6 +189,42 @@ pub fn summarize_path(path: &Path) -> PlacementSummary {
     }
 }
 
+/// GPU memory attention scores need when flash attention is off.
+///
+/// Without it, llama.cpp keeps a score for every head, context position and
+/// batch token, three times over. Measured on Inkling 2 Mini, this is within
+/// 10% of the real growth at 4k and 16k contexts and batches of 256 and 512.
+fn attention_scores_bytes(
+    summary: &PlacementSummary,
+    settings: &RuntimeSettings,
+    profile: Option<&TextProfile>,
+) -> u64 {
+    let flash_attention = profile
+        .and_then(|profile| profile.flash_attention)
+        .map_or(settings.flash_attention, FlashAttention::from);
+    let off = match flash_attention {
+        FlashAttention::Off => true,
+        FlashAttention::Auto => summary.no_flash_attention,
+        FlashAttention::On => false,
+    };
+    let Some(heads) = summary.head_count.filter(|_| off) else {
+        return 0;
+    };
+    let context = profile
+        .and_then(|profile| profile.context_size)
+        .unwrap_or(settings.context_size);
+    let batch = profile
+        .and_then(|profile| profile.batch_size)
+        .unwrap_or(settings.batch_size);
+    let micro_batch = profile
+        .and_then(|profile| profile.ubatch_size)
+        .unwrap_or(512)
+        .min(batch);
+    u64::from(context)
+        .saturating_mul(u64::from(micro_batch))
+        .saturating_mul(u64::from(heads).saturating_mul(12).saturating_add(8))
+}
+
 /// Resolve the automatic and pinned placement policy without side effects.
 pub fn plan_placement(
     summary: &PlacementSummary,
@@ -169,6 +233,8 @@ pub fn plan_placement(
     profile: Option<&TextProfile>,
     target: RuntimeTarget,
 ) -> anyhow::Result<PlacementPlan> {
+    // A limit the user set is kept as it is; the automatic one makes room.
+    let attention_scores = attention_scores_bytes(summary, settings, profile);
     let gpu_budget = if target == RuntimeTarget::Cpu {
         Some(0)
     } else {
@@ -178,7 +244,7 @@ pub fn plan_placement(
             .or_else(|| {
                 hardware
                     .gpu_offload_memory_bytes
-                    .map(|bytes| bytes.saturating_mul(3) / 4)
+                    .map(|bytes| (bytes.saturating_mul(3) / 4).saturating_sub(attention_scores))
             })
             .or(Some(0))
     };
@@ -198,7 +264,7 @@ pub fn plan_placement(
                 .or_else(|| {
                     hardware
                         .memory_bytes
-                        .map(|bytes| bytes.saturating_mul(3) / 4)
+                        .map(|bytes| (bytes.saturating_mul(3) / 4).saturating_sub(attention_scores))
                 })
         })
         .flatten();
@@ -761,6 +827,8 @@ mod tests {
             other_bytes,
             engram_bytes: 0,
             block_count: Some(layers.len() as u32),
+            head_count: None,
+            no_flash_attention: false,
             moe: layers.iter().any(|layer| layer.expert_bytes > 0),
             engram: false,
             layers,
@@ -783,10 +851,72 @@ mod tests {
     }
 
     #[test]
+    fn attention_scores_are_reserved_only_without_flash_attention() {
+        let mut model = summary("inkling", &[(GIB as u64, 0); 4], 0);
+        model.head_count = Some(24);
+        let mut settings = RuntimeSettings {
+            context_size: 16_384,
+            batch_size: 2_048,
+            ..RuntimeSettings::default()
+        };
+        let reserved = |model: &PlacementSummary, settings: &RuntimeSettings, profile| {
+            attention_scores_bytes(model, settings, profile) / (1024 * 1024)
+        };
+        assert_eq!(reserved(&model, &settings, None), 0);
+        settings.flash_attention = FlashAttention::Off;
+        // Measured growth: 2,430 MiB.
+        assert_eq!(reserved(&model, &settings, None), 2_368);
+        settings.flash_attention = FlashAttention::Auto;
+        model.no_flash_attention = true;
+        assert_eq!(reserved(&model, &settings, None), 2_368);
+        let smaller = TextProfile {
+            context_size: Some(4_096),
+            ubatch_size: Some(256),
+            ..TextProfile::default()
+        };
+        assert_eq!(reserved(&model, &settings, Some(&smaller)), 296);
+        settings.flash_attention = FlashAttention::On;
+        assert_eq!(reserved(&model, &settings, None), 0);
+    }
+
+    #[test]
+    fn a_model_without_flash_attention_leaves_room_on_the_gpu() {
+        let gib = GIB as u64;
+        let hardware = hardware("linux", Some(6 * gib), Some(64 * gib));
+        let mut model = summary("inkling", &[(GIB as u64, 0); 6], 0);
+        model.head_count = Some(24);
+        let layers = |model: &PlacementSummary, profile: Option<&TextProfile>| {
+            plan(model, &hardware, profile, RuntimeTarget::Cuda)
+                .unwrap()
+                .gpu_layers
+        };
+        assert_eq!(layers(&model, None), -1);
+        model.no_flash_attention = true;
+        assert!((1..6).contains(&layers(&model, None)));
+        // A limit the user chose is used as it is.
+        let pinned = TextProfile {
+            gpu_memory_gib: Some(6.0),
+            ..TextProfile::default()
+        };
+        assert_eq!(layers(&model, Some(&pinned)), -1);
+    }
+
+    #[test]
+    fn remembers_which_models_run_without_flash_attention() {
+        let model = Path::new("/models/remembers-flash-attention.gguf");
+        assert!(!lacks_flash_attention(model));
+        note_flash_attention(model, false);
+        assert!(lacks_flash_attention(model));
+        note_flash_attention(model, true);
+        assert!(!lacks_flash_attention(model));
+    }
+
+    #[test]
     fn layout_separates_engram_from_backbone_weights() {
         let summary = summarize_layout(
             &TensorLayout {
                 block_count: Some(1),
+                head_count: None,
                 tensors: vec![
                     gguf_meta::TensorInfo {
                         name: "per_layer_token_embd.weight".into(),
