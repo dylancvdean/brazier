@@ -33,6 +33,25 @@ pub struct Generation {
     pub client_tool_calls: Vec<llama::AccumulatedToolCall>,
     /// Assistant/tool messages produced during server-side tool rounds.
     pub transcript: Vec<OpenAiMessage>,
+    /// Why the model stopped, in the engine's own words (`stop`, `length`, …).
+    pub finish_reason: Option<String>,
+    /// Tokens the engine counted, over every tool round.
+    pub usage: llama::StreamUsage,
+}
+
+/// The request names a model this host does not have.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct ModelNotFound(pub String);
+
+/// The OpenAI `finish_reason` for a turn that ended in an answer. A call
+/// written in a round that offered no tools is not run, so it is not reported.
+pub fn answer_finish_reason(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("length" | "max_tokens") => "length",
+        Some("content_filter") => "content_filter",
+        _ => "stop",
+    }
 }
 
 /// One item in a streamed generation.
@@ -68,6 +87,8 @@ pub enum StreamEvent {
         completion_tokens: u64,
         decode_duration_ms: u64,
     },
+    /// Why the model stopped writing its answer. Precedes `End`.
+    FinishReason(String),
     /// Generation finished.
     End,
 }
@@ -1011,8 +1032,10 @@ impl Runtime {
         &self,
         mut settings: RuntimeSettings,
     ) -> anyhow::Result<RuntimeSettings> {
-        settings.extra_model_library_paths =
-            crate::model_library::normalize_library_paths(&settings.extra_model_library_paths)?;
+        settings.extra_model_library_paths = crate::model_library::normalize_library_paths(
+            &settings.extra_model_library_paths,
+            &self.settings.lock().await.extra_model_library_paths,
+        )?;
         settings.validate()?;
         runtime_settings::save(&self.data_dir, &settings).await?;
         let (
@@ -2485,6 +2508,15 @@ impl Runtime {
         model: &str,
         extra_library_paths: &[PathBuf],
     ) -> anyhow::Result<(ActiveBackend, String)> {
+        self.find_model(model, extra_library_paths)
+            .map_err(|error| ModelNotFound(error.to_string()).into())
+    }
+
+    fn find_model(
+        &self,
+        model: &str,
+        extra_library_paths: &[PathBuf],
+    ) -> anyhow::Result<(ActiveBackend, String)> {
         if model.starts_with("ext:") {
             let (package, _) = crate::extensions::resolve(&self.data_dir, model)?;
             anyhow::ensure!(
@@ -3251,6 +3283,7 @@ impl Runtime {
             brazier_mode: agent_mode.then(|| "agent".to_owned()),
             brazier_memory: None,
             skip_profile_system_prompt: false,
+            stream_options: None,
             prompt_cache_user,
         };
         let (tx, rx) = tokio::sync::mpsc::channel(64);
@@ -3508,6 +3541,7 @@ impl Engine for Runtime {
             memory: self.memory_tools(&request),
         };
         let client_tools = tool_registry::client_tool_names(&request);
+        let mut usage = llama::StreamUsage::default();
         let mut audio_fallback_attempted = false;
         let mut spent_rounds = 0;
         for round in 0.. {
@@ -3562,6 +3596,18 @@ impl Engine for Runtime {
                 }
             };
             let calls = llama::extract_tool_calls(&response);
+            let finish_reason = response
+                .pointer("/choices/0/finish_reason")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            if let Some(round) = llama::response_usage(&response) {
+                usage.prompt_tokens = round.prompt_tokens.or(usage.prompt_tokens);
+                usage.cached_tokens = round.cached_tokens.or(usage.cached_tokens);
+                usage.completion_tokens = match (usage.completion_tokens, round.completion_tokens) {
+                    (Some(before), Some(now)) => Some(before + now),
+                    (before, now) => now.or(before),
+                };
+            }
             let round_reasoning = llama::extract_reasoning(&response);
             let round_text = llama::extract_assistant_text(&response).unwrap_or_default();
             // The last round is asked without tools so it ends in an answer;
@@ -3573,6 +3619,8 @@ impl Engine for Runtime {
                     tool_invocations: invocations,
                     client_tool_calls: Vec::new(),
                     transcript,
+                    finish_reason,
+                    usage,
                 });
             }
             let round_start = invocations.len();
@@ -3603,6 +3651,8 @@ impl Engine for Runtime {
                         tool_invocations: invocations,
                         client_tool_calls,
                         transcript,
+                        finish_reason,
+                        usage,
                     });
                 }
                 AppendRoundOutcome::ChannelClosed => {
@@ -3612,6 +3662,8 @@ impl Engine for Runtime {
                         tool_invocations: invocations,
                         client_tool_calls: Vec::new(),
                         transcript,
+                        finish_reason,
+                        usage,
                     });
                 }
             }
@@ -4045,6 +4097,7 @@ async fn stream_tool_rounds(
         let mut round_reasoning = String::new();
         let mut stream_content = None;
         let mut pending_content = String::new();
+        let mut finish_reason = None;
         while let Some(item) = chunks.recv().await {
             let chunk = match item {
                 Ok(chunk) => chunk,
@@ -4141,6 +4194,7 @@ async fn stream_tool_rounds(
                     return Ok(());
                 }
             }
+            finish_reason = chunk.finish_reason.or(finish_reason);
             // Usage is authoritative even when sent alongside the last delta.
             if let Some(usage) = chunk.usage {
                 prompt_tokens = usage.prompt_tokens.or(prompt_tokens);
@@ -4159,6 +4213,9 @@ async fn stream_tool_rounds(
             {
                 return Ok(());
             }
+            if let Some(reason) = finish_reason {
+                let _ = tx.send(Ok(StreamEvent::FinishReason(reason))).await;
+            }
             send_generation_end(
                 tx,
                 prompt_tokens,
@@ -4171,6 +4228,9 @@ async fn stream_tool_rounds(
         }
         if agent_broker_owns_tools {
             let _ = tx.send(Ok(StreamEvent::ClientToolCalls(calls))).await;
+            if let Some(reason) = finish_reason {
+                let _ = tx.send(Ok(StreamEvent::FinishReason(reason))).await;
+            }
             send_generation_end(
                 tx,
                 prompt_tokens,
@@ -5024,6 +5084,7 @@ mod tests {
                 brazier_mode: None,
                 brazier_memory: None,
                 skip_profile_system_prompt: false,
+                stream_options: None,
                 prompt_cache_user: None,
             })
             .await
@@ -5061,6 +5122,7 @@ mod tests {
                 brazier_mode: None,
                 brazier_memory: None,
                 skip_profile_system_prompt: false,
+                stream_options: None,
                 prompt_cache_user: None,
             })
             .await

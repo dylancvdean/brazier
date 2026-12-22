@@ -316,6 +316,7 @@ impl Desktop {
             ));
         }
         for (i, path) in entries(&settings[PATHS]).iter().enumerate() {
+            let unavailable = entries(&self.panel["library_unavailable"]).contains(path);
             let path = text(path);
             let original = settings.clone();
             let remove = path.clone();
@@ -332,7 +333,10 @@ impl Desktop {
                             .flex_1()
                             .min_w_0(),
                     )
-                    .when(local, |line| {
+                    .when(unavailable, |line| {
+                        line.child(ember::badge("Not found", ember::Tone::Warning, cx))
+                    })
+                    .when(local && !unavailable, |line| {
                         line.child(
                             control(("reveal-library", i), "Show Folder", false, cx).on_click(
                                 move |_, _, cx| cx.reveal_path(std::path::Path::new(&reveal)),

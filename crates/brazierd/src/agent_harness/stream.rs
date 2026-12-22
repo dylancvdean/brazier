@@ -259,6 +259,7 @@ pub(crate) fn repair_arguments(name: &str, arguments: &str, schema: &Value) -> O
 pub(crate) fn argument_error(name: &str, arguments: &str, schema: &Value) -> String {
     let problem = match serde_json::from_str::<Value>(arguments.trim()) {
         Ok(_) => "were not a JSON object".to_owned(),
+        Err(_) if arguments.trim().is_empty() => "were empty".to_owned(),
         Err(error) if error.is_eof() => {
             "were cut off before the JSON ended. If they are long, do the work in smaller calls"
                 .to_owned()
@@ -585,6 +586,8 @@ mod tests {
             cut.contains("cut off") && cut.contains("`path`, `edits`"),
             "{cut}"
         );
+        let empty = argument_error("edit", "", &schema);
+        assert!(empty.contains("were empty"), "{empty}");
         let list = argument_error("edit", "[1]", &schema);
         assert!(list.contains("not a JSON object"), "{list}");
         let broken = argument_error("edit", "{path: a}", &schema);

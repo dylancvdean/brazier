@@ -64,7 +64,11 @@ struct Args {
     allow_insecure_remote: bool,
     /// Do not announce this host on the local network. Devices then pair and
     /// reconnect by address only. A loopback-only daemon never announces.
-    #[arg(long, env = "BRAZIER_NO_DISCOVERY")]
+    #[arg(
+        long,
+        env = "BRAZIER_NO_DISCOVERY",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     no_discovery: bool,
     #[arg(long, env = "BRAZIER_DATA_DIR")]
     data_dir: Option<PathBuf>,

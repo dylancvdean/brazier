@@ -83,7 +83,7 @@ pub struct RuntimeSettings {
     /// model size and accelerator-memory budget. Explicit targets preserve
     /// llama.cpp's `-1` meaning: offload every layer it can.
     pub gpu_layers: i32,
-    pub flash_attention: bool,
+    pub flash_attention: FlashAttention,
     pub kv_cache_type_k: String,
     pub kv_cache_type_v: String,
     pub jinja: bool,
@@ -279,6 +279,63 @@ fn default_chat_prompt() -> String {
     brazier_protocol::prompts::DEFAULT_CHAT.to_owned()
 }
 
+/// Whether llama.cpp uses flash attention.
+///
+/// `Auto` lets llama.cpp decide while it loads the model. Forcing it on moves
+/// attention to the CPU for models the accelerator has no kernel for, which
+/// can halve generation speed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FlashAttention {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl FlashAttention {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl From<bool> for FlashAttention {
+    fn from(on: bool) -> Self {
+        if on { Self::On } else { Self::Off }
+    }
+}
+
+impl<'de> Deserialize<'de> for FlashAttention {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Flag(bool),
+            Name(String),
+        }
+        Ok(match Stored::deserialize(deserializer)? {
+            // This was a switch that defaulted to on, so a saved `true` does
+            // not mean anyone asked for flash attention.
+            Stored::Flag(true) => Self::Auto,
+            Stored::Flag(false) => Self::Off,
+            Stored::Name(name) => match name.as_str() {
+                "auto" => Self::Auto,
+                "on" => Self::On,
+                "off" => Self::Off,
+                _ => {
+                    return Err(serde::de::Error::custom(
+                        "flash_attention must be auto, on or off",
+                    ));
+                }
+            },
+        })
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -294,7 +351,7 @@ impl Default for RuntimeSettings {
             batch_size: 512,
             threads: None,
             gpu_layers: -1,
-            flash_attention: true,
+            flash_attention: FlashAttention::Auto,
             kv_cache_type_k: "f16".to_owned(),
             kv_cache_type_v: "f16".to_owned(),
             jinja: true,

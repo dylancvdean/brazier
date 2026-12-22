@@ -167,7 +167,8 @@ async fn model_settings_and_download_round_trip_with_fake_daemon() -> Result<()>
 #[tokio::test]
 #[ignore = "requires built brazierd and loopback"]
 async fn disposable_model_and_runtime_paths() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    // The host reports canonical paths, and macOS temp folders are symlinked.
+    let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
     let bin = std::env::current_exe()?
         .ancestors()
         .map(|dir| dir.join(format!("brazierd{}", std::env::consts::EXE_SUFFIX)))

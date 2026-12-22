@@ -916,6 +916,7 @@ mod tests {
             brazier_mode: None,
             brazier_memory: None,
             skip_profile_system_prompt: false,
+            stream_options: None,
             prompt_cache_user: None,
         };
         assert!(merge_definitions(dir.path(), &request, false).is_none());
@@ -998,6 +999,7 @@ mod tests {
             brazier_mode: None,
             brazier_memory: None,
             skip_profile_system_prompt: false,
+            stream_options: None,
             prompt_cache_user: None,
         };
         let merged = merge_definitions(dir.path(), &request, false).unwrap();
@@ -1033,6 +1035,7 @@ mod tests {
             brazier_mode: None,
             brazier_memory: None,
             skip_profile_system_prompt: false,
+            stream_options: None,
             prompt_cache_user: None,
         };
         let merged = merge_definitions(dir.path(), &request, false).unwrap();
@@ -1090,6 +1093,7 @@ mod tests {
             brazier_mode: None,
             brazier_memory: None,
             skip_profile_system_prompt: false,
+            stream_options: None,
             prompt_cache_user: None,
         };
         let merged = merge_definitions(dir.path(), &request, false).unwrap();

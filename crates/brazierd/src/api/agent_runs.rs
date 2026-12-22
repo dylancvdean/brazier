@@ -721,6 +721,9 @@ async fn current_auth(state: &AppState, auth: &AuthContext) -> ApiResult<AuthCon
     Ok(auth)
 }
 
+/// How often a turn that ended early is asked to continue before the run fails.
+const MAX_UNFINISHED_TURNS: u32 = 2;
+
 /// Streamed text reaches clients in batches this long. Every event is a durable
 /// write that wakes each follower, so one per token is far too many.
 const DELTA_BATCH: Duration = Duration::from_millis(50);
@@ -1406,6 +1409,8 @@ impl Runner<'_> {
         let mut rounds = 0;
         let mut overflow_retried = false;
         let mut already_compacted = false;
+        // Consecutive turns that neither answered nor called a tool.
+        let mut unfinished_turns = 0;
         let mut context = model_settings::load(&self.state.data_dir)
             .text(&self.run.model)
             .and_then(|profile| profile.context_size)
@@ -1574,6 +1579,7 @@ impl Runner<'_> {
             let mut splitter = agent_harness::stream::Splitter::default();
             let mut calls = Vec::new();
             let mut ended = false;
+            let mut cut_off = false;
             while let Some(item) = self.next_item(&mut tokens).await? {
                 let item = match item {
                     Ok(item) => item,
@@ -1632,6 +1638,9 @@ impl Runner<'_> {
                             context = Some(size);
                         }
                         self.emit_event("prefill-progress", json!({ "total":total,"cached":cached,"processed":processed,"elapsedMs":elapsed_ms,"contextTotal":context_total })).await?;
+                    }
+                    StreamEvent::FinishReason(reason) => {
+                        cut_off = crate::engine::answer_finish_reason(Some(&reason)) == "length";
                     }
                     StreamEvent::End => {
                         ended = true;
@@ -1722,6 +1731,39 @@ impl Runner<'_> {
                         .await?;
                     continue;
                 }
+                let empty = assistant["text"]
+                    .as_str()
+                    .is_none_or(|text| text.trim().is_empty());
+                if !exhausted && (empty || cut_off) {
+                    if unfinished_turns >= MAX_UNFINISHED_TURNS {
+                        if !empty {
+                            self.commit("assistant", assistant, RunUpdate::Checkpoint)
+                                .await?;
+                        }
+                        return Err(ApiError::engine_failure(if cut_off {
+                            "The model kept reaching its response token limit, so the task may be unfinished."
+                        } else {
+                            "The model stopped without a reply, so the task may be unfinished."
+                        }));
+                    }
+                    unfinished_turns += 1;
+                    if !empty {
+                        self.commit("assistant", assistant, RunUpdate::Checkpoint)
+                            .await?;
+                    }
+                    let text = if cut_off {
+                        "Your last turn was cut off at the response token limit. Continue from where it stopped, and be brief."
+                    } else {
+                        "Your last turn had no reply and no tool call. Continue the task with a tool call, or give your final answer if it is done."
+                    };
+                    self.commit(
+                        "system",
+                        json!({"role":"system","text":text}),
+                        RunUpdate::Checkpoint,
+                    )
+                    .await?;
+                    continue;
+                }
                 if let Some(objective) = objective
                     && !exhausted
                 {
@@ -1754,6 +1796,7 @@ impl Runner<'_> {
                     payload: assistant,
                 }));
             }
+            unfinished_turns = 0;
             let narration = assistant["text"].as_str().unwrap_or_default().to_owned();
             let mut outcomes = Vec::new();
             assistant["toolCalls"] = json!(calls);

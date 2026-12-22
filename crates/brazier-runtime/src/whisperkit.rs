@@ -136,6 +136,30 @@ pub fn resolve_model_spec(data_dir: &Path, preferred: Option<&str>) -> ModelSpec
     ModelSpec::Name(DEFAULT_MODEL.to_owned())
 }
 
+/// The folder a named model was downloaded to, once it is complete.
+///
+/// Given only a name, the CLI asks Hugging Face about the model on every run,
+/// which takes seconds and fails offline.
+fn downloaded_model(data_dir: &Path, name: &str) -> Option<PathBuf> {
+    if name.contains(['/', '\\']) || name.starts_with('.') {
+        return None;
+    }
+    let root = download_model_dir(data_dir).join("models/argmaxinc/whisperkit-coreml");
+    [format!("openai_whisper-{name}"), name.to_owned()]
+        .into_iter()
+        .map(|folder| root.join(folder))
+        .find(|folder| {
+            folder.join("config.json").is_file()
+                && ["AudioEncoder", "MelSpectrogram", "TextDecoder"]
+                    .iter()
+                    .all(|part| {
+                        let part = folder.join(format!("{part}.mlmodelc"));
+                        part.join("coremldata.bin").is_file()
+                            && part.join("weights/weight.bin").is_file()
+                    })
+        })
+}
+
 pub struct TranscribeRequest<'a> {
     pub binary: &'a Path,
     pub data_dir: &'a Path,
@@ -146,6 +170,23 @@ pub struct TranscribeRequest<'a> {
 
 /// Run `whisperkit-cli transcribe` and return transcript text from stdout.
 pub async fn transcribe(request: TranscribeRequest<'_>) -> anyhow::Result<String> {
+    let spec = resolve_model_spec(request.data_dir, request.model);
+    if let ModelSpec::Name(name) = &spec
+        && let Some(folder) = downloaded_model(request.data_dir, name)
+    {
+        match transcribe_with(&request, ModelSpec::Path(folder)).await {
+            Ok(text) => return Ok(text),
+            // Let the CLI check and repair its own download.
+            Err(error) => tracing::warn!(%error, "downloaded WhisperKit model did not run"),
+        }
+    }
+    transcribe_with(&request, spec).await
+}
+
+async fn transcribe_with(
+    request: &TranscribeRequest<'_>,
+    model: ModelSpec,
+) -> anyhow::Result<String> {
     anyhow::ensure!(
         request.binary.is_file(),
         "whisperkit-cli binary missing: {}",
@@ -177,7 +218,7 @@ pub async fn transcribe(request: TranscribeRequest<'_>) -> anyhow::Result<String
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    match resolve_model_spec(request.data_dir, request.model) {
+    match model {
         ModelSpec::Path(path) => {
             command.arg("--model-path").arg(path);
         }
@@ -269,6 +310,26 @@ mod tests {
             ModelSpec::Name(name) => assert_eq!(name, DEFAULT_MODEL),
             other => panic!("expected default name, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_complete_download_is_used_without_asking_the_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = download_model_dir(dir.path())
+            .join("models/argmaxinc/whisperkit-coreml/openai_whisper-base");
+        for part in ["AudioEncoder", "MelSpectrogram", "TextDecoder"] {
+            let part = folder.join(format!("{part}.mlmodelc"));
+            std::fs::create_dir_all(part.join("weights")).unwrap();
+            std::fs::write(part.join("coremldata.bin"), b"x").unwrap();
+            std::fs::write(part.join("weights/weight.bin"), b"x").unwrap();
+        }
+        assert_eq!(downloaded_model(dir.path(), "base"), None);
+        std::fs::write(folder.join("config.json"), b"{}").unwrap();
+        assert_eq!(downloaded_model(dir.path(), "base"), Some(folder.clone()));
+        assert_eq!(downloaded_model(dir.path(), "tiny"), None);
+        assert_eq!(downloaded_model(dir.path(), "../base"), None);
+        std::fs::remove_file(folder.join("TextDecoder.mlmodelc/weights/weight.bin")).unwrap();
+        assert_eq!(downloaded_model(dir.path(), "base"), None);
     }
 
     #[test]

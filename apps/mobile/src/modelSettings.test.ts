@@ -50,12 +50,12 @@ test('the streaming recogniser is offered lookahead alone', () => {
 });
 
 test('an unset field shows what the host would use', () => {
-  const defaults = { settings: { temperature: 0.699999988079071, context_size: 8192, flash_attention: true, kv_cache_type_k: 'q8_0' }, hardware: null };
+  const defaults = { settings: { temperature: 0.699999988079071, context_size: 8192, flash_attention: 'auto', kv_cache_type_k: 'q8_0' }, hardware: null };
   const ctx = context('gguf:a/b.gguf', 'llama.cpp', defaults);
   assert.equal(defaultLabel(field(ctx, 'temperature')), '0.7');
   assert.equal(defaultLabel(field(ctx, 'context_size')), '8192');
   assert.equal(defaultLabel(field(ctx, 'max_tokens')), 'Model default');
-  assert.equal(defaultLabel(field(ctx, 'flash_attention')), 'Default · on');
+  assert.equal(defaultLabel(field(ctx, 'flash_attention')), 'Default · auto');
   assert.equal(defaultLabel(field(ctx, 'kv_cache_type_k')), 'Default · q8_0');
   assert.equal(defaultLabel(field(ctx, 'mlock')), 'Default');
   assert.equal(defaultLabel(field(ctx, 'top_k')), 'Default');

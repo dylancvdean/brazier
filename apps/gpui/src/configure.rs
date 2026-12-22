@@ -350,7 +350,7 @@ pub(crate) struct InheritedDefaults {
     pub temperature: Option<Value>,
     pub top_p: Option<Value>,
     pub max_tokens: Option<Value>,
-    pub flash_attention: Option<bool>,
+    pub flash_attention: Option<String>,
     pub kv_cache_type_k: Option<String>,
     pub kv_cache_type_v: Option<String>,
     pub diffusion_width: u64,
@@ -412,10 +412,6 @@ fn number_setting(settings: &Value, key: &str) -> Option<Value> {
     settings.get(key).filter(|value| value.is_number()).cloned()
 }
 
-fn bool_setting(settings: &Value, key: &str) -> Option<bool> {
-    settings.get(key).and_then(Value::as_bool)
-}
-
 fn string_setting(settings: &Value, key: &str) -> Option<String> {
     settings.get(key).and_then(Value::as_str).map(str::to_owned)
 }
@@ -462,7 +458,7 @@ pub(crate) fn inherited_defaults(
         temperature: number_setting(settings, "temperature"),
         top_p: number_setting(settings, "top_p"),
         max_tokens: number_setting(settings, "max_tokens"),
-        flash_attention: bool_setting(settings, "flash_attention"),
+        flash_attention: string_setting(settings, "flash_attention"),
         kv_cache_type_k: string_setting(settings, "kv_cache_type_k"),
         kv_cache_type_v: string_setting(settings, "kv_cache_type_v"),
         diffusion_width: INTEGRATED_GPU_VIDEO_DEFAULTS.width,
@@ -552,7 +548,6 @@ impl InheritedDefaults {
 
     fn flag_default(&self, key: &str) -> Option<bool> {
         match key {
-            "flash_attention" => self.flash_attention,
             "capability_vision" => self.capability_vision,
             "capability_reasoning" => self.capability_reasoning,
             "capability_tools" => self.capability_tools,
@@ -569,6 +564,11 @@ impl InheritedDefaults {
     }
 
     fn flag_default_label(&self, key: &str) -> String {
+        if key == "flash_attention"
+            && let Some(mode) = &self.flash_attention
+        {
+            return format!("Default · {mode}");
+        }
         match self.flag_default(key) {
             Some(true) => "Default · on".to_owned(),
             Some(false) => "Default · off".to_owned(),
@@ -3134,7 +3134,7 @@ mod tests {
             "temperature": 0.7,
             "top_p": 0.95,
             "max_tokens": null,
-            "flash_attention": true,
+            "flash_attention": "auto",
             "kv_cache_type_k": "q8_0",
             "kv_cache_type_v": "q4_0"
         });
@@ -3173,7 +3173,10 @@ mod tests {
         assert_eq!(video.temperature, Some(json!(0.7)));
         assert_eq!(video.top_p, Some(json!(0.95)));
         assert_eq!(video.max_tokens, None);
-        assert_eq!(video.flash_attention, Some(true));
+        assert_eq!(
+            video.flag_default_label("flash_attention"),
+            "Default · auto"
+        );
         assert_eq!(video.kv_cache_type_k.as_deref(), Some("q8_0"));
         assert_eq!(video.kv_cache_type_v.as_deref(), Some("q4_0"));
         assert_eq!(video.diffusion_width, 512);

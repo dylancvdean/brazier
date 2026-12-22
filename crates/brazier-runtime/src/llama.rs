@@ -23,7 +23,7 @@ use crate::{
     model_settings::TextProfile,
     placement::{self, PlacementPlan},
     progress::{ProgressCallback, ProgressEvent},
-    runtime_settings::{RuntimeSettings, RuntimeTarget},
+    runtime_settings::{FlashAttention, RuntimeSettings, RuntimeTarget},
     types::{ChatCompletionRequest, OpenAiMessage},
 };
 
@@ -32,6 +32,13 @@ const GITHUB_RELEASE_BY_TAG_API: &str =
     "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/";
 const NIGHTLY_TAG_ASSET: &str = "nightly-tag.txt";
 const USER_AGENT: &str = "brazier-llama-manager";
+
+/// llama.cpp refuses a quantized value cache without flash attention, and with
+/// `auto` that is only known once the model has been inspected.
+fn needs_flash_attention(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    error.contains("v cache") && error.contains("requires flash")
+}
 
 /// Cap stderr we surface so an OOM dump does not flood the UI.
 const STARTUP_STDERR_LIMIT: usize = 4_000;
@@ -110,7 +117,7 @@ fn parse_memory_report(stderr: &str) -> LlamaMemoryReport {
         let host = lower.contains("cpu") || lower.contains("host");
         let gpu = !host
             && [
-                "cuda", "rocm", "hip", "vulkan", "metal", "kompute", "sycl", "gpu",
+                "cuda", "rocm", "hip", "vulkan", "metal", "mtl", "kompute", "sycl", "gpu",
             ]
             .iter()
             .any(|backend| lower.contains(backend));
@@ -879,6 +886,26 @@ pub enum ChunkParse {
     Done,
 }
 
+/// Token counts from a completion body or its final streamed chunk.
+pub fn response_usage(value: &serde_json::Value) -> Option<StreamUsage> {
+    value
+        .get("usage")
+        .or_else(|| value.pointer("/brazier/generation"))
+        .and_then(serde_json::Value::as_object)
+        .map(|usage| StreamUsage {
+            cached_tokens: usage
+                .get("prompt_tokens_details")
+                .and_then(|v| v.get("cached_tokens"))
+                .and_then(serde_json::Value::as_u64),
+            prompt_tokens: usage
+                .get("prompt_tokens")
+                .and_then(serde_json::Value::as_u64),
+            completion_tokens: usage
+                .get("completion_tokens")
+                .and_then(serde_json::Value::as_u64),
+        })
+}
+
 /// Parse one SSE `data:` payload including tool-call deltas and finish reason.
 pub fn parse_stream_chunk(data: &str) -> ChunkParse {
     let data = data.trim();
@@ -966,22 +993,7 @@ pub fn parse_stream_chunk(data: &str) -> ChunkParse {
     if finish_reason.as_deref() == Some("error") {
         return ChunkParse::Error("Upstream model reported a generation error".into());
     }
-    let usage = value
-        .get("usage")
-        .or_else(|| value.pointer("/brazier/generation"))
-        .and_then(serde_json::Value::as_object)
-        .map(|usage| StreamUsage {
-            cached_tokens: usage
-                .get("prompt_tokens_details")
-                .and_then(|v| v.get("cached_tokens"))
-                .and_then(serde_json::Value::as_u64),
-            prompt_tokens: usage
-                .get("prompt_tokens")
-                .and_then(serde_json::Value::as_u64),
-            completion_tokens: usage
-                .get("completion_tokens")
-                .and_then(serde_json::Value::as_u64),
-        });
+    let usage = response_usage(&value);
     if content.is_none()
         && reasoning.is_none()
         && tool_calls.is_empty()
@@ -1788,7 +1800,7 @@ struct LaunchPlan {
     ubatch_size: Option<u32>,
     threads: Option<u16>,
     gpu_layers: i32,
-    flash_attention: bool,
+    flash_attention: FlashAttention,
     kv_cache_type_k: String,
     kv_cache_type_v: String,
     jinja: bool,
@@ -1865,7 +1877,7 @@ impl LaunchPlan {
             gpu_layers: placement.gpu_layers,
             flash_attention: profile
                 .and_then(|profile| profile.flash_attention)
-                .unwrap_or(settings.flash_attention),
+                .map_or(settings.flash_attention, FlashAttention::from),
             kv_cache_type_k: profile
                 .and_then(|profile| profile.kv_cache_type_k.clone())
                 .unwrap_or_else(|| settings.kv_cache_type_k.clone()),
@@ -1942,7 +1954,7 @@ impl LaunchPlan {
             self.ubatch_size,
             self.threads,
             self.gpu_layers,
-            self.flash_attention,
+            self.flash_attention.as_str(),
             self.kv_cache_type_k,
             self.kv_cache_type_v,
             self.jinja,
@@ -1991,7 +2003,7 @@ impl LaunchPlan {
             .arg("--n-gpu-layers")
             .arg(self.gpu_layers.to_string())
             .arg("--flash-attn")
-            .arg(if self.flash_attention { "on" } else { "off" })
+            .arg(self.flash_attention.as_str())
             .arg("--cache-type-k")
             .arg(&self.kv_cache_type_k)
             .arg("--cache-type-v")
@@ -2443,6 +2455,42 @@ impl LlamaServer {
         loras: Vec<(PathBuf, f32)>,
         cache_root: Option<&Path>,
     ) -> anyhow::Result<Self> {
+        let started = Self::launch(
+            binary,
+            model_path,
+            settings,
+            harmony,
+            profile,
+            loras.clone(),
+            cache_root,
+            false,
+        )
+        .await;
+        match started {
+            Err(error) if needs_flash_attention(&error.to_string()) => {
+                tracing::warn!(
+                    "flash attention is unavailable for this model; loading it with an f16 value cache"
+                );
+                Self::launch(
+                    binary, model_path, settings, harmony, profile, loras, cache_root, true,
+                )
+                .await
+            }
+            started => started,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn launch(
+        binary: &Path,
+        model_path: &Path,
+        settings: &RuntimeSettings,
+        harmony: bool,
+        profile: Option<&TextProfile>,
+        loras: Vec<(PathBuf, f32)>,
+        cache_root: Option<&Path>,
+        plain_value_cache: bool,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             binary.is_file(),
             "llama-server binary missing: {}",
@@ -2491,7 +2539,7 @@ impl LlamaServer {
         } else {
             settings.target
         };
-        let plan = LaunchPlan::resolve(
+        let mut plan = LaunchPlan::resolve(
             settings,
             profile,
             loras,
@@ -2500,7 +2548,12 @@ impl LlamaServer {
             speculative_draft,
             Some(model_path),
         )?;
+        // The key describes what was asked for, so the fallback below does not
+        // look like a changed configuration and reload the model every turn.
         let launch_key = plan.key(harmony);
+        if plain_value_cache {
+            plan.kv_cache_type_v = "f16".to_owned();
+        }
         plan.apply(&mut command, harmony);
         tracing::info!(target_device = ?effective_target, placement = ?plan.placement, "starting llama-server");
         let mut disk_cache_enabled = false;
@@ -3495,6 +3548,7 @@ mod tests {
             brazier_mode: None,
             brazier_memory: None,
             skip_profile_system_prompt: false,
+            stream_options: None,
             prompt_cache_user: None,
         };
         let settings = RuntimeSettings::default();
@@ -3548,6 +3602,7 @@ mod tests {
             brazier_mode: None,
             brazier_memory: None,
             skip_profile_system_prompt: false,
+            stream_options: None,
             prompt_cache_user: None,
         }
     }
@@ -3952,6 +4007,7 @@ mod tests {
             brazier_mode: None,
             brazier_memory: None,
             skip_profile_system_prompt: false,
+            stream_options: None,
             prompt_cache_user: None,
         };
         let body = translate_chat_request(
@@ -4306,6 +4362,69 @@ llama_context:         CPU compute buffer size = 16.00 MiB
         assert_eq!(report.cpu_kv_bytes, 0);
         assert_eq!(report.gpu_runtime_bytes, 512 * 1024 * 1024);
         assert_eq!(report.cpu_runtime_bytes, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn startup_memory_report_counts_metal_buffers_as_gpu_memory() {
+        let report = parse_memory_report(
+            "load_tensors:   CPU_Mapped model buffer size =   100.00 MiB\n\
+             load_tensors:  MTL0_Mapped model buffer size = 27000.00 MiB\n\
+             llama_kv_cache:       MTL0 KV buffer size =   512.00 MiB\n\
+             sched_reserve:       MTL0 compute buffer size =   153.00 MiB\n",
+        );
+        let mib = 1024 * 1024;
+        assert_eq!(report.gpu_bytes(), 27_665 * mib);
+        assert_eq!(report.cpu_bytes(), 100 * mib);
+    }
+
+    #[test]
+    fn flash_attention_is_left_to_llama_cpp_unless_chosen() {
+        let launched = |settings: &RuntimeSettings, profile: Option<&TextProfile>| {
+            let plan = LaunchPlan::resolve(
+                settings,
+                profile,
+                Vec::new(),
+                RuntimeTarget::Cpu,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+            let mut command = Command::new("llama-server");
+            plan.apply(&mut command, false);
+            let args: Vec<_> = command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let flag = args.iter().position(|arg| arg == "--flash-attn").unwrap();
+            args[flag + 1].clone()
+        };
+        let stored = |value: serde_json::Value| -> RuntimeSettings {
+            serde_json::from_value(json!({"flash_attention": value})).unwrap()
+        };
+        assert_eq!(launched(&RuntimeSettings::default(), None), "auto");
+        // The old switch defaulted to on, so a saved `true` was not a choice.
+        assert_eq!(launched(&stored(json!(true)), None), "auto");
+        assert_eq!(launched(&stored(json!(false)), None), "off");
+        assert_eq!(launched(&stored(json!("on")), None), "on");
+        let profile = TextProfile {
+            flash_attention: Some(true),
+            ..TextProfile::default()
+        };
+        assert_eq!(launched(&RuntimeSettings::default(), Some(&profile)), "on");
+    }
+
+    #[test]
+    fn a_quantized_value_cache_without_flash_attention_is_recognised() {
+        for message in [
+            "quantized V cache was requested, but this requires Flash Attention",
+            "llama_init_from_model: quantized V cache requires flash_attn to be enabled",
+            "V cache quantization requires flash_attn",
+        ] {
+            assert!(needs_flash_attention(message), "{message}");
+        }
+        assert!(!needs_flash_attention("failed to allocate V cache"));
     }
 
     #[test]
@@ -4675,6 +4794,7 @@ llama_kv_cache_init:   ROCm_Host KV buffer size = 2048.00 MiB
             brazier_mode: None,
             brazier_memory: None,
             skip_profile_system_prompt: false,
+            stream_options: None,
             prompt_cache_user: None,
         };
         let settings = RuntimeSettings {
@@ -4741,6 +4861,7 @@ llama_kv_cache_init:   ROCm_Host KV buffer size = 2048.00 MiB
             brazier_mode: None,
             brazier_memory: None,
             skip_profile_system_prompt: false,
+            stream_options: None,
             prompt_cache_user: None,
         };
         let settings = RuntimeSettings {

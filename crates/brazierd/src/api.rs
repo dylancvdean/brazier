@@ -173,6 +173,25 @@ impl ApiError {
         }
     }
 
+    /// A Hugging Face request about one repository failed.
+    fn hub(repo_id: &str, error: anyhow::Error) -> Self {
+        let status = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<reqwest::Error>())
+            .and_then(reqwest::Error::status)
+            .map(|status| status.as_u16());
+        match status {
+            // The Hub answers 401 for a repository that does not exist, too.
+            Some(401 | 404) => Self::not_found(format!(
+                "Hugging Face has no repository `{repo_id}`, or it is private."
+            )),
+            Some(403) => Self::forbidden(format!(
+                "Hugging Face refused access to `{repo_id}`. Request access to it, or check your token."
+            )),
+            _ => Self::bad_request(format!("{error:#}")),
+        }
+    }
+
     /// A local engine failed and its own account of why is worth showing.
     ///
     /// Unlike [`Self::internal`], the message survives to the interface: an
@@ -231,6 +250,9 @@ impl ApiError {
     fn from_anyhow(error: anyhow::Error) -> Self {
         if let Some(load) = error.downcast_ref::<ModelLoadError>() {
             return Self::model_load(load.cause.clone(), load.fork_hints.clone());
+        }
+        if let Some(missing) = error.downcast_ref::<crate::engine::ModelNotFound>() {
+            return Self::not_found(missing);
         }
         let message = error.to_string();
         // Local engine launch failures (OOM, bad flags, missing weights) are only
@@ -4253,7 +4275,7 @@ async fn list_hub_files(
         )
         .await
     };
-    let (files, preferred) = listing.map_err(ApiError::internal)?;
+    let (files, preferred) = listing.map_err(|error| ApiError::hub(&repo_id, error))?;
     let listing = files
         .iter()
         .map(|file| (file.path.clone(), file.size))
@@ -4340,7 +4362,7 @@ async fn model_trust(
     let repo_id = format!("{repo_owner}/{repo_name}");
     let trust = hf::model_trust(&state.http, &state.data_dir, &repo_id)
         .await
-        .map_err(ApiError::bad_request)?;
+        .map_err(|error| ApiError::hub(&repo_id, error))?;
     Ok(Json(json!(trust)))
 }
 
@@ -4351,7 +4373,7 @@ async fn model_description(
     let repo_id = format!("{repo_owner}/{repo_name}");
     let description = hf::model_description(&state.http, &state.data_dir, &repo_id)
         .await
-        .map_err(ApiError::bad_request)?;
+        .map_err(|error| ApiError::hub(&repo_id, error))?;
     Ok(Json(json!({ "description": description })))
 }
 
@@ -4362,7 +4384,7 @@ async fn model_fork_hints(
     let repo_id = format!("{repo_owner}/{repo_name}");
     let fork_hints = fork_hints::hints_for_repo(&state.http, &state.data_dir, &repo_id)
         .await
-        .map_err(ApiError::bad_request)?;
+        .map_err(|error| ApiError::hub(&repo_id, error))?;
     Ok(Json(
         json!({ "repo_id": repo_id, "fork_hints": fork_hints }),
     ))
@@ -8393,6 +8415,11 @@ async fn model_library_path_suggestions(State(state): State<AppState>) -> Json<V
     let settings = state.runtime.settings().await;
     Json(json!({
         "configured": settings.extra_model_library_paths,
+        "unavailable": settings
+            .extra_model_library_paths
+            .iter()
+            .filter(|path| !std::path::Path::new(path).is_dir())
+            .collect::<Vec<_>>(),
         "suggestions": crate::model_library::library_path_suggestions(&settings.extra_model_library_paths),
     }))
 }
@@ -8936,11 +8963,27 @@ async fn generate_image(
     detached(generate_image_job(state, auth, request)).await
 }
 
+/// Refuse a request no model can render, before it waits for the engine.
+fn check_generation(prompt: &str, width: Option<u32>, height: Option<u32>) -> ApiResult<()> {
+    if prompt.trim().is_empty() {
+        return Err(ApiError::bad_request("prompt must not be empty"));
+    }
+    for (name, size) in [("width", width), ("height", height)] {
+        if size.is_some_and(|size| !(64..=4096).contains(&size)) {
+            return Err(ApiError::bad_request(format!(
+                "{name} must be between 64 and 4096"
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn generate_image_job(
     state: AppState,
     auth: AuthContext,
     request: GenerateImageApiRequest,
 ) -> ApiResult<Json<Value>> {
+    check_generation(&request.prompt, request.width, request.height)?;
     let inputs = generation_inputs(&state, &auth, request.init_image_blob.iter().collect()).await?;
     // Behind another user's work this waits its turn; `GET /api/v1/queue` says so.
     let _turn = generation_turn(&state, &auth).await?;
@@ -9366,6 +9409,7 @@ async fn generate_video_job(
     auth: AuthContext,
     request: GenerateVideoApiRequest,
 ) -> ApiResult<Json<Value>> {
+    check_generation(&request.prompt, request.width, request.height)?;
     let pending = state
         .video_requests
         .start(&auth.user_id, request.request_id)?;
@@ -11605,6 +11649,11 @@ async fn audio_transcriptions(
     }
 
     let (sha256, mime) = resolve_transcription_blob(&state, &auth, &request).await?;
+    let engine = if whisperkit::is_whisperkit_binary(&binary) {
+        whisperkit::ENGINE
+    } else {
+        whisper::ENGINE
+    };
 
     let mut messages = vec![crate::types::OpenAiMessage {
         role: "user".into(),
@@ -11669,7 +11718,7 @@ async fn audio_transcriptions(
         .to_owned();
     Ok(Json(json!({
         "text": text,
-        "engine": whisper::ENGINE,
+        "engine": engine,
         "duration_ms": started.elapsed().as_millis() as u64,
     }))
     .into_response())
@@ -12144,12 +12193,26 @@ async fn recheck_memory_turn(state: &AppState, user_id: &str, request: &mut Chat
     }
 }
 
+fn openai_usage(usage: &llama::StreamUsage) -> Value {
+    let prompt = usage.prompt_tokens.unwrap_or_default();
+    let completion = usage.completion_tokens.unwrap_or_default();
+    json!({
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+        "prompt_tokens_details": { "cached_tokens": usage.cached_tokens.unwrap_or_default() }
+    })
+}
+
 async fn chat_completions(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     headers: HeaderMap,
     Json(mut request): Json<ChatCompletionRequest>,
 ) -> ApiResult<Response> {
+    if request.messages.is_empty() {
+        return Err(ApiError::bad_request("messages must not be empty"));
+    }
     require_request_blobs(&state, &auth, &request.messages).await?;
     if let Some(mode @ ("chat" | "agent")) = headers
         .get("x-brazier-mode")
@@ -12193,7 +12256,7 @@ async fn chat_completions(
             message["tool_calls"] = llama::tool_calls_to_json(&generation.client_tool_calls);
             "tool_calls"
         } else {
-            "stop"
+            crate::engine::answer_finish_reason(generation.finish_reason.as_deref())
         };
         return Ok(Json(json!({
             "id": completion_id,
@@ -12208,16 +12271,16 @@ async fn chat_completions(
                 "tool_calls": generation.tool_invocations,
                 "transcript": generation.transcript,
             },
-            "usage": {
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "total_tokens": 0
-            }
+            "usage": openai_usage(&generation.usage)
         }))
         .into_response());
     }
 
     let model = request.model.clone();
+    let include_usage = request
+        .stream_options
+        .as_ref()
+        .is_some_and(|options| options.include_usage);
     let persisted = match persisted_turn(&headers) {
         Some((conversation_id, parent_id)) => {
             // Another user's conversation is "not found" here, before anything runs.
@@ -12269,6 +12332,8 @@ async fn chat_completions(
         // the tool round trip.
         let mut finished = false;
         let mut saw_end = false;
+        let mut finish_reason = None;
+        let mut usage = llama::StreamUsage::default();
         while let Some(item) = token_rx.recv().await {
             match item {
                 Ok(StreamEvent::Load { phase, message }) => {
@@ -12397,7 +12462,13 @@ async fn chat_completions(
                     });
                     yield Ok::<Event, Infallible>(Event::default().data(chunk.to_string()));
                 }
+                Ok(StreamEvent::FinishReason(reason)) => finish_reason = Some(reason),
                 Ok(StreamEvent::GenerationStats { prompt_tokens, cached_tokens, completion_tokens, decode_duration_ms }) => {
+                    usage = llama::StreamUsage {
+                        prompt_tokens,
+                        cached_tokens,
+                        completion_tokens: Some(completion_tokens),
+                    };
                     let chunk = json!({
                         "id": completion_id,
                         "object": "chat.completion.chunk",
@@ -12473,7 +12544,7 @@ async fn chat_completions(
                 "choices": [{
                     "index": 0,
                     "delta": {},
-                    "finish_reason": "stop"
+                    "finish_reason": crate::engine::answer_finish_reason(finish_reason.as_deref())
                 }]
             });
             yield Ok(Event::default().data(final_chunk.to_string()));
@@ -12489,6 +12560,16 @@ async fn chat_completions(
                     "finish_reason": "error"
                 }],
                 "error": { "message": "model stream closed before completion" }
+            });
+            yield Ok(Event::default().data(chunk.to_string()));
+        }
+        if include_usage && saw_end {
+            let chunk = json!({
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "model": model,
+                "choices": [],
+                "usage": openai_usage(&usage)
             });
             yield Ok(Event::default().data(chunk.to_string()));
         }
@@ -13140,8 +13221,12 @@ async fn responses(
         brazier_mode: None,
         brazier_memory: None,
         skip_profile_system_prompt: false,
+        stream_options: None,
         prompt_cache_user: None,
     };
+    if chat_request.messages.is_empty() {
+        return Err(ApiError::bad_request("input must not be empty"));
+    }
     require_request_blobs(&state, &auth, &chat_request.messages).await?;
     let response_id = format!("resp_{}", Uuid::new_v4().simple());
     if !request.stream {
@@ -13150,7 +13235,7 @@ async fn responses(
             .runtime
             .generate(&chat_request)
             .await
-            .map_err(ApiError::internal)?;
+            .map_err(ApiError::from_anyhow)?;
         for invocation in &generation.tool_invocations {
             for blob in &invocation.media {
                 grant_blob(&state, &auth.user_id, &blob.sha256).await;
@@ -13222,7 +13307,7 @@ async fn responses(
                             "message": message
                         }).to_string()));
                 }
-                Ok(StreamEvent::GenerationStats { .. }) => {}
+                Ok(StreamEvent::GenerationStats { .. } | StreamEvent::FinishReason(_)) => {}
                 Ok(StreamEvent::End) => {
                     failure = None;
                     break;
@@ -16379,6 +16464,248 @@ mod tests {
         }
         assert!(!workspace.path().join("hello.txt").exists());
         mock.abort();
+    }
+
+    /// A remote model that gives these replies in order, as (delta, finish
+    /// reason), then repeats the last one. Returns the requests it saw.
+    async fn scripted_model(
+        state: &AppState,
+        replies: Vec<(Value, &'static str)>,
+    ) -> Arc<std::sync::Mutex<Vec<Value>>> {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let requests = Arc::clone(&seen);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let inference = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(request): Json<Value>| {
+                let turn = {
+                    let mut seen = requests.lock().unwrap();
+                    seen.push(request.clone());
+                    seen.len() - 1
+                };
+                let (delta, reason) = replies[turn.min(replies.len() - 1)].clone();
+                async move {
+                    let usage = json!({"prompt_tokens": 11, "completion_tokens": 5});
+                    if request["stream"] != true {
+                        let choice = json!({"index":0,"message":delta,"finish_reason":reason});
+                        return Json(json!({"choices":[choice],"usage":usage})).into_response();
+                    }
+                    let choice = json!({"index":0,"delta":delta,"finish_reason":reason});
+                    let chunk = json!({"choices":[choice],"usage":usage});
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, inference).await.unwrap() });
+        remote::upsert(
+            &state.data_dir,
+            remote::StoredConnection {
+                id: "test".into(),
+                label: "Test".into(),
+                base_url: format!("http://{address}/v1"),
+                api_key: None,
+                enabled: true,
+                llama_cpp_compatible: false,
+                certificate_sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        seen
+    }
+
+    /// Run one agent prompt against scripted replies: the finished run, and
+    /// the requests the model was sent.
+    async fn scripted_run(replies: Vec<(Value, &'static str)>) -> (Value, Vec<Value>) {
+        let dir = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let seen = scripted_model(&state, replies).await;
+        let app = router(state);
+        let (_, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "workspace_path": workspace.path().display().to_string(),
+                "model": remote::model_id("test", "dummy"),
+            }),
+        )
+        .await;
+        let runs = format!(
+            "/api/v1/agent/sessions/{}/runs",
+            session["id"].as_str().unwrap()
+        );
+        let prompt = json!({"runId":"scripted","text":"Fix the bug"});
+        let (status, started) = json_request(&app, "POST", &runs, prompt).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        let finished = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (_, run) = get_request(&app, &format!("{runs}/scripted")).await;
+                if matches!(run["status"].as_str(), Some("completed" | "failed")) {
+                    break run;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let seen = seen.lock().unwrap().clone();
+        (finished, seen)
+    }
+
+    #[tokio::test]
+    async fn an_empty_agent_turn_is_asked_to_continue() {
+        let (run, seen) = scripted_run(vec![
+            (json!({"content":""}), "stop"),
+            (json!({"content":"Fixed it."}), "stop"),
+        ])
+        .await;
+        assert_eq!(run["status"], "completed", "{run}");
+        assert_eq!(seen.len(), 2);
+        assert!(
+            seen[1]["messages"]
+                .to_string()
+                .contains("no reply and no tool call")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_run_that_never_answers_is_not_completed() {
+        let (run, seen) = scripted_run(vec![(json!({"content":""}), "stop")]).await;
+        assert_eq!(run["status"], "failed", "{run}");
+        assert!(run.to_string().contains("may be unfinished"), "{run}");
+        assert_eq!(seen.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_agent_turn_cut_off_at_the_token_limit_continues() {
+        let (run, seen) = scripted_run(vec![
+            (json!({"content":"The first half"}), "length"),
+            (json!({"content":"and the rest."}), "stop"),
+        ])
+        .await;
+        assert_eq!(run["status"], "completed", "{run}");
+        assert_eq!(seen.len(), 2);
+        let resent = seen[1]["messages"].to_string();
+        assert!(resent.contains("The first half"), "{resent}");
+        assert!(resent.contains("cut off"), "{resent}");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_tool_call_is_told_what_the_tool_needs() {
+        let call = json!({"tool_calls":[{
+            "index":0,"id":"call-1","type":"function",
+            "function":{"name":"bash","arguments":"{\"command\": "}
+        }]});
+        let (run, seen) = scripted_run(vec![
+            (call, "tool_calls"),
+            (json!({"content":"Done."}), "stop"),
+        ])
+        .await;
+        assert_eq!(run["status"], "completed", "{run}");
+        let result = seen[1]["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+        assert!(result.contains("Required fields: `command`"), "{result}");
+    }
+
+    #[tokio::test]
+    async fn chat_completions_report_why_and_how_much() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        scripted_model(&state, vec![(json!({"content":"Cut"}), "length")]).await;
+        let app = router(state);
+        let request = json!({
+            "model": remote::model_id("test", "dummy"),
+            "messages": [{"role":"user","content":"Hi"}],
+        });
+        let (status, body) =
+            json_request(&app, "POST", "/v1/chat/completions", request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["choices"][0]["finish_reason"], "length");
+        assert_eq!(body["usage"]["prompt_tokens"], 11);
+        assert_eq!(body["usage"]["completion_tokens"], 5);
+        assert_eq!(body["usage"]["total_tokens"], 16);
+
+        for include_usage in [true, false] {
+            let mut request = request.clone();
+            request["stream"] = json!(true);
+            request["stream_options"] = json!({"include_usage": include_usage});
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(request.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let chunks: Vec<Value> = std::str::from_utf8(&bytes)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|data| serde_json::from_str(data).ok())
+                .collect();
+            let reasons: Vec<_> = chunks
+                .iter()
+                .filter_map(|chunk| chunk["choices"][0]["finish_reason"].as_str())
+                .collect();
+            assert_eq!(reasons, ["length"]);
+            let last = chunks.last().unwrap();
+            assert_eq!(last["usage"]["total_tokens"] == 16, include_usage, "{last}");
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_that_cannot_work_say_why() {
+        let dir = tempdir().unwrap();
+        let app = router(test_state(dir.path()).await);
+        let hello = json!([{"role":"user","content":"Hi"}]);
+        for (path, body, expected, message) in [
+            (
+                "/v1/chat/completions",
+                json!({"model":"nope","messages":hello}),
+                StatusCode::NOT_FOUND,
+                "nope",
+            ),
+            (
+                "/v1/chat/completions",
+                json!({"model":"nope","messages":[]}),
+                StatusCode::BAD_REQUEST,
+                "messages",
+            ),
+            (
+                "/v1/responses",
+                json!({"model":"nope","input":[]}),
+                StatusCode::BAD_REQUEST,
+                "input",
+            ),
+            (
+                "/api/v1/generate/image",
+                json!({"model_id":"m","prompt":" "}),
+                StatusCode::BAD_REQUEST,
+                "prompt",
+            ),
+            (
+                "/api/v1/generate/image",
+                json!({"model_id":"m","prompt":"p","width":7}),
+                StatusCode::BAD_REQUEST,
+                "width",
+            ),
+        ] {
+            let (status, body) = json_request(&app, "POST", path, body).await;
+            assert_eq!(status, expected, "{path}: {body}");
+            let error = body["error"]["message"].as_str().unwrap();
+            assert!(error.contains(message), "{path}: {error}");
+        }
     }
 
     #[tokio::test]
@@ -21970,7 +22297,7 @@ done
             )
             .await
             .unwrap();
-        assert_eq!(chat_response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(chat_response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

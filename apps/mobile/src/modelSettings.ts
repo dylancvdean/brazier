@@ -16,7 +16,7 @@ export type Adapter = { id: string; kind: 'lora' | 'controlnet'; name: string; e
 export type HostDefaults = {
   settings: {
     voice_enabled?: boolean; target?: string; context_size?: number; batch_size?: number; temperature?: number; top_p?: number;
-    flash_attention?: boolean; kv_cache_type_k?: string; kv_cache_type_v?: string; max_tokens?: number | null;
+    flash_attention?: boolean | string; kv_cache_type_k?: string; kv_cache_type_v?: string; max_tokens?: number | null;
   } | null;
   hardware: { amd_apu?: boolean; intel_igpu?: boolean; recommended_target?: string } | null;
 };
@@ -31,7 +31,7 @@ export type TextField = Common & { type: 'text'; placeholder?: string; multiline
 export type ListField = Common & { type: 'list'; separator: 'comma' | 'space'; placeholder?: string; note?: string };
 export type SelectField = Common & { type: 'select'; options: readonly string[]; numeric?: boolean; defaultLabel?: string };
 /** Three answers, because "off" overrides the host's setting and "not set" follows it. */
-export type ToggleField = Common & { type: 'toggle'; inherited?: boolean };
+export type ToggleField = Common & { type: 'toggle'; inherited?: boolean; defaultLabel?: string };
 /** Fields whose choices come from the host. */
 export type HostField = Common & { type: 'draft' | 'template' | 'subagent' | 'loras' | 'control_nets'; single?: boolean };
 export type Field = NumberField | TextField | ListField | SelectField | ToggleField | HostField;
@@ -148,7 +148,7 @@ function textGroups({ engine, defaults }: FieldContext): FieldGroup[] {
         number('ubatch_size', 'Physical batch', { min: 1, max: 8192, hint: '--ubatch-size: how much of a batch is computed at once.' }),
         number('gpu_layers', 'GPU layers', { min: -1, max: 999, hint: '-1 offloads every layer it can.' }),
         number('threads', 'Threads', { min: 1 }),
-        toggle('flash_attention', 'Flash attention', undefined, settings?.flash_attention),
+        { ...toggle('flash_attention', 'Flash attention'), defaultLabel: `Default · ${settings?.flash_attention ?? 'auto'}` },
         toggle('mtp', 'MTP speculative decoding',
           'Auto-detected for MTP GGUFs. Works alongside parallel subagents; cannot combine with image projectors.'),
         number('mtp_draft_tokens', 'MTP draft tokens', { min: 1, max: 6,
@@ -391,6 +391,7 @@ export const listText = (field: ListField, value: unknown) =>
 
 /** What a field left unset shows in place of a value. */
 export function defaultLabel(field: Field): string {
+  if (field.type === 'toggle' && field.defaultLabel) return field.defaultLabel;
   if (field.type === 'toggle') return field.inherited === undefined ? 'Default' : `Default · ${field.inherited ? 'on' : 'off'}`;
   if (field.type === 'select') return field.defaultLabel ?? 'Default';
   if (field.type === 'number') return typeof field.inherited === 'number' ? numberText(field.inherited) : field.inherited ?? 'Default';

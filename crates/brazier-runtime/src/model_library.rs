@@ -173,7 +173,12 @@ pub fn library_path_suggestions(configured: &[String]) -> Vec<LibraryPathSuggest
     suggestions
 }
 
-pub fn normalize_library_paths(paths: &[String]) -> anyhow::Result<Vec<String>> {
+/// Check and canonicalize the external model folders.
+///
+/// A folder already in `saved` is kept when it cannot be read, so a deleted
+/// folder or an unplugged drive does not block unrelated settings. Its place
+/// in the list is kept too, because model ids refer to folders by position.
+pub fn normalize_library_paths(paths: &[String], saved: &[String]) -> anyhow::Result<Vec<String>> {
     let mut normalized = Vec::new();
     for path in paths {
         let trimmed = path.trim();
@@ -186,6 +191,12 @@ pub fn normalize_library_paths(paths: &[String]) -> anyhow::Result<Vec<String>> 
             "library path must be absolute: {}",
             path.display()
         );
+        if saved.iter().any(|known| known == trimmed) && !path.is_dir() {
+            if !normalized.iter().any(|known| known == trimmed) {
+                normalized.push(trimmed.to_owned());
+            }
+            continue;
+        }
         let metadata = std::fs::metadata(&path)
             .map_err(|error| anyhow::anyhow!("library path {}: {error}", path.display()))?;
         anyhow::ensure!(
@@ -226,6 +237,18 @@ pub fn label_for_library_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_folder_that_went_missing_does_not_block_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (gone, kept) = (root.join("gone"), root.join("kept"));
+        std::fs::create_dir(&kept).unwrap();
+        let path = |path: &std::path::Path| path.display().to_string();
+        let paths = vec![path(&gone), path(&kept)];
+        assert_eq!(normalize_library_paths(&paths, &paths).unwrap(), paths);
+        assert!(normalize_library_paths(&paths, &[path(&kept)]).is_err());
+    }
 
     #[test]
     fn suggestions_skip_missing_directories() {

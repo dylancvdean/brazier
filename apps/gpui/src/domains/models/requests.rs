@@ -564,13 +564,15 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
             let settings = get(api, RUNTIME).await.ok().map(|mut settings| {
                 json!({"extra_model_library_paths":settings["extra_model_library_paths"].take()})
             });
-            let paths = get(api, "/api/v1/models/library-paths/suggestions")
+            let mut paths = get(api, "/api/v1/models/library-paths/suggestions")
                 .await
                 .ok();
+            let unavailable = paths.as_mut().map(|paths| paths["unavailable"].take());
             let bindings = get(api, "/api/v1/models/bindings").await.ok();
             let runtimes = api.list("/api/v1/runtimes?include_system=true").await.ok();
             let profiles = get(api, PROFILES).await.ok();
             json!({"runtime_settings":settings,
+                "library_unavailable":unavailable,
                 "library_suggestions":paths.map(|mut p| p["suggestions"].take()),
                 "bindings":bindings.map(|mut b| b["bindings"].take()),
                 "runtimes":runtimes,

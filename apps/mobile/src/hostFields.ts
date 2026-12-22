@@ -54,7 +54,7 @@ export const groups: Group[] = [
     ['kv_cache_type_v', 'Value cache', cache],
     ['threads', 'Threads', 'number', 1, 65535],
     ['gpu_layers', 'GPU layers', 'number', -1, 999],
-    ['flash_attention', 'Flash attention', 'flag'],
+    ['flash_attention', 'Flash attention', ['auto', 'on', 'off']],
     ['jinja', 'Jinja templates', 'flag'],
     ['jit_loading', 'Load models on demand', 'flag'],
     ['persist_prompt_cache', 'Reuse prompts on disk', 'flag'],

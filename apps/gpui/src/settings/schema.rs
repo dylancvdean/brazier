@@ -96,7 +96,11 @@ pub fn fields(section: Section) -> &'static [Field] {
             Targets,
             Input("gpu_layers", "GPU layers", Integer(-1, 999)),
             Input("threads", "CPU threads", Optional(1, 65535)),
-            Flag("flash_attention", "Flash attention"),
+            Choice(
+                "flash_attention",
+                "Flash attention",
+                &[("auto", "Automatic"), ("on", "On"), ("off", "Off")],
+            ),
             Flag("jinja", "Jinja templates"),
             Heading("Context and KV cache"),
             Input("context_size", "Context size", Integer(512, LIMIT)),
@@ -350,7 +354,9 @@ pub fn help(key: &str) -> Option<&'static str> {
         "temperature" => Some("Sampling randomness from 0 (deterministic) to 2 (creative)."),
         "top_p" => Some("Nucleus sampling cutoff from 0 to 1."),
         "threads" => Some("CPU worker threads. Blank uses the host default."),
-        "flash_attention" => Some("Use flash attention when the engine supports it."),
+        "flash_attention" => Some(
+            "Automatic uses flash attention only when the GPU supports it for the model. Forcing it on can slow some models down.",
+        ),
         "jinja" => Some("Required for tool calls in llama.cpp."),
         "batch_size" => Some("Prompt batch size processed per step (32–8192)."),
         "max_tokens" => {
