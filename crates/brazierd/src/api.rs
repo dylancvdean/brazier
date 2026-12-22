@@ -17161,11 +17161,18 @@ mod tests {
         .await;
         let app = router(state);
         let folder = workspace.path().display().to_string();
+        // The check runs in the host's own shell, which is cmd.exe on Windows.
+        // There `;` does not separate commands.
+        let check = if cfg!(windows) {
+            " echo checked& findstr yes done.txt "
+        } else {
+            " echo checked; grep -q yes done.txt "
+        };
         let (status, saved) = json_request(
             &app,
             "PUT",
             "/api/v1/agent/workspaces/check",
-            json!({"workspace_path":folder,"command":" echo checked; grep -q yes done.txt "}),
+            json!({"workspace_path":folder,"command":check}),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{saved}");
