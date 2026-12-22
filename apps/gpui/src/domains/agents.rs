@@ -492,6 +492,12 @@ impl Desktop {
                     })),
             ))
             .when(!is_subagent && has_messages, |r| r.child(
+                task("fork-agent", "Fork task", A::ForkAgent(id.to_owned()), cx)
+                    .ghost()
+                    .disabled(self.busy)
+                    .tooltip("Continue from here in a copy, leaving this task as it is"),
+            )
+            .child(
                 task("compact-agent", "Compact context", A::CompactAgent(id.to_owned()), cx)
                     .ghost()
                     .disabled(self.busy || active)

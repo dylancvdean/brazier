@@ -155,6 +155,7 @@ pub enum Action {
     MemoryPreference(Value),
     Decide(String, String, Value, bool, &'static str, Option<String>),
     CompactAgent(String),
+    ForkAgent(String),
     DeleteAgent(String, bool),
     Resume(String, String),
     NewZot(Value),

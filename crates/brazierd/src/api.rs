@@ -727,6 +727,7 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             "/api/v1/agent/sessions/{id}/apply-worktree",
             post(apply_agent_worktree),
         )
+        .route("/api/v1/agent/sessions/{id}/fork", post(fork_agent_session))
         .route(
             "/api/v1/agent/sessions/{id}/worktree",
             get(agent_worktree_status),
@@ -13761,6 +13762,77 @@ async fn create_agent_session(
     Ok(Json(session))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct ForkAgentSession {
+    /// The last message to keep. The whole transcript when absent.
+    #[serde(default)]
+    message_id: Option<String>,
+}
+
+/// Branches a session so another direction can be tried without losing this
+/// one. A session in its own worktree gets a new worktree from the same
+/// repository.
+async fn fork_agent_session(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+    Json(request): Json<ForkAgentSession>,
+) -> ApiResult<Json<crate::agent_types::AgentSessionRecord>> {
+    let source = authorized_agent_session(&state, &auth, &id).await?;
+    if is_subagent_session(source.runtime_metadata.as_ref()) {
+        return Err(ApiError::bad_request(
+            "fork the task that started this subagent instead",
+        ));
+    }
+    let worktree = crate::agent_worktree::worktree_from_metadata(source.runtime_metadata.as_ref());
+    let workspace = worktree
+        .as_ref()
+        .map(|info| info.source_path.as_str())
+        .or(source.workspace_path.as_deref());
+    let fork = state
+        .db
+        .fork_agent_session(
+            &source.id,
+            auth.decision_actor_id(),
+            workspace,
+            request.message_id.as_deref(),
+        )
+        .await
+        .map_err(ApiError::bad_request)?;
+    if worktree.is_none() {
+        return Ok(Json(present_agent_session(fork)));
+    }
+    let result = async {
+        let confined = set_worktree_confinement(&state, fork.clone(), true, false).await?;
+        let note = "This task was forked from another one. It has a new worktree made from the \
+                    repository's current commit, so file changes described above may be missing. \
+                    Check the files before relying on them.";
+        state
+            .db
+            .append_agent_messages(
+                &confined.id,
+                &[crate::agent_types::AppendAgentMessage {
+                    role: "system".into(),
+                    payload: json!({"role":"system","text":note}),
+                }],
+                false,
+            )
+            .await
+            .map_err(ApiError::internal)?;
+        Ok(confined)
+    }
+    .await;
+    match result {
+        Ok(confined) => Ok(Json(present_agent_session(confined))),
+        Err(error) => {
+            if let Err(cleanup) = state.db.delete_agent_session(&fork.id).await {
+                tracing::error!(session_id = %fork.id, error = %cleanup, "failed to remove an unusable fork");
+            }
+            Err(error)
+        }
+    }
+}
+
 async fn get_agent_session(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -16821,6 +16893,35 @@ mod tests {
         let messages = detail["messages"].to_string();
         assert!(messages.contains("did not pass:\\nchecked"), "{messages}");
         assert!(messages.contains("Fixed.") && !messages.contains("when it last ran"));
+
+        // A fork keeps the transcript and settings, and whole tool exchanges.
+        let fork = format!("{path}/fork");
+        let (status, copy) = json_request(&app, "POST", &fork, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{copy}");
+        assert_ne!(copy["id"], session["id"]);
+        assert_eq!(copy["workspace_path"], session["workspace_path"]);
+        assert_eq!(copy["permission_mode"], session["permission_mode"]);
+        let payloads = |detail: &Value| {
+            let messages = detail["messages"].as_array().unwrap().iter();
+            messages
+                .map(|message| message["payload"].clone())
+                .collect::<Vec<_>>()
+        };
+        let copied = format!("/api/v1/agent/sessions/{}", copy["id"].as_str().unwrap());
+        let (_, whole) = get_request(&app, &copied).await;
+        assert_eq!(payloads(&whole), payloads(&detail));
+        let call = detail["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["payload"]["toolCalls"].is_array())
+            .unwrap();
+        let (_, copy) = json_request(&app, "POST", &fork, json!({"message_id":call["id"]})).await;
+        let copied = format!("/api/v1/agent/sessions/{}", copy["id"].as_str().unwrap());
+        let (_, part) = get_request(&app, &copied).await;
+        assert_eq!(payloads(&part), payloads(&detail)[..3]);
+        let (status, _) = json_request(&app, "POST", &fork, json!({"message_id":"nope"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

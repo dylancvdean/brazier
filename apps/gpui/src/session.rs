@@ -216,6 +216,7 @@ impl Job {
                 | A::Resume(..)
                 | A::DeleteAgent(..)
                 | A::CompactAgent(_)
+                | A::ForkAgent(_)
                 | A::SetAgentModel(..)
                 | A::AgentPermission(..)
                 | A::ApplyAgentWorktree(_) => JobKind::Agent,

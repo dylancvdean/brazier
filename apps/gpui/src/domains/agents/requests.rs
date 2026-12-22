@@ -100,6 +100,14 @@ pub(crate) async fn execute(
             .await?;
             Page::Agent(id)
         }
+        ForkAgent(id) => {
+            let path = format!("{AGENTS}/{}/fork", segment(&id)?);
+            let fork = checked(api.request(Method::POST, &path).json(&json!({})))
+                .await?
+                .json::<Value>()
+                .await?;
+            Page::Agent(text(&fork["id"]))
+        }
         DeleteAgent(id, discard_unapplied) => {
             let mut request =
                 api.request(Method::DELETE, &format!("{AGENTS}/{}", segment(&id)?));

@@ -1,10 +1,11 @@
 use super::*;
 use serde_json::json;
 
-const COMMANDS: [(&str, &str); 9] = [
+const COMMANDS: [(&str, &str); 10] = [
     ("/new", "Start a new task"),
     ("/goal", "Set a goal with /goal <objective>, show it with /goal, or use /goal clear"),
     ("/compact", "Compact the session context"),
+    ("/fork", "Continue from here in a copy of this task"),
     ("/prompt", "Open the workspace system prompt"),
     ("/worktree", "Inspect or isolate the workspace"),
     ("/ask", "Ask before actions"),
@@ -109,6 +110,7 @@ impl Desktop {
                 ("/prompt", _) => self.open_agent_prompt(window, cx),
                 ("/new", Page::Agent(_)) => self.start(Job::Work(A::Visit(Page::Agents))),
                 ("/compact", Page::Agent(id)) => self.start(Job::Work(A::CompactAgent(id))),
+                ("/fork", Page::Agent(id)) => self.start(Job::Work(A::ForkAgent(id))),
                 ("/worktree", Page::Agent(id)) => {
                     if self.panel["session"]["runtime_metadata"]["worktree"].is_object() {
                         self.inspect_agent_worktree(id, window, cx);

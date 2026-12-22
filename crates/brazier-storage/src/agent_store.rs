@@ -294,6 +294,83 @@ impl Database {
         self.agent_session(&id).await
     }
 
+    /// Copies a session with its transcript up to and including `through`, or
+    /// all of it. Runs, approvals and a worktree stay with the original, and a
+    /// tool call that has no result yet is left out.
+    pub async fn fork_agent_session(
+        &self,
+        id: &str,
+        owner_client_id: &str,
+        workspace_path: Option<&str>,
+        through: Option<&str>,
+    ) -> anyhow::Result<AgentSessionRecord> {
+        let mut messages = self.agent_messages(id).await?;
+        if let Some(through) = through {
+            let at = messages
+                .iter()
+                .position(|message| message.id == through)
+                .context("that message is not in this session")?;
+            let end = messages[at + 1..]
+                .iter()
+                .position(|message| message.role != "tool")
+                .map_or(messages.len(), |next| at + 1 + next);
+            messages.truncate(end);
+        }
+        let answered: std::collections::HashSet<String> = messages
+            .iter()
+            .filter_map(|message| message.payload["toolCallId"].as_str().map(str::to_owned))
+            .collect();
+        if let Some(open) = messages.iter().position(|message| {
+            message.payload["toolCalls"]
+                .as_array()
+                .is_some_and(|calls| {
+                    calls
+                        .iter()
+                        .any(|call| call["id"].as_str().is_some_and(|id| !answered.contains(id)))
+                })
+        }) {
+            messages.truncate(open);
+        }
+        let fork = Uuid::new_v4().to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let copied = sqlx::query(
+            r#"INSERT INTO agent_sessions(
+                   id, owner_client_id, user_id, title, workspace_path, model, runtime_id,
+                   permission_mode, permission_settings_json, enabled_tools_json, compaction_json,
+                   last_run_status)
+               SELECT ?, ?, user_id, title || ' (fork)', ?, model, runtime_id,
+                   permission_mode, permission_settings_json, enabled_tools_json, compaction_json,
+                   'idle'
+               FROM agent_sessions WHERE id = ?"#,
+        )
+        .bind(&fork)
+        .bind(owner_client_id)
+        .bind(workspace_path)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        anyhow::ensure!(
+            copied.rows_affected() == 1,
+            "agent session {id} does not exist"
+        );
+        for (index, message) in messages.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO agent_messages(id, session_id, seq, role, payload_json, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(&fork)
+            .bind(index as i64 + 1)
+            .bind(&message.role)
+            .bind(message.payload.to_string())
+            .bind(&message.created_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        self.agent_session(&fork).await
+    }
+
     pub async fn agent_session(&self, id: &str) -> anyhow::Result<AgentSessionRecord> {
         let row = sqlx::query_as::<_, SessionRow>(
             r#"SELECT id, owner_client_id, user_id, title, workspace_path, model, runtime_id, permission_mode,
