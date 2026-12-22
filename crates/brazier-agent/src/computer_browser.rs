@@ -442,9 +442,9 @@ impl CdpBrowserSession {
     async fn launch(viewport: ComputerViewport, executable: Option<&str>) -> Result<Self> {
         let executable =
             find_chromium(executable).ok_or_else(|| anyhow::anyhow!(DRIVER_UNAVAILABLE))?;
+        let egress_proxy = PublicEgressProxy::launch().await?;
         let profile_dir = std::env::temp_dir().join(format!("brazier-computer-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&profile_dir).context("create isolated Chromium profile")?;
-        let egress_proxy = PublicEgressProxy::launch().await?;
 
         // Chromium reads CDP from FD 3 and writes responses to FD 4.
         let (to_chrome_read, to_chrome_write) =
@@ -492,6 +492,9 @@ impl CdpBrowserSession {
         }
         let mut process = command
             .spawn()
+            .inspect_err(|_| {
+                let _ = std::fs::remove_dir_all(&profile_dir);
+            })
             .with_context(|| format!("launch Chromium at {executable}"))?;
         let printed = recent_output(process.stderr.take());
         // Parent keeps the write end of the input pipe and the read end of the
@@ -549,7 +552,7 @@ impl CdpBrowserSession {
     async fn close(&mut self) {
         let _ = self.process.kill().await;
         let _ = self.process.wait().await;
-        let _ = std::fs::remove_dir_all(&self.profile_dir);
+        remove_profile(&self.profile_dir);
     }
 
     /// Begin streaming the page as JPEG screencast frames into `frames`
@@ -878,8 +881,21 @@ impl Drop for CdpBrowserSession {
         // `kill_on_drop` handles the child asynchronously; remove the profile
         // synchronously as a best-effort cleanup for broker/process shutdown.
         let _ = self.process.start_kill();
-        let _ = std::fs::remove_dir_all(&self.profile_dir);
+        remove_profile(&self.profile_dir);
     }
+}
+
+/// Delete a stopped browser's profile. Its network process outlives the browser
+/// by a moment and writes its state back, so look again once that has ended.
+fn remove_profile(profile_dir: &std::path::Path) {
+    let _ = std::fs::remove_dir_all(profile_dir);
+    let profile_dir = profile_dir.to_owned();
+    std::thread::spawn(move || {
+        for delay in [250, 1000] {
+            std::thread::sleep(Duration::from_millis(delay));
+            let _ = std::fs::remove_dir_all(&profile_dir);
+        }
+    });
 }
 
 /// A cold start on a busy machine takes far longer than a warm one.
@@ -1552,18 +1568,26 @@ mod tests {
         let wait_registry = Arc::clone(&registry);
         let wait = tokio::spawn(async move {
             wait_registry
-                .execute(&first, &ComputerAction::Wait { milliseconds: 400 }, 0, None)
+                .execute(
+                    &first,
+                    &ComputerAction::Wait {
+                        milliseconds: 10_000,
+                    },
+                    0,
+                    None,
+                )
                 .await
                 .unwrap();
         });
         sleep(Duration::from_millis(30)).await;
-        let start = std::time::Instant::now();
         registry
             .execute(&second, &ComputerAction::Screenshot, 0, None)
             .await
             .unwrap();
-        assert!(start.elapsed() < Duration::from_millis(300));
-        wait.await.unwrap();
+        // How long a screenshot takes depends on the machine. What matters is
+        // that it did not have to wait for the other session.
+        assert!(!wait.is_finished());
+        wait.abort();
     }
     #[tokio::test]
     #[ignore = "requires a working Chromium and local TCP loopback"]
