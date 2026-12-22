@@ -25,7 +25,12 @@ Bundled with the GPUI desktop client
 Source: https://github.com/microsoft/onnxruntime
 The GPUI client links ONNX Runtime through the `ort` crate.
 
-These components run the bundled speech detector locally in the desktop client.
+**Fara** — MIT (Copyright (c) 2025 Microsoft)
+Source: https://github.com/microsoft/fara
+`apps/gpui/src/workspace/fara_prompt.txt` holds the system prompt from
+Microsoft's reference agent, which Fara models were trained on.
+
+The speech components run the bundled speech detector locally in the desktop client.
 Captured microphone audio does not leave the machine for voice
 activity detection.
 

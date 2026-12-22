@@ -443,6 +443,8 @@ async fn computer_adapter_selector_and_desktop_continue_control(cx: &mut TestApp
             cx.notify();
         });
         w.render_frame(cx);
+        assert!(w.try_find("UI-TARS").is_none());
+        w.click("computer:adapter", cx);
         w.click("UI-TARS", cx);
         assert_eq!(view.read(cx).computer.adapter, Adapter::UiTars);
         w.click("OpenAI Tools", cx);
@@ -1674,8 +1676,10 @@ async fn computer_settings_install_the_selected_fara_size(cx: &mut TestAppContex
             }
         }), w, cx);
         assert_eq!(w.find("computer-setup-install").disabled(), Some(true));
+        assert!(w.try_find(("install-fara", 0usize)).is_none());
+        w.click("computer:sizes", cx);
         w.click(("install-fara", 0usize), cx);
-        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::ComputerSetupInstall(entry))) if entry == local));
+        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::ComputerSetupInstall(entry, Page::Preferences(Section::Computer)))) if entry == local));
     }).await;
 }
 
@@ -1918,31 +1922,33 @@ async fn enter_queues_without_interrupting_an_active_agent(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-async fn generation_ctrl_enter_submits_multiline_prompt(cx: &mut TestAppContext) {
-    let submit_key = if cfg!(target_os = "macos") {
+async fn generation_enter_submits_multiline_prompt(cx: &mut TestAppContext) {
+    let modified = if cfg!(target_os = "macos") {
         "cmd-enter"
     } else {
         "ctrl-enter"
     };
-    let mut requests = in_workspace(cx, |view, requests, w, cx| {
-        view.update(cx, |v, cx| {
-            v.page = Page::Generate;
-            v.fields.generate.read(cx).focus_handle(cx).focus(w, cx);
-            cx.notify();
-        });
-        w.input("forest", cx);
-        w.press("shift-enter", cx);
-        w.input("at dusk", cx);
-        // Plain Enter inserts a newline and does not submit.
-        w.press("enter", cx);
-        assert!(requests.try_recv().is_err());
-        w.input("near the lake", cx);
-        w.press(submit_key, cx);
-    })
-    .await;
-    assert!(
-        matches!(requests.try_recv(), Ok(Job::Controlled(Command::Generate(_,_,body,_), _)) if body["prompt"]=="forest\nat dusk\nnear the lake")
-    );
+    for submit_key in ["enter", modified] {
+        let mut requests = in_workspace(cx, |view, requests, w, cx| {
+            view.update(cx, |v, cx| {
+                v.page = Page::Generate;
+                v.fields.generate.read(cx).focus_handle(cx).focus(w, cx);
+                cx.notify();
+            });
+            w.input("forest", cx);
+            // Shift+Enter is the only way to add a line; it never submits.
+            w.press("shift-enter", cx);
+            assert!(requests.try_recv().is_err());
+            w.input("at dusk", cx);
+            w.press(submit_key, cx);
+        })
+        .await;
+        assert!(
+            matches!(requests.try_recv(), Ok(Job::Controlled(Command::Generate(_,_,body,_), _)) if body["prompt"]=="forest\nat dusk"),
+            "{submit_key} should submit"
+        );
+        assert!(requests.try_recv().is_err(), "{submit_key} submits once");
+    }
 }
 
 #[gpui_kit::test]
@@ -2242,7 +2248,7 @@ async fn local_recovery_refresh_preserves_unsent_work(cx: &mut TestAppContext) {
                 Event::Panel(
                     Page::Support,
                     json!({}),
-                    "Reconnected to the local daemon.".into(),
+                    "Reconnected to the Brazier service.".into(),
                 ),
                 w,
                 cx,
@@ -5274,7 +5280,28 @@ async fn automations_footer_stays_available_across_tabs_and_creates_labeled_task
             "usage_today":{"active_runs":0,"runs_today":0,"tokens_today":0},
             "host_resources":{}
         });
+        // While background work is off, one button turns it on and there is no
+        // second switch for the same setting.
         open_settings(view, Section::Automations, data.clone(), w, cx);
+        w.render_frame(cx);
+        assert!(w.try_find("enabled").is_none());
+        w.click("enable-automations", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Configure(
+                crate::workspace::preferences::Change::Automation(_, path, body)
+            ))) if path == "settings"
+                && body["enabled"] == true
+                && body["timezone"] == "America/Denver"
+        ));
+        view.update(cx, |v, cx| {
+            v.receive(Event::Finished(Ok(())), w, cx);
+            cx.notify();
+        });
+
+        let mut on = data.clone();
+        on["settings"]["enabled"] = json!(true);
+        open_settings(view, Section::Automations, on, w, cx);
         w.click("enabled", cx);
         w.click(("automation-tab", 2usize), cx);
         w.render_frame(cx);
@@ -5286,7 +5313,7 @@ async fn automations_footer_stays_available_across_tabs_and_creates_labeled_task
                 Section::Automations,
                 _,
                 patch
-            )))) if patch["enabled"] == true
+            )))) if patch["enabled"] == false
         ));
         view.update(cx, |v, cx| {
             v.receive(Event::Finished(Ok(())), w, cx);
@@ -5303,6 +5330,43 @@ async fn automations_footer_stays_available_across_tabs_and_creates_labeled_task
         w.click("close-automation-editor", cx);
         w.render_frame(cx);
         assert!(w.try_find("new-job").is_some());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn a_finished_browser_task_shows_one_entry_per_step_and_frees_the_task_box(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, _requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Steps("browser".into());
+            v.fields.browser.update(cx, |s, cx| s.set_value("Do the task", w, cx));
+            let panel = json!({
+                "session": {"id":"browser","title":"Task","target":"browser","model_id":"vision","permission_mode":"ask"},
+                "steps": [
+                    {"id":"1","role":"user","content":"Do the task"},
+                    {"id":"2","role":"assistant","content":"","thought":"Open it."},
+                    {"id":"3","role":"tool","action":{"type":"left_click","x":1,"y":2},
+                     "result":{"status":"needs_approval","approval_id":"a"}},
+                    {"id":"4","role":"tool","action":{"type":"left_click","x":1,"y":2},
+                     "result":{"status":"ok","approval_id":"a"}},
+                    {"id":"5","role":"tool","action":{"type":"terminate","response":"Done"},
+                     "result":{"status":"finished"}}
+                ],
+                "memories": [], "pending": null, "proposal": null,
+                "setup": {"browser":{"available":true}}
+            });
+            v.receive(Event::Panel(Page::Steps("browser".into()), panel, String::new()), w, cx);
+            assert_eq!(v.fields.browser.read(cx).value(), "");
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("copy-computer-result").is_some());
+        // The reasoning sits with the click it led to, not with the request.
+        assert!(w.try_find(("thought-toggle", 1usize)).is_none());
+        assert!(w.try_find(("thought-toggle", 2usize)).is_none());
+        assert!(w.try_find(("thought-toggle", 3usize)).is_some());
     })
     .await;
 }
@@ -5485,6 +5549,133 @@ async fn computer_empty_state_links_to_setup_and_browser_guidance(cx: &mut TestA
                 crate::settings::Section::Computer
             ))))
         ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn computer_page_installs_a_model_and_shows_its_progress(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Computer;
+            v.models.clear();
+            v.panel = json!({
+                "local_control": true,
+                "sessions": [],
+                "setup": {
+                    "browser": {"available": true},
+                    "recommended": {"label":"Fara1.5 4B","repo_id":"bartowski/Fara1.5-4B-GGUF"}
+                }
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("computer-install-recommended", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::ComputerSetupInstall(_, Page::Computer)))
+        ));
+        view.update(cx, |v, cx| {
+            v.busy = false;
+            v.manage.setups = vec![json!({
+                "id":"one","status":"running","can_cancel":true,
+                "categories":["computer_use"],"steps":[],"progress":{"percent":10}
+            })];
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("computer-install-recommended").is_none());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn a_version_lookup_marks_its_row_and_leaves_the_page_in_place(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Discover;
+            v.status.clear();
+            v.manage.discover_source = crate::manage_extras::DiscoverSource::PirateFace;
+            v.panel = json!({"pirate": {
+                "client": {"settings": {"seeding_enabled": false}, "torrents": []},
+                "catalogue": {
+                    "count": 2, "matches": 2,
+                    "models": [{"repo":"one/A-GGUF"}, {"repo":"two/B-GGUF"}]
+                }
+            }});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let first = ("pf-choose-files", 0usize);
+        let second = ("pf-choose-files", 1usize);
+        let before = w.find(second).bounds();
+        w.click(first, cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::ModelManage(_)))
+        ));
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).manage.pirate.opening, "one/A-GGUF");
+        assert_eq!(w.find(first).disabled(), Some(true));
+        assert_eq!(w.find(second).disabled(), Some(true));
+        assert_eq!(w.find(second).bounds(), before);
+        view.update(cx, |v, cx| {
+            v.handle_operation_finished(
+                crate::session::JobKind::Other,
+                "work".into(),
+                Ok(()),
+                w,
+                cx,
+            );
+        });
+        w.render_frame(cx);
+        assert_ne!(w.find(first).disabled(), Some(true));
+    })
+    .await;
+}
+
+#[cfg(voice_enabled)]
+#[gpui_kit::test]
+async fn voice_setup_waits_for_the_license_before_it_can_start(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Voice;
+            v.models.clear();
+            v.receive(
+                Event::Panel(Page::Voice, voice_panel_fixture(false), String::new()),
+                w,
+                cx,
+            );
+            v.manage.voice_setup.data = json!({
+                "supported": true, "enabled": false, "ready": false,
+                "models": [{"label":"Talker","bytes":1_000_000_000_u64,"installed":false}],
+                "engine": {"id":"fish-mlx","installed":false},
+                "license": {
+                    "id":"fish","version":"1","name":"Fish license","summary":"Terms",
+                    "urls":["https://example.com/license"],"accepted":false
+                },
+                "download_bytes": 1_000_000_000_u64
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("voice-setup-read-license", 0usize)).is_some());
+        assert_eq!(w.find("voice-setup-start").disabled(), Some(true));
+        view.update(cx, |v, cx| {
+            v.manage.voice_setup.accepted = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_ne!(w.find("voice-setup-start").disabled(), Some(true));
+        // Nothing competes with the setup card for attention.
+        assert!(w.try_find(("voice-fix", 0usize)).is_none());
+        view.update(cx, |v, cx| {
+            v.manage.voice_setup.data =
+                json!({"supported": false, "ready": false, "reason": "Live voice needs more memory."});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("voice-setup-start").is_none());
     })
     .await;
 }

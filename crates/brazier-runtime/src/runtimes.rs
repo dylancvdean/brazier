@@ -69,19 +69,18 @@ fn source_label(record: &builds::BuildRecord) -> String {
             })
         })
         .filter(|name| !name.eq_ignore_ascii_case("ggml-org llama.cpp"));
-    match fork {
-        Some(fork) => format!(
-            "llama.cpp · {} · Source · {} · {}",
-            fork,
-            record.revision,
-            build_stamp(record)
-        ),
-        None => format!(
-            "llama.cpp · Source · {} · {}",
-            record.revision,
-            build_stamp(record)
-        ),
-    }
+    // Builds of a repository's default branch may record no revision.
+    [
+        "llama.cpp".to_owned(),
+        fork.unwrap_or_default(),
+        "Source".to_owned(),
+        record.revision.trim().to_owned(),
+        build_stamp(record),
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 
 #[derive(Debug, Clone, Default)]

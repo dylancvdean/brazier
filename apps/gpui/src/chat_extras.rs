@@ -105,7 +105,20 @@ fn media_call_id(part: &Value) -> Option<&str> {
 }
 
 fn push_text_segment(row: &mut DisplayRow, message_id: &str, content: &str) {
-    let content = content.trim();
+    let mut content = content.trim();
+    // Some saved turns end with a message that repeats everything the turn said
+    // between its tool calls. Show only what it adds.
+    let spoken = row
+        .segments
+        .iter()
+        .filter(|segment| matches!(segment, TurnSegment::Text { .. }))
+        .count();
+    if spoken > 1
+        && let Some(rest) = content.strip_prefix(row.answer.as_str())
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        content = rest.trim();
+    }
     if content.is_empty() {
         return;
     }
@@ -117,6 +130,31 @@ fn push_text_segment(row: &mut DisplayRow, message_id: &str, content: &str) {
         message_id: message_id.to_owned(),
         text: content.to_owned(),
     });
+}
+
+/// Text the host adds to the model's context under the user role, because only
+/// user messages can carry images. The person never wrote it.
+const HOST_NOTE_PREFIX: &str = "[Automatic note from Brazier, not written by the user]";
+
+/// Openings of the same notes as saved before they carried the prefix.
+const UNMARKED_HOST_NOTES: [&str; 3] = [
+    "The requested media was generated successfully and has already been displayed to the user.",
+    "The requested document pages were rendered as images and are included below.",
+    "The requested PDF was fetched and stored. Its contents are not included here",
+];
+
+fn is_host_note(message: &Value) -> bool {
+    message["role"] == "user"
+        && message["content"][0]["text"].as_str().is_some_and(|text| {
+            text.starts_with(HOST_NOTE_PREFIX)
+                || UNMARKED_HOST_NOTES
+                    .iter()
+                    .any(|note| text.starts_with(note))
+        })
+}
+
+fn blob_hash(part: &Value) -> Option<&str> {
+    part["brazier_blob"]["sha256"].as_str()
 }
 
 fn attach_media_part(row: &mut DisplayRow, message_id: &str, part: &Value, call_id: Option<&str>) {
@@ -321,8 +359,31 @@ pub fn display_rows(path: Vec<Value>) -> Vec<DisplayRow> {
         }
     };
 
+    // Media the assistant shows itself; a host note may carry the same blob.
+    let shown: std::collections::HashSet<String> = path
+        .iter()
+        .filter(|message| message["role"] == "assistant")
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter_map(blob_hash)
+        .map(str::to_owned)
+        .collect();
+
     for message in path {
         if is_computer_screenshot(&message) {
+            continue;
+        }
+        if is_host_note(&message) {
+            // Keep the turn going and show only the media nothing else shows.
+            let message_id = text(&message["id"]);
+            for part in message["content"].as_array().into_iter().flatten() {
+                if media_part(part)
+                    && let Some(row) = assistant.as_mut()
+                    && !blob_hash(part).is_some_and(|hash| shown.contains(hash))
+                {
+                    attach_media_part(row, &message_id, part, media_call_id(part));
+                }
+            }
             continue;
         }
         match message["role"].as_str().unwrap_or_default() {
@@ -1537,6 +1598,61 @@ mod tests {
             }
         }
         assert!(seen_tool && seen_after && seen_final);
+    }
+
+    #[::core::prelude::v1::test]
+    fn display_rows_hide_host_notes_and_keep_media_shown_nowhere_else() {
+        let blob = |hash: &str| {
+            json!({"type":"brazier_blob","brazier_blob":{
+                "sha256":hash,"mime_type":"image/png","call_id":"c1","name":"out.png"}})
+        };
+        let path = |note_blob: &str| {
+            vec![
+                json!({"id":"u","role":"user","content":"make it"}),
+                json!({"id":"a1","role":"assistant","parent_id":"u",
+                    "tool_calls":[{"id":"c1","function":{"name":"generate_image","arguments":"{}"}}]}),
+                json!({"id":"t1","role":"tool","tool_call_id":"c1","content":"ok"}),
+                json!({"id":"a2","role":"assistant","parent_id":"t1","content":[blob("shown")]}),
+                json!({"id":"n","role":"user","parent_id":"a2","content":[
+                    {"type":"text","text":format!("{} More text.", super::HOST_NOTE_PREFIX)},
+                    blob(note_blob)]}),
+                json!({"id":"a3","role":"assistant","parent_id":"n","content":"Done"}),
+            ]
+        };
+        let media = |rows: &[super::DisplayRow]| rows[1].trace.tools[0].media.len();
+        let repeated = super::display_rows(path("shown"));
+        assert_eq!(repeated.len(), 2);
+        assert_eq!(repeated[1].answer, "Done");
+        let extra = super::display_rows(path("only-in-note"));
+        assert_eq!(extra.len(), 2);
+        assert_eq!(media(&extra), media(&repeated) + 1);
+    }
+
+    #[::core::prelude::v1::test]
+    fn display_rows_keep_messages_that_only_resemble_host_notes() {
+        let rows = super::display_rows(vec![json!({"id":"u","role":"user","content":[
+                {"type":"text","text":"What does [Automatic note from Brazier] mean?"}]})]);
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_closing_message_does_not_repeat_the_turn() {
+        let turn = |last: &str| {
+            super::display_rows(vec![
+                json!({"id":"u","role":"user","content":"check"}),
+                json!({"id":"a1","role":"assistant","content":"First."}),
+                json!({"id":"a2","role":"assistant","content":"Second."}),
+                json!({"id":"a3","role":"assistant","content":last}),
+            ])
+            .remove(1)
+            .answer
+        };
+        assert_eq!(
+            turn("First.\n\nSecond.\n\nThird."),
+            "First.\n\nSecond.\n\nThird."
+        );
+        assert_eq!(turn("First.\n\nSecond."), "First.\n\nSecond.");
+        assert_eq!(turn("Third."), "First.\n\nSecond.\n\nThird.");
     }
 
     #[::core::prelude::v1::test]

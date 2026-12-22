@@ -1,4 +1,5 @@
 use crate::daemon::{Daemon, checked};
+use crate::workspace::browser::{CoordinateSpace, build_computer_use_tool};
 use crate::workspace::{COMPUTER, segment};
 use anyhow::{Context, Result, ensure};
 use brazier_protocol::computer_types::{ComputerAction, ComputerTarget};
@@ -108,43 +109,25 @@ impl AgentComputerConfig {
     }
 }
 
+/// The Computer page's tool, plus a way for a chat to look at the screen first.
 pub(crate) fn tool_for_target(target: &str) -> Value {
-    let mut actions = vec![
-        "screenshot", "key", "type", "mouse_move", "left_click", "right_click", "double_click",
-        "triple_click", "left_click_drag", "scroll", "wait", "pause_and_memorize_fact",
-        "ask_user_question", "terminate",
-    ];
-    if target == "browser" {
-        actions.extend(["visit_url", "web_search"]);
+    let mut tool = build_computer_use_tool(
+        if target == "browser" {
+            ComputerTarget::Browser
+        } else {
+            ComputerTarget::Desktop
+        },
+        CoordinateSpace::Norm1000,
+        None,
+    );
+    let function = &mut tool["function"];
+    function["description"] = json!(format!(
+        "Run one action on the {target} and see the new screen. Start with \"screenshot\". Coordinates are [x, y] from 0 to 1000, starting at the top left. Do not retry an action the user declined."
+    ));
+    if let Some(actions) = function["parameters"]["properties"]["action"]["enum"].as_array_mut() {
+        actions.insert(0, json!("screenshot"));
     }
-    let point = json!({"type":"array","items":{"type":"number","minimum":0,"maximum":1000},"minItems":2,"maxItems":2});
-    json!({
-        "type": "function",
-        "function": {
-            "name": "computer_use",
-            "description": format!("Run one action on the {target}. Start with screenshot. Coordinates are [x,y] from 0 to 1000, starting at the top left. Do not retry a declined action."),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "action": {"type":"string","enum":actions},
-                    "coordinate": point,
-                    "start_coordinate": point,
-                    "text": {"type":"string"},
-                    "keys": {"type":"array","items":{"type":"string"}},
-                    "delta_x": {"type":"number"},
-                    "delta_y": {"type":"number"},
-                    "url": {"type":"string"},
-                    "query": {"type":"string"},
-                    "milliseconds": {"type":"integer"},
-                    "fact": {"type":"string"},
-                    "question": {"type":"string"},
-                    "response": {"type":"string"}
-                },
-                "required": ["action"],
-                "additionalProperties": false
-            }
-        }
-    })
+    tool
 }
 
 #[derive(Debug, Clone)]
@@ -249,7 +232,7 @@ pub(crate) fn parse_action(call: &Value, target: &str) -> Result<ComputerAction>
         tool["function"]["parameters"]["properties"]["action"]["enum"]
             .as_array()
             .is_some_and(|actions| actions.iter().any(|action| action == kind)),
-        "Unsupported action"
+        "`{kind}` is not an action of this tool on the {target}"
     );
     let point = |key: &str| -> Result<[f64; 2]> {
         let [x, y] = args[key]
@@ -275,6 +258,10 @@ pub(crate) fn parse_action(call: &Value, target: &str) -> Result<ComputerAction>
     };
     action["type"] = json!(canonical);
     match kind {
+        "scroll" if args["coordinate"].is_null() => {
+            action["x"] = json!(500);
+            action["y"] = json!(500);
+        }
         "left_click" | "right_click" | "double_click" | "triple_click" | "mouse_move" | "scroll" => {
             let [x, y] = point("coordinate")?;
             action["x"] = json!(x);
@@ -340,6 +327,9 @@ pub(crate) fn parse_action(call: &Value, target: &str) -> Result<ComputerAction>
         _ => {}
     }
     if kind == "scroll" {
+        if action["delta_x"].is_null() && action["delta_y"].is_null() {
+            action["delta_y"] = json!(400);
+        }
         for key in ["delta_x", "delta_y"] {
             if action[key].is_null() {
                 action[key] = json!(0);

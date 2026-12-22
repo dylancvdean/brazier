@@ -152,6 +152,38 @@ pub fn now_unix_secs() -> i64 {
     Utc::now().timestamp()
 }
 
+/// A one-line title of at most `max` characters taken from a longer prompt. It
+/// ends at a whole word, with an ellipsis when something was left out.
+pub fn short_title(text: &str, max: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= max {
+        return line;
+    }
+    let cut: String = line.chars().take(max.saturating_sub(1)).collect();
+    let whole = match line.chars().nth(max.saturating_sub(1)) {
+        Some(' ') => cut.as_str(),
+        // One very long word, such as a URL, is cut where it is.
+        _ => cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head),
+    };
+    format!("{}…", whole.trim_end_matches([' ', ',', '.', ':', ';']))
+}
+
+#[test]
+fn short_titles_end_at_a_word() {
+    assert_eq!(short_title("  Hello\n world ", 60), "Hello world");
+    assert_eq!(
+        short_title("Find and fix bugs and tests", 21),
+        "Find and fix bugs…"
+    );
+    assert_eq!(
+        short_title("Find and fix bugs, then stop", 19),
+        "Find and fix bugs…"
+    );
+    assert_eq!(short_title("aaaaaaaaaa", 5), "aaaa…");
+    assert_eq!(short_title("ééé ééé ééé", 8), "ééé ééé…");
+    assert_eq!(short_title("  ", 5), "");
+}
+
 /// Localized clock time (for example `3:42 PM`) for a Unix timestamp.
 pub fn format_clock_local_secs(secs: i64) -> String {
     use chrono::Timelike;

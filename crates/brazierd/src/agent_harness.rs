@@ -238,6 +238,13 @@ pub(crate) fn request_messages(
 ) -> Vec<OpenAiMessage> {
     let transcript: Vec<_> = transcript.into_iter().collect();
     let last_user = transcript.iter().rposition(|msg| msg["role"] == "user");
+    // A follow-up usually still means the pictures attached last, so those stay.
+    let last_images = transcript.iter().rposition(|msg| {
+        msg["role"] == "user"
+            && msg["images"]
+                .as_array()
+                .is_some_and(|images| !images.is_empty())
+    });
     let mut messages = vec![message("system", system.clone())];
     let mut outstanding: Vec<(String, String)> = Vec::new();
     let mut deferred_images = Vec::new();
@@ -257,7 +264,7 @@ pub(crate) fn request_messages(
         match role {
             "user" => {
                 let text = entry["text"].as_str().unwrap_or_default();
-                if Some(index) == last_user
+                if Some(index) == last_images
                     && let Some(images) = entry["images"]
                         .as_array()
                         .filter(|images| !images.is_empty())
@@ -271,6 +278,18 @@ pub(crate) fn request_messages(
                     push_user_parts(&mut messages, parts);
                 } else {
                     push_user_text(&mut messages, text);
+                    // Only the latest set of images is still sent.
+                    if let Some(count) = entry["images"].as_array().map(Vec::len)
+                        && count > 0
+                    {
+                        let images = if count == 1 { "image" } else { "images" };
+                        push_user_text(
+                            &mut messages,
+                            &format!(
+                                "[context] {count} {images} attached here earlier, no longer shown. Ask the user to attach again if you need to look."
+                            ),
+                        );
+                    }
                 }
             }
             "system" => push_user_text(
@@ -305,10 +324,23 @@ pub(crate) fn request_messages(
                 let id = entry["toolCallId"].as_str().unwrap_or_default();
                 if let Some(position) = outstanding.iter().position(|(call_id, _)| call_id == id) {
                     outstanding.remove(position);
-                    let mut tool = message("tool", entry["output"].clone());
+                    let images = tool_images.get(id).filter(|images| !images.is_empty());
+                    let mut output = entry["output"].clone();
+                    // Older screenshots are dropped, so their results must not
+                    // promise a picture that is not there.
+                    if images.is_none()
+                        && entry["tool"] == crate::agent_computer::TOOL_NAME
+                        && let Some(text) = output.as_str()
+                    {
+                        output = json!(text.replace(
+                            crate::agent_computer::SCREENSHOT_ATTACHED,
+                            "The screenshot is no longer shown."
+                        ));
+                    }
+                    let mut tool = message("tool", output);
                     tool.tool_call_id = Some(id.to_owned());
                     messages.push(tool);
-                    if let Some(images) = tool_images.get(id).filter(|images| !images.is_empty()) {
+                    if let Some(images) = images {
                         let name = entry["tool"].as_str().unwrap_or("tool");
                         let mut parts = vec![json!({
                             "type": "text", "text": format!("[Tool image output from {name}]")
@@ -739,6 +771,45 @@ mod tests {
             "data:image/jpeg;base64,BBBB"
         );
         assert_eq!(messages.len(), 5);
+    }
+
+    #[test]
+    fn images_that_are_no_longer_sent_are_not_promised() {
+        let shot = |id: &str| {
+            [
+                json!({"role":"assistant","text":"","toolCalls":[{"id":id,"name":"computer_use","arguments":{}}]}),
+                json!({"role":"tool","tool":"computer_use","toolCallId":id,"output":"Done. The screenshot is attached."}),
+            ]
+        };
+        let images = HashMap::from([(
+            "new".to_string(),
+            vec![ToolImage {
+                mime_type: "image/png".into(),
+                data: "AAAA".into(),
+            }],
+        )]);
+        let mut transcript = vec![
+            json!({"role":"user","text":"look","images":["a","b"]}),
+            json!({"role":"assistant","text":"ok"}),
+            json!({"role":"user","text":"this one","images":["c"]}),
+            json!({"role":"assistant","text":"ok"}),
+            json!({"role":"user","text":"go on"}),
+        ];
+        transcript.extend(shot("old"));
+        transcript.extend(shot("new"));
+        let messages = request_messages(&json!("system"), transcript, false, &images);
+        let first = messages[1].content.as_str().unwrap();
+        assert!(
+            first.starts_with("look") && first.contains("2 images"),
+            "{first}"
+        );
+        assert_eq!(messages[3].content[1]["image_url"]["url"], "c");
+        assert_eq!(messages[5].content, "go on");
+        assert_eq!(
+            messages[7].content,
+            "Done. The screenshot is no longer shown."
+        );
+        assert_eq!(messages[9].content, "Done. The screenshot is attached.");
     }
 
     #[test]

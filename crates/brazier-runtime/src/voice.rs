@@ -197,6 +197,11 @@ fn is_fish_mlx_companion_repo(repo_id: &str) -> bool {
     lower == FISH_REALTIME_MLX_TALKER_REPO || lower.starts_with("mlx-community/fish-audio-s2-pro")
 }
 
+/// Whether a snapshot only serves a main voice model (turn detection, speech).
+pub fn is_companion_repo(repo_id: &str) -> bool {
+    is_vllm_omni_companion_repo(repo_id) || is_fish_mlx_companion_repo(repo_id)
+}
+
 /// Heuristic check that a directory holds a usable voice model snapshot.
 pub fn directory_is_voice_model(dir: &Path) -> bool {
     if !dir.is_dir() {

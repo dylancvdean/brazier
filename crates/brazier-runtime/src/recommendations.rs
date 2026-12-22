@@ -180,6 +180,9 @@ pub struct VoiceModel {
     pub experimental: bool,
     #[serde(default)]
     pub filename: Option<String>,
+    /// Size of the whole download.
+    #[serde(default)]
+    pub bytes: Option<u64>,
     #[serde(default)]
     pub summary: Option<String>,
 }

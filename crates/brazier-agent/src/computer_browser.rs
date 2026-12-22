@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
     os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
 };
@@ -460,6 +460,10 @@ impl CdpBrowserSession {
             .arg("--disable-gpu")
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
+            // Chrome otherwise starts Google's updater 19 seconds in. macOS
+            // holds the app that opened Chrome responsible, and tells the user
+            // Brazier "was prevented from modifying apps".
+            .arg("--disable-updater-scheduler")
             .arg("--remote-debugging-pipe")
             .arg(format!("--proxy-server=http://{}", egress_proxy.address))
             .arg("--proxy-bypass-list=<-loopback>")
@@ -607,6 +611,22 @@ impl CdpBrowserSession {
                 wait_for_page_ready(&mut self.pipe).await?;
                 format!("Opened search for {query}")
             }
+            ComputerAction::HistoryBack => {
+                let history = self
+                    .pipe
+                    .call("Page.getNavigationHistory", json!({}))
+                    .await?;
+                match previous_history_entry(&history) {
+                    Some(entry) => {
+                        self.pipe
+                            .call("Page.navigateToHistoryEntry", json!({"entryId": entry}))
+                            .await?;
+                        wait_for_page_ready(&mut self.pipe).await?;
+                        "Went back to the previous page".to_owned()
+                    }
+                    None => "There is no earlier page to go back to.".to_owned(),
+                }
+            }
             ComputerAction::LeftClick { x, y } => {
                 mouse_click(&mut self.pipe, *x, *y, 1, "left").await?;
                 format!("Clicked at ({x:.0}, {y:.0})")
@@ -704,8 +724,61 @@ impl CdpBrowserSession {
         {
             cancellable_sleep(Duration::from_millis(settle_delay_ms), cancel).await?;
         }
+        if !matches!(action, ComputerAction::Screenshot) {
+            self.follow_new_tab().await?;
+        }
         self.result(ComputerActionStatus::Ok, Some(message), false)
             .await
+    }
+
+    /// A link that opens a new tab would look like a click that did nothing:
+    /// only this page is shown. Open its address here instead, which also lets
+    /// going back return to where the link was.
+    async fn follow_new_tab(&mut self) -> Result<()> {
+        let mut address = None;
+        for attempt in 0..10 {
+            if attempt > 0 {
+                sleep(Duration::from_millis(100)).await;
+            }
+            let targets = self
+                .pipe
+                .call_browser("Target.getTargets", json!({}))
+                .await?;
+            let opened: Vec<_> = targets["targetInfos"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|target| target["type"] == "page" && target["openerId"].is_string())
+                .cloned()
+                .collect();
+            if opened.is_empty() {
+                return Ok(());
+            }
+            address = opened
+                .iter()
+                .filter_map(|target| target["url"].as_str())
+                .rfind(|url| url.starts_with("http://") || url.starts_with("https://"))
+                .map(str::to_owned);
+            // A page can open an empty tab first and fill in the address after.
+            if address.is_some() || attempt == 9 {
+                for target in &opened {
+                    self.pipe
+                        .call_browser(
+                            "Target.closeTarget",
+                            json!({"targetId": target["targetId"]}),
+                        )
+                        .await?;
+                }
+                break;
+            }
+        }
+        if let Some(url) = address
+            && ensure_public_navigation_url(&url).await.is_ok()
+        {
+            self.pipe.call("Page.navigate", json!({"url": url})).await?;
+            wait_for_page_ready(&mut self.pipe).await?;
+        }
+        Ok(())
     }
 
     async fn result(
@@ -865,11 +938,17 @@ async fn dispatch_keys(pipe: &mut CdpPipe, keys: &[String]) -> Result<()> {
         .await?;
     }
     for key in &ordinary {
-        pipe.call(
-            "Input.dispatchKeyEvent",
-            json!({"type":if modifiers == 0 { "keyDown" } else { "rawKeyDown" },"key":key.key,"code":key.code,"modifiers":modifiers,"windowsVirtualKeyCode":key.virtual_key,"nativeVirtualKeyCode":key.virtual_key}),
-        )
-        .await?;
+        let text = key_text(key, modifiers);
+        let mut event = json!({"type":if text.is_some() { "keyDown" } else { "rawKeyDown" },"key":text.as_deref().filter(|_| key.key.len() == 1).unwrap_or(&key.key),"code":key.code,"modifiers":modifiers,"windowsVirtualKeyCode":key.virtual_key,"nativeVirtualKeyCode":key.virtual_key});
+        if let Some(text) = text {
+            event["text"] = json!(text);
+        }
+        if cfg!(target_os = "macos")
+            && let Some(command) = editing_command(key, modifiers)
+        {
+            event["commands"] = json!([command]);
+        }
+        pipe.call("Input.dispatchKeyEvent", event).await?;
         pipe.call(
             "Input.dispatchKeyEvent",
             json!({"type":"keyUp","key":key.key,"code":key.code,"modifiers":modifiers,"windowsVirtualKeyCode":key.virtual_key,"nativeVirtualKeyCode":key.virtual_key}),
@@ -885,6 +964,44 @@ async fn dispatch_keys(pipe: &mut CdpPipe, keys: &[String]) -> Result<()> {
     }
     Ok(())
 }
+
+/// What a key types. Without it Enter does not submit a form and a letter
+/// writes nothing. Shortcuts type nothing.
+fn key_text(key: &NormalizedKey, modifiers: u8) -> Option<String> {
+    if modifiers & !SHIFT != 0 {
+        return None;
+    }
+    if key.key == "Enter" {
+        return Some("\r".into());
+    }
+    (key.key.chars().count() == 1).then(|| {
+        if modifiers & SHIFT == 0 {
+            key.key.clone()
+        } else {
+            key.key.to_uppercase()
+        }
+    })
+}
+
+/// The edit a shortcut stands for. macOS routes these through the menu bar,
+/// which a headless browser does not have. Models ask for Ctrl on every system,
+/// so Ctrl counts as Command. Clipboard shortcuts are left out: they would
+/// reach the clipboard of the person using this Mac.
+fn editing_command(key: &NormalizedKey, modifiers: u8) -> Option<&'static str> {
+    if modifiers & (CTRL | META) == 0 {
+        return None;
+    }
+    match (key.key.as_str(), modifiers & SHIFT != 0) {
+        ("a", false) => Some("selectAll"),
+        ("z", false) => Some("undo"),
+        ("z", true) => Some("redo"),
+        _ => None,
+    }
+}
+
+const CTRL: u8 = 2;
+const META: u8 = 4;
+const SHIFT: u8 = 8;
 
 #[derive(Debug, PartialEq, Eq)]
 struct NormalizedKey {
@@ -905,6 +1022,12 @@ fn normalize_key(raw: &str) -> NormalizedKey {
         "TAB" => ("Tab".into(), "Tab".into(), 0, 9),
         "ESC" | "ESCAPE" => ("Escape".into(), "Escape".into(), 0, 27),
         "SPACE" | "SPACEBAR" => (" ".into(), "Space".into(), 0, 32),
+        "BACKSPACE" => ("Backspace".into(), "Backspace".into(), 0, 8),
+        "DELETE" | "DEL" => ("Delete".into(), "Delete".into(), 0, 46),
+        "HOME" => ("Home".into(), "Home".into(), 0, 36),
+        "END" => ("End".into(), "End".into(), 0, 35),
+        "PAGEUP" | "PAGE_UP" | "PGUP" => ("PageUp".into(), "PageUp".into(), 0, 33),
+        "PAGEDOWN" | "PAGE_DOWN" | "PGDN" => ("PageDown".into(), "PageDown".into(), 0, 34),
         "ARROWUP" | "UP" => ("ArrowUp".into(), "ArrowUp".into(), 0, 38),
         "ARROWDOWN" | "DOWN" => ("ArrowDown".into(), "ArrowDown".into(), 0, 40),
         "ARROWLEFT" | "LEFT" => ("ArrowLeft".into(), "ArrowLeft".into(), 0, 37),
@@ -929,6 +1052,14 @@ fn normalize_key(raw: &str) -> NormalizedKey {
         modifier,
         virtual_key,
     }
+}
+
+/// The entry before the current one in a `Page.getNavigationHistory` reply.
+/// The blank page a session starts on is not a page to go back to.
+fn previous_history_entry(history: &Value) -> Option<i64> {
+    let current = history["currentIndex"].as_u64()? as usize;
+    let previous = history["entries"].get(current.checked_sub(1)?)?;
+    (previous["url"] != "about:blank").then(|| previous["id"].as_i64())?
 }
 
 async fn wait_for_page_ready(pipe: &mut CdpPipe) -> Result<()> {
@@ -985,6 +1116,26 @@ fn find_chromium(configured: Option<&str>) -> Option<String> {
                     .map(|_| (*name).to_owned())
             })
         })
+        .or_else(|| {
+            let mut roots = vec![PathBuf::from("/Applications")];
+            roots
+                .extend(std::env::var_os("HOME").map(|home| Path::new(&home).join("Applications")));
+            cfg!(target_os = "macos")
+                .then(|| chromium_app(&roots))
+                .flatten()
+        })
+}
+
+/// A Chromium-family app in one of these folders. Mac apps are not on the
+/// command path, so looking for a command never finds them.
+fn chromium_app(roots: &[PathBuf]) -> Option<String> {
+    ["Google Chrome", "Chromium"].iter().find_map(|name| {
+        roots
+            .iter()
+            .map(|root| root.join(format!("{name}.app/Contents/MacOS/{name}")))
+            .find(|path| path.is_file())
+            .map(|path| path.to_string_lossy().into_owned())
+    })
 }
 
 /// Block browser computer-use from navigating to private/link-local targets.
@@ -1200,6 +1351,17 @@ mod tests {
     async fn unavailable_driver_never_fakes_a_screenshot() {
         let registry = BrowserSessionRegistry::with_executable("/definitely/missing/chromium");
         assert!(registry.open(ComputerViewport::default()).await.is_err());
+    }
+    #[test]
+    fn finds_a_browser_app_in_an_applications_folder() {
+        let folder = std::env::temp_dir().join(format!("brazier-apps-{}", Uuid::new_v4()));
+        let roots = [folder.join("missing"), folder.clone()];
+        assert_eq!(chromium_app(&roots), None);
+        let binary = folder.join("Google Chrome.app/Contents/MacOS/Google Chrome");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, "").unwrap();
+        assert_eq!(chromium_app(&roots).as_deref(), binary.to_str());
+        std::fs::remove_dir_all(folder).unwrap();
     }
     #[test]
     fn normalizes_model_key_names_for_cdp() {
@@ -1441,6 +1603,82 @@ mod tests {
             .unwrap();
         assert_eq!(&png[16..20], &640_u32.to_be_bytes());
         assert_eq!(&png[20..24], &480_u32.to_be_bytes());
+        registry.close(&id).await;
+    }
+    #[tokio::test]
+    #[ignore = "requires a working Chromium and local TCP loopback"]
+    async fn chromium_edits_submits_and_goes_back() {
+        if !chromium_available() {
+            return;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = [0_u8; 4096];
+                    let read = stream.read(&mut request).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                    let path = request.split_whitespace().nth(1).unwrap_or("/");
+                    let path = path.rsplit_once("://").map_or(path, |(_, rest)| {
+                        rest.find('/').map_or("/", |at| &rest[at..])
+                    });
+                    let body = if path.starts_with("/found") {
+                        format!("<!doctype html><title>{path}</title>")
+                    } else {
+                        r#"<!doctype html><title>start</title><style>*{position:absolute;margin:0}</style><form action=/found><input name=q style='left:10px;top:10px;width:300px' oninput='document.title="typed:"+this.value'></form><a href=/found?tab target=_blank style='left:10px;top:60px'>open in a new tab</a>"#.to_owned()
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let registry = BrowserSessionRegistry::new();
+        let id = registry
+            .open(ComputerViewport {
+                width: 640,
+                height: 480,
+                device_pixel_ratio: Some(1.0),
+            })
+            .await
+            .unwrap();
+        let keys = |keys: &[&str]| ComputerAction::Keypress {
+            keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+        };
+        for (action, title) in [
+            (
+                ComputerAction::VisitUrl {
+                    url: format!("http://{address}/"),
+                },
+                "start",
+            ),
+            (ComputerAction::LeftClick { x: 40.0, y: 20.0 }, "start"),
+            (
+                ComputerAction::Type {
+                    text: "word".into(),
+                },
+                "typed:word",
+            ),
+            (keys(&["Backspace"]), "typed:wor"),
+            (
+                ComputerAction::DoubleClick { x: 20.0, y: 20.0 },
+                "typed:wor",
+            ),
+            (keys(&["Delete"]), "typed:"),
+            (ComputerAction::Type { text: "old".into() }, "typed:old"),
+            (keys(&["Control", "a"]), "typed:old"),
+            (keys(&["x"]), "typed:x"),
+            (keys(&["Enter"]), "/found?q=x"),
+            (ComputerAction::HistoryBack, "typed:x"),
+            (ComputerAction::LeftClick { x: 40.0, y: 68.0 }, "/found?tab"),
+            (ComputerAction::HistoryBack, "typed:x"),
+        ] {
+            let result = registry.execute(&id, &action, 600, None).await.unwrap();
+            assert_eq!(result.title.as_deref(), Some(title), "after {action:?}");
+        }
         registry.close(&id).await;
     }
     #[tokio::test]

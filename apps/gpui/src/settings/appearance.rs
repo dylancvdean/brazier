@@ -164,8 +164,7 @@ impl Desktop {
                     .child(card_heading("Automatic chat titles").mt_0())
                     .child(modes)
                     .child(caption(help, cx)),
-            )
-            .child(card_heading("Desktop updates").mt_0());
+            );
         self.updater.panel(body, cx)
     }
 }

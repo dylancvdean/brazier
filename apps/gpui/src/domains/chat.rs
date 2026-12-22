@@ -66,7 +66,7 @@ impl Desktop {
             details.test_support()
         };
         let copied = self.copy_feedback_is_copied("copy-chat-status");
-        notice_body(details, notice_kind_for_text(&log), cx)
+        notice_body(details, notice_kind_for_text(&log), cx).mx_5().my_1()
             .flex_shrink_0()
             .items_start()
             .child(
@@ -503,7 +503,6 @@ impl Desktop {
                 .child(
                     row()
                         .ml_1()
-                        .flex_1()
                         .min_w_0()
                         .gap_1()
                         .when(!user && !model.is_empty(), |r| {
@@ -540,7 +539,8 @@ impl Desktop {
                             cx.notify()
                         }),
                     ))
-                });
+                })
+                .child(div().flex_1());
             let mut actions = row().gap_0();
             actions = actions.child(
                 icon_button(("fork", i), Glyph::GitBranch, "Branch here")
@@ -2169,12 +2169,10 @@ impl Desktop {
                     cx,
                 ))
             })
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(cx.theme().secondary_foreground)
-                    .child("Enabled tools are available to the model for subsequent chat turns."),
-            );
+            .child(hint(
+                "The model can use the tools you turn on, starting with your next message.",
+                cx,
+            ));
         let mut this_computer: Vec<(usize, &Value)> = Vec::new();
         let mut bundled: Vec<(usize, &Value)> = Vec::new();
         let mut mcp: std::collections::BTreeMap<String, Vec<(usize, &Value)>> =
@@ -2262,16 +2260,12 @@ impl Desktop {
                                 .gap_2()
                                 .flex_wrap()
                                 .child(
-                                    control(if is_memory { ElementId::from("recall") } else { ("tool", i).into() }, title, enabled, cx)
-                                        .toggled(enabled)
+                                    crate::ember::toggle(if is_memory { ElementId::from("recall") } else { ("tool", i).into() })
+                                        .label(title)
+                                        .checked(enabled)
                                         .disabled(disabled)
                                         .tooltip(tooltip)
-                                        .icon(if enabled {
-                                            Glyph::CircleCheck
-                                        } else {
-                                            Glyph::Circle
-                                        })
-                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                        .on_change(cx.listener(move |v, _, _, cx| {
                                             if v.busy || !supports_tools {
                                                 return;
                                             }
@@ -2324,9 +2318,6 @@ impl Desktop {
         for (server, group) in mcp {
             body = render_group(body, format!("MCP server · {server}"), group);
         }
-        body = body.when(self.picker.is_none(), |d| {
-            d.child(task("done", "Back to chat", A::Visit(Page::Chat), cx))
-        });
         if self.chat_computer_active {
             body = body.child(control("stop-chat-computer", "Stop Computer Use", false, cx)
                 .on_click(cx.listener(|v, _, _, cx| {
@@ -2339,17 +2330,18 @@ impl Desktop {
             let desktop_available = self.chat_desktop_available();
             body = body.child(
                 column().gap(px(space::XS)).pt_2().border_t_1().border_color(cx.theme().border)
-                    .child(control("chat-computer", "Computer Use", enabled, cx)
-                        .toggled(enabled)
+                    .child(crate::ember::toggle("chat-computer")
+                        .label("Computer Use")
+                        .checked(enabled)
                         .disabled(self.busy || !supports_tools)
-                        .on_click(cx.listener(|v, _, _, cx| {
+                        .on_change(cx.listener(|v, _, _, cx| {
                             v.update_chat_computer(ChatComputerConfig {
                                 enabled: !v.chat_computer.enabled,
                                 ..v.chat_computer.clone()
                             });
                             cx.notify();
                         })))
-                    .child(caption("Review Computer Use actions here in Chat.", cx))
+                    .child(hint("Let the model use a browser or this computer. You review its actions in Chat.", cx))
                     .when(enabled, |settings| {
                         settings.child(row().gap(px(space::XS)).children(
                             [("browser", "Browser"), ("desktop", "This Computer")].into_iter()
@@ -2366,18 +2358,18 @@ impl Desktop {
                                             cx.notify();
                                         }))
                                 }),
-                        )).child(control("chat-computer-without-asking", "Allow without asking",
-                            self.chat_computer.without_asking, cx)
-                            .toggled(self.chat_computer.without_asking)
+                        )).child(crate::ember::toggle("chat-computer-without-asking")
+                            .label("Allow without asking")
+                            .checked(self.chat_computer.without_asking)
                             .disabled(self.busy)
-                            .on_click(cx.listener(|v, _, _, cx| {
+                            .on_change(cx.listener(|v, _, _, cx| {
                                 v.update_chat_computer(ChatComputerConfig {
                                     without_asking: !v.chat_computer.without_asking,
                                     ..v.chat_computer.clone()
                                 });
                                 cx.notify();
                             })))
-                            .child(caption("When on, actions run without a separate Chat prompt.", cx))
+                            .child(hint("Actions run without a prompt in Chat.", cx))
                     }),
             );
         }
@@ -2543,7 +2535,7 @@ impl Desktop {
                     section_card(cx)
                         .child(heading("Find memories"))
                         .child(caption(
-                            "Filter locally as you type; the host is searched after a short pause with kind, source, tag and pinned filters.",
+                            "Results update as you type.",
                             cx,
                         ))
                         .child(
@@ -2738,7 +2730,7 @@ impl Desktop {
                         })
                         .when(!source.is_empty(), |r| {
                             r.child(crate::ember::badge(
-                                format!("source · {source}"),
+                                format!("From {source}"),
                                 crate::ember::Tone::Info,
                                 cx,
                             ))
@@ -2837,7 +2829,7 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         if self.page == Page::Settings {
-            body = body.child(caption("Sampling and context defaults apply across this host. Model overrides take precedence. History actions affect the current conversation.", cx));
+            body = body.child(hint("Defaults for every model on this host. A model's own settings take precedence.", cx));
         }
         body = self.chat_settings_panel(body, cx);
         let label_for = |name: &'static str| {
@@ -2850,7 +2842,15 @@ impl Desktop {
                 .child(name)
         };
         body = body.child(label_for("Conversations"));
-        body = body.child(
+        if !self.chat.is_empty() {
+            body = body.child(form(
+                &self.fields.title,
+                "Rename",
+                |v, t, _| A::Rename(v.chat.clone(), t),
+                cx,
+            ));
+        }
+        let mut history = row().gap_2().flex_wrap().child(
             control("import", "Import JSON", false, cx)
                 .disabled(self.busy || self.options.private)
                 .tooltip(if self.options.private {
@@ -2860,17 +2860,9 @@ impl Desktop {
                 })
                 .on_click(cx.listener(|v, _, _, cx| v.pick_file(true, cx))),
         );
-        if !self.chat.is_empty() {
-            body = body.child(form(
-                &self.fields.title,
-                "Rename",
-                |v, t, _| A::Rename(v.chat.clone(), t),
-                cx,
-            ));
-        }
-        body = body.child(
+        history = history.child(
             control("export", "Export JSON to Downloads", false, cx)
-                .disabled(self.busy)
+                .disabled(self.busy || (self.chat.is_empty() && !self.options.private))
                 .tooltip(if self.options.private {
                     "Export is unavailable in incognito chats."
                 } else {
@@ -2888,8 +2880,8 @@ impl Desktop {
                 })),
         );
         if !self.chat.is_empty() && !self.options.private {
-            body = if self.confirm_delete {
-                body.child(
+            history = if self.confirm_delete {
+                history.child(
                     row().gap_2().flex_wrap()
                         .child(task(
                             "confirm",
@@ -2907,7 +2899,7 @@ impl Desktop {
                         ),
                 )
             } else {
-                body.child(
+                history.child(
                     control("delete", "Delete chat…", false, cx)
                         .text_color(cx.theme().danger)
                         .on_click(cx.listener(|v, _, _, cx| {
@@ -2917,10 +2909,7 @@ impl Desktop {
                 )
             };
         }
-        body = body.when(self.picker.is_none(), |d| {
-            d.child(task("done", "Back to chat", A::Visit(Page::Chat), cx))
-        });
-        body
+        body.child(history)
     }
 }
 

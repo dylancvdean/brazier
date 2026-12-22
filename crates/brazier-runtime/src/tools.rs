@@ -440,14 +440,14 @@ fn catalog_for_config(js_config: &crate::js_sandbox::JsSandboxConfig) -> Value {
             {
                 "name": "get_current_time",
                 "title": "Current time",
-                "description": "Current UTC date, time, and Unix timestamp.",
+                "description": "Tells the model the current date and time.",
                 "network": false,
                 "source": "builtin"
             },
             {
                 "name": "calculator",
                 "title": "Calculator",
-                "description": "Arithmetic expressions with + - * / % ^ and parentheses.",
+                "description": "Works out arithmetic exactly.",
                 "network": false,
                 "source": "builtin"
             },
@@ -455,7 +455,7 @@ fn catalog_for_config(js_config: &crate::js_sandbox::JsSandboxConfig) -> Value {
                 "name": "fetch_url",
                 "title": "Web fetch",
                 "description": format!(
-                    "Bounded retrieval of public web pages (max {} KB, {}s timeout); MCP PDF links use the same guarded downloader. Local and private addresses are blocked.",
+                    "Reads public web pages, up to {} KB each within {} seconds. Addresses on your own network are blocked.",
                     web::FETCH_MAX_BYTES / 1024,
                     web::FETCH_TIMEOUT.as_secs()
                 ),
@@ -465,49 +465,49 @@ fn catalog_for_config(js_config: &crate::js_sandbox::JsSandboxConfig) -> Value {
             {
                 "name": "web_search",
                 "title": "Web search",
-                "description": "Ranked web search results (DuckDuckGo keyless, Brave with an API key). Rate-limited to stay under the engine's block threshold.",
+                "description": "Searches the web with DuckDuckGo, or Brave if you add a key in Web Search.",
                 "network": true,
                 "source": "builtin"
             },
             {
                 "name": "wikipedia",
                 "title": "Wikipedia",
-                "description": "Look up an article by title in an installed text-only Wikipedia archive.",
+                "description": "Looks up articles in a Wikipedia archive you have installed.",
                 "network": false,
                 "source": "builtin"
             },
             {
                 "name": "knowledge_sources",
                 "title": "Knowledge sources",
-                "description": "List the offline knowledge sources installed on this machine and what each covers.",
+                "description": "Lists the offline sources you have installed and what each covers.",
                 "network": false,
                 "source": "builtin"
             },
             {
                 "name": "knowledge_search",
                 "title": "Knowledge search",
-                "description": "Search document titles in the offline knowledge sources installed on this machine.",
+                "description": "Searches document titles in your offline sources.",
                 "network": false,
                 "source": "builtin"
             },
             {
                 "name": "knowledge_read",
                 "title": "Knowledge reader",
-                "description": "Read a document from an offline knowledge source, with links, source and snapshot date.",
+                "description": "Opens a document from an offline source.",
                 "network": false,
                 "source": "builtin"
             },
             {
                 "name": "knowledge_query",
                 "title": "Knowledge query",
-                "description": "Run read-only SQL over the tables of an installed knowledge pack.",
+                "description": "Queries the tables in an installed knowledge pack. It cannot change them.",
                 "network": false,
                 "source": "builtin"
             },
             {
                 "name": "knowledge_entity",
                 "title": "Knowledge graph",
-                "description": "Look up an entity and its facts in an installed knowledge graph.",
+                "description": "Looks up people, places and things in an installed knowledge graph.",
                 "network": false,
                 "source": "builtin"
             },
@@ -521,21 +521,21 @@ fn catalog_for_config(js_config: &crate::js_sandbox::JsSandboxConfig) -> Value {
             {
                 "name": "doc_read",
                 "title": "Read document",
-                "description": "Read attached PDF, RTF, DOC, or DOCX by page or line range; render PDF pages as images when needed (Poppler for PDFs).",
+                "description": "Reads PDF, RTF, DOC and DOCX files you attach. PDFs need Poppler.",
                 "network": false,
                 "source": "builtin"
             },
             {
                 "name": "generate_image",
                 "title": "Generate image",
-                "description": "Local image generation via stable-diffusion.cpp (requires runtime + default model).",
+                "description": "Makes images with your default image model.",
                 "network": false,
                 "source": "builtin"
             },
             {
                 "name": "generate_video",
                 "title": "Generate video",
-                "description": "Local video generation via stable-diffusion.cpp (requires runtime + default model).",
+                "description": "Makes short videos with your default video model.",
                 "network": false,
                 "source": "builtin"
             }

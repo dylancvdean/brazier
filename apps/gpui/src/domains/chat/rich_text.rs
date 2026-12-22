@@ -198,26 +198,16 @@ impl Render for SafeImageControl {
         if let Some(image) = decode_data_image(&self.url) {
             return div()
                 .id(id)
-                .child(
-                    img(image)
-                        .max_w_full()
-                        .max_h(px(ember::space::LG * 14.))
-                        .rounded(px(ember::radius::GROUP))
-                        .object_fit(ObjectFit::Contain),
-                )
+                .w_full()
+                .child(ember::image_preview(image))
                 .into_any_element();
         }
         if let Some(host) = remote_host(&self.url) {
             if self.loaded {
                 return div()
                     .id(id)
-                    .child(
-                        img(self.url.clone())
-                            .max_w_full()
-                            .max_h(px(ember::space::LG * 14.))
-                            .rounded(px(ember::radius::GROUP))
-                            .object_fit(ObjectFit::Contain),
-                    )
+                    .w_full()
+                    .child(ember::image_preview(self.url.clone()))
                     .into_any_element();
             }
             let alt = self.alt.trim();

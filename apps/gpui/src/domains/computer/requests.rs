@@ -75,15 +75,15 @@ pub(crate) async fn execute(
             *notice = "Requested OS permissions. Approve Brazier in the system prompt or settings, then check again.".into();
             Page::Preferences(crate::settings::Section::Computer)
         }
-        ComputerSetupInstall(entry) => {
+        ComputerSetupInstall(entry, page) => {
             let body = crate::domains::models::requests::setup("computer_use", &entry)?;
             checked(
                 api.request(Method::POST, "/api/v1/recommendations/setups")
                     .json(&body),
             )
             .await?;
-            *notice = "Computer Use vision model setup queued. Progress and controls are below.".into();
-            Page::Preferences(crate::settings::Section::Computer)
+            // The page it returns to shows the progress.
+            page
         }
         ComputerSetupCancel(id) => {
             let id = segment(&id)?.to_owned();

@@ -137,6 +137,21 @@ fn is_last_round(limit: Option<u32>, spent_rounds: usize, round: usize) -> bool 
     })
 }
 
+const LAST_ROUND_NOTICE: &str = "[No more tool calls are available in this turn. Answer now from what you have, and say if something is missing.]";
+
+/// Tell the model its tools are gone before asking it to answer without them;
+/// otherwise it may write a call as text. The notice rides on the last tool
+/// result because strict chat templates refuse a system message there.
+fn announce_last_round(messages: &mut [OpenAiMessage]) {
+    if let Some(last) = messages.last_mut()
+        && last.role == "tool"
+        && let Some(text) = last.content.as_str()
+        && !text.ends_with(LAST_ROUND_NOTICE)
+    {
+        last.content = serde_json::Value::String(format!("{text}\n\n{LAST_ROUND_NOTICE}"));
+    }
+}
+
 /// Whether a tool round counts toward the round limit: one whose calls all
 /// failed gave the model nothing to answer from.
 fn round_spent(invocations: &[tools::ToolInvocation]) -> bool {
@@ -3502,6 +3517,9 @@ impl Engine for Runtime {
                     .await?;
             }
             let last_round = is_last_round(settings.max_tool_rounds, spent_rounds, round);
+            if last_round {
+                announce_last_round(&mut request.messages);
+            }
             let mut body = llama::translate_chat_request(
                 &request,
                 llama::ChatContext {
@@ -3673,7 +3691,7 @@ async fn append_tool_round(round: ToolRound<'_, '_>) -> AppendRoundOutcome {
             // The client runs no tools of its own, so handing it this call
             // would end the turn with a call nothing can answer.
             tool_registry::CallRoute::Unknown => {
-                tool_registry::unknown_tool(&call.id, &call.name, &call.arguments)
+                tool_registry::unknown_tool(&call.id, &call.name, &call.arguments, client_tools)
             }
             // A client that runs its own tools also resolves their aliases
             // and answers unknown names itself.
@@ -3972,6 +3990,9 @@ async fn stream_tool_rounds(
                 .await?;
         }
         let last_round = is_last_round(settings.max_tool_rounds, spent_rounds, round);
+        if last_round {
+            announce_last_round(&mut request.messages);
+        }
         let mut body = llama::translate_chat_request(
             &request,
             llama::ChatContext {
@@ -4295,6 +4316,26 @@ mod tests {
         assert!(round_spent(&[call(true), call(false)]));
         // A round handed to the client has no host results; it counts.
         assert!(round_spent(&[]));
+    }
+
+    #[test]
+    fn the_last_round_says_the_tools_are_gone_once() {
+        let message = |role: &str| OpenAiMessage {
+            role: role.into(),
+            content: serde_json::json!("result"),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        };
+        let mut messages = vec![message("user"), message("tool")];
+        announce_last_round(&mut messages);
+        announce_last_round(&mut messages);
+        let text = messages[1].content.as_str().unwrap();
+        assert!(text.starts_with("result"));
+        assert_eq!(text.matches(LAST_ROUND_NOTICE).count(), 1);
+        let mut messages = vec![message("user")];
+        announce_last_round(&mut messages);
+        assert_eq!(messages[0].content, "result");
     }
 
     #[test]

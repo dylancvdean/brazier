@@ -1061,17 +1061,13 @@ impl Desktop {
             body = body.child(self.residency_card(cx));
         }
         body = body.child(
-            caption("Host default · per-model overrides in Configure", cx)
-                .text_color(cx.theme().secondary_foreground),
-        );
-        body = body.child(
             row().gap_2().flex_wrap().child(
                 control(
                     "configure-model-overrides",
                     if model.is_empty() {
-                        "Configure model overrides…"
+                        "Model settings…"
                     } else {
-                        "Per-model overrides in Configure…"
+                        "Settings for this model…"
                     },
                     false,
                     cx,
@@ -1145,13 +1141,6 @@ impl Desktop {
                     .role(Role::Status)
                     .child(caption(feedback.clone(), cx).text_color(cx.theme().success)),
             ));
-        } else {
-            body = body.child(crate::observed(
-                div()
-                    .id("chat-settings-feedback")
-                    .role(Role::Status)
-                    .child(caption("Up to date", cx)),
-            ));
         }
         body = body.child(
             row()
@@ -1159,7 +1148,7 @@ impl Desktop {
                 .justify_end()
                 .child(
                     control("revert-chat-settings", "Revert", false, cx)
-                        .disabled(disabled)
+                        .disabled(disabled || (!dirty && changes.is_ok()))
                         .on_click(
                             cx.listener(|v, _, window, cx| v.revert_chat_settings(window, cx)),
                         ),
@@ -1186,15 +1175,17 @@ impl Desktop {
             let field = crate::ember::field(input, cx)
                 .aria_label(label)
                 .disabled(disabled);
-            let top = row()
-                .justify_between()
-                .gap_2()
+            column()
+                .gap_1()
                 .child(crate::ember::field_label(label, cx))
-                .child(div().w(px(150.)).min_w_0().child(field));
-            match crate::settings::schema::help(key) {
-                Some(help) => top.child(caption(help, cx)),
-                None => top,
-            }
+                .child(
+                    row()
+                        .gap_2()
+                        .child(div().w(px(150.)).min_w_0().child(field))
+                        .when_some(crate::settings::schema::help(key), |r, help| {
+                            r.child(caption(help, cx))
+                        }),
+                )
         };
         body = body.child(heading("Sampling").mt_2());
         for (key, label, slider) in [
@@ -1288,13 +1279,13 @@ impl Desktop {
             body = body.child(block);
         }
         body = body.child(field_row(
-            "Max tokens",
+            "Response token limit",
             "max_tokens",
             &form.inputs["max_tokens"],
             cx,
         ));
         body = body.child(field_row(
-            "Tool round limit",
+            "Tool rounds per response",
             "max_tool_rounds",
             &form.inputs["max_tool_rounds"],
             cx,

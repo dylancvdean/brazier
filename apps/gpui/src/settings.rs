@@ -33,7 +33,7 @@ impl Section {
     pub fn label(self) -> &'static str {
         match self {
             Engine => "Engine",
-            Chat => "Chat",
+            Chat => "Model & prompt",
             Agent => "Agent",
             Computer => "Computer Use",
             Generate => "Generate",
@@ -478,7 +478,16 @@ fn task(
 }
 
 /// One settings row: label (and optional help) on the left, control on the right.
-fn setting_row(
+fn permission_label(state: &str) -> String {
+    match state {
+        "granted" => "Allowed".into(),
+        "denied" | "missing" => "Not allowed".into(),
+        "" => "Unknown".into(),
+        other => crate::connections::sentence_case(other),
+    }
+}
+
+pub(crate) fn setting_row(
     label: impl Into<SharedString>,
     help: Option<&'static str>,
     control: impl IntoElement,
@@ -514,7 +523,7 @@ fn setting_label(label: impl Into<SharedString>, help: Option<&'static str>, cx:
 }
 
 /// Separate consecutive setting rows with a hairline divider.
-fn divided(item: Div, first: &mut bool, cx: &App) -> Div {
+pub(crate) fn divided(item: Div, first: &mut bool, cx: &App) -> Div {
     let item = if *first {
         item
     } else {
@@ -543,12 +552,11 @@ fn settings_inset(cx: &App) -> Div {
 }
 
 pub(crate) fn settings_card(cx: &App) -> Div {
-    card(cx, radius::GROUP)
+    card(cx, radius::CARD)
         .flex()
         .flex_col()
         .gap(px(space::SM))
-        .px(px(space::MD))
-        .py(px(space::MD))
+        .p(px(space::LG))
         .flex_shrink_0()
 }
 
@@ -865,6 +873,7 @@ impl Desktop {
                         };
                         item = item.child(error);
                     }
+                    let mut key_actions = row().gap(px(space::SM)).flex_wrap();
                     if key == "brave_api_key" {
                         if form.original["key_saved"] == true && !form.clear_key {
                             let suffix = form.original["brave_key_suffix"]
@@ -872,7 +881,7 @@ impl Desktop {
                                 .unwrap_or_default();
                             item = item.child(caption(format!("Saved key · ••••••••{suffix}"), cx));
                         }
-                        item = item.child(
+                        key_actions = key_actions.child(
                             control("brave-key-docs", "Get a Brave Search API key", false, cx)
                                 .on_click(|_, _, cx| {
                                     cx.open_url("https://api-dashboard.search.brave.com/app/keys")
@@ -892,7 +901,7 @@ impl Desktop {
                         && (form.original["key_saved"] == true
                             || form.original["has_api_key"] == true)
                     {
-                        item = item.child(
+                        key_actions = key_actions.child(
                             control(
                                 "clear-key",
                                 if form.clear_key {
@@ -943,7 +952,9 @@ impl Desktop {
                             )),
                         );
                     }
-                    item
+                    item.when(key == "brave_api_key" || secret, |item| {
+                        item.child(key_actions)
+                    })
                 }
                 Field::Flag(key, label) => {
                     let gated = (key == "reload_llm_after_generation"
@@ -1393,9 +1404,9 @@ impl Desktop {
                 .child(self.voice_preferences_card(cx))
                 .child(
                     settings_card(cx)
-                        .child(card_heading("Voice & transcription"))
+                        .child(card_heading("Set up live voice"))
                         .child(caption(
-                            "The default voice model and persona are used when no model is selected in Voice. Live voice requires a compatible native-tool duplex model and a vLLM-Omni or Fish MLX runtime; dictation and WAV transcription use the separate ASR paths.",
+                            "Live voice needs a voice model and the vLLM-Omni or Fish MLX runtime.",
                             cx,
                         ))
                         .child(
@@ -1422,14 +1433,15 @@ impl Desktop {
                                 )),
                         ),
                 )
-                .child(caption(
-                    if self.panel["features"]["audio_interfaces"]["batch_asr"]["available"] == true {
-                        "Batch ASR is available on this host."
-                    } else {
-                        "Batch ASR is not installed on this host yet."
+                .when(
+                    self.panel["features"]["audio_interfaces"]["batch_asr"]["available"] == false,
+                    |d| {
+                        d.child(caption(
+                            "Whisper is not installed on this host. Install it from Runtimes to transcribe audio files.",
+                            cx,
+                        ))
                     },
-                    cx,
-                )),
+                ),
             Chat => {
                 let prefs = &self.panel["memory_preferences"];
                 let enabled = prefs["enabled"] != false;
@@ -1459,14 +1471,14 @@ impl Desktop {
                         .gap(px(space::SM))
                         .child(task(
                             "chat-options",
-                            "Chat defaults and history",
+                            "Sampling & history",
                             Command::Visit(Page::Settings),
                             cx,
                         ))
                         .child(task("memory", "Memory", Command::Visit(Page::Memories), cx))
                         .child(task(
                             "chat-tools",
-                            "Chat tools",
+                            "Chat Tools",
                             Command::Visit(Page::Tools),
                             cx,
                         ))
@@ -1487,13 +1499,11 @@ impl Desktop {
                 let desktop_available = self.chat_desktop_available();
                 let chat_target = chat.target.clone();
                 let agent_on = self.computer.agent_without_asking;
-                let availability = row()
-                    .gap(px(space::SM))
-                    .flex_wrap()
-                    .child(caption("In chat", cx))
-                    .child(
+                let availability = setting_row(
+                    "Use a computer in chat",
+                    Some("Chat models can look at and control the target below."),
                         crate::ember::toggle("computer-chat-enabled")
-                            .label("Computer Use")
+                            .accessibility_label("Use a computer in chat")
                             .checked(chat.enabled)
                             .disabled(self.busy)
                             .on_change(cx.listener(move |v, on, _, cx| {
@@ -1505,7 +1515,16 @@ impl Desktop {
                                 );
                                 cx.notify();
                             })),
-                    )
+                    cx,
+                );
+                let target = setting_row(
+                    "Chat controls",
+                    Some(if desktop_available {
+                        "This Computer uses your own screen, keyboard and mouse."
+                    } else {
+                        "This Computer needs a local macOS or Linux host."
+                    }),
+                    crate::ember::group(cx)
                     .child(
                         choice_button("computer-chat-browser", "Browser", chat_target == "browser", cx)
                             .disabled(self.busy)
@@ -1536,15 +1555,9 @@ impl Desktop {
                             );
                             cx.notify();
                         })),
-                    )
-                    .child(caption(
-                        if desktop_available {
-                            "Desktop control uses this computer's screen."
-                        } else {
-                            "Desktop control requires a local macOS or Linux host."
-                        },
-                        cx,
-                    ));
+                    ),
+                    cx,
+                );
                 body = body
                     .child(self.computer_setup_card(cx))
                     .child(self.computer_permissions_card(cx));
@@ -1552,9 +1565,12 @@ impl Desktop {
                     settings_card(cx)
                         .child(card_heading("Chat and agent computer use"))
                         .child(availability)
-                        .child(
+                        .child(target)
+                        .child(setting_row(
+                            "Chat acts without asking",
+                            Some("Chat can click and type without your approval while Brazier is open."),
                             crate::ember::toggle("computer-chat-without-asking")
-                                .label("In chat · Allow without asking")
+                                .accessibility_label("Chat acts without asking")
                                 .checked(chat.without_asking)
                                 .disabled(self.busy)
                                 .on_change(cx.listener(|v, on, _, cx| {
@@ -1566,10 +1582,13 @@ impl Desktop {
                                     );
                                     cx.notify();
                                 })),
-                        )
-                        .child(
+                            cx,
+                        ))
+                        .child(setting_row(
+                            "Agents act without asking",
+                            Some("Agents can click and type without your approval while Brazier is open."),
                             crate::ember::toggle("computer-agent-without-asking")
-                                .label("In agent · Allow without asking")
+                                .accessibility_label("Agents act without asking")
                                 .checked(agent_on)
                                 .disabled(self.busy)
                                 .on_change(cx.listener(|v, on, _, cx| {
@@ -1578,15 +1597,12 @@ impl Desktop {
                                     }
                                     cx.notify();
                                 })),
-                        )
-                        .child(caption(
-                            "When enabled, agents can click and type without approval while Brazier is open.",
                             cx,
                         )),
                 )
                 .child(task(
                     "computer",
-                    "View sessions",
+                    "Open Computer Use",
                     Command::Visit(Page::Computer),
                     cx,
                 ))
@@ -1623,24 +1639,23 @@ impl Desktop {
         let mut card = settings_card(cx)
             .child(card_heading("Vision model and browser"))
             .child(caption(
-                "Use a local Fara model or connect a compatible vision model. Browser sessions require Chromium or Google Chrome.",
+                "Computer Use needs a vision model, and browser sessions need Google Chrome or Chromium.",
                 cx,
             ))
-            .child(
+            .when(browser_available != Some(false), |card| card.child(
                 row().flex_wrap().gap(px(space::SM))
                     .child(crate::ember::badge(
                         match browser_available {
-                            Some(true) => "Chromium detected",
-                            Some(false) => "Chromium missing",
-                            None => "Browser status unknown",
+                            Some(true) => "Browser ready",
+                            _ => "Browser status unknown",
                         },
                         browser_tone,
                         cx,
                     ))
                     .when(!executable.is_empty(), |t| {
-                        t.child(caption(format!("Detected: {executable}"), cx))
+                        t.child(caption(executable, cx))
                     }),
-            );
+            ));
         if browser_available == Some(false) {
             let message = if requirement.is_empty() {
                 "Browser Computer Use requires a Chromium-family browser (Chromium or Google Chrome).".to_owned()
@@ -1653,7 +1668,7 @@ impl Desktop {
                         .mx_0(),
                 )
                 .child(hint(
-                    "Install Chromium or Google Chrome from your package manager or the vendor, or set BRAZIER_CHROMIUM_PATH to a Chromium executable, then choose Check again. Browser sessions use an isolated browser profile.",
+                    "Once it is installed, choose Check again. Sessions use their own profile, never your browsing data.",
                     cx,
                 ));
         } else if browser_available == Some(true) {
@@ -1727,7 +1742,10 @@ impl Desktop {
                     } else {
                         format!("Install {label}")
                     },
-                    Command::ComputerSetupInstall(recommended.clone()),
+                    Command::ComputerSetupInstall(
+                        recommended.clone(),
+                        Page::Preferences(Section::Computer),
+                    ),
                     cx,
                 )
                 .map(|b| crate::ember::accent_tint(b, cx))
@@ -1912,13 +1930,15 @@ impl Desktop {
 
         let recipes = entries(&setup["recipes"]);
         if !recipes.is_empty() {
+            let (open, toggle) =
+                self.disclosure("computer:sizes".into(), "Other sizes and manual setup", cx);
             let mut section = column()
                 .gap(px(space::SM))
                 .pt(px(space::SM))
                 .border_t_1()
                 .border_color(cx.theme().border)
-                .child(crate::ember::section_label("Fara1.5 recipes", cx));
-            for (index, recipe) in recipes.iter().enumerate() {
+                .child(row().child(toggle));
+            for (index, recipe) in recipes.iter().enumerate().filter(|_| open) {
                 let id = text(&recipe["id"]);
                 let label = text(&recipe["label"]);
                 let mut actions = row().flex_wrap().gap(px(space::SM));
@@ -1956,23 +1976,28 @@ impl Desktop {
                     let size = crate::domains::models::downloads::format_bytes(
                         local["bytes"].as_u64().unwrap_or(0),
                     );
-                    let quant = text(&local["quant"]);
                     let label = if already_installed {
                         "Installed".to_owned()
                     } else {
-                        format!("Install locally · {quant} · {size}")
+                        format!("Install · {size}")
                     };
                     actions = actions.child(
                         task(
                             ("install-fara", index),
                             label,
-                            Command::ComputerSetupInstall(local.clone()),
+                            Command::ComputerSetupInstall(
+                                local.clone(),
+                                Page::Preferences(Section::Computer),
+                            ),
                             cx,
                         )
                         .disabled(self.busy || setup_active || already_installed),
                     );
                     if local["tight"] == true {
-                        item = item.child(caption("Even the smallest version exceeds this host’s recommended memory budget.", cx));
+                        item = item.child(caption(
+                            "Probably too large for this computer’s memory.",
+                            cx,
+                        ));
                     }
                 }
                 if !command.is_empty() {
@@ -1987,23 +2012,6 @@ impl Desktop {
                 }
                 section = section.child(item.child(actions));
             }
-            section = section.child(
-                row()
-                    .flex_wrap()
-                    .gap(px(space::SM))
-                    .child(task(
-                        "computer-setup-remote",
-                        "Remote Models",
-                        Command::Visit(Page::Preferences(Section::Remote)),
-                        cx,
-                    ))
-                    .child(task(
-                        "computer-setup-runtimes",
-                        "Runtimes",
-                        Command::Visit(Page::Runtimes),
-                        cx,
-                    )),
-            );
             card = card.child(section);
         }
         card.child(
@@ -2017,9 +2025,15 @@ impl Desktop {
                     cx,
                 ))
                 .child(task(
-                    "computer-setup-open-workspace",
-                    "Open Computer Use",
-                    Command::Visit(Page::Computer),
+                    "computer-setup-remote",
+                    "Remote Models",
+                    Command::Visit(Page::Preferences(Section::Remote)),
+                    cx,
+                ))
+                .child(task(
+                    "computer-setup-runtimes",
+                    "Runtimes",
+                    Command::Visit(Page::Runtimes),
                     cx,
                 )),
         )
@@ -2030,9 +2044,9 @@ impl Desktop {
         let permissions = &setup["os_permissions"];
         if !permissions.is_object() {
             return settings_card(cx)
-                .child(card_heading("Desktop OS permissions"))
+                .child(card_heading("Desktop permissions"))
                 .child(caption(
-                    "OS permission status is reported by the local daemon host. Connect to this computer or refresh to check screen capture and input injection access.",
+                    "Permission status is not available. Connect to this computer or refresh to check it.",
                     cx,
                 ));
         }
@@ -2052,18 +2066,14 @@ impl Desktop {
             }
         };
         let mut card = settings_card(cx)
-            .child(card_heading("Desktop OS permissions"))
+            .child(card_heading("Desktop permissions"))
             .child(caption(
-                "Screen capture and input injection must be granted before a desktop Computer Use task can run or continue.",
+                "Both are needed before a session can control this computer. Browser sessions do not use them.",
                 cx,
             ))
-            .when(!platform.is_empty() || !display_server.is_empty(), |d| {
+            .when(platform == "linux" && !display_server.is_empty(), |d| {
                 d.child(caption(
-                    [platform.clone(), display_server]
-                        .into_iter()
-                        .filter(|value| !value.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" · "),
+                    format!("Display server · {display_server}"),
                     cx,
                 ))
             })
@@ -2071,12 +2081,12 @@ impl Desktop {
                 row().flex_wrap()
                     .gap(px(space::SM))
                     .child(crate::ember::badge(
-                        format!("Screen capture · {screen}"),
+                        format!("Screen recording · {}", permission_label(&screen)),
                         tone(&screen),
                         cx,
                     ))
                     .child(crate::ember::badge(
-                        format!("Input injection · {input}"),
+                        format!("Keyboard and mouse · {}", permission_label(&input)),
                         tone(&input),
                         cx,
                     )),
@@ -2084,7 +2094,8 @@ impl Desktop {
         if !detail.is_empty() {
             card = card.child(caption(detail, cx));
         }
-        if !settings_hint.is_empty() {
+        // The macOS buttons below open these exact panes.
+        if !settings_hint.is_empty() && platform != "macos" {
             card = card.child(hint(settings_hint, cx));
         }
         if platform == "macos" {
@@ -2098,7 +2109,7 @@ impl Desktop {
         let local_control = setup["local_control"] == true;
         if !local_control {
             card = card.child(hint(
-                "Desktop control must be authorized on the local daemon host. Remote connections can run browser sessions.",
+                "Permissions can only be changed on the computer that runs these sessions. This connection can run browser sessions.",
                 cx,
             ));
         }
@@ -2111,7 +2122,7 @@ impl Desktop {
                         t.child(
                             task(
                                 "settings-request-computer-permissions",
-                                "Request OS permissions",
+                                "Request access",
                                 Command::RequestComputerOsPermissions,
                                 cx,
                             )
@@ -2137,16 +2148,10 @@ impl Desktop {
                             )
                             .disabled(self.busy),
                         )
-                    })
-                    .child(task(
-                        "settings-open-computer",
-                        "Open Computer Use",
-                        Command::Visit(Page::Computer),
-                        cx,
-                    )),
+                    }),
             )
             .child(hint(
-                "Desktop screenshots show your whole screen. Hide sensitive windows. Esc stops control independently of the app. Each run or Continued run is limited to 12 steps or 10 minutes.",
+                "Sessions see your whole screen, so hide anything private. Press Esc to stop at any time. Each run ends after 12 steps or 10 minutes.",
                 cx,
             ));
         let guard = &self.panel["input_guard"];

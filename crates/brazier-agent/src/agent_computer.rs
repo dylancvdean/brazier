@@ -20,6 +20,9 @@ use crate::computer_exec::{ComputerBroker, ComputerExecRequest};
 
 pub const TOOL_NAME: &str = "computer_use";
 
+/// How a result says its screenshot came with it.
+pub const SCREENSHOT_ATTACHED: &str = "The screenshot is attached.";
+
 /// The session grant "Allow for this session" stores.
 pub const SCOPE_KEY: &str = "computer-use";
 
@@ -36,6 +39,7 @@ const ACTIONS: &[&str] = &[
     "scroll",
     "visit_url",
     "web_search",
+    "history_back",
     "wait",
 ];
 
@@ -53,12 +57,12 @@ pub fn schema() -> Value {
         "required": ["action"],
         "properties": {
             "action": { "type": "string", "enum": ACTIONS, "description": "The single action to perform." },
-            "coordinate": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Target [x, y], or the end point of a drag." },
+            "coordinate": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Target [x, y], or the end point of a drag. Optional for \"scroll\", which then scrolls the middle of the page." },
             "start_coordinate": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Start [x, y] of a left_click_drag." },
             "text": { "type": "string", "description": "Text to enter for \"type\"." },
             "keys": { "type": "array", "items": { "type": "string" }, "description": "Key or chord for \"key\", e.g. [\"Enter\"] or [\"Ctrl\", \"L\"]." },
-            "delta_x": { "type": "number", "description": "Horizontal scroll amount for \"scroll\"." },
-            "delta_y": { "type": "number", "description": "Vertical scroll amount for \"scroll\"; positive scrolls down." },
+            "delta_x": { "type": "number", "description": "Horizontal scroll amount in pixels for \"scroll\"; positive scrolls right." },
+            "delta_y": { "type": "number", "description": "Vertical scroll amount in pixels for \"scroll\"; positive scrolls down, negative scrolls up (default 400)." },
             "url": { "type": "string", "description": "Full URL for \"visit_url\"." },
             "query": { "type": "string", "description": "Search text for \"web_search\"." },
             "milliseconds": { "type": "integer", "minimum": 100, "maximum": 30000, "description": "Duration to wait in milliseconds for \"wait\" (default 1000)." }
@@ -136,12 +140,14 @@ pub fn action(arguments: &Value) -> Result<ComputerAction> {
         "scroll" => {
             // With no point given, scroll the middle of the page.
             let (x, y) = point(arguments, "coordinate").unwrap_or((500.0, 500.0));
-            let delta = |key: &str| arguments.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+            let delta = |key: &str| arguments.get(key).and_then(Value::as_f64);
+            let (delta_x, delta_y) = (delta("delta_x"), delta("delta_y"));
             ComputerAction::Scroll {
                 x,
                 y,
-                delta_x: delta("delta_x"),
-                delta_y: delta("delta_y"),
+                delta_x: delta_x.unwrap_or(0.0),
+                // A call that gives no amount at all still means to move.
+                delta_y: delta_y.unwrap_or(if delta_x.is_none() { 400.0 } else { 0.0 }),
             }
         }
         "visit_url" => ComputerAction::VisitUrl {
@@ -150,6 +156,7 @@ pub fn action(arguments: &Value) -> Result<ComputerAction> {
         "web_search" => ComputerAction::WebSearch {
             query: text(arguments, "query")?.to_owned(),
         },
+        "history_back" => ComputerAction::HistoryBack,
         "wait" => ComputerAction::Wait {
             milliseconds: arguments
                 .get("milliseconds")
@@ -157,7 +164,10 @@ pub fn action(arguments: &Value) -> Result<ComputerAction> {
                 .unwrap_or(1000)
                 .clamp(100, 30_000),
         },
-        other => bail!("`{other}` is not an action of this tool"),
+        other => bail!(
+            "`{other}` is not an action of this tool. Use one of: {}",
+            ACTIONS.join(", ")
+        ),
     })
 }
 
@@ -195,6 +205,7 @@ pub fn summary(arguments: &Value) -> String {
         Ok(ComputerAction::WebSearch { query }) => {
             format!("search the web for {}", quoted(&query, 80))
         }
+        Ok(ComputerAction::HistoryBack) => "go back one page".to_owned(),
         Ok(ComputerAction::Wait { .. }) => "wait".to_owned(),
         _ => "run an action".to_owned(),
     };
@@ -315,10 +326,11 @@ pub async fn run(
         })
         .into_iter()
         .collect();
+    output.push(' ');
     output.push_str(if images.is_empty() {
-        " No screenshot could be taken."
+        "No screenshot could be taken."
     } else {
-        " The screenshot is attached."
+        SCREENSHOT_ATTACHED
     });
     Ok(Outcome {
         output,

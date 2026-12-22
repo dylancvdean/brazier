@@ -465,7 +465,7 @@ impl Desktop {
         body = body.child(settings_card(cx)
             .child(card_heading(if mcp { "Tool servers" } else { "OpenAI-compatible servers" }))
             .child(caption(if mcp {
-                format!("Add tools over standard input and output. Commands run on {}.", self.host)
+                format!("Add tools from MCP servers. Their commands run on {}.", self.host_name())
             } else {
                 "Add models from vLLM, llama-server, or another OpenAI-compatible endpoint to this host’s model library.".to_owned()
             }, cx))
@@ -658,24 +658,18 @@ impl Desktop {
             body = body.child(card.child(buttons));
         }
         if mcp {
-            let mut tools = settings_card(cx)
+            let tools = settings_card(cx)
                 .child(card_heading("Built-in tools"))
-                .child(caption("These tools do not require an MCP server.", cx))
+                .child(caption(
+                    "Web search, documents, image generation and more work without an MCP server.",
+                    cx,
+                ))
                 .child(task(
                     "configure-chat-tools",
                     "Chat Tool Settings",
                     Command::Visit(Page::Tools),
                     cx,
                 ));
-            for tool in entries(&self.panel["catalog"])
-                .iter()
-                .filter(|t| t["source"] != "mcp")
-            {
-                tools = tools.child(caption(
-                    format!("{} · {}", text(&tool["title"]), text(&tool["description"])),
-                    cx,
-                ));
-            }
             body = body.child(tools);
         } else {
             body = body.child(task(

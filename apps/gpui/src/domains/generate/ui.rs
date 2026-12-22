@@ -226,7 +226,7 @@ impl Desktop {
             .child(ember::sidebar_label("Recent", cx));
         if rows.is_empty() {
             if self.loading_page == Some(Page::Generate) {
-                return area.child(list.child(crate::ember::loading("Loading generations…", cx)));
+                return area.child(list.child(div().px(px(ember::space::SM)).child(crate::ember::loading("Loading generations…", cx))));
             }
             return area.child(list.child(ember::sidebar_empty(
                 "No generations yet",
@@ -252,11 +252,7 @@ impl Desktop {
             let delete_item = item.clone();
             let active = self.generation.history_id.as_deref() == item["id"].as_str();
             let hover = format!("generation-history-hover-{i}");
-            let shade: Hsla = if active {
-                cx.theme().accent
-            } else {
-                cx.theme().list_hover
-            };
+            let shade = crate::ember::sidebar_row_shade(active, cx);
             list = list.child(
                 row()
                     .id(("generation-history-row", i))
@@ -568,7 +564,7 @@ impl Desktop {
         let model = state.effective_model(&self.panel);
         let available_count = available.clone().count();
         let form = section_card(cx)
-            .child(caption("MODEL", cx))
+            .child(crate::ember::field_label("Model", cx))
             .child(models)
             .when(state.model.is_empty(), |card| {
                 card.child(caption(
@@ -620,16 +616,13 @@ impl Desktop {
                 row()
                     .justify_between()
                     .gap(px(ember::space::SM))
-                    .child(caption("PROMPT", cx))
+                    .child(crate::ember::field_label("Prompt", cx))
                     .child(caption(
-                        format!(
-                            "{} to generate · Shift+Enter for a new line",
-                            if cfg!(target_os = "macos") {
-                                "⌘Enter"
-                            } else {
-                                "Ctrl+Enter"
-                            }
-                        ),
+                        if cfg!(target_os = "macos") {
+                            "Return to generate · Shift+Return for a new line"
+                        } else {
+                            "Enter to generate · Shift+Enter for a new line"
+                        },
                         cx,
                     )),
             )
@@ -697,7 +690,19 @@ impl Desktop {
                     .justify_end()
                     .gap(px(ember::space::SM))
                     .when(!self.generation_running(), |row| {
-                        row.child(
+                        let missing = if state.needs_model(&self.panel) {
+                            Some("Choose a model to generate.")
+                        } else if self.fields.generate.read(cx).value().trim().is_empty() {
+                            Some("Write a prompt to generate.")
+                        } else if state.has_field_errors() {
+                            Some("Fix the highlighted settings to generate.")
+                        } else {
+                            None
+                        };
+                        row.when_some(missing.filter(|_| !locked), |row, reason| {
+                            row.child(caption(reason, cx))
+                        })
+                        .child(
                             control(
                                 "generate",
                                 if state.video {
@@ -758,7 +763,7 @@ impl Desktop {
             .id("generation-gallery")
             .flex_wrap()
             .gap(px(ember::space::SM))
-            .child(caption("SESSION RESULTS", cx));
+            .child(caption("This session", cx));
         for (index, item) in items.iter().enumerate() {
             let item = (*item).clone();
             let active = self.generation.history_id.as_deref() == item["id"].as_str();
@@ -904,8 +909,10 @@ impl Desktop {
                         )),
                 )
                 .child(
-                    column()
-                        .gap(px(ember::space::XS))
+                    // Clears the label above the seed field.
+                    row()
+                        .gap(px(ember::space::SM))
+                        .pt(px(20.))
                         .child(
                             ember::choice_button(
                                 "lock-seed",
@@ -920,7 +927,6 @@ impl Desktop {
                             .tooltip(
                                 "Lock the seed across runs, or unlock it to use a random seed.",
                             )
-                            .self_end()
                             .disabled(locked)
                             .on_click(cx.listener(|v, _, window, cx| {
                                 let state = &mut v.generation;
@@ -948,17 +954,8 @@ impl Desktop {
                                 cx.notify()
                             })),
                         )
-                        .child(caption(
-                            if state.locked_seed.is_some() {
-                                "Seed locked across runs"
-                            } else {
-                                "Random each run when blank"
-                            },
-                            cx,
-                        ))
                         .child(
                             control("random-seed", "New random seed", false, cx)
-                                .self_end()
                                 .disabled(locked)
                                 .on_click(cx.listener(|v, _, window, cx| {
                                     let next = draft::random_seed();
@@ -2487,18 +2484,7 @@ fn resolution_matches((width, height): (&str, &str), (w, h): (u32, u32)) -> bool
 }
 
 fn resolution_label(w: u32, h: u32) -> String {
-    let ratio = match (w, h) {
-        (1280, 720) => Some("720p"),
-        (720, 1280) => Some("720p portrait"),
-        (1024, 768) => Some("4:3"),
-        (768, 1024) => Some("3:4"),
-        (1024, 1024) | (768, 768) | (512, 512) => Some("1:1"),
-        (832, 480) | (480, 832) => Some("16:9"),
-        _ => None,
-    };
-    ratio
-        .map(|label| format!("{w}×{h} · {label}"))
-        .unwrap_or_else(|| format!("{w}×{h}"))
+    format!("{w}×{h}")
 }
 
 fn history_value<'a>(item: &'a Value, key: &str) -> Option<&'a Value> {

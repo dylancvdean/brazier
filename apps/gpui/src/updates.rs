@@ -297,11 +297,11 @@ impl Updater {
 
     pub fn panel(&self, mut body: Stateful<Div>, cx: &ViewContext<Desktop>) -> Stateful<Div> {
         if let Err(error) = asset() {
-            return body.child(crate::ember::notice_kind(
-                error.to_string(),
-                crate::ember::NoticeKind::Warning,
-                cx,
-            ));
+            return body.child(
+                crate::ember::section_card(cx)
+                    .child(crate::heading("Desktop updates"))
+                    .child(crate::ember::hint(error.to_string(), cx)),
+            );
         }
         let prefs = crate::ember::section_card(cx)
             .child(crate::heading("Update Preferences"))

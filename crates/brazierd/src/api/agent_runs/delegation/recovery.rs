@@ -301,7 +301,7 @@ impl Runner<'_> {
                         id: item["id"].as_str().unwrap_or_default().into(),
                         name: item["name"].as_str().unwrap_or_default().into(),
                         arguments: item["arguments"].clone(),
-                        invalid: false,
+                        invalid: None,
                     };
                     let data = match call.name.as_str() {
                         "spawn_subagent" => {

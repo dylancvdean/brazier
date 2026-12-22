@@ -188,9 +188,6 @@ pub fn fields(section: Section) -> &'static [Field] {
                 "New agent sessions",
                 &[("light", "Light"), ("heavy", "Heavy")],
             ),
-            Hint(
-                "Light uses core tools and delegation; Heavy adds Git and the extra tools enabled below.",
-            ),
             Heading("Power tools"),
             PowerTools,
         ],
@@ -212,22 +209,16 @@ pub fn fields(section: Section) -> &'static [Field] {
             Flag("voice_enabled", "Enable realtime voice mode"),
             Model("default_voice_model", "Default voice model"),
             Multiline("default_voice_persona", "Default voice persona"),
-            Hint(
-                "Leave the persona blank to use the app default. Voice mode uses the selected default model unless you choose another in Voice setup.",
-            ),
             Heading("Transcription"),
-            Model("whisper_model", "Default whisper.cpp transcription model"),
-            Model("streaming_asr_model", "Default streaming ASR model"),
+            Model("whisper_model", "Whisper model"),
+            Model("streaming_asr_model", "Streaming model"),
             Hint(
-                "Dictation and WAV transcription use whisper.cpp first and fall back to streaming ASR when a streaming model or worker is configured. Live voice uses a native-tool duplex model only.",
+                "Used for dictation and audio files. Live voice conversations understand speech without them.",
             ),
         ],
         Advanced => &[
             Heading("Experimental features"),
             Flag("voice_enabled", "Enable realtime voice mode"),
-            Hint(
-                "Enables Voice mode in the workspace bar, native-tool duplex voice models via vLLM-Omni or Fish MLX, and voice model recommendations.",
-            ),
         ],
         Generate => &[
             Heading("Generation defaults"),
@@ -297,9 +288,8 @@ pub fn fields(section: Section) -> &'static [Field] {
             Flag("persistent_agent_enabled", "Enable persistent Zots"),
             Model("dream_model", "Dreaming model"),
             Input("notify_webhook_url", "Notification webhook", Password),
-            Hint("Unattended Zot updates will be sent to this URL. Use a trusted endpoint."),
             Hint(
-                "For Pushover, enter https://api.pushover.net/1/messages.json#APP_TOKEN:USER_KEY. The daemon sends updates even when this app is closed.",
+                "Zot updates are sent to this URL even when this app is closed, so use one you trust. ntfy topics work as they are. For Pushover, enter https://api.pushover.net/1/messages.json#APP_TOKEN:USER_KEY.",
             ),
             Heading("When to run"),
             Input(
@@ -372,7 +362,9 @@ pub fn help(key: &str) -> Option<&'static str> {
         "max_tool_rounds" => {
             Some("Most tool-call rounds one reply may take before it must answer.")
         }
-        "generation_memory_headroom_mb" => Some("Free memory reserve kept while generating (MiB)."),
+        "generation_memory_headroom_mb" => {
+            Some("Memory left free for other apps while images or video are generated.")
+        }
         "build_jobs" => Some("Parallel compile jobs for source builds (1–65535)."),
         "llama_release_channel" => Some(
             "Stable uses the latest tagged release; Nightly tracks the latest nightly prebuilt.",
@@ -392,9 +384,9 @@ pub fn help(key: &str) -> Option<&'static str> {
         "kv_cache_type_v" => {
             Some("Quantization for the value cache. Lower precision saves memory.")
         }
-        "enable_reasoning" => Some("Allow thinking-capable models to use their reasoning mode."),
+        "enable_reasoning" => Some("Let models that can think do so before answering."),
         "drop_reasoning_between_turns" => {
-            Some("Omit previous reasoning from later model context to save tokens.")
+            Some("Saves context. The model no longer sees how it reached earlier answers.")
         }
         "jit_loading" => Some(
             "Load a model on demand when a request arrives instead of requiring a manual load.",
@@ -415,19 +407,19 @@ pub fn help(key: &str) -> Option<&'static str> {
             Some("Model used for new chats, agents and background work unless overridden.")
         }
         "default_runtime_id" => Some(
-            "Default agent mode. Light uses core tools and delegation; Heavy adds Git and enabled extra tools.",
+            "Light uses core tools and delegation. Heavy adds Git and the tools enabled below.",
         ),
-        "voice_enabled" => Some("Enable realtime voice mode and voice model recommendations."),
+        "voice_enabled" => {
+            Some("Adds Voice to the toolbar and voice models to the recommendations.")
+        }
         "default_voice_model" => {
             Some("Voice model used when no model is selected in the Voice workspace.")
         }
         "default_voice_persona" => {
             Some("Persona prompt for realtime voice sessions. Blank uses the default.")
         }
-        "whisper_model" => Some("Default whisper.cpp model for dictation and WAV transcription."),
-        "streaming_asr_model" => {
-            Some("Fallback streaming ASR model when whisper.cpp is unavailable.")
-        }
+        "whisper_model" => Some("Tried first. Runs on whisper.cpp."),
+        "streaming_asr_model" => Some("Used when Whisper is unavailable."),
         "default_image_gen_model" => {
             Some("Model used for image generation unless selected in Generate.")
         }
@@ -451,7 +443,6 @@ pub fn help(key: &str) -> Option<&'static str> {
         "llama_cpp_compatible" => {
             Some("Send llama.cpp KV cache slot hints (cache_prompt and id_slot) with requests.")
         }
-        "enabled" => Some("Include this server’s models or tools in chat."),
         "name" => Some("Display name for this integration."),
         "command" => Some("Executable to launch on the selected host."),
         "args" => Some(
@@ -460,7 +451,7 @@ pub fn help(key: &str) -> Option<&'static str> {
         "client_name" => {
             Some("Name for the new inference API key, 1 to 80 characters. Shown once when created.")
         }
-        "notify_webhook_url" => Some("Optional HTTP(S) webhook for unattended background updates."),
+        "notify_webhook_url" => Some("Where Zots send updates while you are away."),
         _ => None,
     }
 }

@@ -160,7 +160,7 @@ impl Desktop {
         let lan = self.panel["lan_address"].as_str();
         let certified = entries(&access["tls_local_addresses"]);
         let base = if !enabled {
-            Some("Private to Brazier desktop".into())
+            Some("Off. Only Brazier can use these models.".into())
         } else {
             port.and_then(|port| server_url(localhost, port, lan, certified))
         };
@@ -168,9 +168,9 @@ impl Desktop {
         let curl_copied = self.copy_feedback_is_copied("copy-curl");
         let cert_copied = self.copy_feedback_is_copied("copy-cert");
         let key_copied = self.copy_feedback_is_copied("copy-key");
-        let switch = |key, label, checked, disabled| {
-            crate::ember::toggle(key)
-                .label(label)
+        let switch = |key, label: &'static str, help, checked, disabled| {
+            let toggle = crate::ember::toggle(key)
+                .accessibility_label(label)
                 .checked(checked)
                 .disabled(self.busy || !editable || disabled)
                 .on_change(cx.listener(move |v, on: &bool, _, cx| {
@@ -182,20 +182,21 @@ impl Desktop {
                         v.settings.draft["allow_insecure_remote"] = json!(false);
                     }
                     cx.notify()
-                }))
+                }));
+            setting_row(label, Some(help), toggle, cx)
         };
         let network = settings_card(cx)
             .child(card_heading("Network access"))
             .child(caption("Serve local models to any app that speaks the OpenAI API.", cx))
-            .child(switch("enabled", "Enable network server", enabled, false))
-            .child(caption("Serves the OpenAI-compatible API on the port below.", cx))
-            .child(switch("localhost_only", "Listen on localhost only", localhost, !enabled))
-            .child(caption("Only this machine can connect. Off listens on every network interface.", cx))
+            .child(switch("enabled", "Enable network server", "Serves the OpenAI-compatible API on the port below.", enabled, false))
+            .child(switch("localhost_only", "Listen on localhost only", "Only this computer can connect. Turn off to accept other devices on your network.", localhost, !enabled))
             .when(enabled && !localhost, |card| card
                 .child(switch("allow_insecure_remote", "Also allow plaintext HTTP from other devices",
+                    "Only for clients that cannot use HTTPS.",
                     draft["allow_insecure_remote"] == true, false))
-                .child(caption("Only for clients that cannot use HTTPS. API keys are sent unencrypted.", cx)
-                    .text_color(cx.theme().danger)))
+                .when(draft["allow_insecure_remote"] == true, |card| card.child(
+                    caption("API keys and messages are sent unencrypted.", cx)
+                        .text_color(cx.theme().danger))))
             .when(paired && (!enabled || localhost), |card| card.child(caption(
                 format!("Paired devices keep this computer reachable from your network over HTTPS on port {}. After you revoke the last one in Users and devices, Brazier returns to local-only at next launch.", access["port"]),
                 cx,
@@ -257,12 +258,9 @@ impl Desktop {
                 .child(switch(
                     "require_api_key",
                     "Require API key",
+                    "Keys are shown in full only once, when created.",
                     require_key,
                     !enabled || !localhost,
-                ))
-                .child(caption(
-                    "Keys are shown in full only once, when created.",
-                    cx,
                 ))
                 .when(enabled && !require_key, |card| {
                     card.child(caption(NO_KEY_WARNING, cx).text_color(cx.theme().danger))
@@ -376,18 +374,17 @@ impl Desktop {
         let loading = settings_card(cx)
             .child(card_heading("Model loading"))
             .when(self.settings.original["jit_loading"].is_boolean(), |card| {
-                card.child(
+                card.child(setting_row(
+                    "Load models on demand",
+                    Some("API requests can load the selected model when it is not in memory."),
                     crate::ember::toggle("jit-loading")
-                        .label("Enable JIT model loading")
+                        .accessibility_label("Load models on demand")
                         .checked(jit_loading)
                         .disabled(self.busy || !editable)
                         .on_change(cx.listener(|v, on, _, cx| {
                             v.settings.draft["jit_loading"] = json!(*on);
                             cx.notify();
                         })),
-                )
-                .child(caption(
-                    "API requests can load the selected model when it is not already resident.",
                     cx,
                 ))
             })
@@ -412,7 +409,7 @@ impl Desktop {
         body.child(network)
             .child(auth)
             .child(loading)
-            .child(save)
+            .child(row().justify_end().child(save))
             .when(require_key, |body| body.child(self.server_keys_list(cx)))
     }
     fn server_keys_list(&self, cx: &Context<Self>) -> Div {

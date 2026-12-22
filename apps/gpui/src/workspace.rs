@@ -70,19 +70,19 @@ impl Page {
             Self::Generate => "Generate",
             Self::Zots => "Zots",
             Self::Control => "Desktop control",
-            Self::Computer => "Computer use",
+            Self::Computer => "Computer Use",
             Self::Steps(_) => "Computer steps",
-            Self::Tools => "Chat tools",
+            Self::Tools => "Chat Tools",
             Self::Memories => "Memory",
             Self::Knowledge => "Knowledge",
             Self::Runtimes => "Runtimes",
-            Self::Recommendations => "Recommended models",
+            Self::Recommendations => "Recommended",
             Self::Updates => "Desktop updates",
             Self::Modes => "Workspace Modes",
             Self::Support => "Support",
-            Self::Discover => "Discover",
+            Self::Discover => "Download Models",
             Self::Files(_) => "Model files",
-            Self::Settings => "Chat settings",
+            Self::Settings => "Sampling & history",
         }
     }
 }
@@ -114,8 +114,6 @@ pub enum Action {
     SetModes(Value),
     SupportBundle(Option<std::path::PathBuf>),
     Recommended(&'static str, Value),
-    #[cfg(voice_enabled)]
-    Snapshot(String, String),
     Bundle(String),
     #[allow(dead_code)]
     Build(Value),
@@ -196,7 +194,8 @@ pub enum Action {
     SetupInputGuard,
     Permissions,
     RequestComputerOsPermissions,
-    ComputerSetupInstall(Value),
+    /// Install a vision model, then show the page it was asked from.
+    ComputerSetupInstall(Value, Page),
     ComputerSetupCancel(String),
     ComputerTransfer(String, String),
     RevokeDesktop,

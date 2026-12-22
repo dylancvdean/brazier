@@ -1099,8 +1099,10 @@ impl Desktop {
                         view.advance_queues();
                         view.load_next_model();
                         view.watch_nearby_hosts(cx);
+                        view.watch_voice_setup(cx);
                         if (view.page == Page::Downloads
                             || view.page == Page::Recommendations
+                            || (view.page == Page::Computer && view.needs_computer_model())
                             || view.download_tracker.expanded
                             || view
                                 .manage
@@ -1160,14 +1162,7 @@ impl Desktop {
                             && !view.manage.loading
                             && tick > 0
                         {
-                            let query = view.manage.pirate.query.read(cx).value().trim().to_owned();
-                            view.start(Job::Work(Command::ModelManage(
-                                domains::models::requests::Edit::Pirate(
-                                    domains::models::pirate::Operation::Refresh,
-                                    query,
-                                ),
-                            )));
-                            return;
+                            view.load_pirate(cx);
                         }
                         use session::Poll;
                         let poll = match &view.page {
@@ -1578,6 +1573,7 @@ impl Desktop {
         self.delete_confirm.disarm();
         self.download_action = false;
         self.download_in_flight = 0;
+        self.manage.pirate.opening.clear();
         self.tools_request = false;
         self.hosts.switching = false;
         self.connections.error = None;
@@ -1737,7 +1733,7 @@ impl Desktop {
         );
         let mut stack = column()
             .w_full()
-            .child(notice_kind(summary, kind, cx).child(controls));
+            .child(notice_kind(summary, kind, cx).mx_5().my_1().child(controls));
         if open && let Some(details) = details {
             stack = stack.child(self.error_details_box(details_id, details_text_id, &details, cx));
         }
@@ -3536,7 +3532,13 @@ impl Desktop {
         self.confirm_delete = false;
         self.sync_error = None;
         self.notice.clear();
-        self.preview = None;
+        // A browser session keeps showing its last page between steps.
+        if !matches!(
+            (&self.page, &self.preview),
+            (Page::Steps(id), Some((shown, _))) if id == shown
+        ) {
+            self.preview = None;
+        }
         if matches!(
             job,
             Job::Work(Command::Visit(Page::Customization | Page::Updates))
@@ -3578,7 +3580,7 @@ impl Desktop {
             Job::Connect(_) | Job::Work(Command::Reconnect(_) | Command::Claim(..)) => {
                 "Connecting…"
             }
-            Job::RecoverLocal => "Reconnecting to the local daemon…",
+            Job::RecoverLocal => "Reconnecting to the Brazier service…",
             Job::Send { .. } | Job::Regenerate { .. } => "Sending…",
             Job::Work(Command::Desktop(..) | Command::ResumeDesktop(..)) => {
                 self.page = Page::Control;
@@ -4002,6 +4004,9 @@ impl Desktop {
             }
             JobKind::Other => {
                 self.memory_loading = false;
+                if key == "work" {
+                    self.manage.pirate.opening.clear();
+                }
             }
             _ => {}
         }
@@ -4050,7 +4055,7 @@ impl Desktop {
                     | "Opening microphone…"
                     | "Starting voice…"
                     | "Starting safety indicator and Escape shortcut…"
-                    | "Reconnecting to the local daemon…"
+                    | "Reconnecting to the Brazier service…"
             ) || (kind == JobKind::Dictate
                 && (self.status.starts_with("Recording")
                     || self.status.starts_with("Transcribing")
@@ -4862,7 +4867,7 @@ impl Desktop {
                         if (title.is_empty() || title == "New task" || title == "Agent task")
                             && !prompt.trim().is_empty()
                         {
-                            let title: String = prompt.trim().chars().take(64).collect();
+                            let title = crate::foundation::short_title(&prompt, 64);
                             session["title"] = json!(title);
                         }
                     }
@@ -5052,6 +5057,7 @@ impl Desktop {
                 self.manage.setup_error = None;
                 self.manage.setups_in_flight = false;
                 self.manage.last_setup_poll = None;
+                self.manage.voice_setup = Default::default();
                 self.manage.build_logs.clear();
                 self.manage.build_progress = Value::Null;
                 self.manage.build_running = false;
@@ -5725,6 +5731,20 @@ impl Desktop {
                     _ => None,
                 };
                 if let Some(id) = computer_page {
+                    // The task just sent is on the page now, so its box is
+                    // free for the next one.
+                    let sent = crate::panels::entries(&self.panel["steps"])
+                        .iter()
+                        .rev()
+                        .find(|step| step["role"] == "user")
+                        .map(|step| text(&step["content"]));
+                    if sent.is_some_and(|sent| {
+                        self.fields.browser.read(cx).value().trim() == sent.trim()
+                    }) {
+                        self.fields
+                            .browser
+                            .update(cx, |field, cx| field.set_value("", window, cx));
+                    }
                     self.follow_computer_preview(&id, cx);
                     self.computer.auto_armed = true;
                     if !self.busy {
@@ -5945,7 +5965,7 @@ impl Desktop {
                         if self.messages.is_empty() {
                             "Message Brazier…"
                         } else {
-                            "Continue this branch…"
+                            "Reply…"
                         },
                         window,
                         cx,
@@ -6108,10 +6128,7 @@ impl Desktop {
                     && (self.appearance["titles"] != "fast" || self.fast_model)
                     && let Some(client) = &self.queue_client
                     && self.chat == chat_id
-                    && let [user, answer] = self.messages.as_slice()
-                    && user["role"] == "user"
-                    && answer["role"] == "assistant"
-                    && !text(&answer["content"]).trim().is_empty()
+                    && let Some((user, answer)) = session::first_exchange(&self.messages)
                     && self
                         .chats
                         .iter()
@@ -6676,7 +6693,7 @@ impl Render for Desktop {
         }
         if let Some(error) = &self.sync_error {
             let (summary, details) = error_summary_and_details(error);
-            let mut banner = notice(&summary, cx).child(
+            let mut banner = notice(&summary, cx).mx_5().my_1().child(
                 icon_button("dismiss-sync", Glyph::X, "Dismiss")
                     .ghost()
                     .size(px(ember::size::ICON_TARGET))
@@ -6697,6 +6714,9 @@ impl Render for Desktop {
             }
             pane = pane.child(banner);
         }
+        // Most waits last a moment. A banner in the page would push everything
+        // down and back up, so this one floats over it instead.
+        let brief_wait = self.status == "Loading…";
         let chat_progress = self.page == Page::Chat
             && ((self.model_operation.is_some() && self.status == "Loading…")
                 || (self.streaming_here() && self.status == "Sending…"));
@@ -6704,6 +6724,7 @@ impl Render for Desktop {
             && self.loading_page.is_none()
             && !self.status.is_empty()
             && !chat_progress
+            && !brief_wait
         {
             let raw = self.status.clone();
             let status_role = if notice_kind_for_text(&raw) == NoticeKind::Error {
@@ -6963,6 +6984,26 @@ impl Render for Desktop {
         } else {
             domains::render(self, pane, window, cx)
         };
+        if brief_wait && !chat_progress && self.fatal.is_none() && self.loading_page.is_none() {
+            pane = pane.relative().child(
+                row()
+                    .id("status-notice")
+                    .role(Role::Status)
+                    .absolute()
+                    .top_2()
+                    .right_4()
+                    .px_3()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .rounded_full()
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(ember::spinner(cx))
+                    .child(caption("Loading…", cx)),
+            );
+        }
         let narrow = self.sidebar_overlays(window);
         if !narrow {
             self.sidebar_overlay_open = false;

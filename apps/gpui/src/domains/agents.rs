@@ -3252,13 +3252,13 @@ impl Desktop {
             .child(row().gap(px(space::SM))
                 .child(Icon::new(Glyph::Bot).small().text_color(cx.theme().primary))
                 .child(heading("New task")))
-            .child(option_row("Execution", crate::ember::button("agent-execution")
+            .child(option_row("Runs on", crate::ember::button("agent-execution")
                 .label(format!("{} ▾", self.host_name()))
                 .disabled(options_locked)
                 .tooltip("Choose the host that owns the workspace and runs tools. Switching hosts resets the folder and attachments.")
                 .on_click(cx.listener(|v, _, w, cx| v.open_hosts(w, cx)))
                 .into_any_element()))
-            .child(option_row("Inference", crate::ember::button("agent-inference")
+            .child(option_row("Model", crate::ember::button("agent-inference")
                 .label(format!("{} ▾", self.models.iter().find(|m| m["id"] == self.model)
                     .map(|m| if self.model.starts_with("remote:") {
                         text(&m["name"])
@@ -3368,15 +3368,18 @@ impl Desktop {
         column()
             .w_full()
             .h_full()
-            .child(row().justify_center().p(px(space::LG)).child(settings))
+            // The setup scrolls in a short window, so the composer always stays in view.
+            .child(column().id("agent-setup").flex_1().min_h_0().overflow_y_scroll()
+            .child(row().flex_shrink_0().justify_center().p(px(space::LG)).child(settings))
             .when_some(self.agent_editor_panel(cx), |body, panel| {
-                body.child(row().justify_center().px(px(space::LG)).child(
+                body.child(row().flex_shrink_0().justify_center().px(px(space::LG)).child(
                     div().w_full().max_w(px(WORKSPACE_WIDTH)).child(panel),
                 ))
             })
             .child(
                 column()
-                    .flex_1()
+                    .flex_grow(1.)
+                    .flex_shrink_0()
                     .min_h(px(210.))
                     .px_4()
                     .items_center()
@@ -3411,7 +3414,7 @@ impl Desktop {
                         ))
                     })
                     .child(prompts),
-            )
+            ))
             .child(
                 self.agent_compose_box(
                             row()

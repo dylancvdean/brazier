@@ -117,22 +117,20 @@ fn action_from_args(args: &Value) -> Result<ComputerAction> {
         if let Some(arr) = args.get("coordinate").and_then(|v| v.as_array())
             && arr.len() >= 2
         {
-            return Ok((
-                arr[0].as_f64().unwrap_or(0.0),
-                arr[1].as_f64().unwrap_or(0.0),
-            ));
+            let axis = |value: &Value| {
+                value
+                    .as_f64()
+                    .with_context(|| format!("Fara action `{action}` needs a numeric coordinate"))
+            };
+            return Ok((axis(&arr[0])?, axis(&arr[1])?));
         }
-        let x = args
-            .get(key_x)
-            .and_then(|v| v.as_f64())
-            .or_else(|| args.get("x").and_then(|v| v.as_f64()))
-            .unwrap_or(0.0);
-        let y = args
-            .get(key_y)
-            .and_then(|v| v.as_f64())
-            .or_else(|| args.get("y").and_then(|v| v.as_f64()))
-            .unwrap_or(0.0);
-        Ok((x, y))
+        let axis = |key: &str, short: &str| {
+            args.get(key)
+                .or_else(|| args.get(short))
+                .and_then(Value::as_f64)
+                .with_context(|| format!("Fara action `{action}` needs a coordinate"))
+        };
+        Ok((axis(key_x, "x")?, axis(key_y, "y")?))
     };
 
     Ok(match action {
@@ -202,19 +200,22 @@ fn action_from_args(args: &Value) -> Result<ComputerAction> {
             };
             ComputerAction::Keypress { keys }
         }
-        "scroll" => {
-            let (x, y) = coord("x", "y").unwrap_or((0.0, 0.0));
-            let delta_x = args
-                .get("delta_x")
-                .or_else(|| args.get("scroll_x"))
-                .and_then(|v| v.as_f64())
+        "scroll" | "hscroll" => {
+            // Fara scrolls the page without naming a point.
+            let (x, y) = coord("x", "y").unwrap_or((500.0, 500.0));
+            let number = |key: &str| args.get(key).and_then(Value::as_f64);
+            // Fara's `pixels` is positive for up (and for right in `hscroll`),
+            // the opposite of a wheel delta on the vertical axis.
+            let pixels = number("pixels");
+            let horizontal = action == "hscroll";
+            let delta_x = number("delta_x")
+                .or_else(|| number("scroll_x"))
+                .or(pixels.filter(|_| horizontal))
                 .unwrap_or(0.0);
-            let delta_y = args
-                .get("delta_y")
-                .or_else(|| args.get("scroll_y"))
-                .or_else(|| args.get("pixels"))
-                .and_then(|v| v.as_f64())
-                .unwrap_or(-400.0);
+            let delta_y = number("delta_y")
+                .or_else(|| number("scroll_y"))
+                .or(pixels.filter(|_| !horizontal).map(|pixels| -pixels))
+                .unwrap_or(if horizontal { 0.0 } else { 400.0 });
             ComputerAction::Scroll {
                 x,
                 y,
@@ -226,10 +227,16 @@ fn action_from_args(args: &Value) -> Result<ComputerAction> {
             milliseconds: args
                 .get("milliseconds")
                 .or_else(|| args.get("ms"))
-                .or_else(|| args.get("time"))
-                .and_then(|v| v.as_u64())
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    // Fara counts `time` in seconds.
+                    args.get("time")
+                        .and_then(Value::as_f64)
+                        .map(|seconds| (seconds.max(0.0) * 1000.0) as u64)
+                })
                 .unwrap_or(1000),
         },
+        "history_back" => ComputerAction::HistoryBack,
         "visit_url" | "goto" | "navigate" => ComputerAction::VisitUrl {
             url: args
                 .get("url")
@@ -263,7 +270,8 @@ fn action_from_args(args: &Value) -> Result<ComputerAction> {
         },
         "terminate" | "done" | "finish" => ComputerAction::Terminate {
             response: args
-                .get("response")
+                .get("answer")
+                .or_else(|| args.get("response"))
                 .or_else(|| args.get("text"))
                 .and_then(|v| v.as_str())
                 .map(str::to_owned),
@@ -308,6 +316,50 @@ mod tests {
             parsed.actions[0],
             ComputerAction::LeftClick { x: 120.0, y: 240.0 }
         );
+    }
+
+    #[test]
+    fn reads_the_fields_fara_was_trained_on() {
+        let action = |arguments: &str| {
+            parse_fara_output(&format!(
+                r#"<tool_call>{{"name":"computer_use","arguments":{arguments}}}</tool_call>"#
+            ))
+            .map(|parsed| parsed.actions[0].clone())
+        };
+        assert_eq!(
+            action(r#"{"action":"scroll","pixels":-600}"#).unwrap(),
+            ComputerAction::Scroll {
+                x: 500.0,
+                y: 500.0,
+                delta_x: 0.0,
+                delta_y: 600.0
+            }
+        );
+        assert_eq!(
+            action(r#"{"action":"hscroll","pixels":300}"#).unwrap(),
+            ComputerAction::Scroll {
+                x: 500.0,
+                y: 500.0,
+                delta_x: 300.0,
+                delta_y: 0.0
+            }
+        );
+        assert_eq!(
+            action(r#"{"action":"wait","time":2.5}"#).unwrap(),
+            ComputerAction::Wait { milliseconds: 2500 }
+        );
+        assert_eq!(
+            action(r#"{"action":"history_back"}"#).unwrap(),
+            ComputerAction::HistoryBack
+        );
+        assert_eq!(
+            action(r#"{"action":"terminate","answer":"It costs $5"}"#).unwrap(),
+            ComputerAction::Terminate {
+                response: Some("It costs $5".into())
+            }
+        );
+        // A click with no point must never land in the top-left corner.
+        assert!(action(r#"{"action":"left_click"}"#).is_err());
     }
 
     #[test]

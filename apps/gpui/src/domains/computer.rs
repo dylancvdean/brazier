@@ -225,12 +225,8 @@ pub(crate) fn browser_task_steps_used(steps: &[Value]) -> usize {
         .unwrap_or(0);
     steps[start..]
         .iter()
-        .filter(|step| step["action"].is_object())
+        .filter(|step| step["action"].is_object() && step["result"]["status"] != "needs_approval")
         .count()
-}
-
-pub(crate) fn browser_task_steps_remaining(steps: &[Value]) -> usize {
-    (browser::MAX_BROWSER_STEPS as usize).saturating_sub(browser_task_steps_used(steps))
 }
 
 fn approval_location_verified(pending: &Value) -> bool {
@@ -286,33 +282,113 @@ pub(crate) fn execution_location(location: &Value, host: &str, cx: &App) -> Div 
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or(host);
-    let kind = location["kind"].as_str().unwrap_or("unknown");
-    let platform = location["platform"].as_str().unwrap_or_default();
-    let arch = location["arch"].as_str().unwrap_or_default();
-    let daemon = location["daemon_instance_id"].as_str().unwrap_or_default();
-    let mut detail = vec![kind.to_owned()];
-    if !platform.is_empty() || !arch.is_empty() {
-        detail.push(format!("{platform}/{arch}"));
-    }
-    if !daemon.is_empty() {
-        let short: String = daemon.chars().take(8).collect();
-        detail.push(format!("daemon {short}"));
-    }
-    column()
-        .gap(px(space::XS))
-        .child(
-            toolbar()
-                .child(pill(format!("Execution host · {label}"), true, cx))
-                .child(pill(format!("Location · {kind}"), false, cx)),
-        )
-        .when(!detail.is_empty(), |d| d.child(caption(detail.join(" · "), cx)))
+    caption(format!("Runs on {label}"), cx)
 }
 
-fn image_preview(image: std::sync::Arc<Image>) -> Img {
-    img(image)
+/// The page as the model sees it, with a dot where a click would land.
+fn marked_preview(image: std::sync::Arc<Image>, viewport: &Value, action: &Value, cx: &App) -> Div {
+    let ratio = viewport_ratio(viewport);
+    let point = action["x"]
+        .as_f64()
+        .zip(action["y"].as_f64())
+        .filter(|_| marks_a_point(action));
+    const DOT: f32 = 18.;
+    div()
+        .relative()
+        .w_full()
+        .aspect_ratio(ratio)
+        .overflow_hidden()
+        .rounded(px(radius::GROUP))
+        .border_1()
+        .border_color(cx.theme().border)
+        .child(img(image).size_full().object_fit(ObjectFit::Fill))
+        .when_some(point, |d, (x, y)| {
+            d.child(
+                div()
+                    .absolute()
+                    .left(relative((x / 1000.).clamp(0., 1.) as f32))
+                    .top(relative((y / 1000.).clamp(0., 1.) as f32))
+                    .ml(px(-DOT / 2.))
+                    .mt(px(-DOT / 2.))
+                    .size(px(DOT))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(gpui_kit::white())
+                    .bg(cx.theme().primary.opacity(0.75)),
+            )
+        })
+}
+
+fn marks_a_point(action: &Value) -> bool {
+    matches!(
+        action["type"].as_str(),
+        Some("left_click" | "right_click" | "double_click" | "triple_click")
+    )
+}
+
+fn viewport_ratio(viewport: &Value) -> f32 {
+    match (viewport["width"].as_f64(), viewport["height"].as_f64()) {
+        (Some(width), Some(height)) if width > 0. && height > 0. => (width / height) as f32,
+        _ => 1.6,
+    }
+}
+
+/// The answer a finished task ended with, until the next task starts.
+fn finished_answer(steps: &[Value]) -> Option<String> {
+    let last = steps.last()?;
+    if last["action"]["type"] != "terminate" {
+        return None;
+    }
+    let answer = text(&last["action"]["response"]);
+    Some(if answer.trim().is_empty() {
+        "The task finished without a written answer.".to_owned()
+    } else {
+        answer
+    })
+}
+
+/// Why a task stopped without an answer.
+fn stopped_note(steps: &[Value]) -> Option<String> {
+    let result = &steps.last()?["result"];
+    match result["status"].as_str()? {
+        "refused" | "denied" => Some(
+            "The last step was not allowed, so the task stopped. Say what to do instead, or let the model suggest another step."
+                .to_owned(),
+        ),
+        "error" | "failed" => Some(format!(
+            "The last step failed, so the task stopped. {}",
+            text(&result["message"])
+        )),
+        _ => None,
+    }
+}
+
+/// Why the model wants the step it is asking about.
+fn latest_reasoning(steps: &[Value]) -> Option<String> {
+    steps
+        .iter()
+        .rev()
+        .take_while(|step| step["role"] != "user")
+        .find_map(|step| step["thought"].as_str().map(str::trim).filter(|t| !t.is_empty()))
+        .map(str::to_owned)
+}
+
+fn image_preview(image: std::sync::Arc<Image>) -> Div {
+    div()
+        .relative()
         .w_full()
         .h(px(320.))
         .flex_shrink_0()
+        .child(contained_image(image))
+}
+
+/// Fills its parent without cropping. A plain full-width image grows to its
+/// own height and loses its lower part to the parent's edge.
+fn contained_image(image: std::sync::Arc<Image>) -> Img {
+    img(image)
+        .absolute()
+        .inset_0()
+        .size_full()
         .object_fit(ObjectFit::Contain)
 }
 
@@ -320,8 +396,8 @@ fn permission_labels(mode: Mode) -> (&'static str, &'static str) {
     match mode {
         Mode::Ask => ("Ask first", "Approve each click, keystroke, and page load."),
         Mode::BrowserOnly => ("Browser only", "No desktop control. Browser actions still ask."),
-        Mode::SkipPermissions => ("Skip low-risk", "Routine browser actions run freely. Sensitive ones ask."),
-        Mode::AllowAll => ("Allow all", "Nothing asks first. The emergency stop shortcut still works."),
+        Mode::SkipPermissions => ("Skip low-risk", "Scrolling, moving the pointer, and going back run freely. In the browser, so do Page Up, Page Down, Home, and End. Clicks, typing, other keys, searches, and opening pages still ask."),
+        Mode::AllowAll => ("Allow all", "Nothing asks first."),
     }
 }
 
@@ -382,7 +458,7 @@ fn desktop_resume_blocker(
     }
     if !local_control {
         return Some(
-            "Desktop sessions can only be continued on the local daemon host.",
+            "Desktop sessions can only be continued on the computer they run on.",
         );
     }
     if !desktop_permissions_ready(permissions) {
@@ -416,7 +492,7 @@ fn desktop_start_blocker(
     }
     if !local_control {
         return Some(
-            "Desktop control must be authorized on the local daemon host. Remote connections can run browser sessions.",
+            "Desktop control must be allowed on the computer itself. Over a remote connection you can use browser sessions.",
         );
     }
     if !desktop_permissions_ready(permissions) {
@@ -532,6 +608,15 @@ impl Desktop {
             .unwrap_or_default()
     }
 
+    /// Whether no installed model was made for Computer Use. A model that only
+    /// sees images can still try, but it guesses where to click.
+    pub(crate) fn needs_computer_model(&self) -> bool {
+        !self
+            .computer_models()
+            .iter()
+            .any(|model| model["capabilities"]["computer_use"] == true)
+    }
+
     fn staged_permission(&self) -> Option<Mode> {
         self.computer.confirmation.as_ref()
             .filter(|(host, page, _)| *host == self.host && *page == self.page)
@@ -585,10 +670,10 @@ impl Desktop {
             let (label, detail) = permission_labels(option);
             let warning = match option {
                 Mode::SkipPermissions => format!(
-                    "{detail} Unattended mode: routine browser actions run without asking, while sensitive actions still require approval. Only use this mode with a trusted task. The orange safety indicator and Esc emergency stop remain active."
+                    "{detail} Only use this mode with a trusted task. The orange safety indicator and Esc emergency stop remain active."
                 ),
                 Mode::AllowAll => format!(
-                    "{detail} Unattended mode: every supported action runs without asking first. Only use this mode with a trusted task. The orange safety indicator and Esc emergency stop remain active."
+                    "{detail} Only use this mode with a trusted task. The orange safety indicator and Esc emergency stop remain active."
                 ),
                 _ => format!(
                     "{detail} Only use this mode with a trusted task. The orange safety indicator and Esc emergency stop remain active."
@@ -614,7 +699,13 @@ impl Desktop {
         picker
     }
 
+    /// How the model's replies are read. Auto is right for every model Brazier
+    /// installs, so the choice stays out of the way until it is changed.
     fn adapter_selector(&self, cx: &Context<Self>) -> Div {
+        let (open, toggle) = self.disclosure("computer:adapter".into(), "Advanced", cx);
+        if !open && self.computer.adapter == Adapter::Auto {
+            return row().child(toggle);
+        }
         let mut choices = toolbar();
         for (adapter, label) in [
             (Adapter::Auto, "Auto"),
@@ -634,8 +725,74 @@ impl Desktop {
         }
         column()
             .gap(px(space::XS))
-            .child(caption("Model adapter", cx))
+            .child(row().child(toggle))
+            .child(caption("Model reply format", cx))
             .child(choices)
+            .child(hint("Auto picks the format from the model’s name. Change it only if a model you added replies in a different one.", cx))
+    }
+
+    /// Everything a first session needs from the model side: one button for the
+    /// recommended model, its progress, and a way to bring another.
+    fn computer_model_setup(&self, recommended: &Value, cx: &Context<Self>) -> Div {
+        let setup = self
+            .manage
+            .setups
+            .iter()
+            .rev()
+            .find(|setup| entries(&setup["categories"]).iter().any(|c| c == "computer_use"));
+        let card = column().gap(px(space::SM));
+        if !recommended.is_object() && !self.computer_model().is_empty() {
+            return card;
+        }
+        if let Some(setup) = setup.filter(|setup| setup["can_cancel"] == true) {
+            return card
+                .child(self.setup_row(setup, false, cx))
+                .child(hint("You can start a session here as soon as this finishes.", cx));
+        }
+        let failed = setup.is_some_and(|setup| setup["status"] == "failed");
+        let mut actions = toolbar().flex_wrap();
+        if recommended.is_object() {
+            let label = text(&recommended["label"]);
+            let mut label = if label.is_empty() {
+                "Install Recommended Model".to_owned()
+            } else {
+                format!("Install {label}")
+            };
+            if let Some(bytes) = recommended["bytes"].as_u64().filter(|bytes| *bytes > 0) {
+                label = format!("{label} · {}", crate::domains::models::downloads::format_bytes(bytes));
+            }
+            actions = actions.child(
+                task(
+                    "computer-install-recommended",
+                    label,
+                    A::ComputerSetupInstall(recommended.clone(), Page::Computer),
+                    cx,
+                )
+                .map(|b| crate::ember::accent_tint(b, cx))
+                .disabled(self.busy),
+            );
+        }
+        card.child(
+            crate::ember::notice_kind(
+                match (failed, recommended.is_object()) {
+                    (false, true) if !self.computer_model().is_empty() => {
+                        "None of your models was made for Computer Use, so they may click in the wrong place. This one was, and it fits this computer."
+                    }
+                    (true, _) => "The model did not finish installing. Try again, or open the options to see why.",
+                    (_, true) => "Computer Use needs a model that can see the screen. This one is made for it and fits this computer.",
+                    _ => "Computer Use needs a model that can see the screen.",
+                },
+                crate::ember::NoticeKind::Warning,
+                cx,
+            )
+            .mx_0(),
+        )
+        .child(actions.child(task(
+            "computer-setup-model",
+            "Other Options",
+            A::Visit(Page::Preferences(crate::settings::Section::Computer)),
+            cx,
+        )))
     }
 
     fn desktop_task_form(&self, cx: &Context<Self>) -> Div {
@@ -650,6 +807,7 @@ impl Desktop {
         let keyboard = Rc::new(submit);
         let click = keyboard.clone();
         let state = self.fields.desktop.clone();
+        let empty = self.fields.desktop.clone();
         row()
             .gap_2()
             .child(
@@ -674,7 +832,10 @@ impl Desktop {
             )
             .child(
                 control("Start desktop task", "Start desktop task", true, cx)
-                    .on_click(cx.listener(move |v, _, _, cx| click(v, cx))),
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        crate::panels::focus_if_empty(&empty, w, cx);
+                        click(v, cx)
+                    })),
             )
     }
 
@@ -1014,7 +1175,7 @@ impl Desktop {
             .child(toolbar().justify_between()
                 .child(panel_title(Glyph::Monitor, "Computer Use", cx))
                 .child(toolbar()
-                    .child(pill(format!("Execution host · {}", self.host_name()), true, cx))
+                    .child(pill(format!("Runs on {}", self.host_name()), true, cx))
                     .child(icon_button("refresh-computer", Glyph::RefreshCw, "Refresh Computer Use")
                         .disabled(self.busy)
                         .on_click(cx.listener(|v, _, _, cx| {
@@ -1024,17 +1185,30 @@ impl Desktop {
             .child(section_card(cx)
                 .child(section_title("New session"))
                 .child(toolbar().gap(px(space::LG))
-                    .child(column().gap(px(space::XS)).child(caption("Target", cx)).child(target))
-                    .child(self.adapter_selector(cx)))
+                    .child(column().gap(px(space::XS)).child(caption("Works in", cx)).child(target)))
                 .when(!local, |d| d.child(caption(
                     if local_control {
                         "Desktop control requires the local macOS or Linux host."
                     } else {
-                        "Remote host restriction: desktop control must be authorized on the local daemon host. Only browser sessions can start from this connection."
+                        "Only browser sessions can start from this connection. Desktop control has to be started on the host itself."
                     },
                     cx,
                 )))
                 .child(toolbar().child(caption("Vision model", cx)).child(div().flex_1().min_w_0().child(self.model_button(cx))))
+                // The picker shows only a loaded model, so name the one that
+                // a session would load.
+                .when(
+                    self.loaded_picker_model().is_empty() && !self.computer_model().is_empty(),
+                    |d| {
+                        d.child(caption(
+                            format!(
+                                "No model is loaded. A session will load {}.",
+                                model_name(self.computer_model())
+                            ),
+                            cx,
+                        ))
+                    },
+                )
                 .child(self.permission_picker(mode, false, cx))
                 .child(
                     crate::ember::toggle("computer-auto")
@@ -1056,51 +1230,16 @@ impl Desktop {
                 )
                 .child(caption(
                     format!(
-                        "Runs up to {} model steps automatically per task and pauses for approvals according to the permission mode.",
+                        "Keeps going for up to {} steps, and stops to ask whenever the permission above says so.",
                         browser::MAX_BROWSER_STEPS
                     ),
                     cx,
                 ))
-                .when(self.computer_model().is_empty(), |d| {
-                    d.child(
-                        crate::ember::notice_kind(
-                            "No vision model is ready for Computer Use. Install a Fara1.5/recommended vision model or connect a compatible vision model, then return here.",
-                            crate::ember::NoticeKind::Warning,
-                            cx,
-                        )
-                        .mx_0(),
-                    )
-                    .child(
-                        toolbar()
-                            .flex_wrap()
-                            .child(task(
-                                "computer-setup-model",
-                                "Open Computer Use setup",
-                                A::Visit(Page::Preferences(crate::settings::Section::Computer)),
-                                cx,
-                            ))
-                            .child(task(
-                                "computer-recommended-models",
-                                "Recommended models",
-                                A::Visit(Page::Recommendations),
-                                cx,
-                            ))
-                            .when(recommended.is_object(), |t| {
-                                let label = if text(&recommended["label"]).is_empty() {
-                                    "Install recommended vision model".to_owned()
-                                } else {
-                                    format!("Install {}", text(&recommended["label"]))
-                                };
-                                t.child(task(
-                                    "computer-install-recommended",
-                                    label,
-                                    A::ComputerSetupInstall(recommended.clone()),
-                                    cx,
-                                ))
-                            }),
-                    )
+                .child(self.adapter_selector(cx))
+                .when(self.needs_computer_model(), |d| {
+                    d.child(self.computer_model_setup(recommended, cx))
                 })
-                .when(browser_available == Some(false), |d| {
+                .when(browser_available == Some(false) && !desktop, |d| {
                     d.child(
                         crate::ember::notice_kind(
                             setup["browser"]["requirement"]
@@ -1115,12 +1254,10 @@ impl Desktop {
                     .child(
                         toolbar()
                             .flex_wrap()
-                            .child(task(
-                                "computer-browser-setup",
-                                "Browser setup guidance",
-                                A::Visit(Page::Preferences(crate::settings::Section::Computer)),
-                                cx,
-                            ))
+                            .child(
+                                control("computer-browser-setup", "Get Google Chrome", false, cx)
+                                    .on_click(|_, _, cx| cx.open_url("https://www.google.com/chrome/")),
+                            )
                             .child(icon_button(
                                 "computer-browser-check",
                                 Glyph::RefreshCw,
@@ -1136,15 +1273,7 @@ impl Desktop {
                 .when(
                     self.staged_permission().is_none()
                         && !self.computer_model().is_empty()
-                        && desktop_blocked,
-                    |d| d.child(row().gap_2().flex_wrap()
-                        .child(caption("Desktop permissions are missing.", cx))
-                        .child(task("open-computer-settings", "Computer Use settings",
-                            A::Visit(Page::Preferences(crate::settings::Section::Computer)), cx))),
-                )
-                .when(
-                    self.staged_permission().is_none()
-                        && !self.computer_model().is_empty()
+                        && (desktop || browser_available != Some(false))
                         && !desktop_blocked,
                     |d| {
                         if desktop {
@@ -1165,7 +1294,7 @@ impl Desktop {
                         }
                     },
                 ));
-        if local && !desktop_permissions_ready(permissions) {
+        if desktop_blocked {
             let message = if has_missing_os_permissions(permissions) {
                 "Screen capture or input injection permission is missing. Grant permissions in Computer Use settings before running a desktop task."
             } else {
@@ -1356,10 +1485,6 @@ impl Desktop {
         let session = &data["session"];
         let (target, _) = target_label(&session["target"]);
         let steps = entries(&data["steps"]);
-        let thought_count = steps
-            .iter()
-            .filter(|step| step["thought"].as_str().is_some_and(|thought| !thought.trim().is_empty()))
-            .count();
         let memories = entries(&data["memories"]);
         let title = if text(&session["title"]).is_empty() {
             "Untitled session".to_owned()
@@ -1425,20 +1550,12 @@ impl Desktop {
                             .flex_wrap()
                             .child(pill(target, false, cx))
                             .child(pill(model_name(&text(&session["model_id"])), false, cx))
-                            .child(pill(
-                                format!("Execution host · {}", self.host_name()),
-                                true,
-                                cx,
-                            ))
+                            .child(pill(self.host_name().to_owned(), false, cx))
                             .when(session["target"] == "browser", |r| {
                                 let used = browser_task_steps_used(steps);
-                                let remaining = browser_task_steps_remaining(steps);
                                 r.child(pill(
-                                    format!(
-                                        "{used} of {} steps used · {remaining} remaining",
-                                        browser::MAX_BROWSER_STEPS
-                                    ),
-                                    remaining > 0,
+                                    format!("{used} of {} steps", browser::MAX_BROWSER_STEPS),
+                                    false,
                                     cx,
                                 ))
                             })
@@ -1452,16 +1569,6 @@ impl Desktop {
                                     cx,
                                 ))
                             })
-                            .when(thought_count > 0, |r| {
-                                r.child(pill(format!("{thought_count} reasoning steps"), false, cx))
-                            })
-                            .when(!memories.is_empty(), |r| {
-                                r.child(pill(
-                                    format!("{} memories", memories.len()),
-                                    false,
-                                    cx,
-                                ))
-                            })
                             .when(
                                 self.computer.auto_session.as_deref() == Some(id),
                                 |r| {
@@ -1470,10 +1577,10 @@ impl Desktop {
                                             .gap_1()
                                             .child(crate::ember::spinner(cx))
                                             .child(caption(
-                                                if self.busy {
-                                                    "Auto-running"
+                                                if data["pending"].is_null() {
+                                                    "Running"
                                                 } else {
-                                                    "Auto-run active"
+                                                    "Waiting for you"
                                                 },
                                                 cx,
                                             )),
@@ -1481,34 +1588,35 @@ impl Desktop {
                                 },
                             ),
                     )
-                    .child(
-                        toolbar()
-                            .flex_wrap()
-                            .child(crate::ember::copy_button(
-                                "copy-session-id",
-                                format!("session-id-{id}"),
-                                "Copy session ID",
-                                id.to_owned(),
-                                self.copy_feedback_is_copied(&format!("session-id-{id}")),
-                                cx,
-                            ))
-                            .when(!text(&session["url"]).is_empty(), |t| {
-                                let url = text(&session["url"]);
-                                t.child(crate::ember::copy_button(
-                                    "copy-session-url",
-                                    format!("session-url-{id}"),
-                                    "Copy URL",
-                                    url,
-                                    self.copy_feedback_is_copied(&format!("session-url-{id}")),
-                                    cx,
-                                ))
-                            }),
-                    ),
             );
         let mode = browser::permission_mode(&session["permission_mode"]).ok();
-        if let Some(mode) = mode {
-            body = body.child(section_card(cx)
-                .child(self.permission_picker(mode, session["target"] == "desktop", cx)));
+        if let Some(answer) = finished_answer(steps) {
+            body = body.child(
+                section_card(cx)
+                    .child(
+                        toolbar()
+                            .justify_between()
+                            .child(section_title("Result"))
+                            .child(crate::ember::copy_button(
+                                "copy-computer-result",
+                                format!("computer-result-{id}"),
+                                "Copy",
+                                answer.clone(),
+                                self.copy_feedback_is_copied(&format!("computer-result-{id}")),
+                                cx,
+                            )),
+                    )
+                    .child(crate::domains::chat::rich_text::markdown(
+                        SharedString::from(format!("computer-result-{id}")),
+                        &answer,
+                    )),
+            );
+        }
+        if session["target"] == "browser"
+            && data["pending"].is_null()
+            && let Some(note) = stopped_note(steps)
+        {
+            body = body.child(notice(&note, cx).mx_0());
         }
         if session["target"] == "browser" && data["setup"]["browser"]["available"] == false {
             body = body.child(
@@ -1537,7 +1645,7 @@ impl Desktop {
             if data["local_control"] != true {
                 body = body.child(
                     notice(
-                        "Desktop control must be authorized on the local daemon host. Remote connections can run browser sessions.",
+                        "Desktop control must be allowed on the computer itself. Over a remote connection you can use browser sessions.",
                         cx,
                     )
                     .mx_0(),
@@ -1634,61 +1742,37 @@ impl Desktop {
             }
             body = body.child(resume);
         }
-        if let Some((live_session, thought)) = self
+        let running = session["target"] == "browser"
+            && self.computer.auto_session.as_deref() == Some(id);
+        let live = self
             .computer
             .live_thought
             .as_ref()
             .filter(|(live_session, _)| live_session == id)
-        {
-            let _ = live_session;
-            body = body.child(
-                section_card(cx)
-                    .child(
-                        toolbar()
-                            .gap_2()
-                            .child(caption("Live reasoning", cx))
-                            .child(crate::ember::spinner(cx)),
-                    )
-                    .child(selectable_text(
-                        format!("computer-live-thought-{id}"),
-                        thought.clone(),
-                    ))
-                    .child(caption("Streaming from the model…", cx)),
-            );
-        }
-        if !memories.is_empty() {
-            let mut card = section_card(cx)
-                .child(section_title("Session memories"))
-                .child(caption(
-                    "Facts the model chose to remember for this task. They are included in each planning step and can be added with the memorize action.",
-                    cx,
-                ));
-            for (i, memory) in memories.iter().enumerate() {
-                card = card.child(
-                    row()
-                        .items_start()
-                        .gap_2()
-                        .child(caption("•", cx))
-                        .child(
-                            crate::ember::clamped_text(
-                                ("computer-memory", i),
-                                text(memory),
-                                3,
-                                cx,
-                            )
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(12.))
-                            .text_color(cx.theme().secondary_foreground),
-                        ),
-                );
-            }
-            body = body.child(card);
-        }
+            .map(|(_, thought)| thought.trim().to_owned());
+        // While a browser task runs, this takes the place of the task form, so
+        // the page above it stays put.
+        let thinking = (running || live.is_some()).then(|| {
+            section_card(cx)
+                .child(section_title("Working on it"))
+                .child(
+                    div()
+                        .text_size(px(type_scale::BODY))
+                        .text_color(cx.theme().secondary_foreground)
+                        .child(match &live {
+                            Some(thought) if !thought.is_empty() => thought.clone(),
+                            _ => "Looking at the page…".to_owned(),
+                        }),
+                )
+        });
         let pending = &data["pending"];
         let proposal = &data["proposal"];
         if !pending.is_null() {
             let location_verified = approval_location_verified(pending);
+            let on_a_page = data["url"]
+                .as_str()
+                .or_else(|| session["url"].as_str())
+                .is_some_and(|url| !url.is_empty() && url != "about:blank");
             let deny = A::Review(id.to_owned(), pending.clone(), false);
             let approve = A::Review(id.to_owned(), pending.clone(), true);
             let approve_button = approve.clone();
@@ -1714,17 +1798,6 @@ impl Desktop {
                                     .child("Approval needed"),
                             ),
                     )
-                    .when(
-                        pending["message"].as_str().is_some_and(|m| !m.is_empty()),
-                        |d| d.child(caption(text(&pending["message"]), cx)),
-                    )
-                    .when(location_verified, |d| {
-                        d.child(execution_location(
-                            &pending["execution_location"],
-                            self.host_name(),
-                            cx,
-                        ))
-                    })
                     .when(!location_verified, |d| {
                         d.child(
                             crate::ember::notice_kind(
@@ -1764,6 +1837,32 @@ impl Desktop {
                                         })),
                                 )
                             }),
+                    )
+                    .when_some(latest_reasoning(steps), |d, why| {
+                        d.child(caption(why, cx))
+                    })
+                    .when(location_verified, |d| {
+                        d.child(execution_location(
+                            &pending["execution_location"],
+                            self.host_name(),
+                            cx,
+                        ))
+                    })
+                    .when_some(
+                        self.preview
+                            .as_ref()
+                            .filter(|(key, _)| !split && key == id && on_a_page),
+                        |d, (_, image)| {
+                            let viewport = if data["viewport"].is_object() {
+                                &data["viewport"]
+                            } else {
+                                &session["viewport"]
+                            };
+                            d.child(marked_preview(image.clone(), viewport, proposal, cx)).when(
+                                marks_a_point(proposal),
+                                |d| d.child(caption("The dot shows where it will click.", cx)),
+                            )
+                        },
                     ),
             );
         } else {
@@ -1776,11 +1875,16 @@ impl Desktop {
                 );
             }
             if session["target"] == "browser" && mode.is_some() {
-                if !split {
+                // Once there is an answer, the next task goes right under it.
+                let finished = finished_answer(steps).is_some() || stopped_note(steps).is_some();
+                if !split && !finished {
                     body = body.child(self.browser_viewport(id, false, cx));
                 }
+                if let Some(thinking) = thinking {
+                    body = body.child(thinking);
+                }
                 let mut next = section_card(cx).child(section_title(if proposal.is_null() {
-                    "Next step"
+                    "Next task"
                 } else {
                     "Proposed step"
                 }));
@@ -1789,66 +1893,126 @@ impl Desktop {
                         .child(format_computer_action(proposal, cx))
                         .child(task(
                             "submit",
-                            "Submit step to host",
+                            "Run this step",
                             A::Submit(id.to_owned(), proposal.clone()),
                             cx,
                         ));
                 }
                 let session_id = id.to_owned();
-                body = body.child(
-                    next.child(self.adapter_selector(cx))
-                        .child(task(
-                            "suggest",
-                            "Capture and suggest next step",
-                            A::Suggest(id.to_owned(), self.computer.adapter),
-                            cx,
-                        ))
-                        .child(form(
+                body = body.when(!running, |body| body.child(
+                    next.child(form(
                             &self.fields.browser,
-                            "Set new task",
+                            "Start task",
                             move |_, goal, _| A::BrowserTask(session_id.clone(), goal),
                             cx,
-                        )),
+                        ))
+                        .when(finished_answer(steps).is_none(), |d| {
+                            d.child(toolbar().child(task(
+                                "suggest",
+                                "Suggest next step",
+                                A::Suggest(id.to_owned(), self.computer.adapter),
+                                cx,
+                            )))
+                        })
+                        .child(self.adapter_selector(cx)),
+                ));
+                if !split && finished {
+                    body = body.child(self.browser_viewport(id, false, cx));
+                }
+            } else if let Some(thinking) = thinking {
+                body = body.child(thinking);
+            }
+        }
+        if !memories.is_empty() {
+            let mut card = section_card(cx)
+                .child(section_title("Notes"))
+                .child(caption(
+                    "Facts the model saved for itself while working on this task.",
+                    cx,
+                ));
+            for (i, memory) in memories.iter().enumerate() {
+                card = card.child(
+                    row()
+                        .items_start()
+                        .gap_2()
+                        .child(caption("•", cx))
+                        .child(
+                            crate::ember::clamped_text(
+                                ("computer-memory", i),
+                                text(memory),
+                                3,
+                                cx,
+                            )
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .text_color(cx.theme().secondary_foreground),
+                        ),
                 );
             }
+            body = body.child(card);
+        }
+        if let Some(mode) = mode {
+            body = body.child(section_card(cx)
+                .child(self.permission_picker(mode, session["target"] == "desktop", cx)));
         }
         body.child(self.history_card(&data["steps"], cx))
     }
 
     fn history_card(&self, steps: &Value, cx: &Context<Self>) -> Div {
         let all_steps = entries(steps);
-        let thought_count = all_steps
-            .iter()
-            .filter(|step| step["thought"].as_str().is_some_and(|thought| !thought.trim().is_empty()))
-            .count();
-        let mut history = section_card(cx).child(section_title(format!(
-            "Step and approval history · {} steps · {} with reasoning",
-            all_steps.len(),
-            thought_count
-        )));
+        let mut history = section_card(cx).child(section_title("Steps"));
+        let mut carried: Option<(String, String)> = None;
         for (index, step) in all_steps.iter().enumerate() {
+            let key = |step: &Value| {
+                if text(&step["id"]).is_empty() {
+                    format!("step-{index}")
+                } else {
+                    text(&step["id"])
+                }
+            };
             let status = text(&step["result"]["status"]);
-            let status = if status == "refused" { "denied" } else { &status };
-            let result_message = text(&step["result"]["message"]);
+            // The outcome of an answered request is its own entry.
+            let answered = status == "needs_approval"
+                && all_steps[index + 1..].iter().any(|later| {
+                    step["result"]["approval_id"].is_string()
+                        && later["result"]["approval_id"] == step["result"]["approval_id"]
+                });
+            if answered {
+                continue;
+            }
             let content = text(&step["content"]);
-            let action = if step["action"].is_object() {
-                let kind = step["action"]["type"].as_str().unwrap_or("action");
-                kind.replace('_', " ")
+            let has_action = step["action"].is_object();
+            let own_thought = text(&step["thought"]).trim().to_owned();
+            // Reasoning is stored just before the action it led to; show them
+            // together.
+            if !has_action
+                && content.trim().is_empty()
+                && !own_thought.is_empty()
+                && all_steps[index + 1..]
+                    .first()
+                    .map_or(!self.panel["pending"].is_null(), |next| next["action"].is_object())
+            {
+                carried = Some((key(step), own_thought));
+                continue;
+            }
+            let (thought_key, thought) = if own_thought.is_empty() {
+                carried.take().unwrap_or_default()
             } else {
-                String::new()
+                (key(step), own_thought)
             };
-            let role = text(&step["role"]);
-            let tone = if matches!(status, "waiting_for_user" | "needs_approval") {
-                crate::ember::Tone::Warning
-            } else {
-                crate::ember::Tone::from_status(status)
+            let (label, tone) = match status.as_str() {
+                "needs_approval" => ("Waiting for approval", crate::ember::Tone::Warning),
+                "waiting_for_user" => ("Waiting for you", crate::ember::Tone::Warning),
+                "refused" | "denied" => ("Not allowed", crate::ember::Tone::from_status("denied")),
+                "" | "ok" | "finished" => ("", crate::ember::Tone::from_status("ok")),
+                other => (
+                    if other == "error" { "Failed" } else { other },
+                    crate::ember::Tone::from_status(other),
+                ),
             };
-            let thought = text(&step["thought"]);
-            let thought_key = if text(&step["id"]).is_empty() {
-                format!("step-{index}")
-            } else {
-                text(&step["id"])
-            };
+            let result_message = text(&step["result"]["message"]);
+            let explain = !label.is_empty() && status != "needs_approval" && !result_message.is_empty();
             let thought_open = self.computer.show_thoughts.contains(&thought_key);
             let toggle_key = thought_key.clone();
             let mut step_card = card(cx, radius::GROUP)
@@ -1856,112 +2020,66 @@ impl Desktop {
                 .flex_col()
                 .gap(px(space::SM))
                 .p(px(space::MD))
-                .when(!action.is_empty(), |d| d.child(caption(action.clone(), cx)))
-                .when(!action.is_empty(), |d| {
-                    d.child(format_computer_action(&step["action"], cx))
-                })
-                .when(!role.is_empty() || !status.is_empty(), |d| {
-                    d.child(
-                        toolbar()
-                            .flex_wrap()
-                            .child(pill(
-                                match role.as_str() {
-                                    "user" => "YOU".to_owned(),
-                                    "assistant" => "MODEL".to_owned(),
-                                    "tool" => "TOOL".to_owned(),
-                                    other => other.to_uppercase(),
-                                },
-                                false,
-                                cx,
-                            ))
-                            .when(!status.is_empty(), |d| {
-                                d.child(crate::ember::badge(
-                                    if status == "ok" { "ok" } else { status },
-                                    tone,
-                                    cx,
-                                ))
-                            }),
-                    )
-                });
-            if !thought.trim().is_empty() {
-                step_card = step_card.child(
-                    column()
-                        .gap(px(space::XS))
-                        .child(
-                            toolbar()
-                                .gap_2()
-                                .child(
-                                    control(
-                                        ("thought-toggle", index),
-                                        if thought_open {
-                                            "Hide reasoning"
-                                        } else {
-                                            "Show reasoning"
-                                        },
-                                        false,
-                                        cx,
-                                    )
-                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                        if !v.computer.show_thoughts.remove(&toggle_key) {
-                                            v.computer.show_thoughts.insert(toggle_key.clone());
-                                        }
-                                        cx.notify();
-                                    })),
-                                )
-                                .child(caption(
-                                    format!("{} chars", thought.chars().count()),
-                                    cx,
-                                )),
-                        )
-                        .when(thought_open, |d| {
+                .child(
+                    toolbar()
+                        .justify_between()
+                        .child(if has_action {
+                            format_computer_action(&step["action"], cx).flex_1().min_w_0()
+                        } else {
+                            caption(if step["role"] == "user" { "You" } else { "Model" }, cx).flex_1()
+                        })
+                        .when(!label.is_empty(), |d| {
+                            d.child(crate::ember::badge(label.to_owned(), tone, cx))
+                        })
+                        .when(!thought.is_empty(), |d| {
                             d.child(
-                                div()
-                                    .pl_2()
-                                    .border_l_2()
-                                    .border_color(cx.theme().border)
-                                    .child(selectable_text(
-                                        format!("computer-thought-{thought_key}"),
-                                        thought.clone(),
-                                    )),
+                                control(
+                                    ("thought-toggle", index),
+                                    if thought_open { "Hide reasoning" } else { "Show reasoning" },
+                                    false,
+                                    cx,
+                                )
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    if !v.computer.show_thoughts.remove(&toggle_key) {
+                                        v.computer.show_thoughts.insert(toggle_key.clone());
+                                    }
+                                    cx.notify();
+                                })),
                             )
                         }),
                 );
+            if !has_action && !content.is_empty() {
+                step_card = step_card.child(crate::domains::chat::rich_text::markdown(
+                    ("computer-step-content", index),
+                    &content,
+                ));
             }
-            step_card = step_card
-                .when(!content.is_empty(), |d| {
-                    d.child(
-                        selectable_text(
-                            format!("computer-step-content-{index}"),
-                            content.clone(),
-                        )
-                        .text_size(px(type_scale::BODY)),
+            if has_action && explain {
+                step_card = step_card.child(caption(result_message, cx));
+            }
+            if thought_open && !thought.is_empty() {
+                step_card = step_card
+                    .child(
+                        div()
+                            .pl_2()
+                            .border_l_2()
+                            .border_color(cx.theme().border)
+                            .child(selectable_text(
+                                format!("computer-thought-{thought_key}"),
+                                thought.clone(),
+                            )),
                     )
-                })
-                .when(!result_message.is_empty() && result_message != content, |d| {
-                    d.child(caption(result_message, cx))
-                })
-                .when(
-                    step["result"]["execution_location"].is_object()
-                        && !step["result"]["execution_location"]["kind"].is_null(),
-                    |d| {
-                        d.child(execution_location(
-                            &step["result"]["execution_location"],
-                            self.host_name(),
+                    .when(has_action, |d| {
+                        d.child(toolbar().child(crate::ember::copy_button(
+                            ("copy-step-action", index),
+                            format!("step-action-{index}"),
+                            "Copy action JSON",
+                            step["action"].to_string(),
+                            self.copy_feedback_is_copied(&format!("step-action-{index}")),
                             cx,
-                        ))
-                    },
-                )
-                .when(step["action"].is_object(), |d| {
-                    let action_text = step["action"].to_string();
-                    d.child(crate::ember::copy_button(
-                        ("copy-step-action", index),
-                        format!("step-action-{index}"),
-                        "Copy action JSON",
-                        action_text,
-                        self.copy_feedback_is_copied(&format!("step-action-{index}")),
-                        cx,
-                    ))
-                });
+                        )))
+                    });
+            }
             history = history.child(step_card);
         }
         history.when(all_steps.is_empty(), |d| {
@@ -1986,7 +2104,7 @@ impl Desktop {
             .child(
                 toolbar()
                     .justify_between()
-                    .child(section_title("Viewport"))
+                    .child(section_title("Browser"))
                     .child(control("computer-fullscreen", if split { "Exit fullscreen" } else { "Fullscreen" }, split, cx)
                         .on_click(cx.listener(move |v, _, w, cx| {
                             if v.computer.fullscreen.is_some() {
@@ -2020,7 +2138,7 @@ impl Desktop {
                     cx,
                 ))
             })
-            .when(!current.is_empty(), |d| {
+            .when(!current.is_empty() && current != "about:blank", |d| {
                 d.child(
                     toolbar()
                         .gap_2()
@@ -2045,8 +2163,16 @@ impl Desktop {
                         )),
                 )
             });
-        if let Some((_, image)) = self.preview.as_ref().filter(|(key, _)| key == id) {
-            let viewport_size = &self.panel["viewport"];
+        if let Some((_, image)) = self
+            .preview
+            .as_ref()
+            .filter(|(key, _)| key == id && current != "about:blank")
+        {
+            let viewport_size = if self.panel["viewport"].is_object() {
+                &self.panel["viewport"]
+            } else {
+                &self.panel["session"]["viewport"]
+            };
             let image_width = viewport_size["width"].as_f64().unwrap_or(0.) as f32;
             let image_height = viewport_size["height"].as_f64().unwrap_or(0.) as f32;
             let bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
@@ -2079,9 +2205,16 @@ impl Desktop {
                     .on_children_prepainted(move |children, _, _| {
                         prepaint_bounds.set(children.first().copied())
                     })
-                    .child(image_preview(image.clone()).when(split, |img| {
-                        img.absolute().inset_0().h_full()
-                    }))
+                    .child(if split {
+                        contained_image(image.clone()).into_any_element()
+                    } else {
+                        div()
+                            .relative()
+                            .w_full()
+                            .aspect_ratio(viewport_ratio(viewport_size))
+                            .child(contained_image(image.clone()))
+                            .into_any_element()
+                    })
                     .id("browser-preview")
                     .when(interactive, |d| {
                         d.cursor_pointer().on_click(cx.listener(
@@ -2157,14 +2290,14 @@ impl Desktop {
                     .bg(cx.theme().muted)
                     .child(Icon::new(Glyph::Globe).text_color(cx.theme().primary))
                     .child(section_title(format!(
-                        "Isolated browser on {}",
+                        "Separate browser on {}",
                         self.host_name()
                     )))
                     .child(caption(
                         if self.panel["setup"]["browser"]["available"] == false {
                             "Install Chromium or Google Chrome, then capture a preview or navigate to an HTTPS address."
                         } else {
-                            "Capture a preview or navigate to an HTTPS address."
+                            "Enter an address, or capture a preview of the current page."
                         },
                         cx,
                     ))
@@ -2180,6 +2313,7 @@ impl Desktop {
         }
         if !pending
             && !self.desktop_busy()
+            && current != "about:blank"
             && self.preview.as_ref().is_some_and(|(key, _)| key == id)
         {
             viewport = viewport.child(hint("Click or type to drive the browser", cx));
@@ -2271,13 +2405,11 @@ pub(crate) fn format_computer_action(action: &Value, cx: &App) -> Div {
         }
     };
     let summary = match kind {
-        "left_click" | "right_click" | "double_click" | "triple_click" | "mouse_move" => {
-            let label = kind.replace('_', " ");
-            match (action["x"].as_f64(), action["y"].as_f64()) {
-                (Some(x), Some(y)) => format!("{label} at ({x:.0}, {y:.0})"),
-                _ => label,
-            }
-        }
+        "left_click" => "Click".into(),
+        "right_click" => "Right-click".into(),
+        "double_click" => "Double-click".into(),
+        "triple_click" => "Triple-click".into(),
+        "mouse_move" => "Move the pointer".into(),
         "left_click_drag" => match (
             action["start_x"].as_f64()
                 .or_else(|| action["start_coordinate"].as_array().and_then(|a| a.first()).and_then(Value::as_f64))
@@ -2299,7 +2431,7 @@ pub(crate) fn format_computer_action(action: &Value, cx: &App) -> Div {
         },
         "type" => format!("Type: {}", truncate(&text(&action["text"]), 120)),
         "keypress" => format!(
-            "Keys: {}",
+            "Press {}",
             action["keys"]
                 .as_array()
                 .map(|keys| {
@@ -2320,23 +2452,31 @@ pub(crate) fn format_computer_action(action: &Value, cx: &App) -> Div {
                 })
                 .unwrap_or_default()
         ),
-        "scroll" => match (action["x"].as_f64(), action["y"].as_f64()) {
-            (Some(x), Some(y)) => format!(
-                "Scroll ({x:.0}, {y:.0}) by ({:.0}, {:.0})",
+        "scroll" => {
+            let (across, down) = (
                 action["delta_x"].as_f64().unwrap_or(0.),
-                action["delta_y"].as_f64().unwrap_or(0.)
-            ),
-            _ => "Scroll".into(),
-        },
+                action["delta_y"].as_f64().unwrap_or(0.),
+            );
+            if across.abs() > down.abs() {
+                if across > 0. { "Scroll right" } else { "Scroll left" }
+            } else if down < 0. {
+                "Scroll up"
+            } else {
+                "Scroll down"
+            }
+            .into()
+        }
         "visit_url" => format!("Open {}", truncate(&text(&action["url"]), 160)),
-        "web_search" => format!("Web search: {}", truncate(&text(&action["query"]), 120)),
-        "screenshot" => "Capture screenshot".into(),
+        "web_search" => format!("Search the web for {}", truncate(&text(&action["query"]), 120)),
+        "history_back" => "Go back one page".into(),
+        "screenshot" => "Look at the page".into(),
         "wait" => format!(
-            "Wait {} ms",
+            "Wait {:.1} s",
             action["milliseconds"]
                 .as_u64()
                 .or_else(|| action["duration"].as_u64())
-                .unwrap_or(1000)
+                .unwrap_or(1000) as f64
+                / 1000.
         ),
         "memorize" => {
             let fact = if action["fact"].is_string() {
@@ -2346,7 +2486,7 @@ pub(crate) fn format_computer_action(action: &Value, cx: &App) -> Div {
             };
             format!("Remember: {}", truncate(&fact, 120))
         }
-        "ask_user" => format!("Ask user: {}", truncate(&text(&action["question"]), 120)),
+        "ask_user" => format!("Ask you: {}", truncate(&text(&action["question"]), 120)),
         "terminate" => match action["response"].as_str() {
             Some(response) if !response.is_empty() => {
                 format!("Finish: {}", truncate(response, 160))
@@ -2364,7 +2504,6 @@ pub(crate) fn format_computer_action(action: &Value, cx: &App) -> Div {
     };
     column()
         .gap(px(space::XS))
-        .child(crate::ember::badge(kind.replace('_', " "), crate::ember::Tone::Accent, cx))
         .child(
             div()
                 .text_size(px(type_scale::BODY))
@@ -2377,7 +2516,7 @@ pub(crate) fn format_computer_action(action: &Value, cx: &App) -> Div {
 #[cfg(test)]
 mod tests {
     use super::{
-        approval_location_verified, browser_task_steps_remaining, browser_task_steps_used,
+        approval_location_verified, browser_task_steps_used,
         desktop_permissions_ready, desktop_resume_blocker, desktop_start_blocker,
         has_missing_os_permissions, pending_desktop_approval, pending_user_question, previous_url,
     };
@@ -2421,6 +2560,35 @@ mod tests {
         assert!(desktop_start_blocker(true, &ready, true, Mode::Ask).is_none());
         assert!(desktop_start_blocker(true, &ready, true, Mode::AllowAll).is_none());
         assert!(desktop_start_blocker(true, &ready, false, Mode::Ask).is_none());
+    }
+
+    #[test]
+    fn a_finished_task_shows_its_answer_until_the_next_one_starts() {
+        let mut steps = vec![
+            json!({"role":"user","content":"Find the price"}),
+            json!({"role":"assistant","content":"","thought":"It is in the footer."}),
+        ];
+        assert_eq!(super::finished_answer(&steps), None);
+        assert_eq!(super::latest_reasoning(&steps).as_deref(), Some("It is in the footer."));
+        steps.push(json!({
+            "role":"tool","action":{"type":"terminate","response":"£5"},"result":{"status":"finished"}
+        }));
+        assert_eq!(super::finished_answer(&steps).as_deref(), Some("£5"));
+        steps.push(json!({"role":"user","content":"And the title?"}));
+        assert_eq!(super::finished_answer(&steps), None);
+        assert_eq!(super::latest_reasoning(&steps), None);
+    }
+
+    #[test]
+    fn a_denied_or_failed_step_says_why_the_task_stopped() {
+        let step = |status: &str| {
+            vec![json!({"role":"tool","action":{"type":"visit_url"},
+                "result":{"status":status,"message":"No such page."}})]
+        };
+        assert!(super::stopped_note(&step("refused")).unwrap().contains("not allowed"));
+        assert!(super::stopped_note(&step("error")).unwrap().contains("No such page."));
+        assert_eq!(super::stopped_note(&step("ok")), None);
+        assert_eq!(super::stopped_note(&[]), None);
     }
 
     #[test]
@@ -2492,16 +2660,14 @@ mod tests {
             }));
         }
         assert_eq!(browser_task_steps_used(&steps), 24);
-        assert_eq!(browser_task_steps_remaining(&steps), 0);
+        steps.push(json!({
+            "role":"tool","action":{"type":"left_click"},"result":{"status":"needs_approval"}
+        }));
+        assert_eq!(browser_task_steps_used(&steps), 24, "asking is not a step of its own");
         steps.push(json!({"role":"user","content":"Now check the footer"}));
         assert_eq!(browser_task_steps_used(&steps), 0);
-        assert_eq!(
-            browser_task_steps_remaining(&steps),
-            crate::workspace::browser::MAX_BROWSER_STEPS as usize
-        );
         steps.push(json!({"role":"tool","action":{"type":"scroll"},"result":{"status":"ok"}}));
         assert_eq!(browser_task_steps_used(&steps), 1);
-        assert_eq!(browser_task_steps_remaining(&steps), 23);
     }
 
     #[test]

@@ -338,6 +338,38 @@ fn parameter_label(id: &str) -> Option<u64> {
     })
 }
 
+/// The Hub's GGUF count for a repository. It is read from a single file, which can
+/// be the first shard of a split model or a small adapter stored next to it, so a
+/// count that cannot be the whole model is replaced by the size in the name, or
+/// left unknown when the name has none.
+fn gguf_parameter_count(value: &Value, id: &str) -> Option<u64> {
+    let counted = value.pointer("/gguf/total").and_then(Value::as_u64)?;
+    let is_adapter = |name: &str| name.to_ascii_lowercase().contains("lora");
+    let files: Vec<&str> = value
+        .get("siblings")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|sibling| sibling.get("rfilename").and_then(Value::as_str))
+        .filter(|name| name.to_ascii_lowercase().ends_with(".gguf"))
+        .collect();
+    let adapters = files.iter().filter(|name| is_adapter(name)).count();
+    let only_adapters = is_adapter(id) || (!files.is_empty() && adapters == files.len());
+    if only_adapters
+        || value.pointer("/gguf/architecture").and_then(Value::as_str) == Some("controlvector")
+    {
+        return Some(counted);
+    }
+    match parameter_label(id) {
+        Some(named) if counted < named / 4 => Some(named),
+        Some(_) => Some(counted),
+        None => {
+            let partial = adapters > 0 || files.iter().any(|name| name.contains("-of-0"));
+            (!partial || counted >= 1_000_000_000).then_some(counted)
+        }
+    }
+}
+
 fn representative_gguf_sibling_bytes(value: &Value) -> Option<u64> {
     let siblings = value.get("siblings")?.as_array()?;
     let mut ggufs: Vec<(&str, u64)> = siblings
@@ -497,7 +529,7 @@ pub async fn search(
             let parameter_count = value
                 .pointer("/safetensors/total")
                 .and_then(Value::as_u64)
-                .or_else(|| value.pointer("/gguf/total").and_then(Value::as_u64))
+                .or_else(|| gguf_parameter_count(&value, &id))
                 .or_else(|| value.get("totalParameters").and_then(Value::as_u64))
                 .filter(|count| *count > 0)
                 .or_else(|| parameter_label(&id));
@@ -1241,6 +1273,46 @@ mod tests {
         assert_eq!(
             lfs_sha256(&serde_json::json!({ "lfs": { "oid": "git-sha-is-not-enough" } })),
             None
+        );
+    }
+
+    #[test]
+    fn gguf_counts_from_one_file_do_not_stand_in_for_the_model() {
+        let repo = |total: u64, files: &[&str]| {
+            let siblings: Vec<_> = files.iter().map(|f| json!({ "rfilename": f })).collect();
+            json!({ "gguf": { "total": total, "architecture": "qwen4exp" }, "siblings": siblings })
+        };
+        // The first shard of a split model, and an adapter beside the full files.
+        let split = repo(
+            26_817_024,
+            &["M-IQ2-00001-of-00002.gguf", "M-IQ2-00002-of-00002.gguf"],
+        );
+        assert_eq!(
+            gguf_parameter_count(&split, "org/M-35B-GGUF"),
+            Some(35_000_000_000)
+        );
+        assert_eq!(gguf_parameter_count(&split, "org/M-Flash-GGUF"), None);
+        let beside = repo(4_521_984, &["M-LoRA.gguf", "M-Q4_K_M.gguf"]);
+        assert_eq!(
+            gguf_parameter_count(&beside, "org/M-35B-GGUF"),
+            Some(35_000_000_000)
+        );
+        // Repositories that really are small keep their own count.
+        let adapter = repo(18_513_920, &["m-lora.gguf"]);
+        assert_eq!(
+            gguf_parameter_count(&adapter, "org/M-35B-Browser"),
+            Some(18_513_920)
+        );
+        let small = repo(239_090_433, &["asr-Q8_0.gguf"]);
+        assert_eq!(
+            gguf_parameter_count(&small, "org/ASR-GGUF"),
+            Some(239_090_433)
+        );
+        // A plausible count wins over the rounded name.
+        let whole = repo(35_100_000_000, &["M-Q4_K_M.gguf"]);
+        assert_eq!(
+            gguf_parameter_count(&whole, "org/M-35B-GGUF"),
+            Some(35_100_000_000)
         );
     }
 

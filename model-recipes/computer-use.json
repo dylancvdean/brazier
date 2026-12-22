@@ -8,10 +8,10 @@
     "blocks calling computer_use. Brazier parses those into normalized",
     "ComputerAction values and executes them against the selected target.",
     "",
-    "Serve with vLLM (or another OpenAI-compatible vision endpoint) and register",
-    "the endpoint as a remote connection, or place the weights where Brazier's",
-    "vLLM runtime can load them. Prefer temperature 0 and at least 15k context",
-    "for multi-screenshot trajectories; Fara1.5 natively supports up to 262k."
+    "Most people install the GGUF build in `gguf_repo`, which Brazier downloads",
+    "and runs by itself. `vllm_serve` is for people who host the full weights with",
+    "vLLM and connect to them as a remote. Use temperature 0 and at least 15k",
+    "tokens of context; Fara1.5 supports up to 262k."
   ],
   "recipes": [
     {
@@ -25,8 +25,8 @@
       "context_tokens": 262144,
       "min_context_tokens": 15000,
       "default_target": "browser",
-      "recommended_engine": "vllm",
-      "summary": "Smallest Fara1.5 CUA. Practical on a single consumer GPU; strong for its size on browser tasks.",
+      "recommended_engine": "llama.cpp",
+      "summary": "Smallest Fara1.5 model. Practical on a single consumer GPU; strong for its size on browser tasks.",
       "vllm_serve": {
         "command": [
           "vllm",
@@ -57,7 +57,7 @@
       "context_tokens": 262144,
       "min_context_tokens": 15000,
       "default_target": "browser",
-      "recommended_engine": "vllm",
+      "recommended_engine": "llama.cpp",
       "summary": "Mid-size Fara1.5. Best balance of quality and footprint for most desktop hosts with a single A100-class GPU.",
       "vllm_serve": {
         "command": [
@@ -89,8 +89,8 @@
       "context_tokens": 262144,
       "min_context_tokens": 15000,
       "default_target": "browser",
-      "recommended_engine": "vllm",
-      "summary": "Largest open Fara1.5 CUA. Highest task success; needs multi-GPU or high-VRAM hosts.",
+      "recommended_engine": "llama.cpp",
+      "summary": "Largest Fara1.5 model. Highest task success; needs multi-GPU or high-VRAM hosts.",
       "vllm_serve": {
         "command": [
           "vllm",

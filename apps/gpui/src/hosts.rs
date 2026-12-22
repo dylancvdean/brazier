@@ -1371,7 +1371,7 @@ impl Desktop {
                           reason: &'static str,
                           cx: &Context<Self>| {
             let (text, tone) = match allowed {
-                Some(true) | None => (format!("{label} · on {host}"), Tone::Accent),
+                Some(true) | None => (label.to_owned(), Tone::Accent),
                 Some(false) => (format!("{label} · {reason}"), Tone::Warning),
             };
             crate::ember::badge(text, tone, cx)
@@ -1382,18 +1382,14 @@ impl Desktop {
                 row()
                     .justify_between()
                     .items_center()
-                    .child(crate::ember::section_label("EXECUTION LOCATION", cx))
-                    .child(caption(format!("Runs on {host}"), cx)),
+                    .child(crate::ember::section_label("What this device can use", cx))
+                    .child(caption(format!("On {host}"), cx)),
             )
             .child(
                 row()
                     .gap_1()
                     .flex_wrap()
-                    .child(crate::ember::badge(
-                        format!("Chat & generation · on {host}"),
-                        Tone::Accent,
-                        cx,
-                    ))
+                    .child(crate::ember::badge("Chat & generation", Tone::Accent, cx))
                     .child(scope_line(
                         "Agent",
                         can_use_agent,

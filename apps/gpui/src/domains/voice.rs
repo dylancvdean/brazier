@@ -3,6 +3,7 @@ pub(crate) mod config;
 pub(crate) mod qualification;
 pub(crate) mod requests;
 pub(crate) mod segmenter;
+pub(crate) mod setup;
 pub(crate) mod silero;
 pub(crate) mod types;
 pub(crate) mod vad;
@@ -891,7 +892,7 @@ impl Desktop {
         let mut blockers = Vec::new();
         if !voice_enabled {
             blockers.push(VoiceBlocker {
-                message: "Realtime voice is disabled on this host.".into(),
+                message: "Live voice is turned off.".into(),
                 fix: VoiceFix::OpenSettings,
                 fix_label: "Open Voice settings",
             });
@@ -899,21 +900,21 @@ impl Desktop {
         let renewal = self.voice_config.voice_session_max_duration_ms;
         if renewal != 0 && !(60_000..=24 * 60 * 60 * 1000).contains(&renewal) {
             blockers.push(VoiceBlocker {
-                message: "Voice session renewal budget is outside the supported range.".into(),
+                message: "The voice session length is outside the supported range.".into(),
                 fix: VoiceFix::OpenSettings,
                 fix_label: "Open Voice settings",
             });
         }
         if !selected_ok {
             blockers.push(VoiceBlocker {
-                message: "The selected voice model is not an installed compatible native-tool duplex model. Choose a vLLM-Omni or Fish MLX voice model.".into(),
+                message: "The selected model can’t hold a live conversation. Choose a live voice model.".into(),
                 fix: VoiceFix::OpenRecommended,
                 fix_label: "Choose voice model",
             });
         }
         if resolved_model.is_empty() {
             blockers.push(VoiceBlocker {
-                message: "No compatible native-tool duplex voice model is installed. Download a vLLM-Omni or Fish MLX voice model first.".into(),
+                message: "No live voice model is installed yet.".into(),
                 fix: VoiceFix::OpenRecommended,
                 fix_label: "Find voice models",
             });
@@ -925,26 +926,26 @@ impl Desktop {
             if !has_runtime_for_model {
                 blockers.push(VoiceBlocker {
                     message: format!(
-                        "No {engine_name} runtime is installed for the selected voice model."
+                        "The selected voice model needs the {engine_name} engine, which is not installed."
                     ),
                     fix: VoiceFix::OpenRuntimes,
                     fix_label: "Open Runtimes",
                 });
             } else if !native_tools && realtime_ready {
                 blockers.push(VoiceBlocker {
-                    message: "The active voice runtime does not advertise native tool calling. Rebuild vLLM-Omni or Fish MLX in Runtimes.".into(),
+                    message: "The installed voice engine is out of date. Install it again from Runtimes.".into(),
                     fix: VoiceFix::OpenRuntimes,
                     fix_label: "Open Runtimes",
                 });
             } else if !realtime_ready {
                 blockers.push(VoiceBlocker {
-                    message: "The realtime voice runtime is not ready yet. Check Runtimes and the voice model download.".into(),
+                    message: "The voice engine is not ready yet. Check that it is installed in Runtimes and that the voice model finished downloading.".into(),
                     fix: VoiceFix::OpenRuntimes,
                     fix_label: "Open Runtimes",
                 });
             } else if !native_tools {
                 blockers.push(VoiceBlocker {
-                    message: "The voice runtime does not support native tool duplex models. Rebuild vLLM-Omni or Fish MLX in Runtimes.".into(),
+                    message: "The installed voice engine is out of date. Install it again from Runtimes.".into(),
                     fix: VoiceFix::OpenRuntimes,
                     fix_label: "Open Runtimes",
                 });
@@ -1437,6 +1438,12 @@ impl Desktop {
 
         body = body.child(self.voice_header_card(&readiness, status_label, cx));
 
+        let setting_up =
+            !live && !starting && !readiness.ready && self.manage.voice_setup.needed();
+        if setting_up && let Some(card) = self.voice_setup_card(cx) {
+            body = body.child(card);
+        }
+
         if self.voice.error.is_some() {
             body = body.child(self.voice_error_card(&readiness, cx));
         }
@@ -1461,7 +1468,10 @@ impl Desktop {
             body = body.child(self.voice_qualification_card(cx));
         }
 
-        if !live || self.voice.show_config {
+        if setting_up && self.manage.voice_setup.data["supported"] == true {
+            // Choosing an engine, model or persona can wait until there is one.
+            body = body.child(section_card(cx).child(self.voice_dictation_setup_card(self.busy, cx)));
+        } else if !live || self.voice.show_config {
             body = body.child(self.voice_config_card(&readiness, cx));
         }
 
@@ -1609,13 +1619,13 @@ impl Desktop {
         } else if !readiness.voice_enabled {
             "Realtime voice is disabled. Enable it in Voice settings."
         } else if live && self.voice.native_tools {
-            "Full-duplex voice via a native-tool duplex model. Use headphones to avoid echo."
+            "You can both talk at once, and it can use tools. Use headphones to avoid echo."
         } else if live {
-            "Full-duplex realtime voice session. Use headphones to avoid echo."
+            "You can both talk at once. Use headphones to avoid echo."
         } else if starting {
             "Loading the voice model and opening the audio session…"
         } else if readiness.ready {
-            "Talk with a native-tool duplex model in real time. Use headphones to avoid echo."
+            "Talk with a model in real time. Use headphones to avoid echo."
         } else {
             "Voice setup needs attention before a call can start."
         };
@@ -1627,7 +1637,7 @@ impl Desktop {
                 if self.voice.error.is_some() {
                     theme.danger
                 } else if readiness.ready {
-                    theme.muted_foreground
+                    theme.success
                 } else {
                     theme.warning
                 }
@@ -1637,7 +1647,7 @@ impl Desktop {
             "No compatible model selected".to_owned()
         } else {
             format!(
-                "{} · {} · Duplex",
+                "{} · {}",
                 ember::model_name(active_model),
                 engine_name,
             )
@@ -1797,7 +1807,13 @@ impl Desktop {
             );
         }
 
-        if !live && !starting && readiness.voice_enabled && !readiness.ready {
+        // Setup has its own card while there is still something to install.
+        if !live
+            && !starting
+            && readiness.voice_enabled
+            && !readiness.ready
+            && !self.manage.voice_setup.needed()
+        {
             let mut blockers = column().gap(px(space::SM)).w_full();
             for (index, blocker) in readiness.blockers.iter().enumerate() {
                 blockers = blockers.child(
@@ -2488,7 +2504,7 @@ impl Desktop {
     fn voice_config_card(&self, readiness: &VoiceReadiness, cx: &Context<Self>) -> Div {
         let locked = self.voice.phase != VoicePhase::Idle || self.voice_live;
         let busy = self.busy;
-        let mut config = column().gap(px(space::MD)).child(heading("Voice Setup"));
+        let mut config = column().gap(px(space::MD)).child(heading("Options"));
         if locked {
             config = config.child(caption(
                 "Setup is locked while a call is starting or live. Changes apply the next time you start a voice session.",
@@ -2536,7 +2552,7 @@ impl Desktop {
             } else {
                 config = config
                     .child(hint(
-                        "No vLLM-Omni (for Fish Realtime1-Mini) or Fish MLX runtime is installed yet.",
+                        "No voice engine is installed yet.",
                         cx,
                     ))
                     .child(
@@ -2622,18 +2638,18 @@ impl Desktop {
             if incompatible_voice_models > 0 {
                 config = config.child(caption(
                     format!(
-                        "{incompatible_voice_models} installed voice model(s) are not native-tool duplex models and are hidden."
+                        "{incompatible_voice_models} installed voice model(s) cannot hold a live conversation and are hidden."
                     ),
                     cx,
                 ));
             }
         } else {
             config = config
-                .child(hint("No compatible native-tool duplex voice models are installed on this host yet.", cx))
+                .child(hint("No voice models are installed on this host yet.", cx))
                 .when(incompatible_voice_models > 0, |column| {
                     column.child(caption(
                         format!(
-                            "{incompatible_voice_models} installed voice model(s) are not native-tool duplex models and are hidden."
+                            "{incompatible_voice_models} installed voice model(s) cannot hold a live conversation and are hidden."
                         ),
                         cx,
                     ))
@@ -2666,9 +2682,6 @@ impl Desktop {
             let native_tools = caps
                 .map(|caps| caps["tools"] == true)
                 .unwrap_or(readiness.native_tools);
-            let is_fish = shown_model.contains("realtime1")
-                || shown_model.contains("fishaudio")
-                || shown_model.contains("s2-pro");
             let mut badges = row().gap(px(space::SM)).flex_wrap().items_center();
             if let Some(engine) = model_engine {
                 badges = badges.child(crate::ember::badge(
@@ -2678,7 +2691,7 @@ impl Desktop {
                 ));
             }
             badges = badges.child(crate::ember::badge(
-                if native_tools { "Native tools" } else { "No native tools" },
+                if native_tools { "Can use tools" } else { "Cannot use tools" },
                 if native_tools {
                     crate::ember::Tone::Success
                 } else {
@@ -2686,46 +2699,6 @@ impl Desktop {
                 },
                 cx,
             ));
-            badges = badges.child(crate::ember::badge(
-                "Duplex",
-                crate::ember::Tone::Info,
-                cx,
-            ));
-            if is_fish {
-                badges = badges.child(crate::ember::badge(
-                    "Fish Audio",
-                    crate::ember::Tone::Accent,
-                    cx,
-                ));
-            }
-            let effective_caps = if let Some(caps) = caps {
-                let inputs = entries(&caps["input_modalities"])
-                    .iter()
-                    .filter_map(|mode| mode.as_str())
-                    .collect::<Vec<_>>()
-                    .join("+");
-                let outputs = entries(&caps["output_modalities"])
-                    .iter()
-                    .filter_map(|mode| mode.as_str())
-                    .collect::<Vec<_>>()
-                    .join("+");
-                format!(
-                    "Audio {}{} · tools {} · streaming {}",
-                    if inputs.is_empty() { "in".into() } else { inputs },
-                    if outputs.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" → {outputs}")
-                    },
-                    if caps["tools"] == true { "yes" } else { "no" },
-                    if caps["streaming"] == true { "yes" } else { "no" },
-                )
-            } else {
-                format!(
-                    "Native-tool duplex model · engine {}",
-                    model_engine.map(engine_label).unwrap_or("voice")
-                )
-            };
             config = config.child(
                 column().gap(px(space::XS)).child(badges).child(
                     div().max_w_full().child(crate::ember::middle_ellipsis(
@@ -2733,7 +2706,7 @@ impl Desktop {
                         shown_model.clone(),
                         cx,
                     )),
-                ).child(caption(effective_caps, cx)),
+                ),
             );
         }
 
@@ -2762,7 +2735,7 @@ impl Desktop {
                 })),
         );
 
-        let mut duration_row = row().gap(px(space::SM)).flex_wrap();
+        let mut duration_row = crate::ember::group(cx).flex_wrap();
         for (i, minutes) in [10u64, 20, 30, 60].into_iter().enumerate() {
             let ms = minutes * 60 * 1000;
             duration_row = duration_row.child(
@@ -2785,10 +2758,15 @@ impl Desktop {
             );
         }
         config = config
-            .child(crate::ember::field_label("Voice session renewal budget", cx))
+            .child(crate::ember::field_label("Renew the voice session after", cx))
             .child(duration_row);
 
-        config = config.child(self.voice_dictation_setup_card(locked || busy, cx));
+        config = config.child(
+            self.voice_dictation_setup_card(locked || busy, cx)
+                .pt(px(space::SM))
+                .border_t_1()
+                .border_color(cx.theme().border),
+        );
 
         let configured_voice = if !shown_model.is_empty() {
             shown_model
@@ -2857,14 +2835,11 @@ impl Desktop {
         let resolved = resolve_asr_engine(self.voice_config.asr_preference, availability);
         let mut card = column()
             .gap(px(space::SM))
-            .pt(px(space::SM))
-            .border_t_1()
-            .border_color(cx.theme().border)
             .child(crate::ember::field_label(
-                "Dictation & WAV transcription (separate from live voice)",
+                "Dictation and audio files",
                 cx,
             ));
-        let mut asr_row = row().gap(px(space::SM)).flex_wrap();
+        let mut asr_row = crate::ember::group(cx).flex_wrap();
         for (i, preference) in AsrPreference::ALL.into_iter().enumerate() {
             let usable = match preference {
                 AsrPreference::Auto => availability.any(),
@@ -2898,7 +2873,7 @@ impl Desktop {
         if !availability.any() {
             card = card
                 .child(hint(
-                    "No transcription engine is installed. Install Whisper or Nemotron streaming from Recommended or Runtimes for dictation and WAV transcription.",
+                    "No transcription engine is installed. Install Whisper or Nemotron streaming from Recommended or Runtimes to use dictation and transcribe audio files.",
                     cx,
                 ))
                 .child(
@@ -2917,7 +2892,7 @@ impl Desktop {
                 Some("streaming-asr") => "Nemotron streaming",
                 _ => "Whisper",
             };
-            card = card.child(caption(format!("Dictation and WAV transcription are transcribed by {label}."), cx));
+            card = card.child(caption(format!("{label} transcribes dictation and audio files."), cx));
         }
 
         if self.voice_config.asr_preference != AsrPreference::StreamingAsr {
@@ -2925,7 +2900,7 @@ impl Desktop {
             if whisper_models.is_empty() {
                 card = card.child(caption(
                     if availability.batch {
-                        "Whisper is available, but no Whisper model is installed. The host uses its default model."
+                        "Uses the host's default Whisper model."
                     } else {
                         "No Whisper model is installed yet."
                     },
@@ -2976,13 +2951,13 @@ impl Desktop {
         }
 
         if self.voice_config.asr_preference != AsrPreference::WhisperCpp {
-            card = card.child(crate::ember::field_label("Streaming ASR model", cx));
+            card = card.child(crate::ember::field_label("Streaming model", cx));
             if streaming_models.is_empty() {
                 card = card.child(caption(
                     if availability.streaming {
-                        "Streaming ASR is available, but no streaming model is installed. The host uses its default model."
+                        "Uses the host's default streaming model."
                     } else {
-                        "No streaming ASR model is installed yet."
+                        "No streaming model is installed yet."
                     },
                     cx,
                 ));
@@ -2995,7 +2970,7 @@ impl Desktop {
                         cx,
                     )
                     .disabled(disabled)
-                    .tooltip("Use the host's automatic streaming ASR model")
+                    .tooltip("Use the host's automatic streaming model")
                     .on_click(cx.listener(|v, _, _, cx| {
                         if v.voice.phase != VoicePhase::Idle || v.voice_live || v.busy {
                             return;
@@ -3043,20 +3018,20 @@ impl Desktop {
         let locked = self.voice.phase != VoicePhase::Idle || self.voice_live;
         let mut card = column()
             .gap(px(space::MD))
-            .child(heading("Local voice & transcription"))
+            .child(heading("On this computer"))
             .child(caption(
-                "These preferences are stored on this computer. Live voice talks directly to vLLM-Omni or Fish MLX native-tool duplex models; transcription preferences apply to dictation and WAV transcription.",
+                "These preferences are stored on this computer.",
                 cx,
             ));
         if locked {
             card = card.child(caption(
-                "Changes apply the next time you start a voice session while a call is active.",
+                "End the voice session to change these.",
                 cx,
             ));
         }
 
         let availability = self.voice_asr_availability();
-        let mut asr_row = row().gap(px(space::SM)).flex_wrap();
+        let mut asr_row = crate::ember::group(cx).flex_wrap();
         for (i, preference) in AsrPreference::ALL.into_iter().enumerate() {
             let usable = match preference {
                 AsrPreference::Auto => availability.any(),
@@ -3087,10 +3062,14 @@ impl Desktop {
             );
         }
         card = card
-            .child(crate::ember::field_label("Dictation transcription engine", cx))
-            .child(asr_row);
+            .child(crate::settings::setting_row(
+                "Dictation engine",
+                Some("Turns recorded speech into text in the composer."),
+                asr_row,
+                cx,
+            ));
 
-        let mut duration_row = row().gap(px(space::SM)).flex_wrap();
+        let mut duration_row = crate::ember::group(cx).flex_wrap();
         for (i, minutes) in [10u64, 20, 30, 60].into_iter().enumerate() {
             let ms = minutes * 60 * 1000;
             duration_row = duration_row.child(
@@ -3112,11 +3091,17 @@ impl Desktop {
             );
         }
         card = card
-            .child(crate::ember::field_label("Voice session renewal budget", cx))
-            .child(duration_row)
-            .child(
+            .child(crate::settings::setting_row(
+                "Renew the voice session after",
+                Some("A new session starts automatically, so long conversations can keep going."),
+                duration_row,
+                cx,
+            ))
+            .child(crate::settings::setting_row(
+                "Show voice transcripts",
+                Some("Shows the text of the conversation while you talk."),
                 crate::ember::toggle("settings-voice-transcripts")
-                    .label("Show voice transcripts")
+                    .accessibility_label("Show voice transcripts")
                     .checked(self.voice_config.show_voice_transcripts)
                     .disabled(locked)
                     .on_change(cx.listener(|v, on, _, cx| {
@@ -3127,7 +3112,8 @@ impl Desktop {
                         v.remember();
                         cx.notify();
                     })),
-            );
+                cx,
+            ));
         section_card(cx).child(card)
     }
 }

@@ -220,9 +220,10 @@ pub fn sync(window: &mut Window, cx: &mut App) {
 }
 
 pub fn field(state: &Entity<InputState>, cx: &App) -> Input {
-    Input::new(state)
+    // Same height as `control`, so a field and its button line up in a row.
+    // `Input` has its own `h`, which only applies to multi-line text.
+    Styled::h(Input::new(state), px(CONTROL_HEIGHT))
         .bg(cx.theme().group_box)
-        .h(px(CONTROL_HEIGHT + 4.))
         .px(px(space::MD))
         .rounded(px(radius::CONTROL))
         .text_size(px(type_scale::BODY))
@@ -230,9 +231,9 @@ pub fn field(state: &Entity<InputState>, cx: &App) -> Input {
 
 pub fn text_area(state: &Entity<TextareaState>, cx: &App) -> Textarea {
     Textarea::new(state)
+        // The component insets multi-line text itself; more padding here would
+        // push it past the text of single-line fields.
         .bg(cx.theme().group_box)
-        .px(px(space::MD))
-        .py(px(space::SM))
         .rounded(px(radius::CONTROL))
         .text_size(px(type_scale::BODY))
         .line_height(relative(1.5))
@@ -647,6 +648,28 @@ pub fn list_button(id: impl Into<ElementId>, title: String, active: bool, cx: &A
     list_button_content(id, title.clone(), active, cx).tooltip(title)
 }
 
+/// Resting color for accent-filled buttons. `gpui-component` draws a custom
+/// variant's `color` at 20% strength, so it needs the full accent: passing the
+/// already soft `theme.accent` leaves the fill invisible.
+fn accent_fill(cx: &App) -> Hsla {
+    let theme = cx.theme();
+    theme
+        .primary
+        .opacity(if theme.is_dark() { 1. } else { 0.7 })
+}
+
+/// A solid match for a sidebar row's own background, for hover actions that sit
+/// on top of its title. The row tints are translucent in light mode, so they are
+/// flattened onto the sidebar first.
+pub fn sidebar_row_shade(active: bool, cx: &App) -> Hsla {
+    let theme = cx.theme();
+    theme.sidebar.blend(if active {
+        theme.accent
+    } else {
+        theme.foreground.opacity(0.08)
+    })
+}
+
 /// Neutral hover for inactive ghost buttons and stable accent styling for
 /// selected rows/toggles, avoiding `gpui-component`'s default `Ghost`
 /// accent-on-hover and `.toggled()` hover-inversion.
@@ -654,7 +677,7 @@ pub fn ghost_variant(active: bool, cx: &App) -> ButtonCustomVariant {
     let theme = cx.theme();
     if active {
         ButtonCustomVariant::new(cx)
-            .color(theme.accent)
+            .color(accent_fill(cx))
             .foreground(theme.primary)
             .hover(theme.accent)
             .active(theme.accent)
@@ -979,10 +1002,10 @@ pub fn accent_tint(button: Button, cx: &App) -> Button {
     let theme = cx.theme();
     button.custom(
         ButtonCustomVariant::new(cx)
-            .color(theme.accent)
+            .color(accent_fill(cx))
             .foreground(theme.primary)
-            .hover(theme.primary.opacity(0.22))
-            .active(theme.primary.opacity(0.3)),
+            .hover(theme.primary.opacity(0.3))
+            .active(theme.primary.opacity(0.38)),
     )
 }
 
@@ -1003,10 +1026,10 @@ pub fn choice_button(
         })
         .custom(if selected {
             ButtonCustomVariant::new(cx)
-                .color(theme.accent)
+                .color(accent_fill(cx))
                 .foreground(accent)
-                .hover(accent.opacity(0.22))
-                .active(accent.opacity(0.3))
+                .hover(accent.opacity(0.3))
+                .active(accent.opacity(0.38))
         } else {
             ButtonCustomVariant::new(cx)
                 .color(theme.transparent)
@@ -1055,7 +1078,7 @@ pub fn section_card(cx: &App) -> Div {
         .flex()
         .flex_col()
         .gap_3()
-        .p(px(18.))
+        .p(px(space::LG))
         .flex_shrink_0()
 }
 
@@ -1075,6 +1098,18 @@ pub fn panel_title(icon: Glyph, title: &'static str, cx: &App) -> Div {
                 ),
         )
         .child(page_title(title))
+}
+
+/// Bounded preview for an image of unknown size. The frame has a fixed height
+/// because an `img` keeps its aspect ratio past its own `max_h` and would paint
+/// over whatever follows it.
+pub fn image_preview(source: impl Into<gpui::ImageSource>) -> Div {
+    div().w_full().h(px(320.)).overflow_hidden().child(
+        img(source)
+            .size_full()
+            .rounded(px(radius::CONTROL))
+            .object_fit(ObjectFit::ScaleDown),
+    )
 }
 
 pub fn page_title(title: &'static str) -> Div {
@@ -1172,8 +1207,6 @@ pub(crate) fn notice_body(body: impl IntoElement, kind: NoticeKind, cx: &App) ->
         NoticeKind::Error => (theme.danger, Glyph::CircleAlert),
     };
     row()
-        .mx_5()
-        .my_1()
         .gap_2()
         .px_3()
         .py_2()

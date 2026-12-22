@@ -1015,7 +1015,8 @@ impl ComputerBroker {
                     && p.approved.is_none()
                     && p.consumed_at.is_none()
                     && p.execution_location.is_some()
-                    && p.action.requires_approval(session.record.permission_mode)
+                    && p.action
+                        .requires_approval_on(session.record.target, session.record.permission_mode)
                     && !approval_is_expired(p)
             })
             .min_by_key(|p| (&p.created_at, &p.id))

@@ -154,6 +154,8 @@ pub enum ComputerAction {
     WebSearch {
         query: String,
     },
+    /// Go back one page in the browser's history.
+    HistoryBack,
     Memorize {
         fact: String,
     },
@@ -252,6 +254,7 @@ impl ComputerAction {
             Self::Wait { .. } => "wait",
             Self::VisitUrl { .. } => "visit_url",
             Self::WebSearch { .. } => "web_search",
+            Self::HistoryBack => "history_back",
             Self::Memorize { .. } => "memorize",
             Self::AskUser { .. } => "ask_user",
             Self::Terminate { .. } => "terminate",
@@ -275,8 +278,8 @@ impl ComputerAction {
                     | Self::DoubleClick { .. }
                     | Self::TripleClick { .. }
                     | Self::LeftClickDrag { .. }
-                    | Self::MouseMove { .. }
-                    | Self::Scroll { .. }
+                    // A search sends its words to another site. Scrolling,
+                    // moving the pointer and going back submit nothing.
                     | Self::WebSearch { .. }
             ),
             ComputerPermissionMode::BrowserOnly | ComputerPermissionMode::Ask => !matches!(
@@ -289,13 +292,46 @@ impl ComputerAction {
         }
     }
 
+    /// [`Self::requires_approval`] for a known target. In the separate browser
+    /// the keys that scroll a page are treated as scrolling. On the desktop a
+    /// key goes to whichever app is in front, so every key still asks.
+    pub fn requires_approval_on(
+        &self,
+        target: ComputerTarget,
+        mode: ComputerPermissionMode,
+    ) -> bool {
+        self.requires_approval(mode)
+            && !(target == ComputerTarget::Browser
+                && mode == ComputerPermissionMode::SkipPermissions
+                && self.only_presses_scroll_keys())
+    }
+
+    /// Whether this is Page Up, Page Down, Home or End with nothing held down.
+    /// With a modifier the same keys select text or switch tabs.
+    fn only_presses_scroll_keys(&self) -> bool {
+        const SCROLL_KEYS: [&str; 8] = [
+            "PAGEUP",
+            "PAGE_UP",
+            "PGUP",
+            "PAGEDOWN",
+            "PAGE_DOWN",
+            "PGDN",
+            "HOME",
+            "END",
+        ];
+        matches!(self, Self::Keypress { keys } if !keys.is_empty()
+        && keys.iter().all(|key| {
+            SCROLL_KEYS.contains(&key.trim().to_ascii_uppercase().as_str())
+        }))
+    }
+
     /// Desktop target never accepts browser-only actions.
     pub fn allowed_on(&self, target: ComputerTarget) -> bool {
         !matches!(
             (target, self),
             (
                 ComputerTarget::Desktop,
-                Self::VisitUrl { .. } | Self::WebSearch { .. }
+                Self::VisitUrl { .. } | Self::WebSearch { .. } | Self::HistoryBack
             )
         )
     }
@@ -500,5 +536,35 @@ mod tests {
         };
         assert!(!action.allowed_on(ComputerTarget::Desktop));
         assert!(action.allowed_on(ComputerTarget::Browser));
+    }
+
+    #[test]
+    fn scroll_keys_skip_approval_only_alone_and_in_the_browser() {
+        use ComputerPermissionMode::{Ask, BrowserOnly, SkipPermissions};
+        let press = |keys: &[&str]| ComputerAction::Keypress {
+            keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+        };
+        for key in ["PageUp", "page_down", "Home", "End"] {
+            let action = press(&[key]);
+            assert!(!action.requires_approval_on(ComputerTarget::Browser, SkipPermissions));
+            assert!(action.requires_approval_on(ComputerTarget::Desktop, SkipPermissions));
+            for mode in [Ask, BrowserOnly] {
+                assert!(action.requires_approval_on(ComputerTarget::Browser, mode));
+            }
+        }
+        for keys in [
+            &["Shift", "End"][..],
+            &["Ctrl", "PageDown"],
+            &["Enter"],
+            &["End", "Enter"],
+            &["ArrowDown"],
+            &["Space"],
+            &[],
+        ] {
+            assert!(
+                press(keys).requires_approval_on(ComputerTarget::Browser, SkipPermissions),
+                "{keys:?}"
+            );
+        }
     }
 }

@@ -246,6 +246,22 @@ fn command_available(program: &str) -> bool {
     command_path(program).is_some()
 }
 
+/// Check what an engine that runs in Python needs before it can be installed,
+/// so a setup says so before downloading anything.
+pub fn python_build_preflight() -> Result<(), String> {
+    if command_available("uv") {
+        return Ok(());
+    }
+    let install = if cfg!(target_os = "macos") {
+        "`brew install uv`"
+    } else {
+        "`curl -LsSf https://astral.sh/uv/install.sh | sh`"
+    };
+    Err(format!(
+        "Live voice needs a small tool called uv, which is not installed. Run {install} in a terminal, then try again."
+    ))
+}
+
 /// Check the local prerequisites for a llama.cpp source build without creating
 /// a checkout. Recommendation selection uses this to avoid offering models
 /// that need a fork when this machine cannot build that fork yet.

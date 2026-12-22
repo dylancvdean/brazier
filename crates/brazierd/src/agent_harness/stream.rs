@@ -226,6 +226,21 @@ pub(crate) fn repair_arguments(name: &str, arguments: &str, schema: &Value) -> O
                     *value = Value::Number(number);
                 }
             }
+            // Models often send a nested value as a string of JSON.
+            Some(kind @ ("array" | "object"))
+                if value
+                    .as_str()
+                    .and_then(|text| serde_json::from_str::<Value>(text.trim()).ok())
+                    .is_some_and(|nested| match kind {
+                        "array" => nested.is_array(),
+                        _ => nested.is_object(),
+                    }) =>
+            {
+                *value = value
+                    .as_str()
+                    .and_then(|text| serde_json::from_str(text.trim()).ok())
+                    .unwrap_or_default();
+            }
             Some("array") if !value.is_array() && !value.is_null() => *value = json!([value]),
             Some("string") if value.is_boolean() || value.is_number() => {
                 *value = json!(value.to_string())
@@ -237,6 +252,34 @@ pub(crate) fn repair_arguments(name: &str, arguments: &str, schema: &Value) -> O
         arguments.retain(|key, _| properties.contains_key(key));
     }
     Some(Value::Object(arguments))
+}
+
+/// What the model is told when its arguments could not be read: what was wrong
+/// with them, that nothing ran, and which fields the tool needs.
+pub(crate) fn argument_error(name: &str, arguments: &str, schema: &Value) -> String {
+    let problem = match serde_json::from_str::<Value>(arguments.trim()) {
+        Ok(_) => "were not a JSON object".to_owned(),
+        Err(error) if error.is_eof() => {
+            "were cut off before the JSON ended. If they are long, do the work in smaller calls"
+                .to_owned()
+        }
+        Err(error) => format!("were not valid JSON ({error})"),
+    };
+    let required: Vec<_> = schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|field| format!("`{field}`"))
+        .collect();
+    let fields = if required.is_empty() {
+        String::new()
+    } else {
+        format!(" Required fields: {}.", required.join(", "))
+    };
+    format!(
+        "The arguments for `{name}` {problem}. Nothing was run. Call the tool again with one JSON object.{fields}"
+    )
 }
 
 pub(crate) fn extract(mut remaining: &str, enabled: &[&str]) -> (String, Vec<AccumulatedToolCall>) {
@@ -516,6 +559,36 @@ mod tests {
                 "a"
             );
         }
+    }
+
+    #[test]
+    fn nested_json_sent_as_text_is_read_as_json() {
+        let schema = json!({"properties":{
+            "edits":{"type":"array"},"options":{"type":"object"},"tags":{"type":"array"}
+        }});
+        let input = json!({
+            "edits": r#"[{"oldText":"a","newText":"b"}]"#,
+            "options": r#"{"deep":true}"#,
+            "tags": "one"
+        });
+        assert_eq!(
+            repair_arguments("edit", &input.to_string(), &schema).unwrap(),
+            json!({"edits":[{"oldText":"a","newText":"b"}],"options":{"deep":true},"tags":["one"]})
+        );
+    }
+
+    #[test]
+    fn an_argument_error_says_what_was_wrong_and_what_is_needed() {
+        let schema = json!({"required":["path","edits"]});
+        let cut = argument_error("edit", r#"{"path":"a","edits":[{"old"#, &schema);
+        assert!(
+            cut.contains("cut off") && cut.contains("`path`, `edits`"),
+            "{cut}"
+        );
+        let list = argument_error("edit", "[1]", &schema);
+        assert!(list.contains("not a JSON object"), "{list}");
+        let broken = argument_error("edit", "{path: a}", &schema);
+        assert!(broken.contains("not valid JSON ("), "{broken}");
     }
 
     #[test]

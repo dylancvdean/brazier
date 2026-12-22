@@ -40,6 +40,7 @@ pub(super) async fn catalogue(
     let client = pirateface::client(&state.data_dir)
         .await
         .map_err(ApiError::internal)?;
+    let status = client.index_status().await.map_err(ApiError::internal)?;
     let catalogue = client.catalogue.lock().await;
     let q = query.q.unwrap_or_default().to_ascii_lowercase();
     let matches = pirateface::ranking::rank(
@@ -50,12 +51,13 @@ pub(super) async fn catalogue(
         &crate::hardware::detect(),
         &state.data_dir,
     );
-    Ok(Json(
-        json!({ "build": catalogue.build, "updated_at": catalogue.updated_at,
+    let mut body = json!({ "build": catalogue.build, "updated_at": catalogue.updated_at,
         "count": catalogue.models.len(), "matches": matches.len(),
-        "models": matches.iter().take(query.limit.unwrap_or(100).clamp(1, 500)).collect::<Vec<_>>(),
-        "updating": *client.updating.lock().await, "error": *client.index_error.lock().await }),
-    ))
+        "models": matches.iter().take(query.limit.unwrap_or(100).clamp(1, 500)).collect::<Vec<_>>() });
+    if let (Some(body), Value::Object(status)) = (body.as_object_mut(), status) {
+        body.extend(status);
+    }
+    Ok(Json(body))
 }
 
 pub(super) async fn update(State(state): State<AppState>) -> ApiResult<Json<Value>> {
@@ -87,7 +89,7 @@ pub(super) async fn model(
         .map_err(ApiError::bad_request)?;
     Ok(Json(
         client
-            .preview(&listing)
+            .details(&listing, &crate::hardware::detect())
             .await
             .map_err(ApiError::bad_request)?,
     ))
@@ -133,7 +135,11 @@ pub(super) async fn torrents(State(state): State<AppState>) -> ApiResult<Json<Va
         .await
         .map_err(ApiError::internal)?;
     state.invalidate_models_cache().await;
-    Ok(Json(client.snapshot().await.map_err(ApiError::internal)?))
+    let mut body = client.snapshot().await.map_err(ApiError::internal)?;
+    // Lets a page follow transfers without ranking the whole list each time.
+    body["index"] = client.index_status().await.map_err(ApiError::internal)?;
+    body["index"]["build"] = json!(client.catalogue.lock().await.build);
+    Ok(Json(body))
 }
 
 #[derive(Deserialize)]

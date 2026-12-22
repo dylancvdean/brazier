@@ -756,8 +756,9 @@ struct Call {
     id: String,
     name: String,
     arguments: Value,
+    /// Why the arguments could not be read, in words for the model.
     #[serde(skip_serializing)]
-    invalid: bool,
+    invalid: Option<String>,
 }
 
 struct StartedTool {
@@ -805,23 +806,34 @@ fn concurrent_tool(call: &Call, catalog: &[&Value]) -> bool {
     })
 }
 
+/// The answer to a call for a tool this turn does not have, with the names it
+/// does have so the next call can be a real one.
+fn unknown_tool_error(name: &str, catalog: &[&Value]) -> String {
+    let names: Vec<_> = catalog
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    format!(
+        "There is no tool named `{name}` in this turn. Nothing was run. The tools you have are: {}.",
+        names.join(", ")
+    )
+}
+
 impl Call {
     fn prepare(call: llama::AccumulatedToolCall, enabled: &[&str], catalog: &[&Value]) -> Self {
         let name = agent_harness::stream::logical_name(&call.name, enabled);
-        let arguments = catalog
+        let schema = catalog
             .iter()
             .find(|tool| tool["name"] == name)
-            .and_then(|tool| {
-                agent_harness::stream::repair_arguments(
-                    &name,
-                    &call.arguments,
-                    &tool["input_schema"],
-                )
-            });
+            .map_or(&Value::Null, |tool| &tool["input_schema"]);
+        let arguments = agent_harness::stream::repair_arguments(&name, &call.arguments, schema);
+        let invalid = arguments
+            .is_none()
+            .then(|| agent_harness::stream::argument_error(&name, &call.arguments, schema));
         Self {
             id: call.id,
             name,
-            invalid: arguments.is_none(),
+            invalid,
             arguments: arguments.unwrap_or_else(|| json!({})),
         }
     }
@@ -1514,6 +1526,12 @@ impl Runner<'_> {
                     system_prompt_value.as_str().unwrap_or_default()
                 ));
             }
+            if exhausted && !partial {
+                system_prompt_value = json!(format!(
+                    "{}\nYou have used all the tool calls this turn allows. Do not call tools. Answer the user now from what you already have, and say what is left undone.",
+                    system_prompt_value.as_str().unwrap_or_default()
+                ));
+            }
             let messages = agent_harness::request_messages(
                 &system_prompt_value,
                 objective
@@ -1842,16 +1860,10 @@ impl Runner<'_> {
             return Ok(Err((notice.to_owned(), true)));
         }
         let Some(definition) = catalog.iter().find(|entry| entry["name"] == call.name) else {
-            return Ok(Err((
-                format!("Tool `{}` was not offered for this turn.", call.name),
-                true,
-            )));
+            return Ok(Err((unknown_tool_error(&call.name, catalog), true)));
         };
-        if call.invalid {
-            return Ok(Err((
-                "Tool arguments must be a valid JSON object.".into(),
-                true,
-            )));
+        if let Some(problem) = &call.invalid {
+            return Ok(Err((problem.clone(), true)));
         }
         let auth = current_auth(self.state, &self.auth).await?;
         let environment = if definition["default_environment"] == "host" {

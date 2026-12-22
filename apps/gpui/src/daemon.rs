@@ -248,7 +248,7 @@ impl Daemon {
         let proof = self
             .local_control
             .as_ref()
-            .context("Desktop control requires a local daemon")?;
+            .context("Desktop control works only on this computer")?;
         Ok(self
             .request(method, path)
             .header("x-brazier-local-control", proof))

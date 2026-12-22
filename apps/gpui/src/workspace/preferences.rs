@@ -100,6 +100,11 @@ pub(crate) async fn load(api: &Daemon, section: Section) -> Result<Value> {
             data["setup"] = get(api, "/api/v1/computer/setup")
                 .await
                 .unwrap_or(Value::Null);
+            // The host answers this for the request's own proof, which a plain read
+            // does not carry, so report what this app can actually authorize.
+            if data["setup"].is_object() {
+                data["setup"]["local_control"] = json!(api.has_local_control());
+            }
             data["setups"] = json!(
                 api.list("/api/v1/recommendations/setups")
                     .await

@@ -420,6 +420,7 @@
           "label": "Fish Realtime1-Mini Thinker",
           "kind": "vllm-omni",
           "repo_id": "fishaudio/realtime1-mini-thinker",
+          "bytes": 72360233952,
           "gated": false,
           "summary": "35B/3B-active MoE full-duplex speech-in/text-out thinker with native tool calling."
         },
@@ -428,6 +429,7 @@
           "label": "Fish Realtime1-Mini ATD",
           "kind": "vllm-omni",
           "repo_id": "fishaudio/realtime1-mini-atd",
+          "bytes": 9751891332,
           "gated": false,
           "summary": "320 ms acoustic turn detector for natural duplex interruptions."
         },
@@ -436,6 +438,7 @@
           "label": "Fish S2-Pro",
           "kind": "vllm-omni",
           "repo_id": "fishaudio/s2-pro",
+          "bytes": 11011629649,
           "gated": false,
           "summary": "Streaming speech synthesiser and DAC vocoder paired with Fish Realtime1-Mini."
         }
@@ -468,6 +471,7 @@
           "label": "Fish Realtime1-Mini Thinker (4-bit MLX)",
           "kind": "fish-mlx",
           "repo_id": "pratikgx/realtime1-mini-thinker-mlx-4bit",
+          "bytes": 20835244507,
           "gated": false,
           "experimental": true,
           "summary": "Unofficial community 4-bit MLX port (~20.8 GB) of the 35B/3B-active MoE speech-in/text-out thinker with native tool calling."
@@ -477,6 +481,7 @@
           "label": "Fish S2-Pro (8-bit MLX)",
           "kind": "fish-mlx",
           "repo_id": "mlx-community/fish-audio-s2-pro-8bit",
+          "bytes": 6731423034,
           "gated": false,
           "experimental": true,
           "summary": "8-bit MLX port of Fish Audio S2-Pro speech synthesiser for Apple Silicon."

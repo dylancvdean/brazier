@@ -35,9 +35,9 @@ impl Desktop {
             std::env::consts::ARCH,
             if local { "local" } else { "remote" }
         );
-        body.child(section_card(cx).child(heading("Redacted Support Bundle"))
-            .child(caption("Export engine, runtime and hardware details. Conversations, credentials and logs are excluded. Inspect the ZIP before sharing it.", cx))
-            .child(caption("Redaction detail · Removed: conversation messages and titles, saved API keys, pairing secrets, tokens, credentials, prompts, file contents and log bodies. Kept: app/host versions, OS and architecture, hardware capabilities, runtime status, non-secret settings and redacted diagnostics. Always inspect the ZIP before sharing.", cx))
+        body.child(section_card(cx).child(heading("Support Bundle"))
+            .child(caption("A ZIP with app versions, hardware, runtime status and settings, to help diagnose a problem.", cx))
+            .child(caption("Your conversations, prompts, files, logs, keys and tokens are left out. Look through the ZIP before you share it.", cx))
             .when_some(self.support_bundle.as_ref(), |card, path| {
                 card.child(
                     row()
@@ -127,10 +127,10 @@ impl Desktop {
             ), cx)))
             .when(local, |d| {
                 d.child(section_card(cx)
-                    .child(heading("Local Daemon"))
-                    .child(caption("Reconnect to the daemon on this computer. If Brazier started it, this restarts it and interrupts any active local work.", cx))
+                    .child(heading("Brazier service"))
+                    .child(caption("Runs models on this computer. Restart it if Brazier stops responding. Any work in progress will stop.", cx))
                     .child(row().gap(px(space::SM)).flex_wrap().child(
-                        control("recover-daemon", "Recover Local Daemon", true, cx)
+                        control("recover-daemon", "Restart Service", false, cx)
                             .disabled(self.busy || self.streaming)
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.start(Job::RecoverLocal);

@@ -190,13 +190,9 @@ impl JsSandboxConfig {
 
     pub fn describe_for_catalog(&self) -> String {
         let timeout_secs = self.timeout.as_secs().max(1);
-        let code_kb = (self.max_code_bytes / 1024).max(1);
-        let console = if self.capture_console {
-            "console captured"
-        } else {
-            "no console"
-        };
-        format!("QuickJS sandbox ({code_kb} KB code, {timeout_secs}s, {console}, no I/O).")
+        format!(
+            "Runs small JavaScript programs for up to {timeout_secs} seconds, without access to your files or the network."
+        )
     }
 }
 

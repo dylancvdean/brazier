@@ -1,6 +1,5 @@
 use super::*;
 use crate::daemon::checked;
-use crate::panels::entries;
 use reqwest::Method;
 use serde_json::json;
 
@@ -223,14 +222,19 @@ impl Desktop {
                     )
                     .await?;
                 }
-                anyhow::Ok(())
+                anyhow::Ok(modes)
             });
             cx.spawn_in(window, async move |this, cx| {
                 let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
                 let _ = this.update_in(cx, |v, window, cx| {
                     v.welcome.loading = false;
                     match result {
-                        Ok(()) => v.save_welcome_to_host(show_downloads, window, cx),
+                        Ok(modes) => {
+                            if modes.is_object() {
+                                v.set_modes(modes, cx);
+                            }
+                            v.save_welcome_to_host(show_downloads, window, cx);
+                        }
                         Err(error) => {
                             v.welcome.error =
                                 Some(format!("Could not turn on Computer Use mode · {error:#}"));
@@ -609,7 +613,7 @@ impl Desktop {
         let subtitle = match w.stage {
             Stage::Features => "What do you want to use it for? You can change this later.",
             Stage::Token => {
-                "Optional. A free token unlocks license-gated models, including the voice model and the best image models."
+                "Optional. A free token unlocks license-gated models, such as the best image models."
             }
             Stage::Checklist => "Only the tools your choices need.",
             Stage::Models => "Downloads run in the background.",
@@ -800,7 +804,7 @@ impl Desktop {
         card(cx, 12.)
             .w(px(640.))
             .max_w_full()
-            .max_h(px(560.))
+            .max_h(relative(0.9))
             .p(px(22.))
             .track_focus(&self.overlay_focus)
             .occlude()
@@ -894,12 +898,11 @@ impl Desktop {
                     })),
             );
         }
-        col = col
-            .child(
-                section_card(cx)
-                    .child(heading("Execution host"))
+        // Shown after the choices: it explains them, and most people keep it as is.
+        let mut host_card = section_card(cx)
+                    .child(heading("Where it runs"))
                     .child(caption(
-                        "Background work runs on the selected Brazier host. The host must remain running and awake; closing or disconnecting this app does not stop work already on the host.",
+                        "This host must stay on and awake. Closing Brazier here does not stop its background work.",
                         cx,
                     ))
                     .child(hosts)
@@ -909,10 +912,8 @@ impl Desktop {
                             .on_click(cx.listener(|v, _, window, cx| {
                                 v.open_connections(window, cx);
                             })),
-                    ),
-            );
+                    );
         if overview.is_object() {
-            let host_name = text(&overview["host_name"]);
             let dream_model = text(&overview["settings"]["dream_model"]);
             let default_model = text(&w.background_runtime["default_chat_model"]);
             let model = if !dream_model.is_empty() {
@@ -925,38 +926,24 @@ impl Desktop {
             } else {
                 crate::ember::model_name(&model)
             };
-            let mut info = section_card(cx)
-                .child(heading("Where and how it runs"))
-                .child(caption(
-                    format!(
-                        "Execution host · {}",
-                        if host_name.is_empty() { local_label.clone() } else { host_name }
-                    ),
-                    cx,
-                ))
-                .child(caption(
-                    format!(
-                        "Model · {model_label}. Local models run on this host’s hardware. A remote or provider-backed model may incur provider charges while background work runs.",
-                        ),
-                    cx,
-                ))
-                .child(caption(
-                    "Enabling persistent work does not invent a goal, grant tools, or connect accounts. Additional named agents can be created later within your quota.",
-                    cx,
-                ));
+            host_card = host_card.child(caption(
+                format!(
+                    "Uses {model_label}. A remote or provider model may cost money while background work runs."
+                ),
+                cx,
+            ));
             if !allowed {
                 let reason = if w.background_reason.is_empty() {
                     "Administrator policy does not allow persistent agents for this account on this host.".to_owned()
                 } else {
                     w.background_reason.clone()
                 };
-                info = info.child(crate::ember::notice_kind(
+                col = col.child(crate::ember::notice_kind(
                     reason,
                     crate::ember::NoticeKind::Warning,
                     cx,
                 ));
             }
-            col = col.child(info);
         } else {
             col = col.child(
                 section_card(cx).child(
@@ -974,24 +961,24 @@ impl Desktop {
         col = col
             .child(
                 section_card(cx)
-                    .child(heading("Background choices"))
-                    .child(
+                    .child(crate::settings::setting_row(
+                        "Persistent agent (Zot)",
+                        Some("Follows your goals, checks in on a schedule and asks when it needs a decision. It starts with no goals, extra tools or accounts."),
                         crate::ember::toggle("welcome-persistent-agent")
-                            .label("Persistent agent (Zot)")
+                            .accessibility_label("Persistent agent (Zot)")
                             .checked(w.persistent_agent && allowed)
                             .disabled(w.loading || !allowed)
                             .on_change(cx.listener(|v, on, _, cx| {
                                 v.welcome.persistent_agent = *on;
                                 cx.notify();
                             })),
-                    )
-                    .child(caption(
-                        "Persistent work follows your ongoing goals, checks in on a schedule, and can ask for input when a responsibility needs your decision. You can pause or stop it at any time in Automations.",
                         cx,
                     ))
-                    .child(
+                    .child(crate::settings::setting_row(
+                        "Dreaming",
+                        Some("Reviews your past conversations to improve saved memory. Incognito chats and other people’s conversations are never included."),
                         crate::ember::toggle("welcome-dreaming")
-                            .label("Dreaming")
+                            .accessibility_label("Dreaming")
                             .checked(w.dreaming)
                             .disabled(w.loading)
                             .on_change(cx.listener(|v, on, _, cx| {
@@ -1001,9 +988,6 @@ impl Desktop {
                                 }
                                 cx.notify();
                             })),
-                    )
-                    .child(caption(
-                        "Dreaming reviews eligible conversation history to consolidate and improve saved memory. Incognito content and other users’ conversations are excluded. It works independently of the persistent agent.",
                         cx,
                     ))
                     .when(w.dreaming, |d| {
@@ -1011,7 +995,7 @@ impl Desktop {
                             row()
                                 .gap_1()
                                 .flex_wrap()
-                                .child("Dreaming schedule")
+                                .child("When to dream")
                                 .child(
                                     choice_button(
                                         "welcome-dreaming-ask",
@@ -1040,7 +1024,7 @@ impl Desktop {
                                 ),
                         )
                         .child(caption(
-                            "Ask first pauses before each consolidation pass so you can review it; Automatic runs on the configured interval.",
+                            "Ask first waits for your approval each time. Automatic runs on a schedule.",
                             cx,
                         ))
                     }),
@@ -1050,17 +1034,13 @@ impl Desktop {
                     section_card(cx)
                         .child(heading("First responsibility (optional)"))
                         .child(caption(
-                            "Give your persistent agent something useful to follow, such as checking releases or preparing a recurring briefing. Leave blank to configure it later in Automations.",
+                            "Something for your agent to follow, such as checking releases or preparing a briefing. You can add or change it later in Automations.",
                             cx,
                         ))
-                        .child(crate::ember::field(&w.first_responsibility, cx).aria_label("First responsibility"))
-                        .child(caption(
-                            "This creates one goal for your primary agent on this host. You can edit, pause, or remove it at any time.",
-                            cx,
-                        )),
+                        .child(crate::ember::field(&w.first_responsibility, cx).aria_label("First responsibility")),
                 )
             });
-        col
+        col.child(host_card)
     }
 
     fn welcome_choice_card(
@@ -1227,12 +1207,18 @@ impl Desktop {
         let mut col = column().gap_2();
         if w.hardware.is_object() {
             let summary = [
-                text(&w.hardware["architecture"]),
+                crate::domains::models::platform_label(
+                    &text(&w.hardware["os"]),
+                    &text(&w.hardware["architecture"]),
+                ),
                 text(&w.hardware["gpu"]),
-                text(&w.hardware["recommended_target"]).to_uppercase(),
+                w.hardware["memory_bytes"]
+                    .as_u64()
+                    .map(|bytes| format!("{} GB memory", bytes >> 30))
+                    .unwrap_or_default(),
             ]
             .into_iter()
-            .filter(|s| !s.is_empty() && s != "AUTO")
+            .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join(" · ");
             let mut hw_card = section_card(cx).child(caption("Hardware", cx));
@@ -1344,110 +1330,6 @@ impl Desktop {
         col
     }
 
-    #[cfg(voice_enabled)]
-    fn welcome_voice_recommendations(
-        &self,
-        mut col: Div,
-        voice: &Value,
-        cx: &Context<Self>,
-    ) -> Div {
-        if !voice.is_object() {
-            return col;
-        }
-        let mut stacks: Vec<&Value> = vec![voice];
-        for alt in entries(&voice["alternatives"]) {
-            if alt.is_object() {
-                stacks.push(alt);
-            }
-        }
-        for (stack_idx, stack) in stacks.into_iter().enumerate() {
-            if stack_idx > 0 {
-                col = col.child(div().h(px(1.)).bg(cx.theme().border));
-            }
-            if let Some(label) = stack["label"]
-                .as_str()
-                .filter(|label| !label.trim().is_empty())
-            {
-                col = col.child(caption(label.to_owned(), cx));
-            }
-            if let Some(summary) = stack["summary"]
-                .as_str()
-                .filter(|summary| !summary.trim().is_empty())
-            {
-                col = col.child(caption(summary.to_owned(), cx));
-            }
-            let license = &stack["license"];
-            let license_needed =
-                license["requires_acceptance"] == true && license["accepted"] != true;
-            if license.is_object() {
-                let id = text(&license["id"]);
-                let version = text(&license["version"]);
-                let mut card = section_card(cx)
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(text(&license["name"])),
-                    )
-                    .child(caption(text(&license["summary"]), cx));
-                if license_needed {
-                    card = card.child(task(
-                        ("welcome-voice-license", stack_idx),
-                        "Accept License Terms",
-                        Command::Voice(crate::domains::voice::types::VoiceAction::AcceptLicense {
-                            license_id: id,
-                            version,
-                        }),
-                        cx,
-                    ));
-                } else {
-                    card = card.child(caption("License accepted.", cx));
-                }
-                col = col.child(card);
-            }
-            for (i, model) in entries(&stack["models"]).iter().enumerate() {
-                let kind = text(&model["kind"]);
-                if !matches!(kind.as_str(), "vllm-omni" | "fish-mlx" | "streaming-asr") {
-                    continue;
-                }
-                let needs_license = (kind == "vllm-omni" || kind == "fish-mlx") && license_needed;
-                let label = format!("Queue {}", text(&model["label"]));
-                col = col.child(
-                    section_card(cx).child(
-                        row()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                column()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(text(&model["label"])),
-                                    )
-                                    .child(caption(text(&model["summary"]), cx))
-                                    .when(needs_license, |d| {
-                                        d.child(caption(
-                                            "Accept the license terms above before downloading.",
-                                            cx,
-                                        ))
-                                    }),
-                            )
-                            .when(!needs_license, |r| {
-                                r.child(task(
-                                    ("welcome-voice", stack_idx * 32 + i),
-                                    label,
-                                    Command::Snapshot(kind, text(&model["repo_id"])),
-                                    cx,
-                                ))
-                            }),
-                    ),
-                );
-            }
-        }
-        col
-    }
-
     fn welcome_models_step(&self, cx: &Context<Self>) -> Div {
         let w = &self.welcome;
         let mut col = column().gap_2();
@@ -1485,20 +1367,10 @@ impl Desktop {
         if w.computer_use {
             categories.push(("computer_use", "Computer use"));
         }
-        if w.wanted.contains(&"voice")
-            && !w.recommendations["voice"].is_object()
-            && w.token_source == "none"
-        {
-            col = col.child(notice(
-                "Voice needs a Hugging Face token. Go back to add one.",
-                cx,
-            ));
-        }
         for (idx, (key, label)) in categories.into_iter().enumerate() {
             if key == "voice" {
-                #[cfg(voice_enabled)]
-                {
-                    col = self.welcome_voice_recommendations(col, &w.recommendations["voice"], cx);
+                if let Some(card) = self.voice_setup_card(cx) {
+                    col = col.child(card);
                 }
                 continue;
             }
@@ -1534,7 +1406,7 @@ impl Desktop {
                 meta.push(quant.to_owned());
             }
             if let Some(bytes) = rec["bytes"].as_u64().filter(|b| *b > 0) {
-                meta.push(format!("{:.1} GB", bytes as f64 / 1e9));
+                meta.push(crate::domains::models::downloads::format_bytes(bytes));
             }
             if let Some(context) = rec["context_tokens"]
                 .as_u64()
@@ -1567,13 +1439,21 @@ impl Desktop {
             if let Some(warning) = rec["unresolved"].as_str().filter(|w| !w.is_empty()) {
                 rec_card = rec_card.child(caption(warning, cx));
             }
+            let installed = crate::domains::models::recommendation_in_library(&self.models, rec);
             let blocked = queued
+                || installed
                 || (rec["gated"] == true && w.token_source == "none")
                 || rec["unresolved"].is_string();
             rec_card = rec_card.child(
                 control(
                     ("welcome-install", idx),
-                    if queued { "Queued" } else { "Install" },
+                    if installed {
+                        "Installed"
+                    } else if queued {
+                        "Queued"
+                    } else {
+                        "Install"
+                    },
                     true,
                     cx,
                 )

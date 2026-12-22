@@ -84,18 +84,6 @@ pub(crate) async fn execute(
                 };
                 Ok(Some(Page::Voice))
             }
-            VoiceAction::AcceptLicense {
-                license_id,
-                version,
-            } => {
-                checked(
-                    api.request(Method::POST, "/api/v1/voice/license-consent")
-                        .json(&json!({"license_id": license_id, "version": version})),
-                )
-                .await?;
-                *notice = "Accepted Fish Audio model licenses".into();
-                Ok(Some(Page::Recommendations))
-            }
         },
         Action::Dictate(target) => {
             if let Some(bytes) = crate::voice::dictate(events, jobs).await? {

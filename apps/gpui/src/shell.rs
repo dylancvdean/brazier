@@ -835,6 +835,26 @@ fn manage_label(label: &'static str, page: &Page) -> &'static str {
     }
 }
 
+/// The heading a conversation is listed under, from when it last changed.
+fn history_period(updated_at: &str, today: chrono::NaiveDate) -> Option<&'static str> {
+    // The host stores UTC, either as RFC 3339 or as SQLite writes it.
+    let changed = chrono::DateTime::parse_from_rfc3339(updated_at)
+        .map(|at| at.to_utc())
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(updated_at, "%Y-%m-%d %H:%M:%S")
+                .map(|at| at.and_utc())
+        })
+        .ok()?;
+    let day = changed.with_timezone(&chrono::Local).date_naive();
+    Some(match (today - day).num_days() {
+        ..=0 => "Today",
+        1 => "Yesterday",
+        2..=7 => "Previous 7 days",
+        8..=30 => "Previous 30 days",
+        _ => "Older",
+    })
+}
+
 fn manage_group_label(page: &Page) -> &'static str {
     match page {
         Page::Modes
@@ -2307,7 +2327,6 @@ impl Desktop {
             && !key.modifiers.shift
             && !key.modifiers.alt
             && self.after_discard.is_none()
-            && (self.page != Page::Generate || key.modifiers.control || key.modifiers.platform)
             && self.submit_focused(window, cx)
         {
             // Consume before the editor inserts a newline or emits another submit.
@@ -2970,10 +2989,9 @@ impl Desktop {
                     .items_center()
                     .gap_2()
                     .child(caption(
-                        "Overview · actions, models, conversations, Manage and Settings",
+                        "Search actions, models, conversations and settings",
                         cx,
                     ))
-                    .child(caption("↑↓ move · Enter run · ⇧Enter configure", cx))
             } else {
                 row()
                     .px(px(space::HAIR))
@@ -3021,10 +3039,7 @@ impl Desktop {
                             .border_color(cx.theme().border)
                             .justify_between()
                             .items_center()
-                            .child(caption(
-                                "Type to search. Shift+Enter configures the selected model.",
-                                cx,
-                            ))
+                            .child(caption("↑↓ move · Enter run · ⇧Enter configure model", cx))
                             .child(caption("Esc closes", cx)),
                     )
                 })
@@ -3084,47 +3099,50 @@ impl Desktop {
         }
     }
 
-    pub fn modes_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
-        body =
-            body.child("Choose which workspaces appear in the toolbar. Keep at least one enabled.");
+    pub fn modes_panel(&self, body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+        let mut card = body
+            .child(heading("Shown in the toolbar"))
+            .child(caption("Keep at least one enabled.", cx));
+        let mut first = true;
         let count = enabled_modes(&self.modes).count();
         for page in MODES {
             let key = mode_key(page);
             let on = enabled_modes(&self.modes).any(|p| &p == page);
             let description = match key {
                 "chat" => "Private conversations with local chat models.",
-                "zots" => "Primary Zot and any named persistent agents allowed on this host.",
+                "zots" => "Agents that keep their own memory and can work in the background.",
                 "agent" => "Workspace tasks that edit files and run commands.",
-                "generate" => "Image and video generation with sd.cpp models.",
-                "voice" => "Realtime speech with vLLM-Omni or Fish MLX native-tool voice models.",
+                "generate" => "Create images and videos with local models.",
+                "voice" => "Talk with a realtime voice model.",
                 "computer" => "Supervised browser and desktop tasks.",
                 _ => "",
             };
             let unavailable = key == "computer" && cfg!(windows);
-            body = body.child(
-                column()
-                    .gap_1()
-                    .child(
-                        crate::ember::toggle(key)
-                            .label(page.label())
-                            .disabled(self.busy || unavailable || (on && count == 1))
-                            .when(unavailable, |toggle| {
-                                toggle.tooltip("Not available on Windows yet.")
-                            })
-                            .checked(on)
-                            .on_change(cx.listener(move |v, on, _, cx| {
-                                let mut modes = v.modes.clone();
-                                modes[key] = Value::Bool(*on);
-                                v.start(Job::Work(Command::SetModes(modes)));
-                                cx.notify()
-                            })),
-                    )
-                    .when(!description.is_empty(), |column| {
-                        column.child(caption(description, cx))
-                    }),
-            );
+            let toggle = crate::ember::toggle(key)
+                .accessibility_label(page.label())
+                .disabled(self.busy || unavailable || (on && count == 1))
+                .when(unavailable, |toggle| {
+                    toggle.tooltip("Not available on Windows yet.")
+                })
+                .checked(on)
+                .on_change(cx.listener(move |v, on, _, cx| {
+                    let mut modes = v.modes.clone();
+                    modes[key] = Value::Bool(*on);
+                    v.start(Job::Work(Command::SetModes(modes)));
+                    cx.notify()
+                }));
+            card = card.child(settings::divided(
+                settings::setting_row(
+                    page.label(),
+                    (!description.is_empty()).then_some(description),
+                    toggle,
+                    cx,
+                ),
+                &mut first,
+                cx,
+            ));
         }
-        body
+        card
     }
 
     fn toggle_manage(&mut self, cx: &mut Context<Self>) {
@@ -3559,8 +3577,22 @@ impl Desktop {
             .overflow_y_scroll()
             .gap(px(2.));
         let mut empty = true;
+        let today = chrono::Local::now().date_naive();
+        let mut last_period = None;
         for (i, (chat, snippet)) in entries.iter().enumerate() {
             empty = false;
+            // Search results are ranked rather than dated.
+            if let Some(period) = history_period(&text(&chat["updated_at"]), today)
+                .filter(|period| query.is_empty() && last_period != Some(*period))
+            {
+                last_period = Some(period);
+                list = list.child(
+                    crate::ember::section_label(period, cx)
+                        .px(px(space::SM))
+                        .when(i > 0, |label| label.pt(px(space::SM)))
+                        .pb(px(space::HAIR)),
+                );
+            }
             let title = text(&chat["title"]);
             let display_title = if title.trim().is_empty() {
                 "New conversation".into()
@@ -3736,11 +3768,7 @@ impl Desktop {
                     );
                 // Overlay the hover actions so hidden buttons do not reserve
                 // width and truncate every title early.
-                let shade: Hsla = if active {
-                    cx.theme().accent
-                } else {
-                    cx.theme().list_hover
-                };
+                let shade = crate::ember::sidebar_row_shade(active, cx);
                 row_item = row_item.relative().child(
                     div()
                         .absolute()
@@ -3835,7 +3863,8 @@ impl Desktop {
                     .child(caption("Searching…", cx)),
             ));
         }
-        if empty && !searching {
+        // Until the first load finishes, an empty list says nothing about the chats.
+        if empty && !searching && (self.models_loaded || !query.is_empty()) {
             list = list.child(crate::observed(
                 column()
                     .id("history-empty")
@@ -3892,7 +3921,7 @@ impl Desktop {
                     )),
             )
             .child(
-                crate::ember::sidebar_label("Recent", cx).child(
+                crate::ember::sidebar_label("Chats", cx).child(
                     icon_button("history-import", Glyph::Upload, "Import Chat")
                         .ghost()
                         .tooltip("Import chat JSON")
@@ -3946,7 +3975,7 @@ impl Desktop {
             let label = manage_label(label, page);
             let label_for_menu = label.to_owned();
             let nav_button =
-                list_button(("manage", index), label.to_string(), section == *page, cx)
+                list_button_content(("manage", index), label.to_string(), section == *page, cx)
                     .h(px(26.))
                     .text_size(px(type_scale::LABEL))
                     .px(px(space::SM))
@@ -4198,8 +4227,38 @@ impl Desktop {
 mod tests {
     use super::{
         MANAGE, MODES, Page, PaletteGroup, access_allows_admin, clamp_window_bounds, fuzzy_score,
-        palette_match_score,
+        history_period, palette_match_score,
     };
+
+    #[test]
+    fn conversations_group_by_the_local_day_they_changed() {
+        use chrono::{Days, Local, NaiveDate, TimeZone as _, Utc};
+        let today = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        // Noon local time stays on its own day in every timezone.
+        let stored = |days| {
+            let noon = (today - Days::new(days)).and_hms_opt(12, 0, 0).unwrap();
+            Local
+                .from_local_datetime(&noon)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        for (days, expected) in [
+            (0, "Today"),
+            (1, "Yesterday"),
+            (2, "Previous 7 days"),
+            (7, "Previous 7 days"),
+            (8, "Previous 30 days"),
+            (30, "Previous 30 days"),
+            (31, "Older"),
+        ] {
+            let at = stored(days);
+            let sqlite = at.format("%Y-%m-%d %H:%M:%S").to_string();
+            assert_eq!(history_period(&sqlite, today), Some(expected));
+            assert_eq!(history_period(&at.to_rfc3339(), today), Some(expected));
+        }
+        assert_eq!(history_period("", today), None);
+        assert_eq!(history_period("yesterday", today), None);
+    }
 
     #[test]
     fn palette_scores_exact_prefix_word_and_fuzzy_matches() {

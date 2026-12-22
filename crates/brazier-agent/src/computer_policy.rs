@@ -47,7 +47,10 @@ pub fn decide(request: &ComputerPolicyRequest<'_>) -> ComputerPolicyDecision {
         }
     }
 
-    if request.action.requires_approval(request.mode) {
+    if request
+        .action
+        .requires_approval_on(request.target, request.mode)
+    {
         ComputerPolicyDecision::Ask
     } else {
         ComputerPolicyDecision::Allow
@@ -86,11 +89,12 @@ mod tests {
     fn skip_permissions_still_asks_for_ambiguous_interactive_actions() {
         for action in [
             ComputerAction::LeftClick { x: 10.0, y: 10.0 },
-            ComputerAction::Scroll {
-                x: 10.0,
-                y: 10.0,
-                delta_x: 0.0,
-                delta_y: 500.0,
+            ComputerAction::Type { text: "a".into() },
+            ComputerAction::Keypress {
+                keys: vec!["Enter".into()],
+            },
+            ComputerAction::VisitUrl {
+                url: "https://example.com".into(),
             },
             ComputerAction::WebSearch {
                 query: "sensitive account".into(),
@@ -103,6 +107,40 @@ mod tests {
                 desktop_permitted: false,
             });
             assert_eq!(decision, ComputerPolicyDecision::Ask, "{}", action.kind());
+        }
+    }
+
+    #[test]
+    fn only_skip_permissions_lets_looking_around_run_without_asking() {
+        for action in [
+            ComputerAction::Scroll {
+                x: 10.0,
+                y: 10.0,
+                delta_x: 0.0,
+                delta_y: 500.0,
+            },
+            ComputerAction::MouseMove { x: 10.0, y: 10.0 },
+            ComputerAction::HistoryBack,
+        ] {
+            for (mode, expected) in [
+                (
+                    ComputerPermissionMode::SkipPermissions,
+                    ComputerPolicyDecision::Allow,
+                ),
+                (ComputerPermissionMode::Ask, ComputerPolicyDecision::Ask),
+                (
+                    ComputerPermissionMode::BrowserOnly,
+                    ComputerPolicyDecision::Ask,
+                ),
+            ] {
+                let decision = decide(&ComputerPolicyRequest {
+                    target: ComputerTarget::Browser,
+                    mode,
+                    action: &action,
+                    desktop_permitted: false,
+                });
+                assert_eq!(decision, expected, "{} {}", action.kind(), mode.as_str());
+            }
         }
     }
 

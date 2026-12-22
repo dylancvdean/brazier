@@ -794,23 +794,6 @@ pub(crate) async fn execute(
             post(api, "/api/v1/models/sdcpp/install/queue", json!({"id":id})).await?;
             Page::Downloads
         }
-        #[cfg(voice_enabled)]
-        Snapshot(kind, repo) => {
-            ensure!(
-                matches!(
-                    kind.as_str(),
-                    "mlx" | "streaming-asr" | "vllm-omni" | "fish-mlx"
-                ),
-                "Unknown snapshot"
-            );
-            post(
-                api,
-                &format!("/api/v1/models/download/queue/snapshot/{kind}"),
-                json!({"repo_id":repo,"revision":"main"}),
-            )
-            .await?;
-            Page::Downloads
-        }
         Recommended(category, entry) => {
             post(
                 api,

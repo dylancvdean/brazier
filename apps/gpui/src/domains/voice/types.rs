@@ -28,10 +28,6 @@ pub enum VoiceAction {
         key: String,
         value: serde_json::Value,
     },
-    AcceptLicense {
-        license_id: String,
-        version: String,
-    },
 }
 
 #[derive(Clone, Debug)]

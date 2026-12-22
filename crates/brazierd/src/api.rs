@@ -60,6 +60,7 @@ mod agent_runs;
 mod automations;
 mod extensions;
 mod pirateface;
+mod voice_setup;
 pub use agent_runs::{AgentRuns, recover_delegations};
 
 /// A direct download still needs a durable job row: the HTTP response is only
@@ -668,6 +669,10 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             post(execute_voice_tool),
         )
         .route(
+            "/api/v1/voice/setup",
+            get(voice_setup::status).post(voice_setup::start),
+        )
+        .route(
             "/api/v1/voice/license-consent",
             post(accept_voice_license_consent),
         )
@@ -1025,6 +1030,7 @@ fn auth_requirement(path: &str) -> Option<AuthRequirement> {
     if path == "/api/v1/automations/access"
         || path.starts_with("/api/v1/automations/access/")
         || path == "/api/v1/voice/license-consent"
+        || path == "/api/v1/voice/setup"
     {
         return Some(AuthRequirement::Scoped(Management));
     }
@@ -1564,7 +1570,7 @@ async fn host_access_json(
             "private_to_user": true,
             "shares_with_other_devices": true,
             "description": format!(
-                "Data shown to this device belongs to {} on this host: conversations, memories, generations, blobs, computer sessions and (when allowed) agent sessions.",
+                "Data shown to this device belongs to {} on this host: conversations, memories, generations, files, computer sessions and, when allowed, agent sessions.",
                 user.name
             ),
         },
@@ -5128,7 +5134,7 @@ async fn computer_setup(
         "browser": {
             "available": crate::computer_browser::chromium_available(),
             "executable": crate::computer_browser::chromium_executable(),
-            "requirement": "Computer Use drives an isolated Chromium-family browser (Chromium or Google Chrome). Install Chromium or Google Chrome, or set BRAZIER_CHROMIUM_PATH to a working executable.",
+            "requirement": "Browser sessions need Google Chrome or Chromium. Neither was found on this computer.",
             "env": "BRAZIER_CHROMIUM_PATH",
         },
         "local_control": require_local_control(
@@ -7329,6 +7335,46 @@ fn setup_json(data_dir: &std::path::Path, setup: &recommendations::Recommendatio
     value
 }
 
+/// [`setup_json`] with progress measured in bytes. Files differ too much in size
+/// to count them: a small companion file would otherwise be half the work.
+async fn setup_view(state: &AppState, setup: &recommendations::RecommendationSetup) -> Value {
+    let mut value = setup_json(&state.data_dir, setup);
+    let (mut done, mut total, mut building) = (0_u64, 0_u64, false);
+    for step in &setup.steps {
+        if step.kind == "runtime-build" {
+            building |= step.status != "completed";
+            continue;
+        }
+        let Some(job_id) = step.job_id.as_deref() else {
+            return value;
+        };
+        let Ok(job) = state.db.get_download_job_public(job_id).await else {
+            return value;
+        };
+        let size = job.total_bytes.and_then(|bytes| u64::try_from(bytes).ok());
+        let Some(size) = size.filter(|bytes| *bytes > 0) else {
+            // Its size is not known until it starts.
+            return value;
+        };
+        total += size;
+        done += if job.status == "completed" {
+            size
+        } else {
+            u64::try_from(job.bytes_downloaded.unwrap_or_default())
+                .unwrap_or_default()
+                .min(size)
+        };
+    }
+    if total > 0 {
+        // Building the engine comes after the downloads and has no size.
+        let share = if building { 95.0 } else { 100.0 };
+        value["progress"]["percent"] = json!(done as f64 / total as f64 * share);
+        value["progress"]["bytes_downloaded"] = json!(done);
+        value["progress"]["total_bytes"] = json!(total);
+    }
+    value
+}
+
 /// Serializes every read-modify-write of the recommendation state file, so a
 /// setup started while another request is saving progress is not overwritten.
 static RECOMMENDATION_STATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -7344,6 +7390,13 @@ async fn start_recommendation_setup(
     }
     if request.works.is_empty() && request.bundles.is_empty() {
         return Err(ApiError::bad_request("setup has no installable work"));
+    }
+    for work in &request.works {
+        if let crate::download_queue::QueuedWork::Voice(snapshot) = work {
+            ensure_fish_license_consent(&state, &snapshot.repo_id)
+                .await
+                .map_err(ApiError::bad_request)?;
+        }
     }
     if let Some(build) = request.build.as_ref()
         && build.engine == "llama.cpp"
@@ -7406,8 +7459,9 @@ async fn start_recommendation_setup(
         .map_err(ApiError::bad_request)?;
     if available < required_bytes {
         return Err(ApiError::bad_request(format!(
-            "Not enough free disk space: this setup needs {} but only {} is available.",
-            required_bytes, available
+            "Not enough free disk space: this setup needs about {} GB, and {} GB is free.",
+            required_bytes.div_ceil(1 << 30),
+            available >> 30
         )));
     }
     let _state_guard = RECOMMENDATION_STATE_LOCK.lock().await;
@@ -7418,7 +7472,7 @@ async fn start_recommendation_setup(
             && matches!(setup.status.as_str(), "pending" | "running" | "paused")
     }) {
         return Ok(Json(json!({
-            "setup": setup_json(&state.data_dir, existing),
+            "setup": setup_view(&state, existing).await,
             "existing": true
         })));
     }
@@ -7491,7 +7545,7 @@ async fn start_recommendation_setup(
         .await
         .map_err(ApiError::internal)?;
     Ok(Json(json!({
-        "setup": setup_json(&state.data_dir, &setup),
+        "setup": setup_view(&state, &setup).await,
         "existing": false
     })))
 }
@@ -7517,6 +7571,12 @@ fn installed_model_id_for_setup(setup: &recommendations::RecommendationSetup) ->
             crate::download_queue::QueuedWork::SdcppBundle(bundle) => {
                 return Some(bundle.model_id());
             }
+            // The recognizer and the speaking voice only serve the main model.
+            crate::download_queue::QueuedWork::Voice(snapshot)
+                if voice::is_companion_repo(&snapshot.repo_id) =>
+            {
+                continue;
+            }
             crate::download_queue::QueuedWork::Mlx(snapshot)
             | crate::download_queue::QueuedWork::Voice(snapshot) => {
                 return Some(format!("{}:{}", snapshot.engine, snapshot.repo_id));
@@ -7531,10 +7591,10 @@ fn installed_model_id_for_setup(setup: &recommendations::RecommendationSetup) ->
 async fn list_recommendation_setups(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let setups = advance_recommendation_setups(&state).await?;
     state.invalidate_runtimes_cache().await;
-    let data: Vec<Value> = setups
-        .iter()
-        .map(|setup| setup_json(&state.data_dir, setup))
-        .collect();
+    let mut data = Vec::with_capacity(setups.len());
+    for setup in &setups {
+        data.push(setup_view(&state, setup).await);
+    }
     Ok(Json(json!({
         "data": data,
         "active": data.iter().filter(|setup| setup["can_cancel"] == true).count(),
@@ -7552,7 +7612,7 @@ async fn get_recommendation_setup(
         .iter()
         .find(|setup| setup.id == id)
         .ok_or_else(|| ApiError::not_found("no such recommendation setup"))?;
-    Ok(Json(json!({ "setup": setup_json(&state.data_dir, setup) })))
+    Ok(Json(json!({ "setup": setup_view(&state, setup).await })))
 }
 
 /// How often the daemon moves recommendation setups on by itself.
@@ -8541,7 +8601,7 @@ async fn managed_whisper_status(
         "note": if supported {
             None
         } else {
-            Some("Official whisper.cpp releases do not ship a macOS CLI binary (XCFramework only). Build from source on macOS.")
+            Some("whisper.cpp has no ready-made build for macOS. Use Build from source above.")
         },
     })))
 }
@@ -14869,6 +14929,26 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body.to_string().contains("Fish Audio"));
 
+        // A guided setup is no way around the license either.
+        let (status, body) = json_request(
+            &app,
+            "POST",
+            "/api/v1/recommendations/setups",
+            json!({
+                "recommendation_id": "live-voice",
+                "categories": ["voice"],
+                "works": [{
+                    "kind": "voice",
+                    "repo_id": voice::FISH_REALTIME_THINKER_REPO,
+                    "engine": "vllm-omni",
+                }],
+                "required_bytes": 0,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.to_string().contains("Fish Audio"));
+
         let (status, body) = json_request(
             &app,
             "POST",
@@ -15129,6 +15209,56 @@ mod tests {
             task.await.unwrap();
         }
         assert_eq!(recommendations::load_state(dir.path()).dismissed.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn setup_progress_follows_bytes_and_not_the_number_of_files() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let mut steps = Vec::new();
+        for (name, done, total) in [("small", 100, 100), ("large", 0, 900)] {
+            let job = state
+                .db
+                .create_download_job("owner/model", name, "main")
+                .await
+                .unwrap();
+            state
+                .db
+                .update_download_job_progress(&job.id, done, Some(total))
+                .await
+                .unwrap();
+            steps.push(recommendations::RecommendationSetupStep {
+                label: name.into(),
+                kind: "gguf".into(),
+                payload: json!({}),
+                job_id: Some(job.id),
+                status: if done == total {
+                    "completed"
+                } else {
+                    "downloading"
+                }
+                .into(),
+            });
+        }
+        let mut setup = recommendations::RecommendationSetup {
+            id: "one".into(),
+            recommendation_id: "model".into(),
+            categories: vec!["computer_use".into()],
+            status: "running".into(),
+            steps,
+            error: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let view = setup_view(&state, &setup).await;
+        assert_eq!(view["progress"]["percent"], 10.0);
+        assert_eq!(view["progress"]["total_bytes"], 1000);
+
+        // Without every size the bytes cannot be compared, so files are counted.
+        setup.steps[1].job_id = None;
+        let view = setup_view(&state, &setup).await;
+        assert_eq!(view["progress"]["percent"], 50.0);
+        assert!(view["progress"]["total_bytes"].is_null());
     }
 
     #[tokio::test]

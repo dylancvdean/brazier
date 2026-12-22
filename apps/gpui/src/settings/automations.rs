@@ -1030,7 +1030,7 @@ impl Desktop {
         settings_card(cx)
             .child(card_heading("When to run"))
             .child(caption(
-                format!("System time zone: {timezone} ({offset_label}) · derived from the host (read-only)"),
+                format!("Times use this host's time zone, {timezone} ({offset_label})."),
                 cx,
             ))
             .child(
@@ -1145,7 +1145,7 @@ impl Desktop {
                                 .w(px(160.))
                                 .child(crate::ember::field(input, cx).small()),
                         )
-                        .child(caption(format!("Custom value in {unit}"), cx)),
+                        .child(caption(format!("Or type a value in {unit}"), cx)),
                 )
         };
         let min_mem_presets: Vec<(&'static str, i64)> = vec![
@@ -1163,7 +1163,7 @@ impl Desktop {
         settings_card(cx)
             .child(card_heading("Resource limits"))
             .child(caption(
-                "Presets convert GiB to MiB for the host. Custom MiB values remain editable.",
+                "Background work waits while the host is past any of these limits.",
                 cx,
             ))
             .child(row_for(
@@ -1442,12 +1442,6 @@ impl Desktop {
                     "Active"
                 };
                 let status_tone = crate::ember::Tone::from_status(status);
-                body = body.child(
-                    row()
-                        .gap(px(space::SM))
-                        .child(caption("Status", cx))
-                        .child(crate::ember::badge(status, status_tone, cx)),
-                );
                 let actions = if !enabled || stopped {
                     let (fallback_timezone, fallback_offset) = crate::zots::local_timezone();
                     let timezone = data["system_timezone"]
@@ -1496,16 +1490,31 @@ impl Desktop {
                             cx,
                         ))
                 };
-                body = body.child(actions);
+                body = body.child(
+                    settings_card(cx).child(
+                        row()
+                            .gap(px(space::SM))
+                            .flex_wrap()
+                            .child(card_heading("Background work"))
+                            .child(crate::ember::badge(status, status_tone, cx))
+                            .child(div().flex_1())
+                            .child(actions),
+                    ),
+                );
                 if data["admin_access"]["defaults"].is_object() {
-                    body = body.child(card_heading("Member access and quotas")).child(
-                        self.automation_editor(
-                            "access",
-                            "Member defaults…",
-                            Record::Access,
-                            data["admin_access"]["defaults"].clone(),
-                            cx,
-                        ),
+                    let mut members = settings_card(cx).child(
+                        row()
+                            .gap(px(space::SM))
+                            .flex_wrap()
+                            .child(card_heading("Member access and quotas"))
+                            .child(div().flex_1())
+                            .child(self.automation_editor(
+                                "access",
+                                "Member defaults…",
+                                Record::Access,
+                                data["admin_access"]["defaults"].clone(),
+                                cx,
+                            )),
                     );
                     for (i, member) in entries(&data["admin_access"]["users"]).iter().enumerate() {
                         let path = format!("access/users/{}", text(&member["user_id"]));
@@ -1605,18 +1614,15 @@ impl Desktop {
                                 }));
                             access_row = access_row.child(toggle);
                         }
-                        body = body.child(
+                        members = members.child(
                             access_row
                                 .pt_2()
                                 .border_t_1()
                                 .border_color(cx.theme().border),
                         );
                     }
+                    body = body.child(members);
                 }
-                body = body.child(caption(
-                    "Zot enablement, notification webhook, and host limits apply to every background run on this host.",
-                    cx,
-                ));
                 let custom_keys = [
                     "window_start_hour",
                     "window_end_hour",
@@ -1628,17 +1634,19 @@ impl Desktop {
                     .iter()
                     .copied()
                     .filter(|field| match field {
+                        // While background work is off, the card above turns it on.
+                        Field::Flag("enabled", _) => enabled,
                         Field::Input(key, ..) if custom_keys.contains(key) => false,
                         Field::Model(key, ..) if *key == "dream_model" => false,
                         Field::Heading("Resource limits") | Field::Heading("When to run") => false,
                         _ => true,
                     })
                     .collect();
-                body.child(caption(
-                    "Notification destinations: an ntfy topic or a compatible HTTP(S) webhook.",
-                    cx,
-                ))
-                .child(self.settings_fields(&generic_fields, cx))
+                body.child(
+                    settings_card(cx)
+                        .child(card_heading("Limits for every background run"))
+                        .child(self.settings_fields(&generic_fields, cx)),
+                )
                 .child(self.automation_time_window_card(cx))
                 .child(self.automation_resource_limits_card(cx))
             }

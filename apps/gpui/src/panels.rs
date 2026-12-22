@@ -83,7 +83,7 @@ impl Fields {
         let generate = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(4)
-                .submit_on_enter(false)
+                .submit_on_enter(true)
                 .placeholder("Describe the scene")
         });
         cx.subscribe(&generate, |_, _, _: &InputEvent, cx| cx.notify())
@@ -266,6 +266,7 @@ pub(crate) fn form(
     let keyboard = std::rc::Rc::new(submit);
     let click = keyboard.clone();
     let state = field.clone();
+    let empty = field.clone();
     row()
         .gap_2()
         .child(
@@ -289,8 +290,19 @@ pub(crate) fn form(
                 .child(crate::ember::field(field, cx)),
         )
         .child(
-            control(label, label, true, cx).on_click(cx.listener(move |v, _, _, cx| click(v, cx))),
+            control(label, label, true, cx).on_click(cx.listener(move |v, _, w, cx| {
+                focus_if_empty(&empty, w, cx);
+                click(v, cx)
+            })),
         )
+}
+
+/// Put the cursor where the missing text goes, so a submit button pressed too
+/// early does not look broken.
+pub(crate) fn focus_if_empty(field: &Entity<InputState>, window: &mut Window, cx: &mut App) {
+    if field.read(cx).value().trim().is_empty() {
+        field.read(cx).focus_handle(cx).focus(window, cx);
+    }
 }
 
 /// Filter Computer sessions by title, target, model, status and localized or
@@ -394,7 +406,7 @@ impl Desktop {
                     )
                     .child(crate::ember::sidebar_search(
                         &self.fields.agent_search,
-                        "Search tasks",
+                        "Search agent sessions",
                         cx,
                     )),
             );
@@ -1005,7 +1017,6 @@ impl Desktop {
             .max_w(px(if generate { 896. } else { 868. }))
             .p_6()
             .gap_4()
-            .when(settings, |d| d.p_4().gap(px(10.)))
             .flex_shrink_0();
         let body = if matches!(
             self.page,
@@ -1030,7 +1041,7 @@ impl Desktop {
         ) {
             column()
                 .gap_4()
-                .when(settings, |d| d.gap(px(10.)))
+                .when(settings, |d| d.gap(px(space::MD)))
                 .flex_shrink_0()
         } else if settings {
             settings::settings_card(cx)
@@ -1047,18 +1058,7 @@ impl Desktop {
                             row()
                                 .justify_between()
                                 .gap_2()
-                                .child(if settings {
-                                    row()
-                                        .gap_2()
-                                        .child(
-                                            Icon::new(self.page.panel_icon())
-                                                .with_size(px(16.))
-                                                .text_color(cx.theme().primary),
-                                        )
-                                        .child(heading(self.page.label()))
-                                } else {
-                                    panel_title(self.page.panel_icon(), self.page.label(), cx)
-                                })
+                                .child(panel_title(self.page.panel_icon(), self.page.label(), cx))
                                 .when(matches!(self.page, Page::Preferences(_)), |r| {
                                     r.child(div().flex_1().min_w_0()).child(
                                         caption(self.host_name(), cx)

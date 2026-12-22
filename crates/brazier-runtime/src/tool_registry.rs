@@ -436,14 +436,25 @@ async fn guarded(
 
 /// The tool result for a call to a name nobody offered: neither a tool this
 /// daemon runs nor one the client declared in the request.
-pub fn unknown_tool(call_id: &str, name: &str, arguments: &str) -> ToolInvocation {
+pub fn unknown_tool(
+    call_id: &str,
+    name: &str,
+    arguments: &str,
+    offered: &[String],
+) -> ToolInvocation {
+    let names = if offered.is_empty() {
+        "Answer directly.".to_owned()
+    } else {
+        format!(
+            "Use one of the tools you have ({}), or answer directly.",
+            offered.join(", ")
+        )
+    };
     failed_invocation(
         call_id,
         name,
         arguments,
-        format!(
-            "there is no tool named `{name}`. Use one of the tools you were given, or answer directly."
-        ),
+        format!("there is no tool named `{name}`. {names}"),
     )
 }
 
@@ -878,8 +889,9 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(client_tool_names(&request), ["open_file", "flat"]);
-        let unknown = unknown_tool("c9", "made_up", "{}");
+        let unknown = unknown_tool("c9", "made_up", "{}", &["open_file".to_owned()]);
         assert!(unknown.is_error && unknown.output.contains("no tool named `made_up`"));
+        assert!(unknown.output.contains("(open_file)"));
     }
 
     #[test]

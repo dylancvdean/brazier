@@ -961,7 +961,10 @@ impl Desktop {
                 .iter()
                 .filter(|goal| goal["agent_id"] == id && goal["status"] == "active")
                 .count();
-            let subtitle = if status == "paused" {
+            let host_off = self.panel["settings"]["enabled"] == false;
+            let subtitle = if host_off {
+                "Automations are off".to_owned()
+            } else if status == "paused" {
                 "Paused".to_owned()
             } else if goal_count > 0 {
                 format!(
@@ -971,7 +974,7 @@ impl Desktop {
             } else {
                 "Ready to chat".to_owned()
             };
-            let dot = if status == "active" {
+            let dot = if status == "active" && !host_off {
                 cx.theme().success
             } else {
                 cx.theme().warning
@@ -1229,7 +1232,7 @@ impl Desktop {
                     .min_w_0()
                     .flex_1()
                     .child(div().size(px(9.)).flex_shrink_0().rounded_full().bg(
-                        if status == "active" {
+                        if status == "active" && !disabled_host {
                             cx.theme().success
                         } else {
                             cx.theme().warning
@@ -1253,7 +1256,7 @@ impl Desktop {
                     })
                     .when(status != "active" && !status.is_empty(), |r| {
                         r.child(
-                            caption(status.clone(), cx)
+                            caption(goal_status_label(&status), cx)
                                 .rounded(px(4.))
                                 .bg(cx.theme().accent)
                                 .text_color(cx.theme().primary)
@@ -1312,7 +1315,7 @@ impl Desktop {
         let host_banner = host_banner.map(|(message, action_label, patch)| {
             row()
                 .mx_5()
-                .my_1()
+                .my_3()
                 .gap_2()
                 .items_center()
                 .px_3()
@@ -1377,7 +1380,9 @@ impl Desktop {
             .when_some(host_banner, |d, banner| d.child(banner))
             .when_some(launch_blocked, |d, reason| {
                 d.child(
-                    crate::ember::notice_kind(reason, crate::ember::NoticeKind::Warning, cx),
+                    crate::ember::notice_kind(reason, crate::ember::NoticeKind::Warning, cx)
+                        .mx_5()
+                        .my_3(),
                 )
             })
             .when(allowed_tools_empty && self.zots.tab != ZotTab::Settings, |d| {
@@ -1385,7 +1390,7 @@ impl Desktop {
                     row()
                         .id("zot-no-tools-warning")
                         .mx_5()
-                        .my_1()
+                        .my_3()
                         .gap_2()
                         .items_center()
                         .px_3()
@@ -1434,11 +1439,11 @@ impl Desktop {
                 )
             })
             .when_some(self.zots.error.as_ref(), |d, err| {
-                d.child(crate::ember::notice_kind(
-                    err.clone(),
-                    crate::ember::NoticeKind::Error,
-                    cx,
-                ))
+                d.child(
+                    crate::ember::notice_kind(err.clone(), crate::ember::NoticeKind::Error, cx)
+                        .mx_5()
+                        .my_3(),
+                )
             })
             .child(content)
     }
@@ -2562,21 +2567,32 @@ impl Desktop {
                 )
                 .child(
                     section_card(cx)
-                        .child(caption("Create another Zot or configure global limits", cx))
-                        .child(
-                            control("new-zot-settings", "New Zot…", false, cx)
-                                .disabled(!self.can_create_zot())
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.zots.creating = true;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(task(
-                            "zot-open-automations",
-                            "Manage Automations…",
-                            Command::Visit(Page::Preferences(settings::Section::Automations)),
+                        .child(heading("All Zots"))
+                        .child(caption(
+                            "Limits and schedules for every Zot are in Automations.",
                             cx,
-                        )),
+                        ))
+                        .child(
+                            row()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    control("new-zot-settings", "New Zot…", false, cx)
+                                        .disabled(!self.can_create_zot())
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.zots.creating = true;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(task(
+                                    "zot-open-automations",
+                                    "Manage Automations…",
+                                    Command::Visit(Page::Preferences(
+                                        settings::Section::Automations,
+                                    )),
+                                    cx,
+                                )),
+                        ),
                 )
                 .child(self.zot_tool_settings(agent, cx))
                 .child(self.zot_resource_policy(cx)),
@@ -2588,12 +2604,12 @@ impl Desktop {
         let resources = &self.panel["host_resources"];
         let mut lines = Vec::new();
         lines.push(format!(
-            "Concurrent background runs: {} · per-run timeout: {}s",
+            "Runs at once: {} · Longest run: {} seconds",
             settings["max_concurrent_runs"].as_u64().unwrap_or(1),
             settings["max_run_seconds"].as_u64().unwrap_or(180)
         ));
         lines.push(format!(
-            "Daily runs: {} · daily tokens: {}",
+            "Runs per day: {} · Tokens per day: {}",
             settings["max_daily_runs"].as_u64().unwrap_or(24),
             settings["max_daily_tokens"]
                 .as_u64()
@@ -2602,29 +2618,32 @@ impl Desktop {
         ));
         let mut host_parts = Vec::new();
         if let Some(mb) = settings["min_free_memory_mb"].as_i64() {
-            host_parts.push(format!("min free RAM {:.1} GiB", mb as f64 / 1024.));
+            host_parts.push(format!(
+                "at least {:.1} GiB of memory free",
+                mb as f64 / 1024.
+            ));
         }
         if let Some(mb) = settings["max_background_memory_mb"].as_i64() {
-            host_parts.push(format!("max model {:.1} GiB", mb as f64 / 1024.));
+            host_parts.push(format!("models up to {:.1} GiB", mb as f64 / 1024.));
         }
         if let Some(percent) = settings["max_cpu_load_percent"].as_i64() {
-            host_parts.push(format!("max CPU {percent}%"));
+            host_parts.push(format!("CPU load below {percent}%"));
         }
         if !host_parts.is_empty() {
-            lines.push(format!("Host limits: {}", host_parts.join(" · ")));
+            lines.push(format!("Needs {}", host_parts.join(", ")));
         }
         let mut conditions = Vec::new();
         if settings["idle_only"] == true {
-            conditions.push("only while idle".to_owned());
+            conditions.push("while this host is idle".to_owned());
         }
         if settings["require_ac_power"] == true {
-            conditions.push("requires AC power".to_owned());
+            conditions.push("on AC power".to_owned());
         }
         if let (Some(start), Some(end)) = (
             settings["window_start_hour"].as_u64(),
             settings["window_end_hour"].as_u64(),
         ) {
-            conditions.push(format!("allowed {start:02}:00–{end:02}:00 local"));
+            conditions.push(format!("between {start:02}:00 and {end:02}:00"));
         }
         let timezone = self.panel["system_timezone"]
             .as_str()
@@ -2633,7 +2652,7 @@ impl Desktop {
             .unwrap_or("UTC");
         let offset = self.panel["system_utc_offset"].as_str().unwrap_or_default();
         lines.push(format!(
-            "Scheduling uses host time zone {timezone}{}",
+            "Time zone: {timezone}{}",
             if offset.is_empty() {
                 String::new()
             } else {
@@ -2641,18 +2660,18 @@ impl Desktop {
             }
         ));
         if !conditions.is_empty() {
-            lines.push(format!("Run conditions: {}", conditions.join(", ")));
+            lines.push(format!("Runs only {}", conditions.join(", ")));
         }
         if let Some(available) = resources["available_memory_bytes"].as_u64() {
             lines.push(format!(
-                "Currently {:.1} GiB RAM free",
+                "Memory free now: {:.1} GiB",
                 available as f64 / 1024.0_f64.powi(3)
             ));
         }
         section_card(cx)
-            .child(heading("Resource policy"))
+            .child(heading("Limits"))
             .child(caption(
-                "This Zot shares the host's aggregate background limits; adding agents does not multiply them.",
+                "Shared by every Zot on this host. Change them in Automations.",
                 cx,
             ))
             .children(lines.into_iter().map(|line| caption(line, cx)))
@@ -2798,7 +2817,7 @@ impl Desktop {
         recommended.dedup();
         let catalog = panels::entries(&self.panel["tool_catalog"]);
         section_card(cx)
-            .child(heading("Zot policy"))
+            .child(heading("Tools and memory"))
             .child(caption(
                 "Tool access applies to this Zot’s chat and background reviews, in addition to its own task management tools.",
                 cx,

@@ -694,13 +694,8 @@ impl Desktop {
         if loaded {
             return div()
                 .id(id)
-                .child(
-                    img(url.to_owned())
-                        .max_w_full()
-                        .max_h(px(space::LG * 14.))
-                        .rounded(px(radius::GROUP))
-                        .object_fit(ObjectFit::Contain),
-                );
+                .w_full()
+                .child(crate::ember::image_preview(url.to_owned()));
         }
         let host = reqwest::Url::parse(url)
             .ok()
@@ -736,15 +731,14 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let preview = image.clone();
-        div().id(id).cursor_pointer()
+        div().id(id).w_full().cursor_pointer()
             .on_click(cx.listener(move |view, _, window, cx| {
                 let focus = cx.focus_handle();
                 focus.focus(window, cx);
                 view.chat_media.fullscreen = Some((name.clone(), preview.clone(), focus));
                 cx.notify();
             }))
-            .child(img(image).max_w_full().max_h(px(space::LG * 14.))
-                .rounded(px(radius::CONTROL)).object_fit(ObjectFit::Contain))
+            .child(crate::ember::image_preview(image))
             .test_support()
     }
 

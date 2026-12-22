@@ -135,7 +135,12 @@ pub async fn prepare_messages(
         };
         let mut next_parts = Vec::with_capacity(parts.len());
         for part in parts {
-            if part.get("type").and_then(Value::as_str) != Some("brazier_blob") {
+            let kind = part.get("type").and_then(Value::as_str);
+            if kind == Some("image_url") && earlier && !vision {
+                next_parts.push(left_out_notice("image", "from earlier"));
+                continue;
+            }
+            if kind != Some("brazier_blob") {
                 next_parts.push(part.clone());
                 continue;
             }
@@ -1072,6 +1077,53 @@ mod tests {
         assert_eq!(parts[1]["type"], "image_url");
         let url = parts[1]["image_url"]["url"].as_str().unwrap();
         assert!(url.starts_with("data:image/png;base64,"));
+    }
+
+    #[tokio::test]
+    async fn earlier_inline_images_are_left_out_for_a_model_without_vision() {
+        let dir = tempfile::tempdir().unwrap();
+        for (modalities, expected) in [(vec!["text"], "text"), (vec!["text", "image"], "image_url")]
+        {
+            let caps = ModelCapabilities {
+                input_modalities: modalities.into_iter().map(str::to_owned).collect(),
+                output_modalities: vec!["text".into()],
+                streaming: true,
+                tools: true,
+                reasoning: false,
+                max_context_length: None,
+                reasoning_modes: Vec::new(),
+                harmony: false,
+                audio_input: None,
+                computer_use: false,
+            };
+            let ctx = MediaContext {
+                data_dir: dir.path(),
+                model_caps: &caps,
+                features: PipelineFeatures {
+                    asr: false,
+                    video_preprocess: false,
+                },
+                whisper_binary: None,
+                whisper_model: None,
+                whisper_model_pref: None,
+                whisper_profile: None,
+            };
+            let message = |content: Value| OpenAiMessage {
+                role: "user".into(),
+                content,
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            };
+            let mut messages = vec![
+                message(json!([
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+                ])),
+                message(json!("and now?")),
+            ];
+            prepare_messages(&ctx, &mut messages, None).await.unwrap();
+            assert_eq!(messages[0].content[0]["type"], expected);
+        }
     }
 
     #[tokio::test]

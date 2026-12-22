@@ -8,17 +8,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
 
 const SITE: &str = "https://pirateface.co";
 const INDEX: &str = "pirateface/magnet-index";
 const MAX_METADATA: usize = 32 * 1024 * 1024;
+/// Pirate Face publishes a new index about once a week.
+const INDEX_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const INDEX_RETRY_INTERVAL: Duration = Duration::from_secs(30 * 60);
+/// A live torrent that gains nothing for this long has nobody useful to talk to.
+const STALL_AFTER: Duration = Duration::from_secs(90);
+/// How long to ask peers for a torrent file Pirate Face has not stored.
+const PEER_METADATA_TIMEOUT: Duration = Duration::from_secs(10);
 pub mod ranking;
+pub mod versions;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
@@ -79,6 +87,9 @@ pub struct Listing {
     pub seeders: Option<u64>,
     pub leechers: Option<u64>,
     pub hf: Option<bool>,
+    /// Pirate Face's id for this torrent among the repository's `quants`.
+    #[serde(default)]
+    pub quant: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -101,6 +112,17 @@ struct Saved {
     jobs: BTreeMap<String, Job>,
 }
 
+#[derive(Default)]
+struct IndexState {
+    /// A listing lookup or torrent start is in flight.
+    starting: bool,
+    error: Option<String>,
+    checked_at: Option<u64>,
+    /// Newest build Pirate Face advertises, whether or not it is downloaded.
+    latest: Option<String>,
+    next_check: Option<Instant>,
+}
+
 pub struct Client {
     root: PathBuf,
     reserve_bytes: u64,
@@ -109,9 +131,14 @@ pub struct Client {
     saved: Mutex<Saved>,
     mutation: Mutex<()>,
     pub catalogue: Mutex<Catalogue>,
-    pub updating: Mutex<bool>,
-    pub index_error: Mutex<Option<String>>,
+    index: Mutex<IndexState>,
     fallbacks: Mutex<HashMap<String, Arc<crate::active_downloads::StopFlag>>>,
+    /// Bytes on disk and wanted while HTTP replaces the swarm for a torrent.
+    fallback_progress: std::sync::Mutex<HashMap<String, (u64, u64)>>,
+    /// Torrents already switched to HTTP automatically, so a failure is not retried in a loop.
+    fallback_tried: Mutex<HashSet<String>>,
+    /// Last byte count per unfinished torrent, and when it last changed.
+    progress: Mutex<HashMap<String, (u64, Instant)>>,
 }
 
 type Clients = Mutex<HashMap<PathBuf, Arc<Client>>>;
@@ -151,9 +178,15 @@ pub async fn client(data_dir: &Path) -> anyhow::Result<Arc<Client>> {
         saved: Mutex::new(saved),
         mutation: Mutex::new(()),
         catalogue: Mutex::new(catalogue),
-        updating: Mutex::new(false),
-        index_error: Mutex::new(None),
+        index: Mutex::new(IndexState {
+            // Let restored torrents settle before asking for a newer index.
+            next_check: Some(Instant::now() + Duration::from_secs(20)),
+            ..Default::default()
+        }),
         fallbacks: Mutex::default(),
+        fallback_progress: Default::default(),
+        fallback_tried: Mutex::default(),
+        progress: Mutex::default(),
     });
     clients.insert(data_dir.to_owned(), client.clone());
     let worker = client.clone();
@@ -176,6 +209,7 @@ pub async fn client(data_dir: &Path) -> anyhow::Result<Arc<Client>> {
             if let Err(error) = worker.tick().await {
                 tracing::warn!(%error, "Pirate Face maintenance");
             }
+            worker.check_index_when_due().await;
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     });
@@ -527,15 +561,18 @@ impl Client {
         if let Ok(bytes) = tokio::fs::read(&path).await {
             return Ok(bytes);
         }
-        let route = listing
-            .torrent
-            .as_deref()
-            .context("torrent metadata unavailable; try again when Pirate Face is online")?;
-        ensure!(
-            route == format!("/api/torrents/{}.torrent", listing.infohash),
-            "untrusted torrent metadata URL"
-        );
-        let bytes = self.bounded(&format!("{SITE}{route}")).await?;
+        let bytes = match listing.torrent.as_deref() {
+            Some(route) => {
+                ensure!(
+                    route == format!("/api/torrents/{}.torrent", listing.infohash),
+                    "untrusted torrent metadata URL"
+                );
+                self.bounded(&format!("{SITE}{route}")).await?
+            }
+            // Pirate Face does not hold every torrent file; anyone sharing the
+            // model does. The hash below proves it is the right one.
+            None => self.metadata_from_peers(listing).await?,
+        };
         let parsed = librqbit::torrent_from_bytes(&bytes)?;
         ensure!(
             parsed.info_hash.as_string() == listing.infohash,
@@ -543,6 +580,29 @@ impl Client {
         );
         persistence::write(&path, &bytes, "torrent metadata").await?;
         Ok(bytes)
+    }
+
+    async fn metadata_from_peers(&self, listing: &Listing) -> anyhow::Result<Vec<u8>> {
+        const NOBODY: &str = "Nobody is sharing this model right now.";
+        let added = self.api.session().add_torrent(
+            AddTorrent::from_url(&listing.magnet),
+            Some(AddTorrentOptions {
+                list_only: true,
+                ..Default::default()
+            }),
+        );
+        let response = tokio::time::timeout(PEER_METADATA_TIMEOUT, added)
+            .await
+            .context(NOBODY)?
+            .context(NOBODY)?;
+        let librqbit::AddTorrentResponse::ListOnly(found) = response else {
+            anyhow::bail!("this model is already being downloaded");
+        };
+        ensure!(
+            found.torrent_bytes.len() <= MAX_METADATA,
+            "torrent metadata is too large"
+        );
+        Ok(found.torrent_bytes.to_vec())
     }
 
     /// Listing metadata only: does not download payload or expose incomplete models.
@@ -754,13 +814,22 @@ impl Client {
         } else {
             size
         };
+        // The index is tens of megabytes; it does not need a model-sized reserve.
+        let reserve = if job.engine == "index" {
+            self.reserve_bytes.min(1024 * 1024 * 1024)
+        } else {
+            self.reserve_bytes
+        };
+        let needed = size
+            .saturating_sub(allocated)
+            .saturating_add(install_space)
+            .saturating_add(reserve);
         ensure!(
-            available
-                >= size
-                    .saturating_sub(allocated)
-                    .saturating_add(install_space)
-                    .saturating_add(self.reserve_bytes),
-            "not enough disk space (20 GiB reserve and installation copy required)"
+            available >= needed,
+            "Not enough free disk space: this needs {:.0} GB free, including the installed copy and a {:.0} GB reserve, and {:.0} GB is free.",
+            needed as f64 / 1e9,
+            reserve as f64 / 1e9,
+            available as f64 / 1e9,
         );
         let seeding = self.saved.lock().await.settings.seeding_enabled;
         self.api
@@ -799,25 +868,68 @@ impl Client {
         Ok(())
     }
 
+    /// Look for a newer index now. Finding none is success, not an error.
     pub async fn update_index(self: &Arc<Self>) -> anyhow::Result<()> {
         self.require_seeding_choice().await?;
-        let mut updating = self.updating.lock().await;
-        ensure!(!*updating, "index update already in progress");
-        *updating = true;
-        *self.index_error.lock().await = None;
-        let client = self.clone();
-        tokio::spawn(async move {
-            let result = client.start_index().await;
-            if let Err(error) = result {
-                *client.index_error.lock().await = Some(format!("{error:#}"));
-                *client.updating.lock().await = false;
-            }
-        });
+        self.check_index(true).await;
         Ok(())
     }
 
-    async fn start_index(self: &Arc<Self>) -> anyhow::Result<()> {
-        let listing = self.lookup(INDEX, None).await?;
+    /// Keep a list the user already downloaded current. Never fetches a first
+    /// list, or joins a swarm, before the user has asked for it.
+    async fn check_index_when_due(self: &Arc<Self>) {
+        if self.saved.lock().await.settings.seeding_enabled.is_none()
+            || self.catalogue.lock().await.build.is_none()
+            || self
+                .index
+                .lock()
+                .await
+                .next_check
+                .is_some_and(|at| at > Instant::now())
+        {
+            return;
+        }
+        self.check_index(false).await;
+    }
+
+    async fn check_index(self: &Arc<Self>, manual: bool) {
+        {
+            let mut index = self.index.lock().await;
+            index.next_check = Some(Instant::now() + INDEX_CHECK_INTERVAL);
+            if index.starting {
+                return;
+            }
+            index.starting = true;
+            if manual {
+                index.error = None;
+            }
+        }
+        let client = self.clone();
+        tokio::spawn(async move {
+            let result = match client.lookup(INDEX, None).await {
+                Ok(listing) => client.adopt_index(listing, manual).await,
+                Err(error) => Err(error),
+            };
+            let mut index = client.index.lock().await;
+            index.starting = false;
+            match result {
+                Ok(()) => {
+                    index.checked_at = Some(now());
+                    index.error = None;
+                }
+                Err(error) if manual => index.error = Some(format!("{error:#}")),
+                Err(error) => {
+                    // Offline is normal for a background check: keep the list we have.
+                    tracing::warn!(error = %format!("{error:#}"), "check for a newer Pirate Face index");
+                    index.next_check = Some(Instant::now() + INDEX_RETRY_INTERVAL);
+                }
+            }
+        });
+    }
+
+    /// Start downloading an advertised index unless it is already installed.
+    /// `restart` reconnects one that is already in progress.
+    async fn adopt_index(self: &Arc<Self>, listing: Listing, restart: bool) -> anyhow::Result<()> {
         let hash = listing.infohash.clone();
         let files = listing
             .files
@@ -830,8 +942,27 @@ impl Client {
                 .all(|path| path == "LICENSE" || shard_name(path).is_some()),
             "unsupported index format"
         );
+        let latest = files
+            .iter()
+            .filter_map(|path| shard_name(path).map(|(date, _)| date.to_owned()))
+            .max();
+        ensure!(latest.is_some(), "index contains no dated shards");
+        self.index.lock().await.latest = latest.clone();
         let _guard = self.mutation.lock().await;
-        let mut job = Job {
+        let jobs = self.saved.lock().await.jobs.clone();
+        if let Some(job) = jobs.get(&hash) {
+            if job.installed && job.error.is_none() && self.catalogue.lock().await.build == latest {
+                return Ok(());
+            }
+            let downloading = !job.installed && !job.paused && job.error.is_none();
+            if downloading && !restart && self.api.session().get(id(&hash)?).is_some() {
+                return Ok(());
+            }
+        }
+        if self.api.session().get(id(&hash)?).is_some() {
+            self.api.api_torrent_action_forget(id(&hash)?).await?;
+        }
+        let job = Job {
             listing,
             files,
             engine: "index".into(),
@@ -840,21 +971,152 @@ impl Client {
             installed: false,
             error: None,
         };
-        if self.api.session().get(id(&hash)?).is_some() {
-            self.api.api_torrent_action_start(id(&hash)?).await?;
-        } else {
-            self.restore(&hash, &job).await?;
+        // Weekly shards never change, so most of a new index is already here.
+        for old in jobs
+            .iter()
+            .filter(|(old, job)| job.engine == "index" && **old != hash)
+            .map(|(old, _)| old)
+        {
+            if let Err(error) = self.reuse_index_shards(old, &hash, &job).await {
+                tracing::warn!(%error, "reuse Pirate Face index shards");
+            }
         }
-        job.installed = false;
+        // A half-finished older build will never be wanted again.
+        for (old, _) in jobs
+            .iter()
+            .filter(|(old, job)| job.engine == "index" && !job.installed && **old != hash)
+        {
+            self.discard_index(old).await?;
+        }
+        self.restore(&hash, &job).await?;
+        self.progress.lock().await.remove(&hash);
         let mut saved = self.saved.lock().await;
         saved.jobs.insert(hash, job);
         self.persist(&saved).await
+    }
+
+    /// Copy shards whose published checksum matches from one index to another.
+    async fn reuse_index_shards(&self, old: &str, new: &str, job: &Job) -> anyhow::Result<()> {
+        let (from, to) = (
+            self.root.join("data").join(old),
+            self.root.join("data").join(new),
+        );
+        let listing = self
+            .api
+            .api_add_torrent(
+                AddTorrent::from_bytes(self.metadata(&job.listing).await?),
+                Some(AddTorrentOptions {
+                    list_only: true,
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        for file in listing.details.files.unwrap_or_default() {
+            safe_path(&file.name)?;
+            let path = repo_path(&file.name, &job.listing);
+            let Some(expected) = job.listing.files.iter().find(|f| f.path == path) else {
+                continue;
+            };
+            let (source, target) = (from.join(&file.name), to.join(&file.name));
+            if target.exists()
+                || !tokio::fs::metadata(&source)
+                    .await
+                    .is_ok_and(|m| m.is_file() && m.len() == file.length)
+                || !digest_file(source.clone())
+                    .await?
+                    .eq_ignore_ascii_case(&expected.sha256)
+            {
+                continue;
+            }
+            tokio::fs::create_dir_all(target.parent().context("shard has no parent")?).await?;
+            tokio::fs::copy(source, target).await?;
+        }
+        Ok(())
+    }
+
+    /// Forget a superseded index and delete its shards. Caller holds mutation.
+    async fn discard_index(&self, hash: &str) -> anyhow::Result<()> {
+        let torrent = id(hash)?;
+        if self.api.session().get(torrent).is_some() {
+            self.api.api_torrent_action_forget(id(hash)?).await?;
+        }
+        {
+            let mut saved = self.saved.lock().await;
+            ensure!(
+                saved.jobs.get(hash).is_none_or(|job| job.engine == "index"),
+                "only an index can be discarded"
+            );
+            saved.jobs.remove(hash);
+            self.persist(&saved).await?;
+        }
+        self.progress.lock().await.remove(hash);
+        for result in [
+            tokio::fs::remove_dir_all(self.root.join("data").join(hash)).await,
+            tokio::fs::remove_file(self.root.join("metadata").join(format!("{hash}.torrent")))
+                .await,
+        ] {
+            if let Err(error) = result
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(%error, "remove superseded Pirate Face index");
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn index_status(&self) -> anyhow::Result<Value> {
+        let pending = self
+            .saved
+            .lock()
+            .await
+            .jobs
+            .iter()
+            .find(|(_, job)| {
+                job.engine == "index" && !job.installed && !job.paused && job.error.is_none()
+            })
+            .map(|(hash, _)| hash.clone());
+        let (mut done, mut total) = (0, 0);
+        if let Some(hash) = &pending
+            && let Ok(stats) = self.api.api_stats_v1(id(hash)?)
+        {
+            (done, total) = (stats.progress_bytes, stats.total_bytes);
+        }
+        let stalled = match &pending {
+            Some(hash) => self.stalled(hash).await,
+            None => false,
+        };
+        let index = self.index.lock().await;
+        Ok(json!({
+            "updating": index.starting || pending.is_some(),
+            "stalled": stalled,
+            "error": index.error,
+            "checked_at": index.checked_at,
+            "latest_build": index.latest,
+            "progress_bytes": done,
+            "total_bytes": total,
+        }))
+    }
+
+    async fn stalled(&self, hash: &str) -> bool {
+        self.progress
+            .lock()
+            .await
+            .get(hash)
+            .is_some_and(|(_, since)| since.elapsed() >= STALL_AFTER)
     }
 
     pub async fn snapshot(&self) -> anyhow::Result<Value> {
         let saved = self.saved.lock().await;
         let mut torrents = Vec::new();
         for (hash, job) in &saved.jobs {
+            let fallback = self.fallbacks.lock().await.contains_key(hash);
+            let http_progress = self
+                .fallback_progress
+                .lock()
+                .expect("fallback progress lock")
+                .get(hash)
+                .copied()
+                .filter(|_| fallback);
             let stats = self.api.api_stats_v1(id(hash)?).ok();
             let mut details = self.api.api_torrent_details(id(hash)?).ok();
             if let Some(details) = details.as_mut() {
@@ -866,7 +1128,10 @@ impl Client {
                 json!({ "hash": hash, "repo": job.listing.repo, "revision": job.listing.revision,
                 "engine": job.engine, "installed": job.installed, "error": job.error,
                 "stats": stats, "details": details, "selected": job.files, "seed_paused": job.seed_paused,
-                "http_fallback": self.fallbacks.lock().await.contains_key(hash) }),
+                "paused": job.paused, "stalled": self.stalled(hash).await,
+                "http_available": http_source(job),
+                "http_progress": http_progress.map(|(done, total)| json!({"done": done, "total": total})),
+                "http_fallback": fallback }),
             );
         }
         Ok(json!({ "torrents": torrents, "settings": saved.settings }))
@@ -884,7 +1149,7 @@ impl Client {
         if let Some(flag) = self.fallbacks.lock().await.get(hash) {
             ensure!(
                 matches!(action, "pause" | "remove"),
-                "pause the HTTP fallback before changing this torrent"
+                "Pause the Hugging Face download first."
             );
             flag.request(crate::active_downloads::StopReason::Pause);
         }
@@ -961,16 +1226,13 @@ impl Client {
                 let mut saved = self.saved.lock().await;
                 saved.jobs.remove(hash);
                 self.persist(&saved).await?;
-                if job.engine == "index" {
-                    *self.updating.lock().await = false;
-                }
+                self.progress.lock().await.remove(hash);
                 return Ok(());
             }
             _ => anyhow::bail!("unknown torrent action"),
         }
-        if job.engine == "index" && action == "pause" {
-            *self.updating.lock().await = false;
-        }
+        self.progress.lock().await.remove(hash);
+        self.fallback_tried.lock().await.remove(hash);
         let mut saved = self.saved.lock().await;
         saved.jobs.insert(hash.into(), job);
         self.persist(&saved).await
@@ -981,7 +1243,7 @@ impl Client {
         self.require_seeding_choice().await?;
         ensure!(
             !self.fallbacks.lock().await.contains_key(hash),
-            "HTTP fallback is already running"
+            "This is already downloading from Hugging Face."
         );
         let mut job = self
             .saved
@@ -992,14 +1254,8 @@ impl Client {
             .cloned()
             .context("torrent not found")?;
         ensure!(
-            job.listing.hf != Some(false) && job.engine != "index",
-            "this torrent has no Hugging Face source"
-        );
-        ensure!(
-            job.files
-                .iter()
-                .all(|path| job.listing.files.iter().any(|f| &f.path == path)),
-            "HTTP fallback requires published SHA-256 checksums"
+            http_source(&job),
+            "This torrent has no verified Hugging Face copy to download instead."
         );
         // Forget before writing: the engine must recheck every piece after HTTP
         // fills missing files, and must not read or write those files concurrently.
@@ -1027,7 +1283,9 @@ impl Client {
             if let Some(mut current) = current
                 && !flag.should_stop()
             {
-                current.error = result.err().map(|e| format!("HTTP fallback: {e:#}"));
+                current.error = result
+                    .err()
+                    .map(|e| format!("Hugging Face download: {e:#}"));
                 current.paused = current.error.is_some();
                 current.installed = false;
                 if let Err(error) = client.restore(&hash, &current).await {
@@ -1041,6 +1299,12 @@ impl Client {
                 }
             }
             client.fallbacks.lock().await.remove(&hash);
+            client.progress.lock().await.remove(&hash);
+            client
+                .fallback_progress
+                .lock()
+                .expect("fallback progress lock")
+                .remove(&hash);
         });
         Ok(())
     }
@@ -1069,7 +1333,21 @@ impl Client {
             .read_timeout(Duration::from_secs(120))
             .build()?;
         let output = self.root.join("data").join(hash);
-        for file in listing.details.files.unwrap_or_default() {
+        let files = listing.details.files.unwrap_or_default();
+        let total = files
+            .iter()
+            .filter(|file| job.files.contains(&repo_path(&file.name, &job.listing)))
+            .map(|file| file.length)
+            .sum::<u64>();
+        let mut complete = 0u64;
+        let report = |done: u64| {
+            self.fallback_progress
+                .lock()
+                .expect("fallback progress lock")
+                .insert(hash.to_owned(), (done, total));
+        };
+        report(0);
+        for file in files {
             let path = repo_path(&file.name, &job.listing);
             if !job.files.contains(&path) {
                 continue;
@@ -1089,11 +1367,13 @@ impl Client {
                     .await?
                     .eq_ignore_ascii_case(&expected.sha256)
             {
+                complete += file.length;
+                report(complete);
                 continue;
             }
             ensure!(
                 fs2::available_space(&self.root)? >= file.length.saturating_add(self.reserve_bytes),
-                "not enough disk space for HTTP fallback"
+                "Not enough disk space to download this from Hugging Face."
             );
             let mut url = reqwest::Url::parse(&format!(
                 "https://huggingface.co/{}/resolve/{}/",
@@ -1129,6 +1409,7 @@ impl Client {
                 dest.write_all(&chunk).await?;
                 digest.update(&chunk);
                 written += chunk.len() as u64;
+                report(complete + written);
                 if let Some(bps) = self.api.session().ratelimits.get_download_bps() {
                     let delay = Duration::from_secs_f64(chunk.len() as f64 / bps.get() as f64);
                     tokio::select! {
@@ -1147,11 +1428,28 @@ impl Client {
             ensure!(!flag.should_stop(), "paused");
             tokio::fs::create_dir_all(target.parent().context("file has no parent")?).await?;
             tokio::fs::rename(&temporary, target).await?;
+            complete += file.length;
         }
         Ok(())
     }
 
     async fn tick(self: &Arc<Self>) -> anyhow::Result<()> {
+        let stalled = self.maintain().await?;
+        // Nobody is sharing these. The same verified files are on Hugging Face.
+        for hash in stalled {
+            if self.fallback_tried.lock().await.insert(hash.clone())
+                && let Err(error) = self.start_fallback(&hash).await
+            {
+                tracing::warn!(error = %format!("{error:#}"), "switch stalled torrent to HTTP");
+            }
+        }
+        Ok(())
+    }
+
+    /// Install finished torrents and apply sharing rules. Returns the stalled
+    /// model downloads that can be completed over HTTP.
+    async fn maintain(self: &Arc<Self>) -> anyhow::Result<Vec<String>> {
+        let mut stalled = Vec::new();
         let _guard = self.mutation.lock().await;
         let jobs = self.saved.lock().await.jobs.clone();
         for (hash, mut job) in jobs {
@@ -1162,8 +1460,7 @@ impl Client {
                 if job.error.as_ref() != Some(error) {
                     job.error = Some(error.clone());
                     if job.engine == "index" {
-                        *self.index_error.lock().await = Some(error.clone());
-                        *self.updating.lock().await = false;
+                        self.index.lock().await.error = Some(error.clone());
                     }
                     let mut saved = self.saved.lock().await;
                     saved.jobs.insert(hash.clone(), job);
@@ -1171,7 +1468,29 @@ impl Client {
                 }
                 continue;
             }
-            if !stats.finished || job.paused {
+            if !stats.finished {
+                // Checking existing files is not a stall; only a live swarm counts.
+                if job.paused || stats.state.to_string() != "live" {
+                    self.progress.lock().await.remove(&hash);
+                } else {
+                    let since = {
+                        let mut progress = self.progress.lock().await;
+                        let seen = progress
+                            .entry(hash.clone())
+                            .or_insert((stats.progress_bytes, Instant::now()));
+                        if seen.0 != stats.progress_bytes {
+                            *seen = (stats.progress_bytes, Instant::now());
+                        }
+                        seen.1
+                    };
+                    if since.elapsed() >= STALL_AFTER && http_source(&job) {
+                        stalled.push(hash);
+                    }
+                }
+                continue;
+            }
+            self.progress.lock().await.remove(&hash);
+            if job.paused {
                 continue;
             }
             if !job.installed && job.error.is_none() {
@@ -1184,16 +1503,30 @@ impl Client {
                         job.paused = true;
                         let _ = self.api.api_torrent_action_pause(id(&hash)?).await;
                         if job.engine == "index" {
-                            *self.index_error.lock().await = Some(message);
+                            self.index.lock().await.error = Some(message);
                         }
                     }
                 }
-                if job.engine == "index" {
-                    *self.updating.lock().await = false;
+                {
+                    let mut saved = self.saved.lock().await;
+                    saved.jobs.insert(hash.clone(), job.clone());
+                    self.persist(&saved).await?;
                 }
-                let mut saved = self.saved.lock().await;
-                saved.jobs.insert(hash.clone(), job.clone());
-                self.persist(&saved).await?;
+                if job.engine == "index" && job.installed {
+                    self.index.lock().await.error = None;
+                    let old = self
+                        .saved
+                        .lock()
+                        .await
+                        .jobs
+                        .iter()
+                        .filter(|(old, job)| job.engine == "index" && **old != hash)
+                        .map(|(old, _)| old.clone())
+                        .collect::<Vec<_>>();
+                    for old in old {
+                        self.discard_index(&old).await?;
+                    }
+                }
             }
             let ratio = self.saved.lock().await.settings.seed_ratio;
             if ratio > 0.0
@@ -1209,7 +1542,7 @@ impl Client {
             }
         }
         self.apply_seeding_policy().await?;
-        Ok(())
+        Ok(stalled)
     }
 
     async fn finish(&self, hash: &str, job: &Job) -> anyhow::Result<()> {
@@ -1291,6 +1624,16 @@ impl Client {
     }
 }
 
+/// Whether every wanted file can be fetched from Hugging Face and verified.
+fn http_source(job: &Job) -> bool {
+    job.listing.hf != Some(false)
+        && job.engine != "index"
+        && job
+            .files
+            .iter()
+            .all(|path| job.listing.files.iter().any(|f| &f.path == path))
+}
+
 async fn digest_file(input: PathBuf) -> anyhow::Result<String> {
     tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
         use std::io::Read;
@@ -1348,9 +1691,11 @@ mod tests {
             http: reqwest::Client::new(),
             api: Api::new(session, None),
             mutation: Mutex::new(()),
-            updating: Mutex::new(false),
-            index_error: Mutex::new(None),
+            index: Mutex::default(),
             fallbacks: Mutex::default(),
+            fallback_progress: Default::default(),
+            fallback_tried: Mutex::default(),
+            progress: Mutex::default(),
         })
     }
 
@@ -1398,6 +1743,7 @@ mod tests {
             seeders: None,
             leechers: None,
             hf: Some(true),
+            quant: None,
         };
         (dir, client, listing)
     }
@@ -1586,6 +1932,156 @@ mod tests {
         assert!(client.saved.lock().await.jobs.is_empty());
         client.api.session().stop().await;
     }
+
+    async fn index_fixture(client: &Client, shards: &[(&str, String)]) -> Listing {
+        let source = client.root.join("published").join("magnet-index");
+        let _ = tokio::fs::remove_dir_all(&source).await;
+        tokio::fs::create_dir_all(source.join("shards"))
+            .await
+            .unwrap();
+        for (path, text) in shards {
+            tokio::fs::write(source.join(path), text).await.unwrap();
+        }
+        let torrent = librqbit::create_torrent(
+            &source,
+            Default::default(),
+            &librqbit::spawn_utils::BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+        let hash = torrent.info_hash().as_string();
+        persistence::write(
+            &client.root.join("metadata").join(format!("{hash}.torrent")),
+            &torrent.as_bytes().unwrap(),
+            "fixture",
+        )
+        .await
+        .unwrap();
+        Listing {
+            repo: INDEX.into(),
+            revision: "a".repeat(40),
+            infohash: hash.clone(),
+            magnet: magnet(&hash),
+            torrent: None,
+            files: shards
+                .iter()
+                .map(|(path, text)| ManifestFile {
+                    path: (*path).into(),
+                    sha256: hex::encode(Sha256::digest(text)),
+                })
+                .collect(),
+            quants: vec![],
+            seeders: Some(0),
+            leechers: None,
+            hf: Some(false),
+            quant: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn index_updates_reuse_shards_replace_old_builds_and_accept_no_change() {
+        let (_dir, client, _) = fixture().await;
+        let first = ("shards/2026-11-09.txt", magnet(&"b".repeat(40)));
+        let old = index_fixture(&client, std::slice::from_ref(&first)).await;
+        let old_data = client.root.join("data").join(&old.infohash);
+        // Everything needed is already on disk, as after a finished download.
+        tokio::fs::create_dir_all(old_data.join("shards"))
+            .await
+            .unwrap();
+        tokio::fs::write(old_data.join(first.0), &first.1)
+            .await
+            .unwrap();
+        let finish = async |hash: &str| {
+            let handle = client.api.session().get(id(hash).unwrap()).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), handle.wait_until_completed())
+                .await
+                .unwrap()
+                .unwrap();
+            client.tick().await.unwrap();
+        };
+        client.adopt_index(old.clone(), true).await.unwrap();
+        finish(&old.infohash).await;
+        assert_eq!(
+            client.catalogue.lock().await.build.as_deref(),
+            Some("2026-11-09")
+        );
+        // The same build again is "up to date", even while it is being shared.
+        client.adopt_index(old.clone(), true).await.unwrap();
+        let status = client.index_status().await.unwrap();
+        assert_eq!(status["updating"], false);
+        assert_eq!(status["error"], Value::Null);
+
+        let second = ("shards/2026-11-16.txt", magnet(&"c".repeat(40)));
+        let new = index_fixture(&client, &[first.clone(), second.clone()]).await;
+        client.adopt_index(new.clone(), false).await.unwrap();
+        let new_data = client.root.join("data").join(&new.infohash);
+        assert_eq!(
+            tokio::fs::read_to_string(new_data.join(first.0))
+                .await
+                .unwrap(),
+            first.1
+        );
+        // The old list stays usable, and is still shared, until the new one is complete.
+        let status = client.index_status().await.unwrap();
+        assert_eq!(status["updating"], true);
+        assert_eq!(status["latest_build"], "2026-11-16");
+        assert!(old_data.exists());
+        assert!(client.saved.lock().await.jobs[&old.infohash].installed);
+
+        client
+            .api
+            .api_torrent_action_forget(id(&new.infohash).unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(new_data.join(second.0), &second.1)
+            .await
+            .unwrap();
+        client.adopt_index(new.clone(), true).await.unwrap();
+        finish(&new.infohash).await;
+        assert_eq!(client.catalogue.lock().await.models.len(), 1);
+        assert_eq!(
+            client.catalogue.lock().await.build.as_deref(),
+            Some("2026-11-16")
+        );
+        assert!(!old_data.exists());
+        assert!(!client.saved.lock().await.jobs.contains_key(&old.infohash));
+        client.api.session().stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_swarm_without_progress_is_reported_as_stalled() {
+        let (_dir, client, _) = fixture().await;
+        let shard = ("shards/2026-11-09.txt", magnet(&"b".repeat(40)));
+        let listing = index_fixture(&client, &[shard]).await;
+        client.adopt_index(listing.clone(), true).await.unwrap();
+        let handle = client
+            .api
+            .session()
+            .get(id(&listing.infohash).unwrap())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle.wait_until_initialized())
+            .await
+            .unwrap()
+            .unwrap();
+        client.tick().await.unwrap();
+        assert_eq!(client.index_status().await.unwrap()["stalled"], false);
+        let long_ago = Instant::now().checked_sub(STALL_AFTER).unwrap();
+        client
+            .progress
+            .lock()
+            .await
+            .get_mut(&listing.infohash)
+            .unwrap()
+            .1 = long_ago;
+        client.tick().await.unwrap();
+        let status = client.index_status().await.unwrap();
+        assert_eq!(status["stalled"], true);
+        assert_eq!(status["updating"], true);
+        // The index has no HTTP copy, so it keeps waiting rather than switching.
+        assert!(client.fallbacks.lock().await.is_empty());
+        client.api.session().stop().await;
+    }
+
     fn magnet(hash: &str) -> String {
         format!(
             "magnet:?xt=urn:btih:{hash}&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2Fowner%2Fmodel%2F{}%2F",

@@ -466,6 +466,40 @@ fn titles_reject_leaked_reasoning() {
     assert_eq!(clean_title(""), None);
 }
 
+/// The question and final answer of a chat's first turn. Tool calls and their
+/// results sit between the two, so the turn can be longer than two messages.
+pub(crate) fn first_exchange(messages: &[Value]) -> Option<(&Value, &Value)> {
+    let [user, rest @ ..] = messages else {
+        return None;
+    };
+    let answer = rest.last()?;
+    (user["role"] == "user"
+        && rest.iter().all(|message| message["role"] != "user")
+        && answer["role"] == "assistant"
+        && !text(&answer["content"]).trim().is_empty())
+    .then_some((user, answer))
+}
+
+#[test]
+fn a_first_reply_that_used_tools_can_still_be_titled() {
+    let user = json!({"role":"user","content":"What is 2 * 3?"});
+    let call = json!({"role":"assistant","content":"","tool_calls":[{"id":"1"}]});
+    let result = json!({"role":"tool","content":"6"});
+    let answer = json!({"role":"assistant","content":"It is 6."});
+    let plain = [user.clone(), answer.clone()];
+    assert_eq!(first_exchange(&plain), Some((&user, &answer)));
+    let tools = [user.clone(), call.clone(), result, answer.clone()];
+    assert_eq!(first_exchange(&tools), Some((&user, &answer)));
+    // Unfinished turns and later turns keep the title they have.
+    assert_eq!(first_exchange(&[user.clone(), call]), None);
+    assert_eq!(
+        first_exchange(&[user.clone(), answer.clone(), user.clone(), answer]),
+        None
+    );
+    assert_eq!(first_exchange(&[user]), None);
+    assert_eq!(first_exchange(&[]), None);
+}
+
 async fn generate_title(
     api: &Daemon,
     id: &str,
@@ -1962,11 +1996,11 @@ async fn run_stream_job(
 }
 
 fn conversation_title(prompt: &str) -> String {
-    let trimmed = prompt.trim();
-    if trimmed.is_empty() {
+    let title = crate::foundation::short_title(prompt, 60);
+    if title.is_empty() {
         "New conversation".into()
     } else {
-        trimmed.chars().take(60).collect()
+        title
     }
 }
 
@@ -2689,9 +2723,9 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                 refresh(candidate, &events).await?;
                 let data = crate::workspace::visit(candidate, &Page::Support).await?;
                 let message = if owned {
-                    "Restarted the local daemon."
+                    "Restarted the Brazier service."
                 } else {
-                    "Reconnected to the local daemon."
+                    "Reconnected to the Brazier service."
                 };
                 events.unbounded_send(Event::Panel(Page::Support, data, message.into()))?;
                 return Ok(());
