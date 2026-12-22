@@ -1737,7 +1737,7 @@ impl Desktop {
                         .children(q.iter().enumerate().map(|(index, (token, prompt))| {
                             let token = *token;
                             let session = id.clone();
-                            div().child(prompt.clone()).when_some(live_run.clone(), |row, run| {
+                            div().flex().flex_col().gap(px(space::SM)).items_start().child(prompt.clone()).when_some(live_run.clone(), |row, run| {
                                 row.child(control(("send-queued", index), "Stop and send now", false, cx)
                                     .disabled(self.busy || self.queued_in_flight.contains_key(id) || self.paused_queues.contains(id))
                                     .on_click(cx.listener(move |v, _, _, cx| {

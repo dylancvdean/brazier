@@ -285,7 +285,7 @@ pub fn fields(section: Section) -> &'static [Field] {
             Input(
                 "description",
                 "When to use it",
-                Required("What the skill does and which tasks call for it"),
+                Required("e.g. Writing release notes"),
             ),
             Multiline("instructions", "Instructions"),
         ],
@@ -462,9 +462,7 @@ pub fn help(key: &str) -> Option<&'static str> {
         "brave_api_key" => Some("Leave blank to keep the saved key."),
         "web_safesearch" => Some("Filter level applied to web search results."),
         "web_search_region" => Some("Search locale such as us-en, de-de or wt-wt for worldwide."),
-        "id" => {
-            Some("Unique lowercase identifier used in model IDs. Letters, digits, - and _ only.")
-        }
+        "id" => Some("A unique name in lowercase letters, digits, - and _."),
         "label" => Some("Friendly name shown in lists. Defaults to the connection ID."),
         "base_url" => Some(
             "OpenAI-compatible base URL, for example http://127.0.0.1:8080/v1. HTTPS is recommended; plain HTTP sends credentials unencrypted.",
