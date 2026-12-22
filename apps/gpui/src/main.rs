@@ -2296,6 +2296,20 @@ impl Desktop {
             "approval-resolved" => {
                 self.set_agent_session_status(session, "running");
             }
+            "question-asked" if self.page != Page::Agent(session.to_owned()) => {
+                self.agent_background_outcome = Some(format!(
+                    "Background task is asking: {}",
+                    text(&event["question"])
+                ));
+            }
+            // The run read a queued message, so it is no longer waiting.
+            "message-committed" => {
+                if let Some(id) = event["message"]["steerId"].as_str()
+                    && let Some(queue) = self.followups.get_mut(session)
+                {
+                    queue.retain(|(token, _)| token.to_string() != id);
+                }
+            }
             "run-completed" | "run-failed" | "run-cancelled" | "run-interrupted" => {
                 let status = match kind.as_str() {
                     "run-completed" => "completed",
@@ -2469,6 +2483,11 @@ impl Desktop {
                     }
                 }
             }
+            "question-asked" => {
+                self.panel["pending_question"] = event.clone();
+                self.agent_progress = None;
+            }
+            "question-answered" => self.panel["pending_question"] = Value::Null,
             "approval-reviewed" => {
                 let approval_id = text(&event["approvalId"]);
                 if !approval_id.is_empty() {

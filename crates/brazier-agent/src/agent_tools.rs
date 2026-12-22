@@ -113,6 +113,7 @@ fn label(name: &str) -> &'static str {
         "process_list" => "Processes",
         "code_symbols" => "Symbols",
         "request_permission" => "Request access",
+        "ask_user" => "Question",
         "spawn_subagent" => "Spawn subagent",
         "send_message" => "Message subagent",
         "wait_agent" => "Wait for subagents",
@@ -173,7 +174,7 @@ pub const PI_LS_DEFAULT_LIMIT: usize = 500;
 /// tuned on pi sees the interface it was tuned on. Order is pi's.
 pub const PI_TOOLS: &[&str] = &["read", "bash", "edit", "write", "grep", "find", "ls"];
 
-/// Everything Light mode offers: the pi core, the sandbox permission tool,
+/// Everything Light mode offers: the pi core, permission and question tools,
 /// and delegation so a task can split independent work without switching modes.
 pub const LIGHT_TOOLS: &[&str] = &[
     "read",
@@ -183,6 +184,7 @@ pub const LIGHT_TOOLS: &[&str] = &[
     "grep",
     "find",
     "ls",
+    "ask_user",
     "request_permission",
     "spawn_subagent",
 ];
@@ -202,6 +204,7 @@ pub fn prompt_snippet(name: &str) -> Option<&'static str> {
         "find" => "Find files by glob pattern (respects .gitignore)",
         "ls" => "List directory contents",
         "request_permission" => "Ask the user for access outside the workspace or the sandbox",
+        "ask_user" => "Ask the user a question and wait for the answer",
         "workspace_info" => "Describe the workspace, sandbox and permission mode",
         "doc_read" => "Read PDF, RTF, DOC and DOCX documents",
         "fs_stat" => "Report a path's type and size",
@@ -279,6 +282,10 @@ pub fn prompt_guidelines(name: &str) -> &'static [&'static str] {
              sources on this machine, and say which source and snapshot date a fact came from. \
              For exact figures prefer knowledge_query or knowledge_entity over recalling a \
              number.",
+        ],
+        "ask_user" => &[
+            "Use ask_user only when the answer changes what you do next and you cannot find it in \
+             the workspace. Otherwise pick a sensible default and say which you chose.",
         ],
         "spawn_subagent" => &[
             "Batch independent tasks in prompts. Children share your workspace. Give each writer exclusive paths and verify the combined diff.",
@@ -856,6 +863,23 @@ fn brazier_definitions() -> Vec<RawDefinition> {
                     "max_symbols": { "type": "integer", "minimum": 1, "maximum": 1000 }
                 }),
                 vec![],
+            ),
+        ),
+        (
+            "ask_user",
+            "Ask the user one question and wait for the answer. Offer up to six short options when \
+             the likely answers are known; the user can always write their own.",
+            object(
+                json!({
+                    "question": { "type": "string", "description": "The question, complete on its own." },
+                    "options": {
+                        "type": "array",
+                        "description": "Suggested answers, most recommended first.",
+                        "items": { "type": "string" },
+                        "maxItems": 6
+                    }
+                }),
+                vec!["question"],
             ),
         ),
         (
@@ -2025,7 +2049,10 @@ mod tests {
             .iter()
             .filter(|name| !PI_TOOLS.contains(name))
             .collect();
-        assert_eq!(extra, vec![&"request_permission", &"spawn_subagent"]);
+        assert_eq!(
+            extra,
+            vec![&"ask_user", &"request_permission", &"spawn_subagent"]
+        );
         // Every tool has a `<tools>` line, so Heavy mode's prompt lists its
         // whole superset.
         for name in &names {

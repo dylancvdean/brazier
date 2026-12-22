@@ -48,7 +48,7 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
                 "replay":detail["replay"], "data":detail["messages"], "session":detail["session"], "sandbox":detail["sandbox"],
                 "tool_executions":detail["tool_executions"], "runs":runs, "approvals":approvals,
                 "delegations":detail.get("team").filter(|team| team.is_array()).unwrap_or(&detail["delegations"]),
-                "pending_approvals":detail["pending_approvals"], "grants":detail["grants"]
+                "pending_approvals":detail["pending_approvals"], "pending_question":detail["pending_question"], "grants":detail["grants"]
             })
         }
         Page::Zots => zot_overview(api).await?,
@@ -249,6 +249,14 @@ pub(crate) async fn execute(
             .await?;
             Page::Agent(id)
         }
+        AnswerQuestion(id, run, question, answer) => {
+            let path = format!(
+                "{AGENTS}/{}/runs/{}/questions/{}",
+                segment(&id)?, segment(&run)?, segment(&question)?
+            );
+            post(api, &path, json!({"answer": answer})).await?;
+            Page::Agent(id)
+        }
         ApplyAgentWorktree(id) => {
             let path = format!("{AGENTS}/{}", segment(&id)?);
             let result: Value = checked(
@@ -414,6 +422,26 @@ pub async fn decide_approval(
         }),
     )
     .await
+}
+
+fn steer_path(session: &str, run: &str) -> Result<String> {
+    Ok(format!("{AGENTS}/{}/runs/{}/steer", segment(session)?, segment(run)?))
+}
+
+pub async fn steer(
+    api: &Daemon,
+    session: &str,
+    run: &str,
+    id: uuid::Uuid,
+    prompt: &str,
+) -> Result<()> {
+    post(api, &steer_path(session, run)?, json!({"id": id, "text": prompt})).await
+}
+
+pub async fn retract(api: &Daemon, session: &str, run: &str, id: uuid::Uuid) -> Result<()> {
+    let path = format!("{}/{id}", steer_path(session, run)?);
+    checked(api.request(Method::DELETE, &path)).await?;
+    Ok(())
 }
 
 pub async fn cancel_run(api: &Daemon, session: &str, run: &str) -> Result<()> {

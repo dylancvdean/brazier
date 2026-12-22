@@ -13445,7 +13445,7 @@ fn is_light_mode_tool(name: &str) -> bool {
 }
 
 /// The tool names a session gets by default for a given mode. `light` is the
-/// standard core (pi's tools, `request_permission` and `spawn_subagent`).
+/// standard core (pi's tools, `request_permission`, `ask_user` and `spawn_subagent`).
 /// `heavy` is a superset: the same core, every other Brazier tool, and the
 /// power tools the operator enabled.
 fn default_enabled_tools(
@@ -13706,6 +13706,7 @@ async fn get_agent_session(
         "messages": messages,
         "tool_executions": executions,
         "pending_approvals": pending,
+        "pending_question": state.agent_runs.pending_question(&id).await,
         "grants": grants,
         "sandbox": state.agent_broker.capabilities(),
     })))
@@ -16557,6 +16558,102 @@ mod tests {
         .unwrap();
         let seen = seen.lock().unwrap().clone();
         (finished, seen)
+    }
+
+    #[tokio::test]
+    async fn a_running_agent_asks_the_user_and_takes_new_guidance() {
+        let dir = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let arguments = r#"{"question":"Which port?","options":["8080","9090"]}"#;
+        let seen = scripted_model(
+            &state,
+            vec![
+                (
+                    json!({"tool_calls":[{"index":0,"id":"ask-1","type":"function",
+                        "function":{"name":"ask_user","arguments":arguments}}]}),
+                    "tool_calls",
+                ),
+                (json!({"content":"Done."}), "stop"),
+            ],
+        )
+        .await;
+        let app = router(state);
+        let (_, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "workspace_path": workspace.path().display().to_string(),
+                "model": remote::model_id("test", "dummy"),
+            }),
+        )
+        .await;
+        let path = format!("/api/v1/agent/sessions/{}", session["id"].as_str().unwrap());
+        let run = format!("{path}/runs/asking");
+        let prompt = json!({"runId":"asking","text":"Start the server"});
+        json_request(&app, "POST", &format!("{path}/runs"), prompt).await;
+        let question = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (_, detail) = get_request(&app, &path).await;
+                if detail["pending_question"].is_object() {
+                    break detail["pending_question"].clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(question["question"], "Which port?");
+        assert_eq!(question["options"], json!(["8080", "9090"]));
+        assert_eq!(question["runId"], "asking");
+
+        let steer = format!("{run}/steer");
+        let guidance = json!({"id":"s1","text":"Also enable TLS"});
+        for _ in 0..2 {
+            let (status, body) = json_request(&app, "POST", &steer, guidance.clone()).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        }
+        let goal = json!({"id":"s2","text":"/goal ship it"});
+        let (status, _) = json_request(&app, "POST", &steer, goal).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let other = format!("{run}/questions/other");
+        let (status, _) = json_request(&app, "POST", &other, json!({"answer":"8080"})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let answer = format!("{run}/questions/ask-1");
+        let (status, _) = json_request(&app, "POST", &answer, json!({"answer":"9090"})).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (_, current) = get_request(&app, &run).await;
+                assert_ne!(current["status"], "failed", "{current}");
+                if current["status"] == "completed" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (status, _) =
+            json_request(&app, "POST", &steer, json!({"id":"s3","text":"Too late"})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // Sending the same message again as a run does not deliver it twice.
+        let again = json!({"runId":"s1","text":"Also enable TLS"});
+        let (status, body) = json_request(&app, "POST", &format!("{path}/runs"), again).await;
+        assert_eq!((status, &body["id"]), (StatusCode::OK, &json!("asking")));
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        let resent = seen[1]["messages"].to_string();
+        assert!(resent.contains("The user answered: 9090"), "{resent}");
+        assert_eq!(resent.matches("Also enable TLS").count(), 1, "{resent}");
+        let (_, detail) = get_request(&app, &path).await;
+        let messages = detail["messages"].as_array().unwrap();
+        assert!(messages.iter().any(|m| m["payload"]["steerId"] == "s1"));
+        assert!(detail["pending_question"].is_null());
     }
 
     #[tokio::test]

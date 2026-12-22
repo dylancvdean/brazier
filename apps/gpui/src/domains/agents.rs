@@ -185,10 +185,67 @@ impl Desktop {
             q.push_front((uuid::Uuid::new_v4(), p));
             self.start(Job::Work(A::CancelRun(key, run_id)))
         } else {
-            q.push_back((uuid::Uuid::new_v4(), p))
+            let id = uuid::Uuid::new_v4();
+            q.push_back((id, p.clone()));
+            if let Some(run) = self.live_agent_run()
+                && let Some(client) = &self.queue_client
+            {
+                client.steer(key, run, id, p);
+            }
         }
         self.fields.agent.update(cx, |s, cx| s.set_value("", w, cx));
         cx.notify()
+    }
+
+    /// The run on the open session that can still be steered.
+    fn live_agent_run(&self) -> Option<String> {
+        entries(&self.panel["runs"])
+            .iter()
+            .find(|run| session::active_run(run))
+            .map(|run| text(&run["id"]))
+    }
+
+    /// The question the open session's live run is waiting on.
+    pub(super) fn agent_question(&self) -> Option<&Value> {
+        let question = &self.panel["pending_question"];
+        (question.is_object() && self.live_agent_run().is_some_and(|run| question["runId"] == run))
+            .then_some(question)
+    }
+
+    pub(super) fn answer_agent_question(&mut self, answer: String, cx: &mut Context<Self>) {
+        let Page::Agent(id) = self.page.clone() else { return };
+        if self.busy {
+            return;
+        }
+        if let Some(question) = self.agent_question() {
+            let (run, question) = (text(&question["runId"]), text(&question["questionId"]));
+            self.start(Job::Work(A::AnswerQuestion(id, run, question, answer)));
+            cx.notify();
+        }
+    }
+
+    fn agent_question_card(&self, question: &Value, cx: &Context<Self>) -> Div {
+        let options = entries(&question["options"]);
+        section_card(cx)
+            .gap(px(space::SM))
+            .border_color(cx.theme().primary.opacity(0.42))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(text(&question["question"])))
+            .when(!options.is_empty(), |card| {
+                card.child(row().gap_2().flex_wrap().children(options.iter().enumerate().map(
+                    |(index, option)| {
+                        let answer = text(option);
+                        control(("question-option", index), answer.clone(), index == 0, cx)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.answer_agent_question(answer.clone(), cx);
+                            }))
+                    },
+                )))
+            })
+            .child(caption(
+                if options.is_empty() { "Type your answer below." } else { "Or type your own answer below." },
+                cx,
+            ))
     }
 
     pub(crate) fn agent_is_near_bottom(&self) -> bool {
@@ -1626,6 +1683,9 @@ impl Desktop {
                     cx,
                 ));
             }
+            if let Some(question) = self.agent_question() {
+                live = live.child(self.agent_question_card(question, cx));
+            }
             body = body.child(live);
             if let Some(q) = self.followups.get(id).filter(|q| !q.is_empty()) {
                 if self.paused_queues.contains(id) {
@@ -1647,10 +1707,12 @@ impl Desktop {
                     .find(|run| session::active_run(run))
                     .map(|run| text(&run["id"]));
                 body = body.child(section_card(cx).gap(px(space::SM))
-                        .child(caption(format!("{} queued · {}", q.len(), if self.agent_options_pending() {
+                        .child(caption(format!("{} waiting · {}", q.len(), if self.agent_options_pending() {
                             "Waiting for session settings"
                         } else if entries(&self.panel["runs"]).iter().any(session::interrupted_run) {
                             "Resume or discard the interrupted run first"
+                        } else if live_run.is_some() {
+                            "Read at the agent's next step, or sent when this run ends"
                         } else {
                             "Sends when the session is available"
                         }), cx))
@@ -1658,7 +1720,7 @@ impl Desktop {
                             let token = *token;
                             let session = id.clone();
                             div().child(prompt.clone()).when_some(live_run.clone(), |row, run| {
-                                row.child(control(("send-queued", index), "Send now", false, cx)
+                                row.child(control(("send-queued", index), "Stop and send now", false, cx)
                                     .disabled(self.busy || self.queued_in_flight.contains_key(id) || self.paused_queues.contains(id))
                                     .on_click(cx.listener(move |v, _, _, cx| {
                                         if v.busy || v.queued_in_flight.contains_key(&session)
@@ -1681,7 +1743,13 @@ impl Desktop {
                                     return;
                                 }
                                 v.paused_queues.remove(&k);
-                                v.followups.remove(&k);
+                                let waiting = v.followups.remove(&k).unwrap_or_default();
+                                if let Some(run) = v.live_agent_run()
+                                    && let Some(client) = &v.queue_client
+                                {
+                                    let ids = waiting.into_iter().map(|(id, _)| id).collect();
+                                    client.retract(k.clone(), run, ids);
+                                }
                                 cx.notify()
                             }),
                         )));
@@ -3045,12 +3113,17 @@ impl Desktop {
             );
         if active.is_some_and(session::interrupted_run) {
             actions = actions.child(caption("Resume or discard the interrupted run first.", cx));
+        } else if self.agent_question().is_some() {
+            actions = actions.child(control("answer-agent", "Answer", true, cx)
+                .icon(Glyph::ArrowUp)
+                .disabled(!ready)
+                .on_click(cx.listener(|v, _, window, cx| v.send_agent_input(false, window, cx))));
         } else if active.is_some() {
             for interrupt in [true, false] {
                 let label = if interrupt {
-                    "Interrupt and send"
+                    "Stop and send"
                 } else {
-                    "Queue follow-up"
+                    "Steer"
                 };
                 actions = actions.child(control(label, label, !interrupt, cx).disabled(!ready).on_click(
                     cx.listener(move |v, _, w, cx| v.send_agent_input(interrupt, w, cx)),

@@ -126,6 +126,9 @@ impl Desktop {
                 _ => self.notice = "This command requires an existing agent session.".into(),
             }
             self.fields.agent.update(cx, |field, cx| field.set_value("", window, cx));
+        } else if !interrupt && images.is_empty() && self.agent_question().is_some() {
+            self.answer_agent_question(prompt, cx);
+            self.fields.agent.update(cx, |field, cx| field.set_value("", window, cx));
         } else if let Page::Agent(id) = self.page.clone() {
             if self.agent_is_subagent() {
                 if let Some((parent_session, parent_run, child_run, true)) =

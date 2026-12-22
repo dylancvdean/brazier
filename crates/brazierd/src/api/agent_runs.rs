@@ -1,4 +1,5 @@
 mod delegation;
+mod interaction;
 use brazier_storage::agent_run_store::{AgentRunRecord, RunUpdate};
 pub use delegation::recover_delegations;
 use delegation::{Mailbox, Team};
@@ -39,6 +40,7 @@ pub(super) struct ActiveRun {
     team: std::sync::Weak<Team>,
     id: String,
     cancel: watch::Sender<bool>,
+    live: Arc<interaction::Live>,
 }
 
 impl AgentRuns {
@@ -136,6 +138,18 @@ pub(super) fn routes() -> Router<AppState> {
         )
         .route(&format!("{RUN}/resume"), post(resume))
         .route(&format!("{RUN}/approvals/{{approval_id}}"), post(decide))
+        .route(
+            &format!("{RUN}/steer"),
+            post(interaction::steer).layer(DefaultBodyLimit::max(20 * 1024 * 1024)),
+        )
+        .route(
+            &format!("{RUN}/steer/{{steer_id}}"),
+            delete(interaction::retract),
+        )
+        .route(
+            &format!("{RUN}/questions/{{question_id}}"),
+            post(interaction::answer),
+        )
 }
 
 #[derive(Deserialize)]
@@ -170,6 +184,30 @@ fn require_inference(auth: &AuthContext) -> ApiResult<()> {
     Ok(())
 }
 
+fn validate_prompt(text: &str, images: &[String]) -> ApiResult<()> {
+    if text.trim().is_empty() && images.is_empty() {
+        return Err(ApiError::bad_request("Supply text or at least one image."));
+    }
+    if images.len() > 8
+        || images.iter().any(|url| {
+            !url.split_once(',').is_some_and(|(kind, data)| {
+                matches!(
+                    kind,
+                    "data:image/png;base64"
+                        | "data:image/jpeg;base64"
+                        | "data:image/webp;base64"
+                        | "data:image/gif;base64"
+                ) && !data.is_empty()
+            })
+        })
+    {
+        return Err(ApiError::bad_request(
+            "Supply at most eight base64-encoded image data URLs.",
+        ));
+    }
+    Ok(())
+}
+
 async fn start(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -195,27 +233,18 @@ async fn start(
             "runId must be 1–128 letters, digits, hyphens or underscores",
         ));
     }
-    if input.text.trim().is_empty() && input.images.is_empty() {
-        return Err(ApiError::bad_request("Supply text or at least one image."));
-    }
-    if input.images.len() > 8
-        || input.images.iter().any(|url| {
-            !url.split_once(',').is_some_and(|(kind, data)| {
-                matches!(
-                    kind,
-                    "data:image/png;base64"
-                        | "data:image/jpeg;base64"
-                        | "data:image/webp;base64"
-                        | "data:image/gif;base64"
-                ) && !data.is_empty()
-            })
-        })
-    {
-        return Err(ApiError::bad_request(
-            "Supply at most eight base64-encoded image data URLs.",
-        ));
-    }
+    validate_prompt(&input.text, &input.images)?;
     let mut active = state.agent_runs.active.lock().await;
+    // A client that missed the confirmation sends its steered message again as
+    // a new run. It was already read, so answer with the run that read it.
+    if let Some(run) = state
+        .db
+        .run_steered_by(&session_id, &id)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        return Ok((StatusCode::OK, Json(run)));
+    }
     state.agent_runs.require_running()?;
     let mut payload = json!({ "role": "user", "text": input.text });
     goal::annotate(&mut payload).map_err(ApiError::bad_request)?;
@@ -594,12 +623,17 @@ fn launch(
     let (cancel, mut cancellation) = watch::channel(false);
     let profile = model_settings::load(&state.data_dir);
     let team = Arc::new(Team::new(profile.text(&run.model)));
+    let live = Arc::new(interaction::Live::default());
+    if matches!(mode, RunMode::Compact) {
+        live.close();
+    }
     active.insert(
         run.session_id.clone(),
         ActiveRun {
             team: Arc::downgrade(&team),
             id: run.id.clone(),
             cancel: cancel.clone(),
+            live: Arc::clone(&live),
         },
     );
     state.agent_runs.changed.notify_waiters();
@@ -616,6 +650,7 @@ fn launch(
             reasoning_elapsed: Duration::ZERO,
             delegation,
             team,
+            live,
             tool_images: HashMap::new(),
             computer_shots: VecDeque::new(),
         };
@@ -750,6 +785,7 @@ struct Runner<'a> {
     reasoning_elapsed: Duration,
     delegation: Option<Delegation>,
     team: Arc<Team>,
+    live: Arc<interaction::Live>,
     tool_images: HashMap<String, Vec<ToolImage>>,
     computer_shots: VecDeque<String>,
 }
@@ -803,6 +839,7 @@ fn utility_request(model: &str, system: &str, text: &str, max_tokens: u32) -> Va
 fn concurrent_tool(call: &Call, catalog: &[&Value]) -> bool {
     catalog.iter().any(|entry| {
         entry["name"] == call.name
+            && call.name != interaction::ASK_TOOL
             && entry["default_environment"] != "host"
             && (call.name == subagent::TOOL
                 || matches!(entry["risk"].as_str(), Some("safe" | "read")))
@@ -1444,6 +1481,18 @@ impl Runner<'_> {
                     self.state.agent_runs.changed.notify_waiters();
                 }
             }
+            let steering = self.live.take_steering();
+            if !steering.is_empty() {
+                for message in steering {
+                    self.commit("user", message, RunUpdate::Checkpoint).await?;
+                }
+                // New instructions deserve a fresh allowance.
+                guard = LoopGuard::default();
+                progress = subagent::ProgressGuard::default();
+                pause = None;
+                rounds = 0;
+                unfinished_turns = 0;
+            }
             let catalog = agent_tool_definitions(&self.state.data_dir);
             let prepared_tools = catalog["data"]
                 .as_array()
@@ -1458,6 +1507,7 @@ impl Runner<'_> {
                     self.delegation.as_ref().is_none_or(|child| {
                         let name = tool["name"].as_str().unwrap_or_default();
                         name != subagent::TOOL
+                            && name != interaction::ASK_TOOL
                             && name != crate::agent_computer::TOOL_NAME
                             && !delegation::is_control(name)
                             && (!child.role.read_only() || delegation::read_only_tool(name))
@@ -1734,6 +1784,13 @@ impl Runner<'_> {
                 let empty = assistant["text"]
                     .as_str()
                     .is_none_or(|text| text.trim().is_empty());
+                if self.live.has_steering() {
+                    if !empty {
+                        self.commit("assistant", assistant, RunUpdate::Checkpoint)
+                            .await?;
+                    }
+                    continue;
+                }
                 if !exhausted && (empty || cut_off) {
                     if unfinished_turns >= MAX_UNFINISHED_TURNS {
                         if !empty {
@@ -1790,6 +1847,11 @@ impl Runner<'_> {
                             assistant["goalStatus"] = json!("blocked");
                         }
                     }
+                }
+                if !self.live.close() {
+                    self.commit("assistant", assistant, RunUpdate::Checkpoint)
+                        .await?;
+                    continue;
                 }
                 return Ok(Some(AppendAgentMessage {
                     role: "assistant".into(),
@@ -1871,7 +1933,7 @@ impl Runner<'_> {
                 } else {
                     progress.observe(&narration, &outcomes)
                 };
-            } else if halt {
+            } else if halt && self.live.close() {
                 return Ok(None);
             }
             self.emit("run-checkpoint", json!({}), None, RunUpdate::Checkpoint)
@@ -1932,6 +1994,9 @@ impl Runner<'_> {
             Ok(session) if delegation::is_control(&call.name) || call.name == subagent::TOOL => {
                 let output = self.delegate(&auth, &session, call, fields).await?;
                 return Ok(Err(output));
+            }
+            Ok(_) if call.name == interaction::ASK_TOOL => {
+                return self.ask_user(call, fields).await.map(Err);
             }
             Ok(session) => self.exec_tool(&session, &request, &mut fields).await,
             Err(error) => {

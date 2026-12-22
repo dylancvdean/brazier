@@ -326,6 +326,24 @@ impl Database {
         )
     }
 
+    /// The run that already read this steered message, if one did.
+    pub async fn run_steered_by(
+        &self,
+        session_id: &str,
+        steer_id: &str,
+    ) -> anyhow::Result<Option<AgentRunRecord>> {
+        Ok(sqlx::query_as(
+            "SELECT r.* FROM agent_runs r WHERE r.session_id = ? AND EXISTS (
+                 SELECT 1 FROM agent_run_events e WHERE e.run_id = r.id
+                 AND json_extract(e.payload, '$.message.steerId') = ?
+             ) LIMIT 1",
+        )
+        .bind(session_id)
+        .bind(steer_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     pub async fn list_agent_runs(&self, session_id: &str) -> anyhow::Result<Vec<AgentRunRecord>> {
         Ok(sqlx::query_as(
             "SELECT * FROM agent_runs WHERE session_id = ? ORDER BY created_at DESC, id",

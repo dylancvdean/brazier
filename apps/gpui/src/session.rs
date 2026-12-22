@@ -209,6 +209,7 @@ impl Job {
                 A::Dictate(_) | A::Transcribe(_) => JobKind::Dictate,
                 A::Run(..)
                 | A::CancelRun(..)
+                | A::AnswerQuestion(..)
                 | A::ManageSubagent { .. }
                 | A::CreateAgent(..)
                 | A::Decide(..)
@@ -272,6 +273,7 @@ fn action_key(action: &crate::workspace::Action) -> String {
         A::CreateAgent(..) => "agent-create".into(),
         A::Decide(id, run, ..) => format!("agent-approval:{id}:{run}"),
         A::CancelRun(id, run) => format!("agent-cancel:{id}:{run}"),
+        A::AnswerQuestion(id, run, ..) => format!("agent-answer:{id}:{run}"),
         A::Download(kind, id) => format!("download:{kind}:{id}"),
         A::Transfer(src, dst) => format!("transfer:{src}:{dst}"),
         A::Configure(_) => "configure".into(),
@@ -385,6 +387,26 @@ pub struct QueueClient {
 impl QueueClient {
     pub fn api(&self) -> std::sync::Arc<Daemon> {
         self.api.clone()
+    }
+
+    /// Hand a queued message to the live run. A failure needs no handling: the
+    /// message stays queued and is sent when the run ends.
+    pub fn steer(&self, session: String, run: String, id: uuid::Uuid, prompt: String) {
+        let api = self.api.clone();
+        self.runtime.spawn(async move {
+            crate::domains::agents::requests::steer(&api, &session, &run, id, &prompt).await
+        });
+    }
+
+    /// Take back messages the run has not read yet.
+    pub fn retract(&self, session: String, run: String, ids: Vec<uuid::Uuid>) {
+        let api = self.api.clone();
+        self.runtime.spawn(async move {
+            for id in ids {
+                let _ =
+                    crate::domains::agents::requests::retract(&api, &session, &run, id).await;
+            }
+        });
     }
 
     #[cfg(all(test, not(sparkle)))]

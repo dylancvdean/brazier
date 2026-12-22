@@ -161,6 +161,8 @@ pub enum Action {
     EnableZot(String),
     Run(String, String, Vec<String>),
     CancelRun(String, String),
+    /// Session, run, question and the answer to it.
+    AnswerQuestion(String, String, String, String),
     ManageSubagent {
         parent_session: String,
         parent_run: String,

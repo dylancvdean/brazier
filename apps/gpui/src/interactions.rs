@@ -1887,6 +1887,77 @@ async fn background_keeps_work_and_drafts_but_stops_interactive_capture(cx: &mut
 }
 
 #[gpui_kit::test]
+async fn a_steered_message_leaves_the_queue_once_the_run_reads_it(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("session".into());
+            v.panel = json!({"data":[],"runs":[{"id":"run","status":"running"}]});
+            v.queue_client = Some(crate::session::QueueClient::fixture(0, v.runtime.clone()));
+            v.fields.agent.read(cx).focus_handle(cx).focus(w, cx);
+            cx.notify();
+        });
+        w.input("use tabs", cx);
+        w.press("enter", cx);
+        w.input("add tests", cx);
+        w.press("enter", cx);
+        view.update(cx, |v, cx| {
+            let read = v.followups["session"][0].0;
+            let event = json!({"type":"message-committed","sequence":1,
+                "message":{"role":"user","text":"use tabs","steerId":read}});
+            v.observe_agent_event("session", "run", &event, cx);
+            assert_eq!(v.followups["session"].len(), 1);
+            assert_eq!(v.followups["session"][0].1, "add tests");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn an_agent_question_is_answered_from_an_option_or_the_composer(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let ask = |v: &mut Desktop, sequence: i64, cx: &mut gpui_kit::Context<Desktop>| {
+            v.busy = false;
+            v.apply_agent_event(
+                "session",
+                "run",
+                json!({"type":"question-asked","sequence":sequence,"runId":"run",
+                    "questionId":"q1","question":"Which port?","options":["8080","9090"]}),
+                cx,
+            );
+        };
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("session".into());
+            v.panel = json!({"data":[],"runs":[{"id":"run","status":"running"}]});
+            ask(v, 1, cx);
+            v.fields.agent.read(cx).focus_handle(cx).focus(w, cx);
+        });
+        w.render_frame(cx);
+        w.click(("question-option", 1usize), cx);
+        assert!(matches!(requests.try_recv(),
+            Ok(Job::Work(Command::AnswerQuestion(id, run, question, answer)))
+            if id == "session" && run == "run" && question == "q1" && answer == "9090"));
+
+        view.update(cx, |v, cx| ask(v, 2, cx));
+        w.render_frame(cx);
+        w.input("7000", cx);
+        w.press("enter", cx);
+        assert!(matches!(requests.try_recv(),
+            Ok(Job::Work(Command::AnswerQuestion(_, _, _, answer))) if answer == "7000"));
+        view.update(cx, |v, cx| {
+            assert!(v.followups.is_empty(), "an answer is not a queued message");
+            v.apply_agent_event(
+                "session",
+                "run",
+                json!({"type":"question-answered","sequence":3}),
+                cx,
+            );
+            assert!(v.panel["pending_question"].is_null());
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn enter_queues_without_interrupting_an_active_agent(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
