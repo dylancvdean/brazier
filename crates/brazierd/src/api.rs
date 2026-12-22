@@ -43,7 +43,8 @@ use crate::{
     fork_hints::{self, ModelLoadError, RuntimeForkHint},
     generation_log,
     hf::{self, SearchQuery},
-    hf_auth, knowledge, llama, mcp, media, model_bindings, model_settings, models_store, placement,
+    hf_auth, knowledge, llama, mcp, mcp_remote, media, model_bindings, model_settings,
+    models_store, placement,
     progress::ProgressEvent,
     recommendations, remote, runtime_settings, runtimes, sdcpp, sdcpp_arch, sdcpp_catalog,
     streaming_asr, support, tool_registry, toolchain_hints, turns,
@@ -797,6 +798,10 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             axum::routing::put(update_mcp_server).delete(delete_mcp_server),
         )
         .route("/api/v1/mcp/servers/{id}/refresh", post(refresh_mcp_server))
+        .route(
+            "/api/v1/mcp/servers/{id}/sign-in",
+            post(sign_in_mcp_server).delete(sign_out_mcp_server),
+        )
         .route(
             "/api/v1/runtimes",
             get(list_runtimes).delete(delete_runtime),
@@ -6090,7 +6095,14 @@ async fn list_tools(State(state): State<AppState>) -> Json<Value> {
 struct McpServerUpsert {
     id: String,
     name: String,
+    #[serde(default)]
     command: String,
+    /// Set for a remote server, which has no command.
+    #[serde(default)]
+    url: Option<String>,
+    /// A remote server's access token. Omitted keeps it; empty removes it.
+    #[serde(default)]
+    api_key: Option<String>,
     #[serde(default)]
     args: Vec<String>,
     /// Omitted on update keeps the saved variables; the server list never
@@ -6099,6 +6111,77 @@ struct McpServerUpsert {
     env: Option<std::collections::HashMap<String, String>>,
     #[serde(default = "default_true")]
     enabled: bool,
+}
+
+impl McpServerUpsert {
+    /// The address of a remote server, or `None` for one that runs a command.
+    fn remote_url(&self) -> ApiResult<Option<String>> {
+        let url = self
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty());
+        match (url, self.command.trim().is_empty()) {
+            (Some(url), true) => mcp_remote::parse_url(url)
+                .map(|url| Some(url.to_string()))
+                .map_err(ApiError::bad_request),
+            (None, false) => Ok(None),
+            _ => Err(ApiError::bad_request(
+                "enter either a command or a server address",
+            )),
+        }
+    }
+}
+
+/// Saves a changed access token, or drops the credentials of an address the
+/// server no longer has.
+async fn save_mcp_access(
+    state: &AppState,
+    id: &str,
+    url: Option<&str>,
+    api_key: Option<&str>,
+) -> ApiResult<()> {
+    let api_key = api_key.map(str::trim);
+    let token = api_key.filter(|key| !key.is_empty());
+    let stale = url
+        .is_none_or(|url| mcp_remote::access(&state.data_dir, id, url) == mcp_remote::Access::None);
+    if api_key.is_some() || stale {
+        let token = url.and(token);
+        mcp_remote::set_token(&state.data_dir, id, url.unwrap_or_default(), token)
+            .await
+            .map_err(ApiError::internal)?;
+    }
+    Ok(())
+}
+
+/// Starts a sign-in to a remote server. The page has to be opened in a browser
+/// on this host, where the provider sends its answer.
+async fn sign_in_mcp_server(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let config = mcp::load(&state.data_dir);
+    let url = config
+        .find(&id)
+        .and_then(|server| server.url.clone())
+        .ok_or_else(|| ApiError::bad_request(format!("`{id}` is not a remote MCP server")))?;
+    let (data_dir, server) = (state.data_dir.clone(), id.clone());
+    let page = mcp_remote::sign_in(&state.data_dir, &id, &url, move || async move {
+        if let Err(error) = mcp::refresh_tools(&data_dir, &server).await {
+            tracing::warn!(error = %format!("{error:#}"), "could not list MCP tools after sign-in");
+        }
+    })
+    .await
+    .map_err(ApiError::bad_request)?;
+    Ok(Json(json!({ "id": id, "authorize_url": page })))
+}
+
+async fn sign_out_mcp_server(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    save_mcp_access(&state, &id, None, None).await?;
+    Ok(Json(json!({ "id": id, "status": "signed-out" })))
 }
 
 fn default_true() -> bool {
@@ -6217,6 +6300,7 @@ async fn create_mcp_server(
     State(state): State<AppState>,
     Json(request): Json<McpServerUpsert>,
 ) -> ApiResult<Json<Value>> {
+    let url = request.remote_url()?;
     let mut config = mcp::load(&state.data_dir);
     if config.servers.iter().any(|server| server.id == request.id) {
         return Err(ApiError::bad_request(format!(
@@ -6228,6 +6312,7 @@ async fn create_mcp_server(
         id: request.id.clone(),
         name: request.name,
         command: request.command,
+        url: url.clone(),
         args: request.args,
         env: request.env.unwrap_or_default(),
         enabled: request.enabled,
@@ -6236,6 +6321,13 @@ async fn create_mcp_server(
     mcp::save(&state.data_dir, &config)
         .await
         .map_err(ApiError::internal)?;
+    save_mcp_access(
+        &state,
+        &request.id,
+        url.as_deref(),
+        request.api_key.as_deref(),
+    )
+    .await?;
     if request.enabled {
         let _ = mcp::refresh_tools(&state.data_dir, &request.id).await;
     }
@@ -6247,12 +6339,14 @@ async fn update_mcp_server(
     Path(id): Path<String>,
     Json(request): Json<McpServerUpsert>,
 ) -> ApiResult<Json<Value>> {
+    let url = request.remote_url()?;
     let mut config = mcp::load(&state.data_dir);
     let Some(server) = config.find_mut(&id) else {
         return Err(ApiError::bad_request(format!("unknown MCP server `{id}`")));
     };
     server.name = request.name;
     server.command = request.command;
+    server.url = url.clone();
     server.args = request.args;
     if let Some(env) = request.env {
         server.env = env;
@@ -6261,6 +6355,7 @@ async fn update_mcp_server(
     mcp::save(&state.data_dir, &config)
         .await
         .map_err(ApiError::internal)?;
+    save_mcp_access(&state, &id, url.as_deref(), request.api_key.as_deref()).await?;
     if request.enabled {
         let _ = mcp::refresh_tools(&state.data_dir, &id).await;
     }
@@ -6280,6 +6375,7 @@ async fn delete_mcp_server(
     mcp::save(&state.data_dir, &config)
         .await
         .map_err(ApiError::internal)?;
+    save_mcp_access(&state, &id, None, None).await?;
     Ok(Json(json!({ "id": id, "status": "deleted" })))
 }
 
@@ -16373,6 +16469,28 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert!(mcp::load(dir.path()).find("demo").unwrap().env.is_empty());
+
+        // A remote server's token is kept but never listed, and belongs to one address.
+        let servers = "/api/v1/mcp/servers";
+        let remote = |url: &str, key: Value| json!({"id":"far","name":"Far","url":url,"api_key":key,"enabled":false});
+        let both = json!({"id":"far","name":"Far","url":"https://a.test/mcp","command":"x"});
+        let (status, _) = json_request(&app, "POST", servers, both).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let far = remote("https://a.test/mcp", json!("sesame"));
+        let (status, body) = json_request(&app, "POST", servers, far).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let one = "/api/v1/mcp/servers/far";
+        for (url, kept) in [("https://a.test/mcp", true), ("https://b.test/mcp", false)] {
+            json_request(&app, "PUT", one, remote(url, Value::Null)).await;
+            let (_, list) = get_request(&app, servers).await;
+            let entries = list["data"].as_array().unwrap();
+            let entry = entries.iter().find(|entry| entry["id"] == "far").unwrap();
+            assert_eq!(
+                (entry["url"].as_str(), entry["has_api_key"].as_bool()),
+                (Some(url), Some(kept))
+            );
+            assert!(!list.to_string().contains("sesame"));
+        }
     }
 
     #[tokio::test]
@@ -22314,6 +22432,7 @@ mod tests {
                     id: "demo".into(),
                     name: "Demo server".into(),
                     command: "/definitely/not/run-during-this-test".into(),
+                    url: None,
                     args: Vec::new(),
                     env: std::collections::HashMap::new(),
                     enabled: true,
@@ -22409,6 +22528,7 @@ done
                     id: "demo".into(),
                     name: "Demo server".into(),
                     command: "/bin/sh".into(),
+                    url: None,
                     args: vec!["-c".into(), server.into()],
                     env: std::collections::HashMap::new(),
                     enabled: true,

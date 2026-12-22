@@ -289,11 +289,17 @@ pub fn fields(section: Section) -> &'static [Field] {
         Mcp => &[
             Input("id", "Server ID", Required("Unique ID")),
             Input("name", "Name", Required("Server name")),
-            Input("command", "Command", Required("Executable on this host")),
+            Input("command", "Command", Text("Executable on this host")),
             Input("args", "Arguments", Arguments),
-            Flag("enabled", "Start the server and discover tools when saved"),
+            Input(
+                "url",
+                "Or a remote server's address",
+                Text("https://example.com/mcp"),
+            ),
+            Input("api_key", "Access token", Password),
+            Flag("enabled", "Connect and discover tools when saved"),
             Hint(
-                "Enabled servers run commands on the selected host. Check the executable and arguments before saving.",
+                "Enter a command or an address. Commands run on the selected host, so check the executable and arguments before saving. If a remote server asks you to sign in, leave the token empty and use Sign In after saving.",
             ),
         ],
         Automations => &[

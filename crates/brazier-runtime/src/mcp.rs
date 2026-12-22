@@ -15,7 +15,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use crate::{toolchain_hints::resolve_command, tools::ToolInvocation};
+use crate::{
+    mcp_remote::{self, RemoteClient},
+    toolchain_hints::resolve_command,
+    tools::ToolInvocation,
+};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const TOOL_PREFIX: &str = "mcp/";
@@ -93,7 +97,12 @@ pub struct McpToolEntry {
 pub struct McpServerConfig {
     pub id: String,
     pub name: String,
+    /// Empty for a remote server.
+    #[serde(default)]
     pub command: String,
+    /// The address of a remote server, which has no command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
@@ -182,6 +191,10 @@ pub fn tool_to_openai(server_id: &str, tool: &McpToolEntry) -> Value {
 
 pub fn catalog(data_dir: &Path) -> Value {
     let servers = load(data_dir).servers;
+    let access = |server: &McpServerConfig| match &server.url {
+        Some(url) => mcp_remote::access(data_dir, &server.id, url),
+        None => mcp_remote::Access::None,
+    };
     json!({
         "data": servers.iter().map(|server| {
             json!({
@@ -189,6 +202,9 @@ pub fn catalog(data_dir: &Path) -> Value {
                 "name": server.name,
                 "command": server.command,
                 "args": server.args,
+                "url": server.url,
+                "has_api_key": access(server) == mcp_remote::Access::Token,
+                "signed_in": access(server) == mcp_remote::Access::SignedIn,
                 "enabled": server.enabled,
                 "tools": server.tools.iter().map(|tool| {
                     json!({
@@ -203,6 +219,83 @@ pub fn catalog(data_dir: &Path) -> Value {
             })
         }).collect::<Vec<_>>()
     })
+}
+
+/// A connection to a server, whichever way it is reached.
+enum Connection {
+    Local(JsonRpcClient),
+    Remote(RemoteClient),
+}
+
+/// Pages of tools to read before giving up on a server that never ends.
+const MAX_TOOL_PAGES: usize = 50;
+
+impl Connection {
+    async fn open(data_dir: &Path, config: &McpServerConfig) -> anyhow::Result<Self> {
+        Ok(match &config.url {
+            Some(url) => {
+                Self::Remote(RemoteClient::connect(data_dir, &config.id, &config.name, url).await?)
+            }
+            None => Self::Local(JsonRpcClient::connect(config).await?),
+        })
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
+        match self {
+            Self::Local(client) => client.request(method, params).await,
+            Self::Remote(client) => client.request(method, params).await,
+        }
+    }
+
+    async fn close(self) {
+        if let Self::Remote(client) = self {
+            client.close().await;
+        }
+    }
+
+    async fn list_tools(&mut self) -> anyhow::Result<Vec<McpToolEntry>> {
+        let mut tools = Vec::new();
+        let mut params = json!({});
+        for _ in 0..MAX_TOOL_PAGES {
+            let result = self.request("tools/list", params).await?;
+            tools.extend(result["tools"].as_array().cloned().unwrap_or_default());
+            let Some(cursor) = result["nextCursor"].as_str() else {
+                break;
+            };
+            params = json!({ "cursor": cursor });
+        }
+        let mut entries = Vec::new();
+        for tool in tools {
+            let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            entries.push(McpToolEntry {
+                name: name.to_owned(),
+                description: tool
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                input_schema: tool
+                    .get("inputSchema")
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+            });
+        }
+        Ok(entries)
+    }
+
+    async fn call_tool(&mut self, name: &str, arguments: Value) -> anyhow::Result<Value> {
+        let result = self
+            .request(
+                "tools/call",
+                json!({ "name": name, "arguments": arguments }),
+            )
+            .await?;
+        if result.get("isError").and_then(Value::as_bool) == Some(true) {
+            anyhow::bail!("{}", content_to_text(&result));
+        }
+        Ok(result)
+    }
 }
 
 struct JsonRpcClient {
@@ -398,46 +491,6 @@ impl JsonRpcClient {
         .await?;
         Ok(())
     }
-
-    async fn list_tools(&mut self) -> anyhow::Result<Vec<McpToolEntry>> {
-        let result = self.request("tools/list", json!({})).await?;
-        let tools = result
-            .get("tools")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let mut entries = Vec::new();
-        for tool in tools {
-            let Some(name) = tool.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            entries.push(McpToolEntry {
-                name: name.to_owned(),
-                description: tool
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                input_schema: tool
-                    .get("inputSchema")
-                    .cloned()
-                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
-            });
-        }
-        Ok(entries)
-    }
-
-    async fn call_tool(&mut self, name: &str, arguments: Value) -> anyhow::Result<Value> {
-        let result = self
-            .request(
-                "tools/call",
-                json!({ "name": name, "arguments": arguments }),
-            )
-            .await?;
-        if result.get("isError").and_then(Value::as_bool) == Some(true) {
-            anyhow::bail!("{}", content_to_text(&result));
-        }
-        Ok(result)
-    }
 }
 
 fn content_to_text(result: &Value) -> String {
@@ -574,8 +627,11 @@ pub async fn refresh_tools(data_dir: &Path, server_id: &str) -> anyhow::Result<V
         .find(server_id)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("unknown MCP server `{server_id}`"))?;
-    let mut client = JsonRpcClient::connect(&snapshot).await?;
+    let mut client = Connection::open(data_dir, &snapshot).await?;
     let tools = client.list_tools().await?;
+    client.close().await;
+    // The list may have changed while the server answered.
+    config = load(data_dir);
     if let Some(server) = config.find_mut(server_id) {
         server.tools = tools.clone();
     }
@@ -641,8 +697,16 @@ pub async fn call_tool(
             json!({ "input": arguments })
         }
     };
-    match JsonRpcClient::connect(server).await {
-        Ok(mut client) => match client.call_tool(tool_name, parsed_args).await {
+    let result = match Connection::open(data_dir, server).await {
+        Ok(mut client) => {
+            let result = client.call_tool(tool_name, parsed_args).await;
+            client.close().await;
+            Ok(result)
+        }
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(result) => match result {
             Ok(result) => {
                 let mut output = content_to_text(&result);
                 let mut media = Vec::new();
@@ -779,6 +843,7 @@ mod tests {
                 id: "demo".into(),
                 name: "Demo".into(),
                 command: "/definitely/not/a/program".into(),
+                url: None,
                 args: Vec::new(),
                 env: HashMap::new(),
                 enabled: false,
@@ -834,6 +899,7 @@ mod tests {
             id: "demo".into(),
             name: "Demo".into(),
             command: command.into(),
+            url: None,
             args,
             env,
             enabled: true,
@@ -906,7 +972,7 @@ for line in sys.stdin:
             vec![script.display().to_string()],
             HashMap::new(),
         );
-        let mut client = JsonRpcClient::connect(&config)
+        let mut client = Connection::open(dir.path(), &config)
             .await
             .expect("server should complete the handshake");
         let result = client

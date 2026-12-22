@@ -21,6 +21,7 @@ pub mod js_sandbox;
 pub mod knowledge;
 pub mod llama;
 pub mod mcp;
+pub mod mcp_remote;
 pub mod media;
 pub mod memory_tools;
 pub mod mlx;

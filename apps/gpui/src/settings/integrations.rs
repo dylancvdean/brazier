@@ -4,6 +4,8 @@ use crate::ember::space;
 use anyhow::Context as _;
 use reqwest::Method;
 
+const MCP_SERVERS: &str = "/api/v1/mcp/servers";
+
 async fn probe(api: &Daemon, mcp: bool, id: &str) -> Result<Value> {
     let segment = workspace::segment(id)?;
     let path = if mcp {
@@ -142,8 +144,20 @@ pub(super) fn integration(
             }
         }
     }
+    if section == Mcp {
+        let filled = |key: &str| !text(&draft[key]).trim().is_empty();
+        ensure!(
+            filled("command") != filled("url"),
+            "Enter either a command or a remote server's address."
+        );
+        for key in ["command", "url"] {
+            if draft[key].is_null() {
+                draft[key] = json!("");
+            }
+        }
+    }
     let keys: &[&str] = if section == Mcp {
-        &["id", "name", "command", "args", "enabled"]
+        &["id", "name", "command", "args", "url", "api_key", "enabled"]
     } else {
         &[
             "id",
@@ -204,6 +218,77 @@ impl Desktop {
                     server = current.clone();
                 }
                 v.manage.integration_status.insert(key, (server, result));
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Opens a remote server's sign-in page, then waits for the host to report
+    /// that it worked.
+    fn sign_in_mcp(&mut self, server: Value, cx: &mut Context<Self>) {
+        let Some(host) = self.queue_client.as_ref().map(|q| q.api()) else {
+            return;
+        };
+        let id = text(&server["id"]);
+        let scope = self.preference_scope.clone();
+        let start = self.runtime.spawn({
+            let (host, id) = (host.clone(), id.clone());
+            async move {
+                let path = format!("{MCP_SERVERS}/{}/sign-in", workspace::segment(&id)?);
+                let started = checked(host.request(Method::POST, &path)).await?;
+                let page = text(&started.json::<Value>().await?["authorize_url"]);
+                ensure!(
+                    page.starts_with("https://") || page.starts_with("http://"),
+                    "The server gave no sign-in page."
+                );
+                anyhow::Ok(page)
+            }
+        });
+        self.notice = "Finding the sign-in page…".into();
+        cx.spawn(async move |this, cx| {
+            let page = start.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let opened = this.update(cx, |v, cx| {
+                match &page {
+                    Ok(page) => {
+                        cx.open_url(page);
+                        v.notice = "Finish signing in in your browser.".into();
+                    }
+                    Err(error) => v.notice = format!("{error:#}"),
+                }
+                cx.notify();
+                (page.is_ok(), v.runtime.clone())
+            });
+            let Ok((true, runtime)) = opened else { return };
+            let waiting = runtime.spawn(async move {
+                for _ in 0..300 {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    let Ok(rows) = host.list(MCP_SERVERS).await else {
+                        continue;
+                    };
+                    let row = rows.into_iter().find(|row| row["id"] == *id)?;
+                    if row["signed_in"] == true && row != server {
+                        return Some(row);
+                    }
+                }
+                None
+            });
+            let Ok(Some(row)) = waiting.await else { return };
+            let _ = this.update(cx, |v, cx| {
+                if scope != v.preference_scope {
+                    return;
+                }
+                if v.page == Page::Preferences(Mcp)
+                    && let Some(rows) = v.panel["data"].as_array_mut()
+                    && let Some(current) = rows.iter_mut().find(|entry| entry["id"] == row["id"])
+                {
+                    *current = row.clone();
+                }
+                v.notice = format!("Signed in to {}.", text(&row["name"]));
+                if row["enabled"] == true {
+                    v.probe_integration(true, row, cx);
+                }
                 cx.notify();
             });
         })
@@ -465,7 +550,7 @@ impl Desktop {
         body = body.child(settings_card(cx)
             .child(card_heading(if mcp { "Tool servers" } else { "OpenAI-compatible servers" }))
             .child(caption(if mcp {
-                format!("Add tools from MCP servers. Their commands run on {}.", self.host_name())
+                format!("Add tools from MCP servers, for chat and both agent modes. Commands run on {}.", self.host_name())
             } else {
                 "Add models from vLLM, llama-server, or another OpenAI-compatible endpoint to this host’s model library.".to_owned()
             }, cx))
@@ -520,7 +605,19 @@ impl Desktop {
                             .filter_map(Value::as_str)
                             .collect::<Vec<_>>()
                             .join(" ");
-                        let command = if args.is_empty() {
+                        let command = if server["url"].is_string() {
+                            format!(
+                                "{} · {}",
+                                text(&server["url"]),
+                                if server["signed_in"] == true {
+                                    "signed in"
+                                } else if server["has_api_key"] == true {
+                                    "access token saved"
+                                } else {
+                                    "not signed in"
+                                }
+                            )
+                        } else if args.is_empty() {
                             text(&server["command"])
                         } else {
                             format!("{} {}", text(&server["command"]), args)
@@ -627,6 +724,28 @@ impl Desktop {
                         v.probe_integration(mcp, probe_server.clone(), cx)
                     })),
                 )
+                .when(mcp && server["url"].is_string() && server["has_api_key"] != true, |line| {
+                    let local = self
+                        .queue_client
+                        .as_ref()
+                        .is_some_and(|client| client.api().is_local());
+                    let server = server.clone();
+                    line.child(
+                        control(
+                            ("sign-in-server", i),
+                            if server["signed_in"] == true { "Sign In Again…" } else { "Sign In…" },
+                            false,
+                            cx,
+                        )
+                        .disabled(self.busy || !local)
+                        .tooltip(if local {
+                            "Opens the provider's page in your browser"
+                        } else {
+                            "Sign in from the Brazier app on the host itself, or use an access token"
+                        })
+                        .on_click(cx.listener(move |v, _, _, cx| v.sign_in_mcp(server.clone(), cx))),
+                    )
+                })
                 .when_some(toggle, |line, change| {
                     line.child(
                         action(
