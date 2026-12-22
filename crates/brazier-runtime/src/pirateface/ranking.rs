@@ -228,6 +228,9 @@ mod tests {
         hardware.os = "linux";
         hardware.architecture = "x86_64";
         hardware.gpu = Some("test GPU".into());
+        // The machine running the test may have an integrated GPU of its own.
+        hardware.amd_apu = false;
+        hardware.intel_igpu = false;
         hardware.gpu_offload_memory_bytes = Some(8 * 1024 * 1024 * 1024);
         hardware.memory_bytes = Some(32 * 1024 * 1024 * 1024);
         let entries: Vec<_> = [

@@ -1161,6 +1161,10 @@ fn runtime_paths(network: bool) -> Vec<&'static str> {
             "/etc/nsswitch.conf",
             "/etc/ssl/certs",
             "/etc/pki/tls/certs",
+            // Arch and Fedora keep only links to these in the folders above.
+            "/etc/ssl/cert.pem",
+            "/etc/ca-certificates/extracted",
+            "/etc/pki/ca-trust/extracted",
         ]);
     }
     paths

@@ -17136,6 +17136,8 @@ mod tests {
         assert_eq!(read(), "old\n");
     }
 
+    // The agent's file tools refuse to write on Windows, so no edit starts a check.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_failing_workspace_check_sends_the_agent_back_to_work() {
         let dir = tempdir().unwrap();

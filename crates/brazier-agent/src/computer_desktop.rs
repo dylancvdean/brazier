@@ -505,10 +505,24 @@ fn mac_key(keys: &[String]) -> Result<u16, String> {
 #[cfg(target_os = "linux")]
 async fn linux_action(
     action: &ComputerAction,
+    viewport: &ComputerViewport,
     cancel: Option<&crate::computer_browser::ActionCancel>,
 ) -> Result<(), String> {
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        return wayland_action(action, cancel).await;
+        return wayland_action(action, viewport, cancel).await;
+    }
+    if let ComputerAction::Type { text } = action {
+        // In pieces, so Esc stops a long text partway.
+        for piece in text.chars().collect::<Vec<_>>().chunks(32) {
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                return Err("computer action cancelled".into());
+            }
+            let piece: String = piece.iter().collect();
+            tokio::task::spawn_blocking(move || crate::computer_x11::type_text(&piece))
+                .await
+                .map_err(|error| error.to_string())??;
+        }
+        return Ok(());
     }
     tokio::task::spawn_blocking({
         let action = action.clone();
@@ -524,14 +538,15 @@ async fn linux_action(
                 end_x,
                 end_y,
             } => crate::computer_x11::drag(start_x, start_y, end_x, end_y),
-            ComputerAction::Type { text } => crate::computer_x11::type_text(&text),
             ComputerAction::Keypress { keys } => {
-                for key in keys {
-                    crate::computer_x11::key(wayland_keysym(&key)?)?;
-                }
-                Ok(())
+                crate::computer_x11::press(&crate::computer_keys::chord(&keys)?)
             }
-            ComputerAction::Scroll { delta_y, .. } => crate::computer_x11::scroll(delta_y),
+            ComputerAction::Scroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => crate::computer_x11::scroll(x, y, delta_x, delta_y),
             _ => Err("This action is not available on the desktop.".into()),
         }
     })
@@ -541,65 +556,46 @@ async fn linux_action(
 #[cfg(target_os = "linux")]
 async fn wayland_action(
     action: &ComputerAction,
+    viewport: &ComputerViewport,
     cancel: Option<&crate::computer_browser::ActionCancel>,
 ) -> Result<(), String> {
-    if let ComputerAction::Wait { milliseconds } = action {
-        return cancellable_desktop_sleep(std::time::Duration::from_millis(*milliseconds), cancel)
-            .await;
-    }
+    use crate::computer_portal as portal;
+
+    let point = |x: f64, y: f64| portal::stream_point(viewport, x, y);
     match action {
-        ComputerAction::MouseMove { x, y } => crate::computer_portal::pointer_motion(*x, *y).await,
+        ComputerAction::MouseMove { x, y } => portal::pointer_motion(point(*x, *y).await?).await,
         ComputerAction::LeftClick { x, y } => {
-            crate::computer_portal::pointer_button(*x, *y, 272, 1).await
+            portal::pointer_button(point(*x, *y).await?, 272, 1).await
         }
         ComputerAction::RightClick { x, y } => {
-            crate::computer_portal::pointer_button(*x, *y, 273, 1).await
+            portal::pointer_button(point(*x, *y).await?, 273, 1).await
         }
         ComputerAction::DoubleClick { x, y } => {
-            crate::computer_portal::pointer_button(*x, *y, 272, 2).await
+            portal::pointer_button(point(*x, *y).await?, 272, 2).await
         }
         ComputerAction::TripleClick { x, y } => {
-            crate::computer_portal::pointer_button(*x, *y, 272, 3).await
+            portal::pointer_button(point(*x, *y).await?, 272, 3).await
         }
         ComputerAction::LeftClickDrag {
             start_x,
             start_y,
             end_x,
             end_y,
-        } => crate::computer_portal::pointer_drag(*start_x, *start_y, *end_x, *end_y).await,
+        } => {
+            let start = point(*start_x, *start_y).await?;
+            portal::pointer_drag(start, point(*end_x, *end_y).await?).await
+        }
         ComputerAction::Scroll {
-            delta_x, delta_y, ..
-        } => crate::computer_portal::scroll(*delta_x, *delta_y).await,
-        ComputerAction::Type { text } => crate::computer_portal::type_text(text, cancel).await,
+            x,
+            y,
+            delta_x,
+            delta_y,
+        } => portal::scroll(point(*x, *y).await?, *delta_x, *delta_y).await,
+        ComputerAction::Type { text } => portal::type_text(text, cancel).await,
         ComputerAction::Keypress { keys } => {
-            for key in keys {
-                if cancel.is_some_and(|c| c.is_cancelled()) {
-                    return Err("computer action cancelled".into());
-                }
-                crate::computer_portal::key(wayland_keysym(key)?).await?;
-            }
-            Ok(())
+            portal::press(&crate::computer_keys::chord(keys)?).await
         }
         _ => Err("This action is not available through the Wayland desktop portal.".into()),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn wayland_keysym(key: &str) -> Result<u32, String> {
-    let key = key.to_ascii_lowercase();
-    match key.as_str() {
-        "escape" | "esc" => Ok(0xff1b),
-        "enter" | "return" => Ok(0xff0d),
-        "tab" => Ok(0xff09),
-        "space" => Ok(0x20),
-        "backspace" => Ok(0xff08),
-        "delete" => Ok(0xffff),
-        "arrowup" | "up" => Ok(0xff52),
-        "arrowdown" | "down" => Ok(0xff54),
-        "arrowleft" | "left" => Ok(0xff51),
-        "arrowright" | "right" => Ok(0xff53),
-        value if value.len() == 1 => Ok(value.as_bytes()[0] as u32),
-        _ => Err(format!("unsupported Wayland key: {key}")),
     }
 }
 
@@ -637,10 +633,7 @@ pub async fn execute_desktop_action(
     #[cfg(target_os = "macos")]
     let execution = mac_action(action, viewport, cancel).await;
     #[cfg(target_os = "linux")]
-    let execution = {
-        let _ = viewport;
-        linux_action(action, cancel).await
-    };
+    let execution = linux_action(action, viewport, cancel).await;
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let execution: Result<(), String> = {
         let _ = viewport;
@@ -742,12 +735,5 @@ mod tests {
             device_pixel_ratio: Some(2.0),
         };
         assert_eq!(mac_logical_point(&viewport, 1440.0, 900.0), (720.0, 450.0));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn maps_common_portal_keysyms() {
-        assert_eq!(wayland_keysym("Escape").unwrap(), 0xff1b);
-        assert_eq!(wayland_keysym("ArrowLeft").unwrap(), 0xff51);
     }
 }

@@ -24,6 +24,10 @@ pub mod computer_desktop;
 #[cfg(feature = "execution")]
 pub mod computer_exec;
 pub mod computer_fara;
+#[cfg(target_os = "linux")]
+mod computer_keys;
+#[cfg(target_os = "linux")]
+mod computer_outputs;
 pub mod computer_policy;
 #[cfg(target_os = "linux")]
 pub mod computer_portal;

@@ -2,8 +2,12 @@
 //!
 //! It talks D-Bus directly: no `grim`, `ydotool`, `gdbus`, or privileged helper.
 
-use std::{collections::HashMap, sync::OnceLock};
+use std::{
+    collections::HashMap, io::Write as _, os::unix::fs::OpenOptionsExt as _, sync::OnceLock,
+    time::Duration,
+};
 
+use brazier_protocol::computer_types::ComputerViewport;
 use futures::StreamExt;
 use tokio::sync::Mutex;
 use zbus::{
@@ -11,13 +15,30 @@ use zbus::{
     zvariant::{OwnedObjectPath, OwnedValue, Str},
 };
 
+use crate::computer_keys::{Chord, character_keysym, wheel_clicks};
+use crate::computer_outputs::{Rect, desktop_bounds};
+
 const DESKTOP: &str = "org.freedesktop.portal.Desktop";
 const ROOT: &str = "/org/freedesktop/portal/desktop";
+/// Requests the desktop answers by itself.
+const ANSWER: Duration = Duration::from_secs(20);
+/// A person has to read the dialog and choose a screen.
+const CONSENT: Duration = Duration::from_secs(120);
 
 struct PortalSession {
     connection: Connection,
     path: OwnedObjectPath,
-    stream: u32,
+    stream: Stream,
+}
+
+/// The shared monitor, or the whole desktop. Pointer positions are given in
+/// its logical size, counted from its own corner.
+#[derive(Clone, Debug)]
+struct Stream {
+    node: u32,
+    /// Where it is in the desktop. Absent when all of the desktop is shared.
+    position: Option<(i32, i32)>,
+    size: Option<(i32, i32)>,
 }
 static SESSION: OnceLock<Mutex<Option<PortalSession>>> = OnceLock::new();
 fn session_slot() -> &'static Mutex<Option<PortalSession>> {
@@ -50,7 +71,12 @@ fn save_restore_token(token: &str) {
     };
     let Some(parent) = path.parent() else { return };
     if std::fs::create_dir_all(parent).is_ok() {
-        let _ = std::fs::write(path, token);
+        // The token lets Brazier control the desktop again without asking.
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true).mode(0o600);
+        if let Ok(mut file) = options.open(path) {
+            let _ = file.write_all(token.as_bytes());
+        }
     }
 }
 
@@ -87,40 +113,12 @@ async fn portal_connection() -> Result<Connection, String> {
     Ok(connection)
 }
 
-async fn request_response(
-    connection: &Connection,
-    request: OwnedObjectPath,
-) -> Result<HashMap<String, OwnedValue>, String> {
-    let request = proxy(
-        connection,
-        request.as_str(),
-        "org.freedesktop.portal.Request",
-    )
-    .await?;
-    let mut responses = request
-        .receive_signal("Response")
-        .await
-        .map_err(|e| e.to_string())?;
-    let message = tokio::time::timeout(std::time::Duration::from_secs(20), responses.next())
-        .await
-        .map_err(|_| "Timed out waiting for the desktop portal. No consent dialog was presented; check that a ScreenCast/RemoteDesktop portal backend and PipeWire are running.".to_owned())?
-        .ok_or_else(|| "desktop portal closed the request without a response".to_owned())?;
-    let (code, results): (u32, HashMap<String, OwnedValue>) =
-        message.body().deserialize().map_err(|e| e.to_string())?;
-    match code {
-        0 => Ok(results),
-        1 => Err("Desktop portal request was cancelled by the user.".into()),
-        _ => Err(format!(
-            "Desktop portal request failed (response code {code})."
-        )),
-    }
-}
-
 async fn response_from(
     mut responses: zbus::proxy::SignalStream<'_>,
+    wait: Duration,
 ) -> Result<HashMap<String, OwnedValue>, String> {
-    let message = tokio::time::timeout(std::time::Duration::from_secs(20), responses.next()).await
-        .map_err(|_| "Timed out waiting for the desktop portal. No consent dialog was presented; check that a ScreenCast/RemoteDesktop portal backend and PipeWire are running.".to_owned())?
+    let message = tokio::time::timeout(wait, responses.next()).await
+        .map_err(|_| "Timed out waiting for the desktop portal. If no consent dialog was presented, check that a ScreenCast/RemoteDesktop portal backend and PipeWire are running.".to_owned())?
         .ok_or_else(|| "desktop portal closed the request without a response".to_owned())?;
     let (code, results): (u32, HashMap<String, OwnedValue>) =
         message.body().deserialize().map_err(|e| e.to_string())?;
@@ -189,18 +187,26 @@ fn value<T: TryFrom<OwnedValue>>(
 pub async fn screenshot() -> Result<Vec<u8>, String> {
     let connection = portal_connection().await?;
     let screenshot = proxy(&connection, ROOT, "org.freedesktop.portal.Screenshot").await?;
-    let request: OwnedObjectPath = screenshot
-        .call("Screenshot", &("", options()))
+    let (options, token) = request_options();
+    let response = response_listener(&connection, &token).await?;
+    let _: OwnedObjectPath = screenshot
+        .call("Screenshot", &("", options))
         .await
         .map_err(|e| e.to_string())?;
-    let mut results = request_response(&connection, request).await?;
+    let mut results = response_from(response, CONSENT).await?;
     let uri: String = value(&mut results, "uri")?;
-    let path = uri
-        .strip_prefix("file://")
+    let path = reqwest::Url::parse(&uri)
+        .ok()
+        .filter(|uri| uri.scheme() == "file")
+        .and_then(|uri| uri.to_file_path().ok())
         .ok_or("desktop portal returned a non-file screenshot URI")?;
-    tokio::fs::read(path)
+    let bytes = tokio::fs::read(&path)
         .await
-        .map_err(|e| format!("read portal screenshot: {e}"))
+        .map_err(|e| format!("read portal screenshot: {e}"));
+    // The file was made for this request, and desktops put it in the person's
+    // Pictures folder. Left there, every step would add a picture of the screen.
+    let _ = tokio::fs::remove_file(&path).await;
+    bytes
 }
 
 async fn create_session_attempt(restore_token: Option<&str>) -> Result<PortalSession, String> {
@@ -229,7 +235,7 @@ async fn create_session_attempt(restore_token: Option<&str>) -> Result<PortalSes
             request.as_str()
         ));
     }
-    let mut results = response_from(responses)
+    let mut results = response_from(responses, ANSWER)
         .await
         .map_err(|error| format!("CreateSession: {error}"))?;
     // The portal specification preserves this result as a string for backward
@@ -252,7 +258,7 @@ async fn create_session_attempt(restore_token: Option<&str>) -> Result<PortalSes
     if request.as_str() != expected_request_path(&connection, &source_token)? {
         return Err("desktop portal returned an unexpected SelectSources handle".into());
     }
-    response_from(source_response)
+    response_from(source_response, ANSWER)
         .await
         .map_err(|error| format!("SelectSources: {error}"))?;
 
@@ -270,7 +276,7 @@ async fn create_session_attempt(restore_token: Option<&str>) -> Result<PortalSes
     if request.as_str() != expected_request_path(&connection, &device_token)? {
         return Err("desktop portal returned an unexpected SelectDevices handle".into());
     }
-    response_from(device_response)
+    response_from(device_response, ANSWER)
         .await
         .map_err(|error| format!("SelectDevices: {error}"))?;
     let (start_options, start_token) = request_options();
@@ -282,17 +288,35 @@ async fn create_session_attempt(restore_token: Option<&str>) -> Result<PortalSes
     if request.as_str() != expected_request_path(&connection, &start_token)? {
         return Err("desktop portal returned an unexpected Start handle".into());
     }
-    let mut results = response_from(start_response)
-        .await
-        .map_err(|error| format!("Start: {error}"))?;
+    let mut results = response_from(
+        start_response,
+        // A stale saved permission can leave this unanswered, so do not hold
+        // up the fresh request that follows for as long as a person may take.
+        if restore_token.is_some() {
+            ANSWER
+        } else {
+            CONSENT
+        },
+    )
+    .await
+    .map_err(|error| format!("Start: {error}"))?;
     if let Ok(restore_token) = value::<String>(&mut results, "restore_token") {
         save_restore_token(&restore_token);
     }
     let streams: Vec<(u32, HashMap<String, OwnedValue>)> = value(&mut results, "streams")?;
-    let stream = streams
-        .first()
-        .ok_or("no monitor was selected in the desktop portal")?
-        .0;
+    let (node, properties) = streams
+        .into_iter()
+        .next()
+        .ok_or("no monitor was selected in the desktop portal")?;
+    let pair = |key: &str| {
+        let value = properties.get(key)?.try_clone().ok()?;
+        <(i32, i32)>::try_from(value).ok()
+    };
+    let stream = Stream {
+        node,
+        position: pair("position"),
+        size: pair("size"),
+    };
     Ok(PortalSession {
         connection,
         path,
@@ -352,86 +376,168 @@ async fn remote_call<T: serde::Serialize + zbus::zvariant::DynamicType>(
         .map_err(|e| e.to_string())
 }
 
-pub async fn pointer_motion(x: f64, y: f64) -> Result<(), String> {
-    let (path, stream) = with_session(|s| (s.path.clone(), s.stream)).await?;
+/// Where a screenshot pixel is in the shared stream.
+pub async fn stream_point(
+    viewport: &ComputerViewport,
+    x: f64,
+    y: f64,
+) -> Result<(f64, f64), String> {
+    let stream = with_session(|s| s.stream.clone()).await?;
+    let desktop = tokio::task::spawn_blocking(desktop_bounds)
+        .await
+        .map_err(|error| error.to_string())?;
+    map_to_stream(viewport, &stream, desktop, (x, y))
+}
+
+/// A screenshot shows the whole desktop in physical pixels. The stream is the
+/// part of the desktop that was shared, in logical ones.
+fn map_to_stream(
+    viewport: &ComputerViewport,
+    stream: &Stream,
+    desktop: Option<Rect>,
+    (x, y): (f64, f64),
+) -> Result<(f64, f64), String> {
+    let Some((width, height)) = stream.size.filter(|(w, h)| *w > 0 && *h > 0) else {
+        return Ok((x, y));
+    };
+    let shared = stream.position.map(|(left, top)| Rect {
+        x: left,
+        y: top,
+        width,
+        height,
+    });
+    let desktop = desktop.or(shared).unwrap_or(Rect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    });
+    let shared = shared.unwrap_or(desktop);
+    let scale =
+        |logical: i32, physical: u32| f64::from(logical.max(1)) / f64::from(physical.max(1));
+    let x = f64::from(desktop.x - shared.x) + x * scale(desktop.width, viewport.width);
+    let y = f64::from(desktop.y - shared.y) + y * scale(desktop.height, viewport.height);
+    let (width, height) = (f64::from(shared.width), f64::from(shared.height));
+    // Sizes are rounded, so the far edge may be a pixel out.
+    if !(-1.0..=width + 1.0).contains(&x) || !(-1.0..=height + 1.0).contains(&y) {
+        return Err(
+            "that point is on a screen that was not shared with Brazier. Request access again and share the whole workspace"
+                .into(),
+        );
+    }
+    Ok((x.clamp(0.0, width - 1.0), y.clamp(0.0, height - 1.0)))
+}
+
+pub async fn pointer_motion((x, y): (f64, f64)) -> Result<(), String> {
+    let (path, stream) = with_session(|s| (s.path.clone(), s.stream.node)).await?;
     remote_call(
         "NotifyPointerMotionAbsolute",
         &(path, options(), stream, x, y),
     )
     .await
 }
-pub async fn pointer_button(x: f64, y: f64, button: u32, clicks: usize) -> Result<(), String> {
-    pointer_motion(x, y).await?;
+pub async fn pointer_button(point: (f64, f64), button: i32, clicks: usize) -> Result<(), String> {
+    pointer_motion(point).await?;
     let path = with_session(|s| s.path.clone()).await?;
-    let button = i32::try_from(button).map_err(|_| "invalid pointer button")?;
     for _ in 0..clicks {
-        remote_call(
-            "NotifyPointerButton",
-            &(path.clone(), options(), button, 1_u32),
-        )
-        .await?;
-        remote_call(
-            "NotifyPointerButton",
-            &(path.clone(), options(), button, 0_u32),
-        )
-        .await?;
+        for state in [1_u32, 0] {
+            remote_call(
+                "NotifyPointerButton",
+                &(path.clone(), options(), button, state),
+            )
+            .await?;
+        }
     }
     Ok(())
 }
-pub async fn pointer_drag(
-    start_x: f64,
-    start_y: f64,
-    end_x: f64,
-    end_y: f64,
-) -> Result<(), String> {
-    pointer_motion(start_x, start_y).await?;
+pub async fn pointer_drag(start: (f64, f64), end: (f64, f64)) -> Result<(), String> {
+    pointer_motion(start).await?;
     let path = with_session(|s| s.path.clone()).await?;
     remote_call(
         "NotifyPointerButton",
         &(path.clone(), options(), 272_i32, 1_u32),
     )
     .await?;
-    pointer_motion(end_x, end_y).await?;
-    remote_call("NotifyPointerButton", &(path, options(), 272_i32, 0_u32)).await
+    let moved = pointer_motion(end).await;
+    let released = remote_call("NotifyPointerButton", &(path, options(), 272_i32, 0_u32)).await;
+    moved.and(released)
 }
-pub async fn scroll(delta_x: f64, delta_y: f64) -> Result<(), String> {
+/// Scroll over a point by a distance in browser pixels.
+pub async fn scroll(point: (f64, f64), delta_x: f64, delta_y: f64) -> Result<(), String> {
+    pointer_motion(point).await?;
     let path = with_session(|s| s.path.clone()).await?;
-    if delta_y != 0.0 {
-        remote_call(
-            "NotifyPointerAxis",
-            &(path.clone(), options(), 0_u32, delta_y),
-        )
-        .await?;
-    }
-    if delta_x != 0.0 {
-        remote_call("NotifyPointerAxis", &(path, options(), 1_u32, delta_x)).await?;
+    // NotifyPointerAxis would take the distance itself, but KDE scrolls up for
+    // a positive one, against the portal's own documentation.
+    let kde = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|names| {
+        names
+            .split(':')
+            .any(|name| name.eq_ignore_ascii_case("kde"))
+    });
+    for (axis, pixels) in [(0_u32, delta_y), (1, delta_x)] {
+        let steps = wheel_steps(pixels, kde);
+        if steps != 0 {
+            remote_call(
+                "NotifyPointerAxisDiscrete",
+                &(path.clone(), options(), axis, steps),
+            )
+            .await?;
+        }
     }
     Ok(())
 }
-pub async fn key(keysym: u32) -> Result<(), String> {
-    let path = with_session(|s| s.path.clone()).await?;
+/// A step is one click of the wheel, except that KDE makes it a tenth of one.
+fn wheel_steps(pixels: f64, kde: bool) -> i32 {
+    if kde {
+        wheel_clicks(pixels * 10.0)
+    } else {
+        wheel_clicks(pixels)
+    }
+}
+async fn key_state(path: &OwnedObjectPath, keysym: u32, pressed: bool) -> Result<(), String> {
     let keysym = i32::try_from(keysym).map_err(|_| "invalid keyboard keysym")?;
     remote_call(
         "NotifyKeyboardKeysym",
-        &(path.clone(), options(), keysym, 1_u32),
+        &(path.clone(), options(), keysym, u32::from(pressed)),
     )
-    .await?;
-    remote_call("NotifyKeyboardKeysym", &(path, options(), keysym, 0_u32)).await
+    .await
+}
+async fn tap(path: &OwnedObjectPath, keysym: u32) -> Result<(), String> {
+    key_state(path, keysym, true).await?;
+    key_state(path, keysym, false).await
+}
+/// Press a chord. Its modifiers are let go even when a key fails, since a stuck
+/// one would break the person's own typing.
+pub(crate) async fn press(chord: &Chord) -> Result<(), String> {
+    let path = with_session(|s| s.path.clone()).await?;
+    let mut result = Ok(());
+    let mut held = Vec::new();
+    for modifier in &chord.modifiers {
+        result = key_state(&path, *modifier, true).await;
+        if result.is_err() {
+            break;
+        }
+        held.push(*modifier);
+    }
+    for keysym in &chord.keys {
+        if result.is_ok() {
+            result = tap(&path, *keysym).await;
+        }
+    }
+    for modifier in held.iter().rev() {
+        result = result.and(key_state(&path, *modifier, false).await);
+    }
+    result
 }
 pub async fn type_text(
     text: &str,
     cancel: Option<&crate::computer_browser::ActionCancel>,
 ) -> Result<(), String> {
+    let path = with_session(|s| s.path.clone()).await?;
     for character in text.chars() {
         if cancel.is_some_and(|c| c.is_cancelled()) {
             return Err("computer action cancelled".into());
         }
-        key(if character.is_ascii() {
-            character as u32
-        } else {
-            0x0100_0000 | character as u32
-        })
-        .await?;
+        tap(&path, character_keysym(character)).await?;
     }
     Ok(())
 }
@@ -451,4 +557,73 @@ pub async fn close_session() {
     // Esc/stop closes the live session; keep the restore token until an
     // explicit clear so Settings "Request access" can reconnect without a
     // second prompt. Emergency stop paths call [`clear_restore_token`].
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn viewport(width: u32, height: u32) -> ComputerViewport {
+        ComputerViewport {
+            width,
+            height,
+            device_pixel_ratio: None,
+        }
+    }
+
+    fn rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn kde_steps_are_tenths_of_a_wheel_click() {
+        assert_eq!(wheel_steps(400.0, false), 3);
+        assert_eq!(wheel_steps(400.0, true), 33);
+        assert_eq!(wheel_steps(-120.0, true), -10);
+    }
+
+    #[test]
+    fn screenshot_pixels_become_logical_stream_positions() {
+        let shared = |position, size| Stream {
+            node: 1,
+            position,
+            size: Some(size),
+        };
+        // One monitor at 200%.
+        let stream = shared(Some((0, 0)), (640, 400));
+        for desktop in [Some(rect(0, 0, 640, 400)), None] {
+            assert_eq!(
+                map_to_stream(&viewport(1280, 800), &stream, desktop, (320.0, 200.0)),
+                Ok((160.0, 100.0))
+            );
+        }
+        // The whole desktop: its largest scale, 150%, applies to all of it.
+        assert_eq!(
+            map_to_stream(
+                &viewport(3840, 1200),
+                &shared(None, (2560, 800)),
+                Some(rect(0, 0, 2560, 800)),
+                (3000.0, 600.0)
+            ),
+            Ok((2000.0, 400.0))
+        );
+        // Only the right one of two monitors.
+        let right = shared(Some((1280, 0)), (1280, 800));
+        let both = Some(rect(0, 0, 2560, 800));
+        assert_eq!(
+            map_to_stream(&viewport(2560, 800), &right, both, (1400.0, 50.0)),
+            Ok((120.0, 50.0))
+        );
+        assert!(map_to_stream(&viewport(2560, 800), &right, both, (600.0, 50.0)).is_err());
+        // The far edge stays on the screen.
+        assert_eq!(
+            map_to_stream(&viewport(1280, 800), &stream, None, (1280.0, 800.0)),
+            Ok((639.0, 399.0))
+        );
+    }
 }

@@ -324,11 +324,14 @@ attempt is recorded.
 
 Sandboxing is per platform and reported honestly. macOS uses Seatbelt
 (`sandbox-exec`) with a generated profile; Linux uses Bubblewrap (`bwrap`) 0.10+
-(or a distribution build with the 0.6.3 secure-FD backport) with a read-only
-root, a tmpfs over `$HOME`, and the workspace bound back from an open directory
-descriptor. Writes are confined to the workspace and a per-session scratch
-directory, which is also the only `TMPDIR` a tool sees — `/tmp` itself is not
-writable, so a tool that hardcodes it fails visibly instead of escaping. Network
+(or a distribution build with the 0.6.3 secure-FD backport). It starts from an
+empty filesystem and adds the system's programs and libraries read-only, so the
+home folder, and toolchains installed there such as rustup, are absent. The
+workspace is bound at `/tmp/brazier-workspace` from an open directory descriptor,
+and a per-session scratch directory at `/tmp/brazier-scratch` is the `TMPDIR`.
+Only those two reach the disk: the rest of `/tmp` is private to one command and
+gone after it. On macOS `/tmp` is not writable, so a tool that hardcodes it fails
+visibly instead of escaping. Network
 access is off unless the profile grants it.
 
 Where no backend exists or its startup probe fails (including Linux with an old

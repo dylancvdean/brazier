@@ -30,6 +30,8 @@ ignore = { version = "0.4", optional = true }
 zbus.workspace = true
 x11rb.workspace = true
 png.workspace = true
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
