@@ -1479,9 +1479,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a working Chromium and local TCP loopback"]
     async fn a_wait_in_one_session_does_not_block_another() {
-        if !chromium_available() {
-            return;
-        }
+        assert!(
+            chromium_available(),
+            "Install Chromium or set BRAZIER_CHROMIUM_PATH to run this test"
+        );
         let registry = BrowserSessionRegistry::new();
         let first = registry.open(ComputerViewport::default()).await.unwrap();
         let second = registry.open(ComputerViewport::default()).await.unwrap();
@@ -1505,9 +1506,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a working Chromium and local TCP loopback"]
     async fn chromium_executes_real_dom_input_and_returns_a_viewport_screenshot() {
-        if !chromium_available() {
-            return;
-        }
+        assert!(
+            chromium_available(),
+            "Install Chromium or set BRAZIER_CHROMIUM_PATH to run this test"
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1608,9 +1610,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a working Chromium and local TCP loopback"]
     async fn chromium_edits_submits_and_goes_back() {
-        if !chromium_available() {
-            return;
-        }
+        assert!(
+            chromium_available(),
+            "Install Chromium or set BRAZIER_CHROMIUM_PATH to run this test"
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1684,9 +1687,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a working Chromium and local TCP loopback"]
     async fn screencast_streams_live_jpeg_frames() {
-        if !chromium_available() {
-            return;
-        }
+        assert!(
+            chromium_available(),
+            "Install Chromium or set BRAZIER_CHROMIUM_PATH to run this test"
+        );
         let registry = BrowserSessionRegistry::new();
         let viewport = ComputerViewport {
             width: 640,

@@ -88,6 +88,26 @@ mod viewport_tests {
     }
 
     #[test]
+    fn points_outside_the_screen_are_refused() {
+        assert!(
+            ComputerAction::LeftClick { x: 0.0, y: 1000.0 }
+                .check_points()
+                .is_ok()
+        );
+        assert!(ComputerAction::Screenshot.check_points().is_ok());
+        for (x, y) in [(99_999.0, -5.0), (f64::NAN, 1.0)] {
+            assert!(ComputerAction::LeftClick { x, y }.check_points().is_err());
+        }
+        let drag = ComputerAction::LeftClickDrag {
+            start_x: 1.0,
+            start_y: 1.0,
+            end_x: 1.0,
+            end_y: 1001.0,
+        };
+        assert!(drag.check_points().unwrap_err().contains("1001"));
+    }
+
+    #[test]
     fn scales_fara_coordinates_to_the_captured_viewport() {
         let viewport = ComputerViewport {
             width: 1920,
@@ -173,6 +193,36 @@ fn default_wait_ms() -> u64 {
 }
 
 impl ComputerAction {
+    /// Refuse a point outside the 0..1000 model display, so a model that aimed
+    /// wrong can correct itself instead of having the screen edge clicked.
+    pub fn check_points(&self) -> Result<(), String> {
+        let points = match *self {
+            Self::LeftClick { x, y }
+            | Self::RightClick { x, y }
+            | Self::DoubleClick { x, y }
+            | Self::TripleClick { x, y }
+            | Self::MouseMove { x, y }
+            | Self::Scroll { x, y, .. } => vec![(x, y)],
+            Self::LeftClickDrag {
+                start_x,
+                start_y,
+                end_x,
+                end_y,
+            } => vec![(start_x, start_y), (end_x, end_y)],
+            _ => Vec::new(),
+        };
+        let range = 0.0..=FARA_DISPLAY_SIZE;
+        match points
+            .into_iter()
+            .find(|(x, y)| !range.contains(x) || !range.contains(y))
+        {
+            Some((x, y)) => Err(format!(
+                "Point ({x}, {y}) is outside the screen. Coordinates run from 0 to {FARA_DISPLAY_SIZE} on both axes; nothing was done."
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// Convert Fara's 0..1000 model-display coordinates into pixels in the
     /// captured viewport. Scroll deltas are wheel/pixel movement, so only the
     /// scroll anchor is rescaled.

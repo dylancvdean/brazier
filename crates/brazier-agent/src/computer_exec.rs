@@ -694,6 +694,15 @@ impl ComputerBroker {
                 session.desktop_authorized,
             )
         };
+        if let Err(reason) = request.action.check_points() {
+            let result = self.located_result(ComputerActionResult {
+                status: ComputerActionStatus::Error,
+                ..Self::refusal(reason)
+            });
+            self.record(&request.session_id, request.action, result.clone())
+                .await?;
+            return Ok(result);
+        }
         let needs_desktop_authority = target == ComputerTarget::Desktop
             && !matches!(
                 &request.action,

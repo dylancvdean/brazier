@@ -79,7 +79,6 @@ fn point(arguments: &Value, key: &str) -> Result<(f64, f64)> {
     let axis = |value: &Value| {
         value
             .as_f64()
-            .map(|number| number.clamp(0.0, 1000.0))
             .with_context(|| format!("`{key}` must hold two numbers"))
     };
     Ok((axis(&pair[0])?, axis(&pair[1])?))
@@ -354,7 +353,7 @@ mod tests {
             action(&json!({ "action": "left_click", "coordinate": [500, 2500] })).unwrap(),
             ComputerAction::LeftClick {
                 x: 500.0,
-                y: 1000.0
+                y: 2500.0
             }
         );
         assert!(action(&json!({ "action": "left_click" })).is_err());
