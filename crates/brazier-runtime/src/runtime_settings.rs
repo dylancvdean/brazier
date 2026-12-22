@@ -466,11 +466,9 @@ impl RuntimeSettings {
                 "library path must be absolute: {}",
                 path.display()
             );
-            anyhow::ensure!(
-                path.is_dir(),
-                "library path must be an existing directory: {}",
-                path.display()
-            );
+            // Whether it exists is checked when a folder is added. Settings
+            // that name a folder on an unplugged drive are still valid, and
+            // refusing them here would discard every other setting at startup.
         }
         anyhow::ensure!(
             matches!(self.web_search_provider.as_str(), "duckduckgo" | "brave"),
@@ -588,12 +586,58 @@ pub async fn save(data_dir: &Path, settings: &RuntimeSettings) -> anyhow::Result
         generated_images_opt_in_applied: true,
         ..settings.clone()
     };
-    crate::persistence::write_json(&path, &settings, "runtime settings").await
+    // Versions before the Auto choice expect a switch here, and one that cannot
+    // read the file starts over with defaults. Their `true` reads as Auto.
+    let mut stored = serde_json::to_value(&settings)?;
+    match settings.flash_attention {
+        FlashAttention::Auto => stored["flash_attention"] = true.into(),
+        FlashAttention::Off => stored["flash_attention"] = false.into(),
+        FlashAttention::On => {}
+    }
+    crate::persistence::write_json(&path, &stored, "runtime settings").await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_missing_model_folder_does_not_discard_the_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("models");
+        std::fs::create_dir(&folder).unwrap();
+        let settings = RuntimeSettings {
+            context_size: 9000,
+            extra_model_library_paths: vec![folder.display().to_string()],
+            ..RuntimeSettings::default()
+        };
+        save(dir.path(), &settings).await.unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+        let loaded = load(dir.path());
+        assert_eq!(loaded.context_size, 9000);
+        assert_eq!(loaded.extra_model_library_paths.len(), 1);
+        save(dir.path(), &loaded).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn saved_flash_attention_stays_readable_by_older_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        for (mode, stored) in [
+            (FlashAttention::Auto, serde_json::json!(true)),
+            (FlashAttention::Off, serde_json::json!(false)),
+            (FlashAttention::On, serde_json::json!("on")),
+        ] {
+            let settings = RuntimeSettings {
+                flash_attention: mode,
+                ..RuntimeSettings::default()
+            };
+            save(dir.path(), &settings).await.unwrap();
+            let file: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(settings_path(dir.path())).unwrap()).unwrap();
+            assert_eq!(file["flash_attention"], stored);
+            assert_eq!(load(dir.path()).flash_attention, mode);
+        }
+    }
 
     #[test]
     fn only_the_old_factory_chat_prompt_is_migrated() {
