@@ -1,5 +1,6 @@
 mod delegation;
 mod interaction;
+pub(super) mod turns;
 use brazier_storage::agent_run_store::{AgentRunRecord, RunUpdate};
 pub use delegation::recover_delegations;
 use delegation::{Mailbox, Team};
@@ -129,6 +130,14 @@ pub(super) fn routes() -> Router<AppState> {
         )
         .route(RUN, get(read))
         .route("/api/v1/agent/sessions/{session_id}/compact", post(compact))
+        .route(
+            "/api/v1/agent/sessions/{session_id}/undo",
+            post(turns::undo),
+        )
+        .route(
+            "/api/v1/agent/sessions/{session_id}/redo",
+            post(turns::redo),
+        )
         .route(&format!("{RUN}/events"), get(events))
         .route(&format!("{RUN}/wait"), get(wait_run))
         .route(&format!("{RUN}/cancel"), post(cancel))
@@ -248,6 +257,7 @@ async fn start(
     state.agent_runs.require_running()?;
     let mut payload = json!({ "role": "user", "text": input.text });
     goal::annotate(&mut payload).map_err(ApiError::bad_request)?;
+    turns::annotate(&mut payload, &session)?;
     if !input.images.is_empty() {
         payload["images"] = json!(input.images);
     }
@@ -653,6 +663,8 @@ fn launch(
             live,
             tool_images: HashMap::new(),
             computer_shots: VecDeque::new(),
+            files_before: tokio::sync::OnceCell::new(),
+            seen_context: HashSet::new(),
         };
         let session_id = runner.run.session_id.clone();
         let execution = tokio::select! {
@@ -708,6 +720,7 @@ fn launch(
             }
             state.agent_broker.notify_approvals();
         }
+        runner.finish_turn(status).await;
         let mut active = state.agent_runs.active.lock().await;
         if let Err(error) = runner
             .emit(
@@ -788,6 +801,10 @@ struct Runner<'a> {
     live: Arc<interaction::Live>,
     tool_images: HashMap<String, Vec<ToolImage>>,
     computer_shots: VecDeque<String>,
+    /// The workspace's files before this run first changed any.
+    files_before: tokio::sync::OnceCell<Option<(PathBuf, String)>>,
+    /// Folder instructions already shown in this run.
+    seen_context: HashSet<String>,
 }
 
 /// How often a failing workspace check sends the agent back to work.
@@ -1014,7 +1031,7 @@ impl Runner<'_> {
             .compact_agent_run(
                 &self.run,
                 json!({
-                    "activeGoal": goal::active(transcript), "summary": summary, "removedMessages": plan.removed, "summarySource": source,
+                    "activeGoal": goal::active(transcript), "turnMode": turns::mode(transcript).map(turns::TurnMode::as_str), "summary": summary, "removedMessages": plan.removed, "summarySource": source,
                     "narrative": narrative, "carriedRequests": plan.requests,
                 }),
                 plan.kept,
@@ -1507,6 +1524,13 @@ impl Runner<'_> {
                 rounds = 0;
                 unfinished_turns = 0;
             }
+            let transcript = self
+                .state
+                .db
+                .agent_messages(&session_id)
+                .await
+                .map_err(ApiError::internal)?;
+            let mode = turns::mode(&transcript).filter(|_| self.delegation.is_none());
             let catalog = agent_tool_definitions(&self.state.data_dir);
             let prepared_tools = catalog["data"]
                 .as_array()
@@ -1528,6 +1552,10 @@ impl Runner<'_> {
                     })
                 })
                 .filter(|tool| {
+                    mode.is_none()
+                        || turns::TurnMode::allows(tool["name"].as_str().unwrap_or_default())
+                })
+                .filter(|tool| {
                     self.auth.computer_use || tool["name"] != crate::agent_computer::TOOL_NAME
                 })
                 .collect::<Vec<_>>();
@@ -1545,12 +1573,6 @@ impl Runner<'_> {
                     }
                 })).collect()
             };
-            let transcript = self
-                .state
-                .db
-                .agent_messages(&session_id)
-                .await
-                .map_err(ApiError::internal)?;
             let mut system_prompt_value = if let Some(child) = &self.delegation {
                 let base = prompt["system_prompt"].as_str().unwrap_or_default();
                 json!(format!(
@@ -1560,7 +1582,14 @@ impl Runner<'_> {
             } else {
                 prompt["system_prompt"].clone()
             };
-            let objective = if self.delegation.is_none() {
+            if let Some(mode) = mode {
+                system_prompt_value = json!(format!(
+                    "{}\n{}",
+                    system_prompt_value.as_str().unwrap_or_default(),
+                    mode.guide()
+                ));
+            }
+            let objective = if self.delegation.is_none() && mode.is_none() {
                 let active = goal::active(&transcript);
                 if let Some(command) = transcript
                     .last()
@@ -1972,6 +2001,11 @@ impl Runner<'_> {
                         guard.workspace_changed();
                         unchecked = true;
                     }
+                    let output = if error {
+                        output
+                    } else {
+                        self.after_tool(call, output).await?
+                    };
                     self.commit_tool(call, &output, error).await?;
                 }
             }
@@ -2056,13 +2090,19 @@ impl Runner<'_> {
         self.emit_event("tool-call-proposed", proposed).await?;
         let response = match authorize_agent_tool(self.state, &auth, &request).await {
             Ok(session) if delegation::is_control(&call.name) || call.name == subagent::TOOL => {
+                self.remember_files(&session).await;
                 let output = self.delegate(&auth, &session, call, fields).await?;
                 return Ok(Err(output));
             }
             Ok(_) if call.name == interaction::ASK_TOOL => {
                 return self.ask_user(call, fields).await.map(Err);
             }
-            Ok(session) => self.exec_tool(&session, &request, &mut fields).await,
+            Ok(session) => {
+                if let Some(problem) = self.before_hooks(&session, call).await? {
+                    return self.tool_failure(fields, problem, true).await.map(Err);
+                }
+                self.exec_tool(&session, &request, &mut fields).await
+            }
             Err(error) => {
                 return self
                     .tool_failure(fields, error.message, true)
@@ -2235,7 +2275,9 @@ impl Runner<'_> {
     ) -> ApiResult<ToolExecResponse> {
         fields["sandbox"] = json!(self.state.agent_broker.backend().describe_host(None));
         self.emit_event("tool-started", fields.clone()).await?;
+        let command_rules = turns::command_rules(self.state, session).await?;
         let context = crate::agent_exec::BrokerContext {
+            command_rules: &command_rules,
             broker: &self.state.agent_broker,
             db: &self.state.db,
             data_dir: &self.state.data_dir,
@@ -2256,6 +2298,9 @@ impl Runner<'_> {
         } else {
             None
         };
+        if !delegation::read_only_tool(&request.tool) {
+            self.remember_files(session).await;
+        }
         let execution = crate::agent_exec::execute_streaming(&context, request, sender);
         tokio::pin!(execution);
         let response = loop {

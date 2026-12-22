@@ -4773,6 +4773,9 @@ struct UpdateAgentPreference {
     #[serde(default)]
     power_tools: Vec<String>,
     default_agent_prompt: Option<String>,
+    /// Absent keeps the stored text, so an older client does not erase it.
+    command_rules: Option<String>,
+    hooks: Option<String>,
 }
 
 async fn load_default_agent_runtime_id(state: &AppState) -> ApiResult<String> {
@@ -4845,6 +4848,8 @@ async fn agent_preference(State(state): State<AppState>) -> ApiResult<Json<Value
         "default_agent_prompt": agent_prompt_default(stored.as_ref()),
         "factory_agent_prompt": crate::agent_tools::DEFAULT_SYSTEM_PROMPT_TEMPLATE,
         "power_tools": power_tools,
+        "command_rules": stored.as_ref().and_then(|value| value["command_rules"].as_str()).unwrap_or_default(),
+        "hooks": stored.as_ref().and_then(|value| value["hooks"].as_str()).unwrap_or_default(),
     })))
 }
 
@@ -4898,6 +4903,19 @@ async fn update_agent_preference(
             "agent system prompt cannot exceed 64 KiB",
         ));
     }
+    let stored = state
+        .db
+        .application_preference(AGENT_PREFERENCE_KEY)
+        .await
+        .map_err(ApiError::internal)?
+        .unwrap_or_default();
+    let keep = |sent: Option<String>, key: &str| {
+        sent.unwrap_or_else(|| stored[key].as_str().unwrap_or_default().to_owned())
+    };
+    let command_rules = keep(preference.command_rules, "command_rules");
+    let hooks = keep(preference.hooks, "hooks");
+    crate::agent_rules::parse(&command_rules).map_err(ApiError::bad_request)?;
+    crate::agent_hooks::parse(&hooks).map_err(ApiError::bad_request)?;
     let custom = (!prompt.trim().is_empty()
         && prompt != crate::agent_tools::DEFAULT_SYSTEM_PROMPT_TEMPLATE)
         .then_some(prompt);
@@ -4909,6 +4927,8 @@ async fn update_agent_preference(
                 "default_runtime_id": runtime_id,
                 "power_tools": power_tools,
                 "default_agent_prompt": custom,
+                "command_rules": command_rules,
+                "hooks": hooks,
             }),
         )
         .await
@@ -14424,6 +14444,9 @@ async fn agent_system_prompt(
         &state.data_dir,
         session.workspace_path.as_deref(),
     );
+    if session.runtime_id == crate::agent_types::AGENT_RUNTIME_HEAVY {
+        crate::agent_tools::add_global_context(&mut components, &state.data_dir);
+    }
     let prompt = crate::agent_tools::render_system_prompt(&template, &components);
     Ok(Json(json!({
         "system_prompt": prompt,
@@ -14725,7 +14748,9 @@ async fn agent_exec_tool(
     Json(request): Json<crate::agent_types::ToolExecRequest>,
 ) -> ApiResult<Json<crate::agent_types::ToolExecResponse>> {
     let session = authorize_agent_tool(&state, &auth, &request).await?;
+    let command_rules = agent_runs::turns::command_rules(&state, &session).await?;
     let context = crate::agent_exec::BrokerContext {
+        command_rules: &command_rules,
         broker: state.agent_broker.as_ref(),
         db: &state.db,
         data_dir: &state.data_dir,
@@ -14783,9 +14808,11 @@ async fn agent_exec_tool_stream(
     Json(request): Json<crate::agent_types::ToolExecRequest>,
 ) -> ApiResult<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>> {
     let session = authorize_agent_tool(&state, &auth, &request).await?;
+    let command_rules = agent_runs::turns::command_rules(&state, &session).await?;
 
     let events = stream! {
         let context = crate::agent_exec::BrokerContext {
+            command_rules: &command_rules,
             broker: state.agent_broker.as_ref(),
             db: &state.db,
             data_dir: &state.data_dir,
@@ -16943,6 +16970,159 @@ mod tests {
         .unwrap();
         let seen = seen.lock().unwrap().clone();
         (finished, seen)
+    }
+
+    async fn finished_run(app: &Router, session: &str, id: &str, text: &str) -> Value {
+        let path = format!("/api/v1/agent/sessions/{session}/runs");
+        let (status, run) = json_request(app, "POST", &path, json!({"runId":id,"text":text})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{run}");
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let (_, run) = get_request(app, &format!("{path}/{id}")).await;
+                if !matches!(run["status"].as_str(), Some("running" | "queued")) {
+                    return run;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn heavy_turns_plan_run_hooks_follow_rules_and_can_be_undone() {
+        let dir = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let folder = workspace.path();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(folder)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::create_dir(folder.join("sub")).unwrap();
+        std::fs::write(folder.join("sub/AGENTS.md"), "Nested rule.").unwrap();
+        std::fs::write(folder.join("sub/a.txt"), "old\n").unwrap();
+        git(&["add", "-A"]);
+        std::fs::write(dir.path().join("AGENTS.md"), "House rule.").unwrap();
+        let state = test_state(dir.path()).await;
+        let call = |id: &str, name: &str, arguments: Value| {
+            (
+                json!({"tool_calls":[{"index":0,"id":id,"type":"function",
+                    "function":{"name":name,"arguments":arguments.to_string()}}]}),
+                "tool_calls",
+            )
+        };
+        let say = |text: &str| (json!({"content":text}), "stop");
+        let write = json!({"path":"sub/a.txt","content":"new\n"});
+        let seen = scripted_model(
+            &state,
+            vec![
+                call("p1", "write", write.clone()),
+                say("The plan."),
+                call("w1", "write", write),
+                call("b1", "bash", json!({"command":"true; git push"})),
+                call("b2", "bash", json!({"command":"echo blocked-by-hook"})),
+                say("Done."),
+            ],
+        )
+        .await;
+        let app = router(state);
+        let settings = |rules: &str, hooks: &str| json!({"default_runtime_id":"light","command_rules":rules,"hooks":hooks});
+        let preferences = "/api/v1/preferences/agent";
+        for bad in [settings("forbid x", ""), settings("", "sometimes: x")] {
+            let (status, _) = json_request(&app, "PUT", preferences, bad).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let hooks = "after write: echo formatted\nbefore bash: ! grep -q blocked-by-hook";
+        let (status, _) =
+            json_request(&app, "PUT", preferences, settings("deny git push", hooks)).await;
+        assert_eq!(status, StatusCode::OK);
+        // A client that knows nothing of these settings leaves them alone.
+        let old = json!({"default_runtime_id":"light"});
+        json_request(&app, "PUT", preferences, old).await;
+        let (_, saved) = get_request(&app, preferences).await;
+        assert_eq!(saved["hooks"], hooks);
+
+        let create = |runtime: &str| {
+            json!({
+                "workspace_path": folder.display().to_string(),
+                "runtime_id": runtime,
+                "model": remote::model_id("test", "dummy"),
+                "permission_mode": "skip-permissions",
+                "permission_settings": {"auto_approve_host_actions": true},
+                "confirm_elevated_permissions": true,
+            })
+        };
+        let sessions = "/api/v1/agent/sessions";
+        let (_, light) = json_request(&app, "POST", sessions, create("light")).await;
+        let light = format!("{sessions}/{}/runs", light["id"].as_str().unwrap());
+        let (status, _) = json_request(&app, "POST", &light, json!({"text":"/plan it"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (_, session) = json_request(&app, "POST", sessions, create("heavy")).await;
+        let id = session["id"].as_str().unwrap();
+        let path = format!("{sessions}/{id}");
+        let read = || std::fs::read_to_string(folder.join("sub/a.txt")).unwrap();
+
+        let run = finished_run(&app, id, "plan", "/plan Change a.txt").await;
+        assert_eq!(run["status"], "completed", "{run}");
+        assert_eq!(read(), "old\n");
+        let (status, _) = json_request(&app, "POST", &format!("{path}/undo"), json!({})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let run = finished_run(&app, id, "work", "Go ahead").await;
+        assert_eq!(run["status"], "completed", "{run}");
+        assert_eq!(read(), "new\n");
+        {
+            let seen = seen.lock().unwrap();
+            let tools = |request: &Value| -> Vec<String> {
+                let tools = request["tools"].as_array().unwrap().iter();
+                tools
+                    .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned())
+                    .collect()
+            };
+            assert!(
+                !tools(&seen[0])
+                    .iter()
+                    .any(|name| name == "write" || name == "bash")
+            );
+            assert!(tools(&seen[0]).iter().any(|name| name == "read"));
+            assert!(tools(&seen[2]).iter().any(|name| name == "write"));
+            let system = |request: &Value| request["messages"][0]["content"].to_string();
+            assert!(system(&seen[0]).contains("started this turn with /plan"));
+            assert!(!system(&seen[2]).contains("started this turn with /plan"));
+            assert!(system(&seen[2]).contains("House rule."));
+        }
+        let (_, detail) = get_request(&app, &path).await;
+        let messages = detail["messages"].to_string();
+        for expected in [
+            "formatted",
+            "Nested rule.",
+            "`deny git push`",
+            "Hook `! grep",
+        ] {
+            assert!(messages.contains(expected), "{expected}: {messages}");
+        }
+
+        let (status, undone) = json_request(&app, "POST", &format!("{path}/undo"), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{undone}");
+        assert_eq!(undone["changed_paths"], json!(["sub/a.txt"]));
+        assert_eq!(read(), "old\n");
+        json_request(&app, "POST", &format!("{path}/redo"), json!({})).await;
+        assert_eq!(read(), "new\n");
+        std::fs::write(folder.join("sub/a.txt"), "mine\n").unwrap();
+        let (status, _) = json_request(&app, "POST", &format!("{path}/undo"), json!({})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(read(), "mine\n");
+        // A refused step can be tried again.
+        std::fs::write(folder.join("sub/a.txt"), "new\n").unwrap();
+        json_request(&app, "POST", &format!("{path}/undo"), json!({})).await;
+        assert_eq!(read(), "old\n");
     }
 
     #[tokio::test]

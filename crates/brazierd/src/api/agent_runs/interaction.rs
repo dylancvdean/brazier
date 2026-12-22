@@ -145,6 +145,11 @@ pub(super) async fn steer(
             "Use /goal after the current run has finished.",
         ));
     }
+    if turns::is_command(&input.text) {
+        return Err(ApiError::bad_request(
+            "Use /plan and /review after the current run has finished.",
+        ));
+    }
     if !input.images.is_empty() {
         payload["images"] = json!(input.images);
     }

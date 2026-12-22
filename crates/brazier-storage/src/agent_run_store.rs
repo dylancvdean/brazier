@@ -167,7 +167,7 @@ impl Database {
         if removed {
             kept.insert(
                 0,
-                json!({"role":"system","text":state["summary"],"timestamp":timestamp,"activeGoal":state["activeGoal"],
+                json!({"role":"system","text":state["summary"],"timestamp":timestamp,"activeGoal":state["activeGoal"],"turnMode":state["turnMode"],
                     "narrative":state["narrative"],"carriedRequests":state["carriedRequests"]}),
             );
         }
