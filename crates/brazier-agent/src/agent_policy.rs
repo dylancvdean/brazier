@@ -263,6 +263,8 @@ pub struct PolicyRequest<'a> {
     pub backend: &'a SandboxBackend,
     /// Scope keys already granted for this session, as `environment:key`.
     pub session_grants: &'a [String],
+    /// The host owner's allow and deny rules for shell commands.
+    pub command_rules: &'a [crate::agent_rules::CommandRule],
     /// Free-text reason supplied by the agent.
     pub reason: Option<&'a str>,
     /// Daemon data directory, always off limits to agent tools.
@@ -320,6 +322,15 @@ pub fn decide(request: &PolicyRequest<'_>) -> PolicyDecision {
                  edit it or run commands there.",
                 owned.raw
             ),
+        };
+    }
+
+    let command = argument_str(request.arguments, "command");
+    if let Some(rule) =
+        command.and_then(|command| crate::agent_rules::denied(request.command_rules, command))
+    {
+        return PolicyDecision::Deny {
+            reason: format!("The user's command rule `{rule}` refuses this command."),
         };
     }
 
@@ -432,6 +443,20 @@ pub fn decide(request: &PolicyRequest<'_>) -> PolicyDecision {
             environment,
             profile,
             rationale: format!("Session grant for `{scope_key}`."),
+        };
+    }
+
+    if (!host_action || unsandboxed_execution)
+        && !wants_network
+        && !escapes_workspace
+        && request.permission_mode != AgentPermissionMode::SandboxOnly
+        && let Some(rule) =
+            command.and_then(|command| crate::agent_rules::allowed(request.command_rules, command))
+    {
+        return PolicyDecision::Allow {
+            environment,
+            profile,
+            rationale: format!("The user's command rule `{rule}`."),
         };
     }
 
@@ -972,9 +997,58 @@ mod tests {
             workspace: Some(workspace),
             backend,
             session_grants: grants,
+            command_rules: &[],
             reason: None,
             data_dir,
         }
+    }
+
+    #[test]
+    fn command_rules_refuse_or_skip_the_question_but_never_widen_access() {
+        let rules = crate::agent_rules::parse("allow cargo test\ndeny git push").unwrap();
+        let sandboxed = SandboxBackend::detect();
+        let missing = SandboxBackend::unavailable("probe failed");
+        let check = |arguments: serde_json::Value, backend, mode| {
+            let mut request = base(
+                "shell_start",
+                &arguments,
+                Path::new("/ws"),
+                backend,
+                Path::new("/data"),
+                &[],
+            );
+            request.command_rules = &rules;
+            request.permission_mode = mode;
+            decide(&request)
+        };
+        use AgentPermissionMode::{Ask, SandboxOnly, SkipPermissions};
+        for backend in [&sandboxed, &missing] {
+            assert!(matches!(
+                check(json!({"command":"cargo test -p a"}), backend, Ask),
+                PolicyDecision::Allow { .. }
+            ));
+            assert!(matches!(
+                check(json!({"command":"ls; git push"}), backend, SkipPermissions),
+                PolicyDecision::Deny { .. }
+            ));
+            for arguments in [
+                json!({"command":"cargo test; ls"}),
+                json!({"command":"cargo test","network":true}),
+                json!({"command":"cargo test","cwd":"/elsewhere"}),
+            ] {
+                assert!(
+                    matches!(
+                        check(arguments.clone(), backend, Ask),
+                        PolicyDecision::RequireApproval { .. }
+                    ),
+                    "{arguments}"
+                );
+            }
+        }
+        assert!(matches!(
+            check(json!({"command":"cargo test"}), &missing, SandboxOnly),
+            PolicyDecision::Deny { .. }
+        ));
     }
 
     #[test]

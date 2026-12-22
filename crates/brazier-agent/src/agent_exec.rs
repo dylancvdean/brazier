@@ -149,6 +149,8 @@ pub struct BrokerContext<'a> {
     pub session: &'a AgentSessionRecord,
     /// Runs `computer_use`; `None` where there is no Computer Use broker.
     pub computer: Option<&'a crate::computer_exec::ComputerBroker>,
+    /// The host owner's rules for shell commands.
+    pub command_rules: &'a [crate::agent_rules::CommandRule],
 }
 
 /// Resolved, validated environment for one call.
@@ -222,6 +224,7 @@ async fn execute_inner(
             workspace: workspace.as_deref(),
             backend: context.broker.backend(),
             session_grants: &grants,
+            command_rules: context.command_rules,
             reason: request.reason.as_deref(),
             data_dir: context.data_dir,
         });
@@ -4259,6 +4262,7 @@ mod tests {
                 data_dir: &self.data_dir,
                 session: &self.session,
                 computer: None,
+                command_rules: &[],
             }
         }
 
@@ -5530,6 +5534,7 @@ startxref
                 workspace: Some(std::path::Path::new("/ws")),
                 backend,
                 session_grants: &[],
+                command_rules: &[],
                 reason: None,
                 data_dir: std::path::Path::new("/tmp"),
             }

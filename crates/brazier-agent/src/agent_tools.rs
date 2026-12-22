@@ -1227,17 +1227,81 @@ const MAX_CONTEXT_FILE_BYTES: usize = 32 * 1024;
 /// prompt never carries content the agent's own tools could not read unasked.
 pub fn workspace_context_file(workspace: &std::path::Path) -> Option<(String, String)> {
     let root = std::fs::canonicalize(workspace).ok()?;
+    context_file(&root, &root)
+}
+
+/// Context files of the folders between the workspace root and `file`, outer
+/// folders first. The root's own file is already in the prompt.
+pub fn nested_context_files(
+    workspace: &std::path::Path,
+    file: &std::path::Path,
+) -> Vec<(String, String)> {
+    let Ok(root) = std::fs::canonicalize(workspace) else {
+        return Vec::new();
+    };
+    let Ok(file) = std::fs::canonicalize(root.join(file)) else {
+        return Vec::new();
+    };
+    let start = if file.is_dir() {
+        Some(file.as_path())
+    } else {
+        file.parent()
+    };
+    let mut found: Vec<_> = start
+        .into_iter()
+        .flat_map(std::path::Path::ancestors)
+        .take_while(|dir| dir.starts_with(&root) && *dir != root)
+        .filter_map(|dir| context_file(&root, dir))
+        .collect();
+    found.reverse();
+    found
+}
+
+/// Instructions the host owner wrote for every workspace: Brazier's own file,
+/// then the ones other coding agents keep in the home folder.
+pub fn global_context_file(data_dir: &std::path::Path) -> Option<(String, String)> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from);
+    std::iter::once(data_dir.to_path_buf())
+        .chain(
+            home.iter()
+                .flat_map(|home| [".agents", ".codex", ".claude"].map(|dir| home.join(dir))),
+        )
+        .find_map(|dir| {
+            let dir = std::fs::canonicalize(dir).ok()?;
+            context_file(&dir, &dir)
+        })
+}
+
+/// Put the host owner's instructions ahead of the workspace's own.
+pub fn add_global_context(components: &mut [(&'static str, String)], data_dir: &std::path::Path) {
+    let Some((path, content)) = global_context_file(data_dir) else {
+        return;
+    };
+    if let Some((_, context)) = components
+        .iter_mut()
+        .find(|(name, _)| *name == "project_context")
+    {
+        context.insert_str(
+            0,
+            &format!("<user_instructions path=\"{path}\">\n{content}\n</user_instructions>\n\n"),
+        );
+    }
+}
+
+fn context_file(root: &std::path::Path, dir: &std::path::Path) -> Option<(String, String)> {
     for name in CONTEXT_FILE_NAMES {
-        let path = root.join(name);
+        let path = dir.join(name);
         let Ok(real) = std::fs::canonicalize(&path) else {
             continue;
         };
-        if !real.starts_with(&root) || !real.is_file() {
+        if !real.starts_with(root) || !real.is_file() {
             continue;
         }
         // A case-insensitive filesystem answers to both spellings; report the
         // name actually on disk.
-        let display = real.file_name().map(|name| root.join(name)).unwrap_or(path);
+        let display = real.file_name().map(|name| dir.join(name)).unwrap_or(path);
         let Ok(bytes) = std::fs::read(&real) else {
             continue;
         };
@@ -1956,6 +2020,38 @@ mod tests {
             std::fs::remove_file(&outside).unwrap();
         }
         std::fs::remove_dir_all(&workspace).unwrap();
+    }
+
+    #[test]
+    fn nested_context_files_are_found_between_the_root_and_a_file() {
+        let root = std::env::temp_dir().join(format!("brazier-nested-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "Root.").unwrap();
+        std::fs::write(root.join("a/AGENTS.md"), "Outer.").unwrap();
+        std::fs::write(root.join("a/b/CLAUDE.md"), "Inner.").unwrap();
+        std::fs::write(root.join("a/b/c/x.rs"), "").unwrap();
+        let found = |file: &str| -> Vec<String> {
+            nested_context_files(&root, std::path::Path::new(file))
+                .into_iter()
+                .map(|(_, text)| text)
+                .collect()
+        };
+        assert_eq!(found("a/b/c/x.rs"), ["Outer.", "Inner."]);
+        assert_eq!(found("a"), ["Outer."]);
+        assert!(found("AGENTS.md").is_empty());
+        assert!(found("missing/x.rs").is_empty());
+        assert!(nested_context_files(&root.join("a/b/c"), &root.join("a/AGENTS.md")).is_empty());
+
+        // Brazier's own file wins over anything in the home folder.
+        let mut components = vec![("project_context", "<project_context>".to_owned())];
+        add_global_context(&mut components, &root);
+        assert!(components[0].1.starts_with("<user_instructions path="));
+        assert!(
+            components[0]
+                .1
+                .contains("Root.\n</user_instructions>\n\n<project_context>")
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

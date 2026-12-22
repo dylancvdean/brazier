@@ -365,6 +365,64 @@ async fn changed_files(path: &Path, old_tree: &str, new_tree: &str) -> anyhow::R
         .collect::<Result<Vec<_>, _>>()?)
 }
 
+/// Change the files in `target` the way `old_tree` differs from `new_tree`. The
+/// trees are read from `objects`. Nothing changes when any part does not fit.
+async fn apply_trees(
+    objects: &Path,
+    target: &Path,
+    old_tree: &str,
+    new_tree: &str,
+) -> anyhow::Result<()> {
+    let patch = git_output(
+        objects,
+        &[
+            "diff",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--binary",
+            old_tree,
+            new_tree,
+            "--",
+        ],
+    )
+    .await?;
+    if !patch.status.success() {
+        bail!("could not compare the files: {}", git_stderr(&patch));
+    }
+    for args in [
+        &["apply", "--check", "--binary", "--whitespace=nowarn", "-"][..],
+        &["apply", "--binary", "--whitespace=nowarn", "-"],
+    ] {
+        let output = git_with_input(target, args, &patch.stdout).await?;
+        if !output.status.success() {
+            bail!("{}", git_stderr(&output));
+        }
+    }
+    Ok(())
+}
+
+/// The repository around `path` and a tree of its files as they are now.
+pub async fn snapshot(path: &Path) -> anyhow::Result<(PathBuf, String)> {
+    let root = git_output(path, &["rev-parse", "--show-toplevel"]).await?;
+    anyhow::ensure!(root.status.success(), "{}", git_stderr(&root));
+    let root = PathBuf::from(std::str::from_utf8(&root.stdout)?.trim_end_matches(['\r', '\n']));
+    let tree = snapshot_tree(&root).await?;
+    Ok((root, tree))
+}
+
+/// Take the files of a repository from one snapshot to another, keeping other
+/// edits made since. Returns the files that changed.
+pub async fn restore(root: &Path, from: &str, to: &str) -> anyhow::Result<Vec<String>> {
+    let changed = changed_files(root, from, to).await?;
+    if !changed.is_empty() {
+        apply_trees(root, root, from, to).await?;
+    }
+    Ok(changed)
+}
+
 async fn apply_delta(
     info: &WorktreeInfo,
     old_tree: &str,
@@ -381,39 +439,9 @@ async fn apply_delta(
         });
     }
 
-    let patch = git_output(
-        path,
-        &[
-            "diff",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--binary",
-            old_tree,
-            &new_tree,
-            "--",
-        ],
-    )
-    .await?;
-    if !patch.status.success() {
-        bail!("could not prepare worktree patch: {}", git_stderr(&patch));
-    }
-    let check = git_with_input(
-        source,
-        &["apply", "--check", "--binary", "-"],
-        &patch.stdout,
-    )
-    .await?;
-    if !check.status.success() {
-        bail!(
-            "source checkout has conflicting changes; no files were applied: {}",
-            git_stderr(&check)
-        );
-    }
-    let applied = git_with_input(source, &["apply", "--binary", "-"], &patch.stdout).await?;
-    if !applied.status.success() {
-        bail!("could not apply worktree changes: {}", git_stderr(&applied));
-    }
+    apply_trees(path, source, old_tree, &new_tree)
+        .await
+        .context("source checkout has conflicting changes; no files were applied")?;
 
     let mut updated = info.clone();
     updated.last_applied_tree = Some(new_tree);
@@ -815,6 +843,58 @@ mod tests {
         std::fs::write(worktree.join("tracked.txt"), "second\n").unwrap();
         remove_worktree(&second.worktree, false).await.unwrap();
         assert!(!worktree.exists());
+    }
+
+    #[tokio::test]
+    async fn snapshots_restore_files_and_keep_later_edits() {
+        let root = std::env::temp_dir().join(format!("brazier-undo-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let git = |args: &'static [&'static str]| {
+            let root = root.clone();
+            async move {
+                let output = git_output(&root, args).await.unwrap();
+                assert!(output.status.success(), "{}", git_stderr(&output));
+            }
+        };
+        git(&["init", "-q"]).await;
+        git(&["config", "user.email", "t@example.com"]).await;
+        git(&["config", "user.name", "T"]).await;
+        git(&["config", "core.autocrlf", "false"]).await;
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        std::fs::write(root.join("gone.bin"), [0, 1, 2, 255]).unwrap();
+        git(&["add", "-A"]).await;
+        git(&["commit", "-qm", "start"]).await;
+        std::fs::write(root.join("mine.txt"), "uncommitted\n").unwrap();
+
+        // Taken from a subfolder, the whole repository is still covered.
+        let (top, before) = snapshot(&root.join("sub")).await.unwrap();
+        std::fs::write(root.join("a.txt"), "two  \n").unwrap();
+        std::fs::remove_file(root.join("gone.bin")).unwrap();
+        std::fs::write(root.join("new.txt"), "new\n").unwrap();
+        let (_, after) = snapshot(&root).await.unwrap();
+
+        std::fs::write(root.join("mine.txt"), "edited since\n").unwrap();
+        let changed = restore(&top, &after, &before).await.unwrap();
+        assert_eq!(changed, ["a.txt", "gone.bin", "new.txt"]);
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"one\n");
+        assert_eq!(
+            std::fs::read(root.join("gone.bin")).unwrap(),
+            [0, 1, 2, 255]
+        );
+        assert!(!root.join("new.txt").exists());
+        assert_eq!(
+            std::fs::read(root.join("mine.txt")).unwrap(),
+            b"edited since\n"
+        );
+
+        restore(&top, &before, &after).await.unwrap();
+        assert!(root.join("new.txt").exists() && !root.join("gone.bin").exists());
+
+        // A file edited since then stops the whole step.
+        std::fs::write(root.join("a.txt"), "three\n").unwrap();
+        assert!(restore(&top, &after, &before).await.is_err());
+        assert!(root.join("new.txt").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

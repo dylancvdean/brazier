@@ -5,7 +5,9 @@ mod agent_checks;
 pub mod agent_computer;
 #[cfg(feature = "execution")]
 pub mod agent_exec;
+pub mod agent_hooks;
 pub mod agent_policy;
+pub mod agent_rules;
 pub mod agent_sandbox;
 #[cfg(windows)]
 mod agent_sandbox_windows;

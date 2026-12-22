@@ -477,7 +477,7 @@ impl CdpBrowserSession {
             .arg("about:blank")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         command.kill_on_drop(true);
         unsafe {
             command.pre_exec(move || {
@@ -490,9 +490,10 @@ impl CdpBrowserSession {
                 Ok(())
             });
         }
-        let process = command
+        let mut process = command
             .spawn()
             .with_context(|| format!("launch Chromium at {executable}"))?;
+        let printed = recent_output(process.stderr.take());
         // Parent keeps the write end of the input pipe and the read end of the
         // output pipe; close the ends Chromium already inherited.
         drop(to_chrome_read);
@@ -505,18 +506,35 @@ impl CdpBrowserSession {
             OwnedFd::from_raw_fd(to_chrome_write.into_raw_fd())
         }));
         let mut pipe = CdpPipe::new(reader, writer);
-        let page_session_id =
-            match timeout(Duration::from_secs(5), attach_page_session(&mut pipe)).await {
-                Ok(Ok(session_id)) => session_id,
-                Ok(Err(error)) => {
-                    let _ = std::fs::remove_dir_all(&profile_dir);
-                    return Err(error).context("attach Chromium page session");
-                }
-                Err(_) => {
-                    let _ = std::fs::remove_dir_all(&profile_dir);
-                    bail!("Chromium did not expose a page target over the DevTools pipe");
-                }
-            };
+        let attached = tokio::select! {
+            attached = timeout(LAUNCH_TIMEOUT, attach_page_session(&mut pipe)) => attached
+                .unwrap_or_else(|_| {
+                    Err(anyhow::anyhow!(
+                        "it did not expose a page over the DevTools pipe within {} seconds",
+                        LAUNCH_TIMEOUT.as_secs()
+                    ))
+                }),
+            status = process.wait() => Err(match status {
+                Ok(status) => anyhow::anyhow!("it closed right away ({status})"),
+                Err(error) => error.into(),
+            }),
+        };
+        let page_session_id = match attached {
+            Ok(session_id) => session_id,
+            Err(error) => {
+                let _ = process.kill().await;
+                let _ = std::fs::remove_dir_all(&profile_dir);
+                // The last lines arrive just after the process ends.
+                sleep(Duration::from_millis(100)).await;
+                let printed = printed.lock().expect("browser output").trim().to_owned();
+                let printed = if printed.is_empty() {
+                    String::new()
+                } else {
+                    format!(". It printed: {printed}")
+                };
+                bail!("Could not start the browser at {executable}: {error:#}{printed}");
+            }
+        };
         pipe.page_session_id = page_session_id;
         Ok(Self {
             id: Uuid::new_v4().to_string(),
@@ -862,6 +880,29 @@ impl Drop for CdpBrowserSession {
         let _ = self.process.start_kill();
         let _ = std::fs::remove_dir_all(&self.profile_dir);
     }
+}
+
+/// A cold start on a busy machine takes far longer than a warm one.
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Keep the end of what the browser prints, and keep its pipe from filling.
+fn recent_output(stderr: Option<tokio::process::ChildStderr>) -> Arc<std::sync::Mutex<String>> {
+    const KEEP: usize = 1500;
+    let recent = Arc::new(std::sync::Mutex::new(String::new()));
+    if let Some(mut stderr) = stderr {
+        let recent = Arc::clone(&recent);
+        tokio::spawn(async move {
+            let mut buffer = [0; 4096];
+            while let Ok(count @ 1..) = stderr.read(&mut buffer).await {
+                let mut recent = recent.lock().expect("browser output");
+                recent.push_str(&String::from_utf8_lossy(&buffer[..count]));
+                let excess = recent.len().saturating_sub(KEEP);
+                let start = recent.ceil_char_boundary(excess);
+                recent.drain(..start);
+            }
+        });
+    }
+    recent
 }
 
 async fn attach_page_session(pipe: &mut CdpPipe) -> Result<String> {
@@ -1347,6 +1388,27 @@ mod tests {
     use super::*;
     use base64::Engine as _;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[tokio::test]
+    async fn a_browser_that_will_not_start_says_why() {
+        let path = std::env::temp_dir().join(format!("brazier-browser-{}", Uuid::new_v4()));
+        std::fs::write(&path, "#!/bin/sh\necho 'No usable sandbox!' >&2\nexit 7\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let viewport = ComputerViewport {
+            width: 640,
+            height: 480,
+            device_pixel_ratio: None,
+        };
+        let error = CdpBrowserSession::launch(viewport, path.to_str())
+            .await
+            .err()
+            .expect("the browser cannot start")
+            .to_string();
+        std::fs::remove_file(&path).unwrap();
+        assert!(error.contains("No usable sandbox!"), "{error}");
+        assert!(!error.contains("DevTools pipe within"), "{error}");
+    }
+
     #[tokio::test]
     async fn unavailable_driver_never_fakes_a_screenshot() {
         let registry = BrowserSessionRegistry::with_executable("/definitely/missing/chromium");
