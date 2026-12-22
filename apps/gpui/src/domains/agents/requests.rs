@@ -108,6 +108,22 @@ pub(crate) async fn execute(
                 .await?;
             Page::Agent(text(&fork["id"]))
         }
+        UndoAgent(id, undo) => {
+            let step = if undo { "undo" } else { "redo" };
+            let path = format!("{AGENTS}/{}/{step}", segment(&id)?);
+            let result = checked(api.request(Method::POST, &path))
+                .await?
+                .json::<Value>()
+                .await?;
+            let count = crate::panels::entries(&result["changed_paths"]).len();
+            *notice = format!(
+                "{} changes to {count} file{}.",
+                if undo { "Undid" } else { "Restored" },
+                if count == 1 { "" } else { "s" }
+            )
+            ;
+            Page::Agent(id)
+        }
         DeleteAgent(id, discard_unapplied) => {
             let mut request =
                 api.request(Method::DELETE, &format!("{AGENTS}/{}", segment(&id)?));

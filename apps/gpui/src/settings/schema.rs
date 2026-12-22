@@ -192,6 +192,9 @@ pub fn fields(section: Section) -> &'static [Field] {
                 "New agent sessions",
                 &[("light", "Light"), ("heavy", "Heavy")],
             ),
+            Heading("Heavy agents"),
+            Multiline("command_rules", "Command rules"),
+            Multiline("hooks", "Hooks"),
             Heading("Power tools"),
             PowerTools,
         ],
@@ -361,6 +364,12 @@ pub fn fields(section: Section) -> &'static [Field] {
 /// under an input without changing the persisted host schema.
 pub fn help(key: &str) -> Option<&'static str> {
     match key {
+        "command_rules" => Some(
+            "One per line: “allow cargo test” runs matching commands without asking, and “deny git push” refuses them. Rules match the first words of a command. Deny rules prevent accidents, but do not replace the sandbox.",
+        ),
+        "hooks" => Some(
+            "One per line: “before bash: command”, “after edit: command” or “finish: command”. Hooks run on this host outside the sandbox, in the workspace, with details as JSON on standard input. A failing “before” hook stops the tool.",
+        ),
         "target" => Some("Hardware target used when loading local models on this host."),
         "gpu_layers" => Some("Use −1 for automatic selection or 0 for CPU only."),
         "context_size" => {

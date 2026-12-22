@@ -1,9 +1,13 @@
 use super::*;
 use serde_json::json;
 
-const COMMANDS: [(&str, &str); 10] = [
+const COMMANDS: [(&str, &str); 14] = [
     ("/new", "Start a new task"),
     ("/goal", "Set a goal with /goal <objective>, show it with /goal, or use /goal clear"),
+    ("/plan", "Plan the work without changing anything (Heavy)"),
+    ("/review", "Review uncommitted changes, or what you name after it (Heavy)"),
+    ("/undo", "Undo the file changes of the last turn (Heavy)"),
+    ("/redo", "Restore the changes you undid (Heavy)"),
     ("/compact", "Compact the session context"),
     ("/fork", "Continue from here in a copy of this task"),
     ("/prompt", "Open the workspace system prompt"),
@@ -75,11 +79,31 @@ impl Desktop {
         let active = entries(&self.panel["runs"]).iter()
             .find(|run| session::occupied_run(run));
         let typed_command = prompt.to_ascii_lowercase();
-        let goal = typed_command.split_whitespace().next() == Some("/goal");
-        if goal && (self.agent_is_subagent() || active.is_some()) {
-            self.notice = "Use /goal on the main task after finishing or stopping the current run.".into();
+        let first = typed_command.split_whitespace().next().unwrap_or_default();
+        let goal = first == "/goal";
+        let turn = matches!(first, "/plan" | "/review");
+        if (goal || turn) && (self.agent_is_subagent() || active.is_some()) {
+            self.notice = format!("Use {first} on the main task after finishing or stopping the current run.");
             cx.notify();
             return;
+        }
+        if turn {
+            let heavy = match self.page {
+                Page::Agent(_) => self.panel["session"]["runtime_id"] == "heavy",
+                _ => self.fields.agent_settings.heavy,
+            };
+            let problem = if !heavy {
+                Some(format!("{first} needs a Heavy agent. Start a new Heavy task to use it."))
+            } else if typed_command == "/plan" {
+                Some("Write /plan followed by the task.".into())
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                self.notice = problem;
+                cx.notify();
+                return;
+            }
         }
         if goal && matches!(self.page, Page::Agents)
             && matches!(typed_command["/goal".len()..].trim(), "" | "clear")
@@ -88,7 +112,7 @@ impl Desktop {
             cx.notify();
             return;
         }
-        if let Some((command, _)) = COMMANDS.into_iter().find(|(name, _)| !goal && typed_command == *name) {
+        if let Some((command, _)) = COMMANDS.into_iter().find(|(name, _)| !goal && !turn && typed_command == *name) {
             if self.agent_is_subagent() {
                 self.notice = "Slash commands are only available on the main task.".into();
                 cx.notify();
@@ -111,6 +135,8 @@ impl Desktop {
                 ("/new", Page::Agent(_)) => self.start(Job::Work(A::Visit(Page::Agents))),
                 ("/compact", Page::Agent(id)) => self.start(Job::Work(A::CompactAgent(id))),
                 ("/fork", Page::Agent(id)) => self.start(Job::Work(A::ForkAgent(id))),
+                ("/undo", Page::Agent(id)) => self.start(Job::Work(A::UndoAgent(id, true))),
+                ("/redo", Page::Agent(id)) => self.start(Job::Work(A::UndoAgent(id, false))),
                 ("/worktree", Page::Agent(id)) => {
                     if self.panel["session"]["runtime_metadata"]["worktree"].is_object() {
                         self.inspect_agent_worktree(id, window, cx);

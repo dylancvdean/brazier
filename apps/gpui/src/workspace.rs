@@ -156,6 +156,8 @@ pub enum Action {
     Decide(String, String, Value, bool, &'static str, Option<String>),
     CompactAgent(String),
     ForkAgent(String),
+    /// Undo (or redo, when false) the file changes of the last turn.
+    UndoAgent(String, bool),
     DeleteAgent(String, bool),
     Resume(String, String),
     NewZot(Value),

@@ -6570,3 +6570,28 @@ async fn long_agent_transcript_opens_at_the_end_and_shows_earlier_messages(
     })
     .await;
 }
+
+#[gpui_kit::test]
+async fn heavy_agent_rules_and_hooks_are_saved_on_their_own(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        open_settings(
+            view,
+            Section::Agent,
+            json!({"command_rules":"allow ls","hooks":""}),
+            w,
+            cx,
+        );
+        view.update(cx, |view, cx| {
+            view.settings.areas["command_rules"].update(cx, |area, cx| {
+                area.set_value("deny git push", w, cx);
+            });
+        });
+        w.click("save-settings", cx);
+        assert!(
+            matches!(requests.try_recv(), Ok(Job::Work(Command::Configure(
+            Change::Settings(Section::Agent, _, patch)
+        ))) if patch == json!({"command_rules":"deny git push"}))
+        );
+    })
+    .await;
+}

@@ -491,6 +491,18 @@ impl Desktop {
                         }
                     })),
             ))
+            .when(!entries(&self.panel["session"]["runtime_metadata"]["undo"]).is_empty(), |r| r.child(
+                task("undo-agent", "Undo changes", A::UndoAgent(id.to_owned(), true), cx)
+                    .ghost()
+                    .disabled(self.busy || active)
+                    .tooltip("Put files back as they were before the last turn that changed them"),
+            ))
+            .when(!entries(&self.panel["session"]["runtime_metadata"]["redo"]).is_empty(), |r| r.child(
+                task("redo-agent", "Redo", A::UndoAgent(id.to_owned(), false), cx)
+                    .ghost()
+                    .disabled(self.busy || active)
+                    .tooltip("Restore the file changes you undid"),
+            ))
             .when(!is_subagent && has_messages, |r| r.child(
                 task("fork-agent", "Fork task", A::ForkAgent(id.to_owned()), cx)
                     .ghost()
