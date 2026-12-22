@@ -6595,3 +6595,43 @@ async fn heavy_agent_rules_and_hooks_are_saved_on_their_own(cx: &mut TestAppCont
     })
     .await;
 }
+
+#[gpui_kit::test]
+async fn plan_review_and_undo_need_a_heavy_task(cx: &mut TestAppContext) {
+    for (text, runtime, sent) in [
+        ("/plan", "light", false),
+        ("/plan add a flag", "light", false),
+        ("/review", "light", false),
+        ("/plan", "heavy", false),
+        ("/plan Add a flag", "heavy", true),
+        ("/review the parser", "heavy", true),
+        ("/review", "heavy", true),
+        ("/undo", "heavy", true),
+    ] {
+        in_workspace(cx, |view, requests, w, cx| {
+            view.update(cx, |v, cx| {
+                v.page = Page::Agent("session".into());
+                v.panel =
+                    json!({"session":{"id":"session","runtime_id":runtime},"data":[],"runs":[]});
+                v.fields
+                    .agent
+                    .update(cx, |field, cx| field.set_value(text, w, cx));
+                v.send_agent_input(false, w, cx);
+            });
+            let request = requests.try_recv();
+            let expected = match &request {
+                Ok(Job::Work(Command::Run(id, prompt, _))) => id == "session" && prompt == text,
+                Ok(Job::Work(Command::UndoAgent(id, true))) => id == "session" && text == "/undo",
+                Ok(_) => false,
+                Err(_) => !sent,
+            };
+            assert!(
+                expected && request.is_ok() == sent,
+                "{text} in a {runtime} task"
+            );
+            let left = view.read(cx).fields.agent.read(cx).value();
+            assert_eq!(left.as_ref(), if sent { "" } else { text });
+        })
+        .await;
+    }
+}

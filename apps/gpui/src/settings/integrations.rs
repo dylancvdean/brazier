@@ -876,3 +876,24 @@ mod tests {
         assert!(Kind::Arguments.parse("Arguments", "'unclosed").is_err());
     }
 }
+
+#[cfg(test)]
+mod server_tests {
+    use super::{Change, Mcp, Value, integration};
+    use serde_json::json;
+
+    #[test]
+    fn a_tool_server_is_a_command_or_an_address() {
+        let add = |patch| integration(Mcp, &Value::Null, json!({"enabled":true}), patch);
+        assert!(add(json!({"id":"x"})).is_err());
+        assert!(add(json!({"id":"x","command":"run","url":"https://a.example/mcp"})).is_err());
+        let Ok(Some(Change::Integration(_, None, body))) =
+            add(json!({"id":"x","url":"https://a.example/mcp","api_key":"token"}))
+        else {
+            panic!("a remote server can be added");
+        };
+        assert_eq!(body["url"], "https://a.example/mcp");
+        assert_eq!(body["api_key"], "token");
+        assert_eq!(body["command"], "");
+    }
+}

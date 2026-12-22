@@ -63,7 +63,7 @@ impl Desktop {
         true
     }
 
-    pub(super) fn send_agent_input(&mut self, interrupt: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn send_agent_input(&mut self, interrupt: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.agent_options_pending() || self.agent_dispatching() {
             return;
         }
