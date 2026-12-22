@@ -745,6 +745,10 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
         )
         .route("/api/v1/agent/artifacts/{id}", get(get_agent_artifact))
         .route(
+            "/api/v1/agent/workspaces/check",
+            axum::routing::put(put_agent_workspace_check),
+        )
+        .route(
             "/api/v1/agent/workspaces/prompt",
             get(get_agent_workspace_prompt).put(put_agent_workspace_prompt),
         )
@@ -14391,6 +14395,7 @@ async fn get_agent_workspace_prompt(
         .map_err(ApiError::internal)?;
     let customized = custom.is_some();
     let template = agent_prompt_template(&state, custom).await?;
+    let check_command = workspace_check_command(&state, &auth.user_id, &workspace_path).await?;
     let session =
         session.unwrap_or_else(|| workspace_prompt_preview_session(workspace_path.clone()));
     let mut names = session
@@ -14415,6 +14420,66 @@ async fn get_agent_workspace_prompt(
         "resolved_prompt": resolved_prompt,
         "components": prompt_components_json(&components),
         "customized": customized,
+        "check_command": check_command,
+    })))
+}
+
+fn workspace_check_key(user_id: &str, workspace_path: &str) -> String {
+    format!("agent-check:{user_id}:{workspace_path}")
+}
+
+async fn workspace_check_command(
+    state: &AppState,
+    user_id: &str,
+    workspace_path: &str,
+) -> ApiResult<Option<String>> {
+    let stored = state
+        .db
+        .application_preference(&workspace_check_key(user_id, workspace_path))
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(stored
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .filter(|command| !command.is_empty()))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateAgentWorkspaceCheck {
+    workspace_path: String,
+    /// Empty turns the check off.
+    command: String,
+}
+
+/// The command runs as the agent's own `bash` call, with the same sandbox and
+/// approvals.
+async fn put_agent_workspace_check(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(request): Json<UpdateAgentWorkspaceCheck>,
+) -> ApiResult<Json<Value>> {
+    if !auth.owner {
+        return Err(ApiError::forbidden(
+            "only the owner may change a workspace's check command",
+        ));
+    }
+    let command = request.command.trim();
+    if command.len() > 4096 {
+        return Err(ApiError::bad_request("a check command can be up to 4 KiB"));
+    }
+    let workspace_path = validate_workspace_path(&state, &request.workspace_path)?
+        .display()
+        .to_string();
+    state
+        .db
+        .set_application_preference(
+            &workspace_check_key(&auth.user_id, &workspace_path),
+            &json!(command),
+        )
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({
+        "workspace_path": workspace_path,
+        "check_command": (!command.is_empty()).then_some(command),
     })))
 }
 
@@ -14449,6 +14514,7 @@ async fn put_agent_workspace_prompt(
         .map_err(ApiError::internal)?;
     let customized = request.system_prompt.is_some();
     let system_prompt = agent_prompt_template(&state, request.system_prompt).await?;
+    let check_command = workspace_check_command(&state, &auth.user_id, &workspace_path).await?;
     let session = workspace_prompt_preview_session(workspace_path.clone());
     let mut names = agent_tool_names(&state.data_dir);
     let mut components = crate::agent_tools::system_prompt_components(
@@ -14469,6 +14535,7 @@ async fn put_agent_workspace_prompt(
         "resolved_prompt": resolved_prompt,
         "components": prompt_components_json(&components),
         "customized": customized,
+        "check_command": check_command,
     })))
 }
 
@@ -16686,6 +16753,74 @@ mod tests {
         .unwrap();
         let seen = seen.lock().unwrap().clone();
         (finished, seen)
+    }
+
+    #[tokio::test]
+    async fn a_failing_workspace_check_sends_the_agent_back_to_work() {
+        let dir = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let write = |id: &str, content: &str| {
+            let arguments = json!({"path":"done.txt","content":content}).to_string();
+            (
+                json!({"tool_calls":[{"index":0,"id":id,"type":"function",
+                    "function":{"name":"write","arguments":arguments}}]}),
+                "tool_calls",
+            )
+        };
+        let seen = scripted_model(
+            &state,
+            vec![
+                write("w1", "no"),
+                (json!({"content":"Done."}), "stop"),
+                write("w2", "yes"),
+                (json!({"content":"Fixed."}), "stop"),
+            ],
+        )
+        .await;
+        let app = router(state);
+        let folder = workspace.path().display().to_string();
+        let (status, saved) = json_request(
+            &app,
+            "PUT",
+            "/api/v1/agent/workspaces/check",
+            json!({"workspace_path":folder,"command":" echo checked; grep -q yes done.txt "}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        let (_, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "workspace_path": folder,
+                "model": remote::model_id("test", "dummy"),
+                "permission_mode": "skip-permissions",
+                "permission_settings": {"auto_approve_host_actions": true},
+                "confirm_elevated_permissions": true,
+            }),
+        )
+        .await;
+        let path = format!("/api/v1/agent/sessions/{}", session["id"].as_str().unwrap());
+        let prompt = json!({"runId":"checked","text":"Finish it"});
+        json_request(&app, "POST", &format!("{path}/runs"), prompt).await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let (_, run) = get_request(&app, &format!("{path}/runs/checked")).await;
+                assert_ne!(run["status"], "failed", "{run}");
+                if run["status"] == "completed" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 4);
+        let (_, detail) = get_request(&app, &path).await;
+        let messages = detail["messages"].to_string();
+        assert!(messages.contains("did not pass:\\nchecked"), "{messages}");
+        assert!(messages.contains("Fixed.") && !messages.contains("when it last ran"));
     }
 
     #[tokio::test]

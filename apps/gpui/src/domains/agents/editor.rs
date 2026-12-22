@@ -7,6 +7,7 @@ use serde_json::json;
 use std::{future::Future, sync::Arc};
 
 const WORKSPACE_PROMPT: &str = "/api/v1/agent/workspaces/prompt";
+const WORKSPACE_CHECK: &str = "/api/v1/agent/workspaces/check";
 pub(super) const SKIP_PERMISSIONS_WARNING: &str =
     "No prompts for sandboxed work. Host actions still need the separate opt-in.";
 const SKIP_PERMISSIONS_PROMPT: &str =
@@ -46,7 +47,8 @@ struct Scope {
 }
 
 enum Content {
-    Prompt(Value, Entity<TextareaState>),
+    /// The workspace's prompt and the command that checks finished work.
+    Prompt(Value, Entity<TextareaState>, Entity<InputState>),
     Tools(Vec<Value>, Vec<String>),
     Artifact(String),
     Worktree(Value, bool),
@@ -231,7 +233,10 @@ impl Desktop {
         area.update(cx, |state, cx| {
             state.set_value(text(&prompt["system_prompt"]), window, cx)
         });
-        self.agent_editor.content = Some(Content::Prompt(prompt, area));
+        let check = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. cargo check"));
+        check.update(cx, |state, cx| state.set_value(text(&prompt["check_command"]), window, cx));
+        cx.subscribe(&check, |_, _, _: &InputEvent, cx| cx.notify()).detach();
+        self.agent_editor.content = Some(Content::Prompt(prompt, area, check));
     }
 
     fn save_agent_prompt(&mut self, prompt: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -249,6 +254,30 @@ impl Desktop {
             },
             Desktop::show_agent_prompt,
         );
+    }
+
+    fn save_agent_check(&mut self, command: String, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace_path = workspace(self, cx);
+        let content = self.agent_editor.content.take();
+        self.agent_request(
+            window,
+            cx,
+            move |api| async move {
+                let response = checked(
+                    api.request(Method::PUT, WORKSPACE_CHECK)
+                        .json(&json!({"workspace_path":workspace_path,"command":command})),
+                )
+                .await?;
+                Ok(response.json::<Value>().await?)
+            },
+            |view, saved, _, _| {
+                if let Some(Content::Prompt(prompt, ..)) = &mut view.agent_editor.content {
+                    prompt["check_command"] = saved["check_command"].clone();
+                }
+            },
+        );
+        // Unsaved prompt edits stay in the editor.
+        self.agent_editor.content = content;
     }
 
     pub(super) fn open_agent_artifact(&mut self, artifact: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -532,8 +561,9 @@ impl Desktop {
         let mut body = column().id("agent-editor-scroll").gap(px(space::SM)).min_w_0();
         match state.content.as_ref() {
             None => {}
-            Some(Content::Prompt(prompt, area)) => {
+            Some(Content::Prompt(prompt, area, check)) => {
                 let input = area.clone();
+                let command = check.clone();
                 let prompt_text = text(&prompt["system_prompt"]);
                 header = header.child(crate::ember::copy_button(
                     "copy-agent-prompt",
@@ -544,6 +574,15 @@ impl Desktop {
                     cx,
                 ));
                 body = body
+                    .child(heading("Check before finishing"))
+                    .child(caption("Runs in this folder when the agent has edited files and is about to finish. If it fails, the agent gets the output and keeps working. It uses the task's sandbox and approvals.", cx))
+                    .child(row().gap(px(space::SM)).items_center()
+                        .child(div().flex_1().min_w_0().child(crate::ember::field(check, cx)))
+                        .child(control("save-agent-check", "Save check", false, cx)
+                            .disabled(check.read(cx).value().trim() == text(&prompt["check_command"]))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.save_agent_check(command.read(cx).value().to_string(), window, cx)
+                            }))))
                     .child(heading("Workspace system prompt"))
                     .child(caption(if prompt["customized"] == true {
                         "Workspace override · shared by agent tasks in this folder"

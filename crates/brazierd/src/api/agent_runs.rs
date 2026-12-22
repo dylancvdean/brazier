@@ -790,6 +790,17 @@ struct Runner<'a> {
     computer_shots: VecDeque<String>,
 }
 
+/// How often a failing workspace check sends the agent back to work.
+const MAX_FAILED_CHECKS: u32 = 3;
+
+/// The end of a command's output, where failures are summed up.
+fn tail(text: &str, chars: usize) -> &str {
+    match text.char_indices().rev().nth(chars.saturating_sub(1)) {
+        Some((start, _)) => &text[start..],
+        None => text,
+    }
+}
+
 #[derive(serde::Serialize)]
 struct Call {
     id: String,
@@ -1446,6 +1457,9 @@ impl Runner<'_> {
         let mut rounds = 0;
         let mut overflow_retried = false;
         let mut already_compacted = false;
+        // Files changed since the workspace's check last ran.
+        let mut unchecked = false;
+        let mut failed_checks = 0;
         // Consecutive turns that neither answered nor called a tool.
         let mut unfinished_turns = 0;
         let mut context = model_settings::load(&self.state.data_dir)
@@ -1821,6 +1835,39 @@ impl Runner<'_> {
                     .await?;
                     continue;
                 }
+                if !exhausted && let Some(command) = self.check_command().await? {
+                    if unchecked && failed_checks < MAX_FAILED_CHECKS {
+                        unchecked = false;
+                        let call = Call {
+                            id: format!("check-{}", uuid::Uuid::new_v4()),
+                            name: "bash".into(),
+                            arguments: json!({"command": command}),
+                            invalid: None,
+                        };
+                        let (output, failed) =
+                            match self.start_tool(&call, &prepared_tools, None).await? {
+                                Ok(started) => self.finish_tool(&call, started).await?,
+                                Err(result) => result,
+                            };
+                        if failed {
+                            failed_checks += 1;
+                            self.commit("assistant", assistant, RunUpdate::Checkpoint)
+                                .await?;
+                            let output = tail(&output, 4000);
+                            self.commit("system", json!({"role":"system","text":format!(
+                                "This workspace's check runs when you finish. `{command}` did not pass:\n{output}\n\nFix what your changes broke. If it is not caused by them, say so and finish."
+                            )}), RunUpdate::Checkpoint).await?;
+                            continue;
+                        }
+                        failed_checks = 0;
+                    }
+                    if failed_checks > 0 {
+                        assistant["text"] = json!(format!(
+                            "{}\n\nThe workspace check `{command}` did not pass when it last ran.",
+                            assistant["text"].as_str().unwrap_or_default()
+                        ));
+                    }
+                }
                 if let Some(objective) = objective
                     && !exhausted
                 {
@@ -1923,6 +1970,7 @@ impl Runner<'_> {
                             .is_ok_and(|result| !delegation::report_ids(&result).is_empty());
                     if delivered_edits || (!error && agent_harness::changes_files(&call.name)) {
                         guard.workspace_changed();
+                        unchecked = true;
                     }
                     self.commit_tool(call, &output, error).await?;
                 }
@@ -1940,6 +1988,22 @@ impl Runner<'_> {
                 .await?;
             already_compacted = false;
             overflow_retried = false;
+        }
+    }
+
+    /// The command this workspace runs before a task that edited files may end.
+    /// Subagents leave it to the task that started them.
+    async fn check_command(&self) -> ApiResult<Option<String>> {
+        if self.delegation.is_some() {
+            return Ok(None);
+        }
+        let session =
+            authorized_agent_session(self.state, &self.auth, &self.run.session_id).await?;
+        match agent_session_workspace_key(self.state, &session)? {
+            Some(workspace) => {
+                workspace_check_command(self.state, &session.user_id, &workspace).await
+            }
+            None => Ok(None),
         }
     }
 

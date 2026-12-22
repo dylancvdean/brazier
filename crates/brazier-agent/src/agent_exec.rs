@@ -349,7 +349,27 @@ async fn execute_inner(
         })
     };
     let mut response = match outcome {
-        Ok(outcome) => {
+        Ok(mut outcome) => {
+            if !outcome.is_error
+                && matches!(
+                    request.tool.as_str(),
+                    "edit" | "write" | "fs_write" | "fs_patch"
+                )
+            {
+                for changed in &outcome.changed_paths {
+                    let path = match &workspace {
+                        Some(root) => root.join(changed),
+                        None => PathBuf::from(changed),
+                    };
+                    if let Some(problem) =
+                        crate::agent_checks::syntax_problem(&path, find_on_path).await
+                    {
+                        outcome.output.push_str(&format!(
+                            "\n\n[Syntax check: {changed} does not parse. Fix it before you go on.]\n{problem}"
+                        ));
+                    }
+                }
+            }
             // The pi tools bound their own output, by pi's limits and with
             // pi's notices, so the generic head-and-tail cut is not applied.
             let (output, truncated, artifact_id) =

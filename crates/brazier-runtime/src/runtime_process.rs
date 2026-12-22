@@ -16,7 +16,7 @@ pub use unix::{contain_children, run_helper, stop_children};
 #[cfg(unix)]
 pub(crate) use unix::{library_path_key, library_path_key_for};
 
-pub(crate) fn command(program: impl AsRef<OsStr>) -> Command {
+pub fn command(program: impl AsRef<OsStr>) -> Command {
     Command::from(std_command(program))
 }
 

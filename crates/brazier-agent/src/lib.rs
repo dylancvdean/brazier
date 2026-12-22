@@ -1,5 +1,7 @@
 //! Agent policy, isolation, worktree, and execution components.
 
+#[cfg(feature = "execution")]
+mod agent_checks;
 pub mod agent_computer;
 #[cfg(feature = "execution")]
 pub mod agent_exec;
