@@ -1569,6 +1569,7 @@ mod tests {
         for path in [
             "/data/brazier.sqlite",
             "/data/huggingface/token",
+            "/data/mcp-credentials.json",
             "/data",
             "/",
         ] {
