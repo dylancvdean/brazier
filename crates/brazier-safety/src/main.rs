@@ -8,9 +8,14 @@
 mod linux;
 
 #[cfg(target_os = "linux")]
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    linux::run().await
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(linux::run());
+    // The overlay and control pipe are watched by blocking threads that may never
+    // return. Waiting for them would leave the indicator up after the parent died,
+    // and hide from the parent that the indicator had gone.
+    runtime.shutdown_background();
+    result
 }
 
 #[cfg(target_os = "macos")]
