@@ -4091,6 +4091,86 @@ mod tests {
     /// Every launch setting is fixed when the process starts, so a change to one
     /// has to be visible as a different fingerprint or the running server is
     /// mistaken for a current one.
+    /// A model that exactly fills the automatic budget no longer fits once
+    /// llama.cpp reports that it runs without flash attention.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_model_that_no_longer_fits_is_placed_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let hardware = crate::hardware::detect();
+        if hardware.recommended_target != RuntimeTarget::Metal {
+            return;
+        }
+        let layers = 8_u64;
+        let layer_bytes = hardware.memory_bytes.unwrap() / 4 * 3 / layers / 32 * 32;
+        let text = |out: &mut Vec<u8>, value: &str| {
+            out.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            out.extend_from_slice(value.as_bytes());
+        };
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3_u32.to_le_bytes());
+        bytes.extend_from_slice(&layers.to_le_bytes());
+        bytes.extend_from_slice(&3_u64.to_le_bytes());
+        text(&mut bytes, "general.architecture");
+        bytes.extend_from_slice(&8_u32.to_le_bytes());
+        text(&mut bytes, "llama");
+        for (key, value) in [
+            ("llama.block_count", layers as u32),
+            ("llama.attention.head_count", 24),
+        ] {
+            text(&mut bytes, key);
+            bytes.extend_from_slice(&4_u32.to_le_bytes());
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        for layer in 0..layers {
+            text(&mut bytes, &format!("blk.{layer}.attn_q.weight"));
+            bytes.extend_from_slice(&1_u32.to_le_bytes());
+            bytes.extend_from_slice(&1_u64.to_le_bytes());
+            bytes.extend_from_slice(&0_u32.to_le_bytes());
+            bytes.extend_from_slice(&(layer * layer_bytes).to_le_bytes());
+        }
+        let data_start = (bytes.len() as u64).div_ceil(32) * 32;
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("model.gguf");
+        std::fs::write(&model, bytes).unwrap();
+        // Sparse, so it takes no disk space.
+        std::fs::File::options()
+            .write(true)
+            .open(&model)
+            .unwrap()
+            .set_len(data_start + layers * layer_bytes)
+            .unwrap();
+
+        let calls = dir.path().join("calls");
+        let server = dir.path().join("llama-server");
+        std::fs::write(
+            &server,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\necho 'Flash Attention not supported, set to disabled' >&2\nexit 1\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let settings = RuntimeSettings::default();
+        let started = LlamaServer::start(&server, &model, &settings, false).await;
+        assert!(started.is_err());
+        let calls = std::fs::read_to_string(&calls).unwrap();
+        let layers: Vec<_> = calls
+            .lines()
+            .map(|line| {
+                let mut words = line.split(' ');
+                words
+                    .find(|word| matches!(*word, "-ngl" | "--n-gpu-layers" | "--gpu-layers"))
+                    .and_then(|_| words.next())
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(layers.len(), 2, "{calls}");
+        assert_ne!(layers[0], layers[1], "{calls}");
+    }
+
     #[test]
     fn learning_that_flash_attention_is_off_does_not_reload_a_model_that_fits() {
         let dir = tempfile::tempdir().unwrap();

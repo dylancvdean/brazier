@@ -268,6 +268,12 @@ fn safe_path(path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A torrent file's path with `/` on every system. The library's own `name`
+/// uses the system separator, which on Windows is refused as unsafe.
+fn file_name(file: &librqbit::api::TorrentDetailsResponseFile) -> String {
+    file.components.join("/")
+}
+
 fn id(hash: &str) -> anyhow::Result<TorrentIdOrHash> {
     ensure!(is_hex(hash, 40), "invalid torrent hash");
     TorrentIdOrHash::parse(hash)
@@ -626,8 +632,8 @@ impl Client {
             .into_iter()
             .enumerate()
         {
-            let path = repo_path(&file.name, listing);
-            safe_path(&file.name)?;
+            let path = repo_path(&file_name(&file), listing);
+            safe_path(&file_name(&file))?;
             if file.attributes.padding {
                 continue;
             }
@@ -722,11 +728,11 @@ impl Client {
         }
         let mut copies = Vec::new();
         for file in preview.details.files.unwrap_or_default() {
-            let path = repo_path(&file.name, &job.listing);
+            let path = repo_path(&file_name(&file), &job.listing);
             if !job.files.contains(&path) {
                 continue;
             }
-            safe_path(&file.name)?;
+            safe_path(&file_name(&file))?;
             safe_path(&path)?;
             let expected = job
                 .listing
@@ -751,7 +757,7 @@ impl Client {
             let source = source.with_context(|| format!("No matching local HF file for {path}. Download it first or deselect it; seeding existing files never downloads missing data."))?;
             copies.push((
                 source,
-                self.root.join("data").join(hash).join(file.name),
+                self.root.join("data").join(hash).join(file_name(&file)),
                 file.length,
             ));
         }
@@ -788,9 +794,9 @@ impl Client {
         let mut selected = Vec::new();
         let mut size = 0u64;
         for (index, file) in files.iter().enumerate() {
-            safe_path(&file.name)?;
+            safe_path(&file_name(file))?;
             ensure!(!file.attributes.symlink, "torrent symlinks are unsupported");
-            let path = repo_path(&file.name, &job.listing);
+            let path = repo_path(&file_name(file), &job.listing);
             if job.files.contains(&path) {
                 selected.push(index);
                 size = size.saturating_add(file.length);
@@ -805,7 +811,7 @@ impl Client {
         // Existing partial files count toward the space already reserved by this job.
         let allocated = files
             .iter()
-            .filter_map(|file| std::fs::metadata(output.join(&file.name)).ok())
+            .filter_map(|file| std::fs::metadata(output.join(file_name(file))).ok())
             .map(|m| m.len())
             .sum::<u64>();
         let available = fs2::available_space(&output)?;
@@ -1012,12 +1018,12 @@ impl Client {
             )
             .await?;
         for file in listing.details.files.unwrap_or_default() {
-            safe_path(&file.name)?;
-            let path = repo_path(&file.name, &job.listing);
+            safe_path(&file_name(&file))?;
+            let path = repo_path(&file_name(&file), &job.listing);
             let Some(expected) = job.listing.files.iter().find(|f| f.path == path) else {
                 continue;
             };
-            let (source, target) = (from.join(&file.name), to.join(&file.name));
+            let (source, target) = (from.join(file_name(&file)), to.join(file_name(&file)));
             if target.exists()
                 || !tokio::fs::metadata(&source)
                     .await
@@ -1121,7 +1127,7 @@ impl Client {
             let mut details = self.api.api_torrent_details(id(hash)?).ok();
             if let Some(details) = details.as_mut() {
                 for file in details.files.iter_mut().flatten() {
-                    file.name = repo_path(&file.name, &job.listing);
+                    file.name = repo_path(&file_name(file), &job.listing);
                 }
             }
             torrents.push(
@@ -1336,7 +1342,10 @@ impl Client {
         let files = listing.details.files.unwrap_or_default();
         let total = files
             .iter()
-            .filter(|file| job.files.contains(&repo_path(&file.name, &job.listing)))
+            .filter(|file| {
+                job.files
+                    .contains(&repo_path(&file_name(file), &job.listing))
+            })
             .map(|file| file.length)
             .sum::<u64>();
         let mut complete = 0u64;
@@ -1348,18 +1357,18 @@ impl Client {
         };
         report(0);
         for file in files {
-            let path = repo_path(&file.name, &job.listing);
+            let path = repo_path(&file_name(&file), &job.listing);
             if !job.files.contains(&path) {
                 continue;
             }
-            safe_path(&file.name)?;
+            safe_path(&file_name(&file))?;
             let expected = job
                 .listing
                 .files
                 .iter()
                 .find(|f| f.path == path)
                 .context("missing source checksum")?;
-            let target = output.join(&file.name);
+            let target = output.join(file_name(&file));
             if tokio::fs::metadata(&target)
                 .await
                 .is_ok_and(|m| m.len() == file.length)
@@ -1551,9 +1560,9 @@ impl Client {
         let files = details.files.context("missing torrent files")?;
         let mut sources = Vec::new();
         for file in files.iter().filter(|f| f.included && !f.attributes.padding) {
-            let path = repo_path(&file.name, &job.listing);
-            safe_path(&file.name)?;
-            let source = root.join(&file.name);
+            let path = repo_path(&file_name(file), &job.listing);
+            safe_path(&file_name(file))?;
+            let source = root.join(file_name(file));
             if let Some(expected) = job.listing.files.iter().find(|f| f.path == path) {
                 let actual = digest_file(source.clone()).await?;
                 ensure!(

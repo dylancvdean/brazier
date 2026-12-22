@@ -91,9 +91,12 @@ async fn repairing_a_desktop_listener_restores_the_launchers_openai_endpoint() -
     let tls = directory.path().join("tls");
     std::fs::create_dir(&tls)?;
     std::fs::write(tls.join("daemon-key-v3.der"), b"damaged")?;
-    let probe = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
-    let port = probe.local_addr()?.port();
-    drop(probe);
+    // Systems hand out ports from 32768 up. One below that stays free after the
+    // probe, where a freed automatic port could be given to the next program.
+    let first = 20_000 + (std::process::id() % 10_000) as u16;
+    let port = (first..32_000)
+        .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .expect("a free port");
     let mut daemon = Command::new(env!("CARGO_BIN_EXE_brazierd"))
         .args([
             "--desktop",
