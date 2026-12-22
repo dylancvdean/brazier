@@ -13,6 +13,7 @@ impl Section {
             Agent => AGENT,
             Computer => "/api/v1/preferences/computer",
             Automations => "/api/v1/automations/overview",
+            Skills => "/api/v1/skills",
             Mcp => "/api/v1/mcp/servers",
             Remote => "/api/v1/remote/connections",
             Server => "/api/v1/daemon/remote-access",
@@ -197,8 +198,8 @@ pub(crate) async fn save(api: &Daemon, change: Change) -> Result<(Section, Strin
                 "This ID is already in use or the server changed. Refresh and try again."
             );
             let (method, url) = match (section, original) {
-                (Mcp, None) => (Method::POST, path.into()),
-                (Mcp, Some(_)) => (Method::PUT, format!("{path}/{id}")),
+                (Skills | Mcp, None) => (Method::POST, path.into()),
+                (Skills | Mcp, Some(_)) => (Method::PUT, format!("{path}/{id}")),
                 (Remote, _) => (Method::PUT, path.into()),
                 _ => anyhow::bail!("Invalid integration"),
             };
@@ -211,7 +212,12 @@ pub(crate) async fn save(api: &Daemon, change: Change) -> Result<(Section, Strin
                 &format!("{}/{}", section.path(), segment(&id)?),
             ))
             .await?;
-            return Ok((section, "Removed server".into()));
+            let message = if section == Skills {
+                "Removed skill"
+            } else {
+                "Removed server"
+            };
+            return Ok((section, message.into()));
         }
         DreamSettings(patch) => {
             checked(

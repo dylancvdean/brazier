@@ -1159,6 +1159,7 @@ pub(super) fn read_only_tool(name: &str) -> bool {
     matches!(
         name,
         "read"
+            | "skill"
             | "ls"
             | "grep"
             | "find"

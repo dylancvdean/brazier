@@ -113,6 +113,7 @@ fn label(name: &str) -> &'static str {
         "process_list" => "Processes",
         "code_symbols" => "Symbols",
         "request_permission" => "Request access",
+        "skill" => "Skill",
         "ask_user" => "Question",
         "spawn_subagent" => "Spawn subagent",
         "send_message" => "Message subagent",
@@ -184,6 +185,7 @@ pub const LIGHT_TOOLS: &[&str] = &[
     "grep",
     "find",
     "ls",
+    "skill",
     "ask_user",
     "request_permission",
     "spawn_subagent",
@@ -204,6 +206,7 @@ pub fn prompt_snippet(name: &str) -> Option<&'static str> {
         "find" => "Find files by glob pattern (respects .gitignore)",
         "ls" => "List directory contents",
         "request_permission" => "Ask the user for access outside the workspace or the sandbox",
+        "skill" => "Load the instructions of a skill listed in this prompt",
         "ask_user" => "Ask the user a question and wait for the answer",
         "workspace_info" => "Describe the workspace, sandbox and permission mode",
         "doc_read" => "Read PDF, RTF, DOC and DOCX documents",
@@ -863,6 +866,18 @@ fn brazier_definitions() -> Vec<RawDefinition> {
                     "max_symbols": { "type": "integer", "minimum": 1, "maximum": 1000 }
                 }),
                 vec![],
+            ),
+        ),
+        (
+            crate::agent_skills::TOOL_NAME,
+            "Load a skill's instructions by its name in the <skills> list. Pass `file` to read \
+             another file the skill mentions.",
+            object(
+                json!({
+                    "name": { "type": "string", "description": "The skill's name." },
+                    "file": { "type": "string", "description": "A file in the skill's folder, by relative path." }
+                }),
+                vec!["name"],
             ),
         ),
         (
@@ -1537,6 +1552,30 @@ pub fn system_prompt(
     render_system_prompt(DEFAULT_SYSTEM_PROMPT_TEMPLATE, &components)
 }
 
+/// Adds the skills available in `workspace` to the prompt, or drops the `skill`
+/// tool when there are none to load.
+pub fn add_skills(
+    components: &mut [(&'static str, String)],
+    tool_names: &mut Vec<String>,
+    data_dir: &std::path::Path,
+    workspace: Option<&str>,
+) {
+    use crate::agent_skills::{TOOL_NAME, enabled, prompt_section};
+    if !tool_names.iter().any(|name| name == TOOL_NAME) {
+        return;
+    }
+    let skills = enabled(data_dir, workspace.map(std::path::Path::new));
+    if skills.is_empty() {
+        tool_names.retain(|name| name != TOOL_NAME);
+    }
+    if let Some((_, context)) = components
+        .iter_mut()
+        .find(|(name, _)| *name == "project_context")
+    {
+        context.push_str(&prompt_section(&skills));
+    }
+}
+
 /// Names of every tool the daemon can execute.
 pub fn tool_names() -> Vec<String> {
     let flag = PackFlag::current();
@@ -2051,7 +2090,12 @@ mod tests {
             .collect();
         assert_eq!(
             extra,
-            vec![&"ask_user", &"request_permission", &"spawn_subagent"]
+            vec![
+                &"skill",
+                &"ask_user",
+                &"request_permission",
+                &"spawn_subagent"
+            ]
         );
         // Every tool has a `<tools>` line, so Heavy mode's prompt lists its
         // whole superset.

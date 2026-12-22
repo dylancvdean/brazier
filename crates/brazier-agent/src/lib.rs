@@ -7,6 +7,7 @@ pub mod agent_policy;
 pub mod agent_sandbox;
 #[cfg(windows)]
 mod agent_sandbox_windows;
+pub mod agent_skills;
 pub mod agent_tools;
 pub mod agent_worktree;
 

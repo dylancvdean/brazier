@@ -648,7 +648,7 @@ pub fn is_secret_env(name: &str) -> bool {
         .any(|pattern| upper.contains(pattern))
 }
 
-fn home_directory() -> Option<PathBuf> {
+pub(crate) fn home_directory() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)

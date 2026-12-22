@@ -77,6 +77,7 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec { name: "process_list", risk: ToolRiskLevel::Read, executes: true, needs_workspace: true },
     ToolSpec { name: "code_symbols", risk: ToolRiskLevel::Read, executes: false, needs_workspace: true },
     ToolSpec { name: "request_permission", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
+    ToolSpec { name: "skill", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
     ToolSpec { name: "ask_user", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
     ToolSpec { name: "spawn_subagent", risk: ToolRiskLevel::Execute, executes: false, needs_workspace: false },
     ToolSpec { name: "send_message", risk: ToolRiskLevel::Execute, executes: false, needs_workspace: false },

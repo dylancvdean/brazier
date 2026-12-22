@@ -33,7 +33,7 @@ use tower_http::{
 use uuid::Uuid;
 
 use crate::{
-    AppState, adapters, blob_store,
+    AppState, adapters, agent_skills, blob_store,
     build_recipe::{self, BuildPlanRequest},
     builds,
     db::ConversationExport,
@@ -778,6 +778,11 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             "/api/v1/knowledge/wikipedia/{id}",
             delete(remove_wikipedia_archive),
         )
+        .route("/api/v1/skills", get(list_skills).post(create_skill))
+        .route(
+            "/api/v1/skills/{id}",
+            axum::routing::put(update_skill).delete(delete_skill),
+        )
         .route(
             "/api/v1/mcp/servers",
             get(list_mcp_servers).post(create_mcp_server),
@@ -1100,6 +1105,7 @@ fn auth_requirement(path: &str) -> Option<AuthRequirement> {
         "/api/v1/recommendations",
         "/api/v1/adapters",
         "/api/v1/mcp",
+        "/api/v1/skills",
         "/api/v1/runtimes",
     ]
     .iter()
@@ -6092,6 +6098,110 @@ struct McpServerUpsert {
 
 fn default_true() -> bool {
     true
+}
+
+#[derive(Debug, Deserialize)]
+struct SkillUpdate {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+fn host_skill(state: &AppState, id: &str) -> Option<agent_skills::Skill> {
+    agent_skills::all(&state.data_dir, None)
+        .into_iter()
+        .find(|skill| skill.id == id)
+}
+
+/// Skills on this host. A workspace's own skills belong to its sessions and are
+/// not listed.
+async fn list_skills(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let skills = agent_skills::all(&state.data_dir, None)
+        .into_iter()
+        .map(|skill| {
+            let mut entry = json!(skill);
+            if skill.managed {
+                entry["instructions"] =
+                    json!(agent_skills::instructions(&skill).unwrap_or_default());
+            }
+            entry
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(json!({
+        "data": skills,
+        "directory": agent_skills::managed_dir(&state.data_dir),
+    })))
+}
+
+async fn create_skill(
+    State(state): State<AppState>,
+    Json(request): Json<SkillUpdate>,
+) -> ApiResult<Json<Value>> {
+    let id = request.id.unwrap_or_default();
+    if host_skill(&state, &id).is_some() {
+        return Err(ApiError::bad_request(format!(
+            "a skill named `{id}` already exists"
+        )));
+    }
+    agent_skills::save(
+        &state.data_dir,
+        &id,
+        request.description.as_deref().unwrap_or_default(),
+        request.instructions.as_deref().unwrap_or_default(),
+    )
+    .and_then(|()| agent_skills::set_enabled(&state.data_dir, &id, request.enabled.unwrap_or(true)))
+    .map_err(ApiError::bad_request)?;
+    Ok(Json(json!({ "id": id, "status": "created" })))
+}
+
+async fn update_skill(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<SkillUpdate>,
+) -> ApiResult<Json<Value>> {
+    let Some(skill) = host_skill(&state, &id) else {
+        return Err(ApiError::bad_request(format!("unknown skill `{id}`")));
+    };
+    if request.description.is_some() || request.instructions.is_some() {
+        if !skill.managed {
+            return Err(ApiError::bad_request(
+                "this skill belongs to another app; edit its files instead",
+            ));
+        }
+        let instructions = match request.instructions {
+            Some(text) => text,
+            None => agent_skills::instructions(&skill).map_err(ApiError::internal)?,
+        };
+        agent_skills::save(
+            &state.data_dir,
+            &id,
+            request.description.as_deref().unwrap_or(&skill.description),
+            &instructions,
+        )
+        .map_err(ApiError::bad_request)?;
+    }
+    if let Some(enabled) = request.enabled {
+        agent_skills::set_enabled(&state.data_dir, &id, enabled).map_err(ApiError::internal)?;
+    }
+    Ok(Json(json!({ "id": id, "status": "updated" })))
+}
+
+async fn delete_skill(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    if !host_skill(&state, &id).is_some_and(|skill| skill.managed) {
+        return Err(ApiError::bad_request(
+            "only skills made in Brazier can be removed here",
+        ));
+    }
+    agent_skills::remove(&state.data_dir, &id).map_err(ApiError::internal)?;
+    Ok(Json(json!({ "id": id, "status": "deleted" })))
 }
 
 async fn list_mcp_servers(State(state): State<AppState>) -> Json<Value> {
@@ -14131,10 +14241,16 @@ async fn agent_system_prompt(
     };
     let customized = custom.is_some();
     let template = agent_prompt_template(&state, custom).await?;
-    let components = crate::agent_tools::system_prompt_components(
+    let mut components = crate::agent_tools::system_prompt_components(
         &session,
         &state.agent_broker.capabilities(),
         &names,
+    );
+    crate::agent_tools::add_skills(
+        &mut components,
+        &mut names,
+        &state.data_dir,
+        session.workspace_path.as_deref(),
     );
     let prompt = crate::agent_tools::render_system_prompt(&template, &components);
     Ok(Json(json!({
@@ -14277,14 +14393,20 @@ async fn get_agent_workspace_prompt(
     let template = agent_prompt_template(&state, custom).await?;
     let session =
         session.unwrap_or_else(|| workspace_prompt_preview_session(workspace_path.clone()));
-    let names = session
+    let mut names = session
         .enabled_tools
         .clone()
         .unwrap_or_else(|| agent_tool_names(&state.data_dir));
-    let components = crate::agent_tools::system_prompt_components(
+    let mut components = crate::agent_tools::system_prompt_components(
         &session,
         &state.agent_broker.capabilities(),
         &names,
+    );
+    crate::agent_tools::add_skills(
+        &mut components,
+        &mut names,
+        &state.data_dir,
+        session.workspace_path.as_deref(),
     );
     let resolved_prompt = crate::agent_tools::render_system_prompt(&template, &components);
     Ok(Json(json!({
@@ -14328,11 +14450,17 @@ async fn put_agent_workspace_prompt(
     let customized = request.system_prompt.is_some();
     let system_prompt = agent_prompt_template(&state, request.system_prompt).await?;
     let session = workspace_prompt_preview_session(workspace_path.clone());
-    let names = agent_tool_names(&state.data_dir);
-    let components = crate::agent_tools::system_prompt_components(
+    let mut names = agent_tool_names(&state.data_dir);
+    let mut components = crate::agent_tools::system_prompt_components(
         &session,
         &state.agent_broker.capabilities(),
         &names,
+    );
+    crate::agent_tools::add_skills(
+        &mut components,
+        &mut names,
+        &state.data_dir,
+        Some(&workspace_path),
     );
     let resolved_prompt = crate::agent_tools::render_system_prompt(&system_prompt, &components);
     Ok(Json(json!({
@@ -16561,6 +16689,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn skills_are_managed_and_loaded_by_an_agent() {
+        let dir = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let seen = scripted_model(
+            &state,
+            vec![
+                (
+                    json!({"tool_calls":[{"index":0,"id":"skill-1","type":"function",
+                        "function":{"name":"skill","arguments":"{\"name\":\"brazier-test\"}"}}]}),
+                    "tool_calls",
+                ),
+                (json!({"content":"Done."}), "stop"),
+            ],
+        )
+        .await;
+        let app = router(state);
+        let skill = json!({"id":"brazier-test","description":"Writes haiku","instructions":"Count syllables."});
+        let (status, body) = json_request(&app, "POST", "/api/v1/skills", skill.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, _) = json_request(&app, "POST", "/api/v1/skills", skill).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let one = "/api/v1/skills/brazier-test";
+        json_request(
+            &app,
+            "PUT",
+            one,
+            json!({"description":"Writes short haiku"}),
+        )
+        .await;
+        let listed = async |app: &Router| {
+            let (_, list) = get_request(app, "/api/v1/skills").await;
+            list["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|skill| skill["id"] == "brazier-test")
+                .cloned()
+        };
+        let saved = listed(&app).await.unwrap();
+        assert_eq!(saved["description"], "Writes short haiku");
+        assert_eq!(
+            saved["instructions"].as_str().unwrap().trim(),
+            "Count syllables."
+        );
+
+        let (_, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "workspace_path": workspace.path().display().to_string(),
+                "model": remote::model_id("test", "dummy"),
+            }),
+        )
+        .await;
+        let path = format!("/api/v1/agent/sessions/{}", session["id"].as_str().unwrap());
+        let prompt = json!({"runId":"skilled","text":"Write a haiku"});
+        json_request(&app, "POST", &format!("{path}/runs"), prompt).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while get_request(&app, &format!("{path}/runs/skilled")).await.1["status"]
+                != "completed"
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let requests = json!(*seen.lock().unwrap()).to_string();
+        assert!(requests.contains("- brazier-test: Writes short haiku"));
+        assert!(requests.contains("Count syllables."));
+
+        json_request(&app, "PUT", one, json!({"enabled":false})).await;
+        let (_, prompt) = get_request(&app, &format!("{path}/prompt")).await;
+        assert!(!prompt.to_string().contains("brazier-test"));
+        let (status, _) = json_request(&app, "DELETE", one, json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(listed(&app).await.is_none());
+    }
+
+    #[tokio::test]
     async fn a_running_agent_asks_the_user_and_takes_new_guidance() {
         let dir = tempdir().unwrap();
         let workspace = tempdir().unwrap();
@@ -18410,7 +18619,9 @@ mod tests {
         assert!(resolved.starts_with("You are a coding assistant running inside Brazier"));
         assert!(resolved.contains("<tools>\n- read: Read file contents\n"));
         assert!(resolved.contains("</permissions>\n\n<model>"));
-        assert!(resolved.contains("</model>\n\n<cwd>\n"));
+        // The host's own skills, if any, sit between the two.
+        let (_, after_model) = resolved.split_once("</model>\n\n").unwrap();
+        assert!(after_model.starts_with("<cwd>\n") || after_model.starts_with("<skills>\n"));
         assert!(resolved.contains(
             "</cwd>\nThis folder is not in a git repository, so git commands will fail here.\n\nLocal date: "
         ));

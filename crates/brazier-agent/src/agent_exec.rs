@@ -744,6 +744,14 @@ async fn run_tool(
         "process_list" => process_list(context, plan, arguments).await,
         "code_symbols" => code_symbols(context, plan, workspace, arguments).await,
         "request_permission" => request_permission(context).await,
+        crate::agent_skills::TOOL_NAME => {
+            let skills = crate::agent_skills::enabled(context.data_dir, workspace);
+            Ok(ToolOutcome::text(crate::agent_skills::load(
+                &skills,
+                arguments["name"].as_str().unwrap_or_default(),
+                arguments["file"].as_str(),
+            )?))
+        }
         "ask_user" | "spawn_subagent" | "send_message" | "wait_agent" | "list_agents"
         | "stop_agent" => {
             anyhow::bail!("`{}` is only available in the agent worker", request.tool)

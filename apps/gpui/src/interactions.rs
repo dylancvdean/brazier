@@ -1716,6 +1716,38 @@ async fn default_model_picker_filters_by_capability(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn skills_are_added_edited_and_turned_off(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let data = json!({"data":[
+            {"id":"mine","description":"Mine","instructions":"Do it","managed":true,"enabled":true},
+            {"id":"pdf","description":"PDFs","path":"/home/pdf","managed":false,"enabled":false},
+        ]});
+        open_settings(view, Section::Skills, data, w, cx);
+        assert!(w.try_find(("edit-skill", 0usize)).is_some());
+        assert!(w.try_find(("edit-skill", 1usize)).is_none());
+        assert!(w.try_find(("remove-skill", 1usize)).is_none());
+        w.click(("toggle-skill", 1usize), cx);
+        assert!(matches!(requests.try_recv(),
+            Ok(Job::Work(Command::Configure(Change::Integration(Section::Skills, Some(_), body))))
+                if body == json!({"id":"pdf","enabled":true})));
+        open_settings(view, Section::Skills, json!({"data":[]}), w, cx);
+        w.click("new-skill", cx);
+        view.update(cx, |v, cx| {
+            for (key, value) in [("id", "notes"), ("description", "Release notes")] {
+                v.settings.inputs[key].clone().update(cx, |s, cx| s.set_value(value, w, cx));
+            }
+            assert!(v.settings.current_change(Section::Skills, cx).is_err());
+            v.settings.areas["instructions"].clone().update(cx, |s, cx| s.set_value("Be brief", w, cx));
+        });
+        w.render_frame(cx);
+        w.click("save-settings", cx);
+        assert!(matches!(requests.try_recv(),
+            Ok(Job::Work(Command::Configure(Change::Integration(Section::Skills, None, body))))
+                if body == json!({"id":"notes","description":"Release notes","instructions":"Be brief"})));
+    }).await;
+}
+
+#[gpui_kit::test]
 async fn integration_recipes_are_editable_and_removal_is_confirmed(cx: &mut TestAppContext) {
     in_workspace(cx,|view,requests,w,cx|{
         open_settings(view,Section::Mcp,json!({"data":[]}),w,cx);

@@ -403,8 +403,7 @@ impl QueueClient {
         let api = self.api.clone();
         self.runtime.spawn(async move {
             for id in ids {
-                let _ =
-                    crate::domains::agents::requests::retract(&api, &session, &run, id).await;
+                let _ = crate::domains::agents::requests::retract(&api, &session, &run, id).await;
             }
         });
     }

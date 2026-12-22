@@ -5,6 +5,7 @@ mod automations;
 mod integrations;
 pub(crate) mod schema;
 mod server;
+mod skills;
 use super::*;
 use anyhow::{Result, ensure};
 use panels::entries;
@@ -24,6 +25,7 @@ pub enum Section {
     Web,
     Server,
     Automations,
+    Skills,
     Mcp,
     Remote,
     Advanced,
@@ -41,6 +43,7 @@ impl Section {
             Web => "Web Search",
             Server => "OpenAI Server",
             Automations => "Automations",
+            Skills => "Skills",
             Mcp => "MCP Servers",
             Remote => "Remote Models",
             Advanced => "Advanced",
@@ -59,7 +62,7 @@ pub struct Form {
     original: Value,
     pub(crate) draft: Value,
     pub(crate) inputs: HashMap<&'static str, Entity<InputState>>,
-    areas: HashMap<&'static str, Entity<TextareaState>>,
+    pub(crate) areas: HashMap<&'static str, Entity<TextareaState>>,
     editing: Option<Value>,
     expanded: Option<&'static str>,
     confirm: Option<String>,
@@ -96,7 +99,7 @@ fn display(value: &Value) -> String {
 
 impl Form {
     pub fn open(section: Section, data: &Value, w: &mut Window, cx: &mut Context<Desktop>) -> Self {
-        if matches!(section, Mcp | Remote) {
+        if matches!(section, Skills | Mcp | Remote) {
             return Self::default();
         }
         let source = if section == Automations {
@@ -132,6 +135,7 @@ impl Form {
                         .rows(match key {
                             "default_agent_prompt" | "default_chat_prompt" => 6,
                             "dream_prompt" => 5,
+                            "instructions" => 14,
                             _ => 3,
                         })
                         .placeholder(label)
@@ -186,7 +190,7 @@ impl Form {
 
     fn has_editor(&self, section: Section) -> bool {
         match section {
-            Mcp | Remote => self.editing.is_some(),
+            Skills | Mcp | Remote => self.editing.is_some(),
             Automations => true,
             Server => false,
             _ => true,
@@ -203,6 +207,9 @@ impl Form {
         }
         let patch = self.patch(schema::fields(section), cx)?;
         if let Some(existing) = &self.editing {
+            if section == Skills {
+                return skills::change(existing, patch);
+            }
             return integrations::integration(section, existing, self.original.clone(), patch);
         }
         if patch == json!({}) {
@@ -225,7 +232,7 @@ impl Form {
     }
 
     pub(crate) fn source_matches(&self, section: Section, data: &Value) -> bool {
-        if matches!(section, Mcp | Remote) {
+        if matches!(section, Skills | Mcp | Remote) {
             let Some(existing) = self
                 .editing
                 .as_ref()
@@ -256,8 +263,14 @@ impl Form {
         if section == Engine {
             return "Apply & Restart";
         }
-        if matches!(section, Mcp | Remote) && self.editing.as_ref().is_some_and(Value::is_null) {
-            return "Add Server";
+        if matches!(section, Skills | Mcp | Remote)
+            && self.editing.as_ref().is_some_and(Value::is_null)
+        {
+            return if section == Skills {
+                "Add Skill"
+            } else {
+                "Add Server"
+            };
         }
         if section == Automations
             && let Some(record) = self.record
@@ -383,7 +396,7 @@ impl Form {
     }
 
     pub(crate) fn mark_saved(&mut self, section: Section, cx: &App) {
-        if matches!(section, Mcp | Remote | Server) {
+        if matches!(section, Skills | Mcp | Remote | Server) {
             self.clear_key = false;
             return;
         }
@@ -1356,6 +1369,7 @@ impl Desktop {
             ));
         }
         match section {
+            Skills => return self.skills_panel(body, cx),
             Mcp | Remote => return self.integration_panel(body, section, cx),
             Automations => return self.automations_panel(body, cx),
             Server => return self.server_panel(body, cx),

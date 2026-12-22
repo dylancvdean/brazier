@@ -37,6 +37,11 @@ pub(crate) const MANAGE: &[(&str, Glyph, Page)] = &[
     ("Workspace Modes", Glyph::SlidersHorizontal, Page::Modes),
     ("Agent", Glyph::Bot, Page::Preferences(Section::Agent)),
     (
+        "Skills",
+        Glyph::BookOpen,
+        Page::Preferences(Section::Skills),
+    ),
+    (
         "Computer Use",
         Glyph::Monitor,
         Page::Preferences(Section::Computer),
@@ -730,6 +735,9 @@ fn page_keywords(page: &Page) -> &'static [&'static str] {
             "searxng",
             "internet",
         ],
+        Page::Preferences(Section::Skills) => {
+            &["skills", "skill", "agent", "instructions", "commands"]
+        }
         Page::Preferences(Section::Mcp) => &["mcp", "tools", "servers", "integrations"],
         Page::Preferences(Section::Remote) => &[
             "remote models",
@@ -860,6 +868,7 @@ fn manage_group_label(page: &Page) -> &'static str {
         Page::Modes
         | Page::Preferences(
             Section::Agent
+            | Section::Skills
             | Section::Computer
             | Section::Generate
             | Section::Voice

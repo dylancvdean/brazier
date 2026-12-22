@@ -3220,10 +3220,20 @@ impl Desktop {
                 };
                 Some(ember::confirm_dialog(
                     "settings-confirm",
-                    "Remove server?",
-                    format!(
-                        "Remove {name}? Saved credentials and its cached tools or models are removed from this host."
-                    ),
+                    if section == settings::Section::Skills {
+                        "Remove skill?"
+                    } else {
+                        "Remove server?"
+                    },
+                    if section == settings::Section::Skills {
+                        format!(
+                            "Remove {name}? Its folder and every file in it are deleted from this host."
+                        )
+                    } else {
+                        format!(
+                            "Remove {name}? Saved credentials and its cached tools or models are removed from this host."
+                        )
+                    },
                     "Remove Server",
                     true,
                     false,

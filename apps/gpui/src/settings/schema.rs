@@ -277,6 +277,15 @@ pub fn fields(section: Section) -> &'static [Field] {
             Flag("llama_cpp_compatible", "Supports llama.cpp endpoints"),
             Flag("enabled", "Include models in the library"),
         ],
+        Skills => &[
+            Input("id", "Name", Required("e.g. release-notes")),
+            Input(
+                "description",
+                "When to use it",
+                Required("What the skill does and which tasks call for it"),
+            ),
+            Multiline("instructions", "Instructions"),
+        ],
         Mcp => &[
             Input("id", "Server ID", Required("Unique ID")),
             Input("name", "Name", Required("Server name")),
