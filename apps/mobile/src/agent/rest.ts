@@ -2,7 +2,7 @@
 import { consumeEventStream, CHAT_STALL_MS, DaemonError, UnreachableError, type Credential } from '../api.ts';
 import {
   agentErrorText, runIsActive, type AgentEvent, type AgentApproval, type AgentCapabilities, type AgentPermissionMode, type AgentSessionDetail,
-  type AgentSessionSummary, type AgentTool,
+  type AgentSessionSummary, type AgentTool, type QueuedTask,
 } from './state.ts';
 
 type HostRun = { canResume?: boolean; id: string; status: string; error?: string | null };
@@ -83,7 +83,13 @@ export function agentApi(fetch: AgentFetch, credential: Credential) {
       | { action: 'stop'; childRunId?: string }) =>
       call<unknown>(runPath(session, run) + '/delegations/' + encodeURIComponent(child), 'POST', action),
     session, runs,
-    start: (id: string, text: string) => call<HostRun>(sessionPath(id) + '/runs', 'POST', { text }),
+    start: (id: string, text: string, runId?: string) =>
+      call<HostRun>(sessionPath(id) + '/runs', 'POST', { text, ...(runId ? { runId } : {}) }),
+    steer: (id: string, run: string, task: QueuedTask) => call<unknown>(runPath(id, run) + '/steer', 'POST', task),
+    unsteer: (id: string, run: string, task: string) =>
+      call<unknown>(runPath(id, run) + '/steer/' + encodeURIComponent(task), 'DELETE'),
+    answer: (id: string, run: string, question: string, answer: string) =>
+      call<unknown>(runPath(id, run) + '/questions/' + encodeURIComponent(question), 'POST', { answer }),
     stop: (id: string, run: string) => call<HostRun>(runPath(id, run) + '/cancel', 'POST', {}),
     resume: (id: string, run: string) => call<HostRun>(runPath(id, run) + '/resume', 'POST', {}),
     async events(

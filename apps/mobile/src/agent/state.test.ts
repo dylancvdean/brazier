@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   subagentName, agentErrorText, applyEvent, argsPreview, canSendFollowup, followupState, emptyView, permissionModesFor, runWasInterrupted, selectableTools, unsentPrompt, summaryLine,
-  transcriptRows, viewFromDetail, type AgentApproval, type AgentEvent, type AgentView,
+  queuedTask, stillQueued, transcriptRows, viewFromDetail, type AgentApproval, type AgentEvent, type AgentView,
 } from './state.ts';
 
 test('interrupt waits for cancellation and never drains the queue after an external stop or failure', () => {
@@ -349,4 +349,22 @@ test('viewFromDetail inherits record created_at so completed turns stay interlea
     'tool:read',
     'assistant:All fixed!',
   ]);
+});
+
+test('a question waits for its answer and never outlives the run', () => {
+  const asked = { ...base(), type: 'question-asked', questionId: 'q', question: 'Which port?', options: ['8080'] } satisfies AgentEvent;
+  const waiting = applyEvent(emptyView, asked);
+  assert.deepEqual(waiting.question, { runId: 'r', questionId: 'q', question: 'Which port?', options: ['8080'] });
+  assert.equal(applyEvent(waiting, { ...base(), type: 'question-answered', questionId: 'q', answer: '8080' }).question, null);
+  assert.equal(applyEvent(waiting, { ...base(), type: 'run-cancelled' }).question, null);
+});
+
+test('a steered message is shown once and leaves the queue when the run reads it', () => {
+  const [first, second] = [queuedTask('use tabs'), queuedTask('add tests')];
+  assert.notEqual(first.id, second.id);
+  assert.match(first.id, /^[A-Za-z0-9_-]{1,128}$/);
+  const message = { role: 'user', text: first.text, steerId: first.id, timestamp: 't' } as const;
+  const read = { ...base(), type: 'message-committed', message } satisfies AgentEvent;
+  assert.deepEqual(reduce([read, read]).messages, [message]);
+  assert.deepEqual(stillQueued([first, second], [message]), [second]);
 });

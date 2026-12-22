@@ -4,7 +4,7 @@
  */
 import type {
   AgentApproval, AgentEvent, AgentMessage, AgentPermissionMode, AgentPermissionSettings, AgentRunSummary,
-  Delegation, ExecutionLocation, SandboxDescription, ToolExecutionRecord,
+  AgentQuestion, Delegation, ExecutionLocation, SandboxDescription, ToolExecutionRecord,
 } from './core/types';
 
 export type { AgentApproval, AgentEvent, AgentMessage, AgentPermissionMode, AgentRunSummary, Delegation };
@@ -21,6 +21,8 @@ export type AgentSessionDetail = {
   messages: { payload: AgentMessage; created_at?: string }[];
   tool_executions: ToolExecutionRecord[];
   pending_approvals: AgentApproval[];
+  /** Absent on hosts from before agents could ask questions. */
+  pending_question?: AgentQuestion | null;
 };
 export type AgentTool = {
   name: string; label: string; description: string; risk: string; needs_workspace: boolean; power_tool?: boolean;
@@ -55,6 +57,7 @@ export type AgentView = {
   messages: AgentMessage[];
   timeline: TimelineEntry[];
   approvals: AgentApproval[];
+  question: AgentQuestion | null;
   /** Assistant text and reasoning of the turn being generated. */
   streaming: string;
   reasoning: string;
@@ -67,7 +70,7 @@ export type AgentView = {
 
 export const emptyView: AgentView = {
   delegations: [],
-  messages: [], timeline: [], approvals: [], streaming: '', reasoning: '', running: false, progress: '',
+  messages: [], timeline: [], approvals: [], question: null, streaming: '', reasoning: '', running: false, progress: '',
   summary: null, error: '',
 };
 
@@ -153,6 +156,18 @@ export function canSendFollowup(status: string, stopping: boolean): boolean {
   return status === 'completed' || (status === 'cancelled' && stopping);
 }
 
+/** A task sent while the agent works. The host reads it at the next step; `id` keeps it from arriving twice. */
+export type QueuedTask = { id: string; text: string };
+
+export const queuedTask = (text: string): QueuedTask =>
+  ({ id: `phone-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`, text });
+
+/** What is still waiting once the host's transcript is known. */
+export function stillQueued(queue: readonly QueuedTask[], messages: readonly AgentMessage[]): QueuedTask[] {
+  const read = new Set(messages.flatMap((message) => message.role === 'user' && message.steerId ? [message.steerId] : []));
+  return queue.filter(({ id }) => !read.has(id));
+}
+
 /** Stream completion and foreground resync must agree on queue ownership. */
 export function followupState(status: string, stopping: boolean, queued: number, error?: string | null) {
   const proceed = canSendFollowup(status, stopping);
@@ -188,6 +203,7 @@ export function viewFromDetail(detail: AgentSessionDetail): AgentView {
     })),
     delegations: detail.delegations ?? [],
     timeline: timelineFromRecords(detail.tool_executions), approvals: detail.pending_approvals,
+    question: detail.pending_question ?? null,
   };
 }
 
@@ -253,7 +269,7 @@ const patchRun = (runId: string) => (view: AgentView, toolCallId: string, change
 
 /** A run that ended at `at`. Text of a reply it was still writing stays, as the run stored it. */
 const stopped = (view: AgentView, at: string): AgentView => ({
-  ...view, running: false, streaming: '', reasoning: '', approvals: [], progress: '',
+  ...view, running: false, streaming: '', reasoning: '', approvals: [], question: null, progress: '',
   messages: assistantText(view.streaming).trim() ? [...view.messages, {
     role: 'assistant', text: view.streaming, ...(view.reasoning.trim() ? { reasoning: view.reasoning } : {}), timestamp: at,
   }] : view.messages,
@@ -307,6 +323,12 @@ export function applyEvent(view: AgentView, event: AgentEvent): AgentView {
               ? { status: 'failed' as const, reviewNote: event.reason ? `Reviewer declined: ${event.reason}` : 'Reviewer declined this action.' }
               : { status: 'awaiting-approval' as const, reviewNote: event.reason ? `Needs you: ${event.reason}` : 'Needs your decision.' }),
       });
+    case 'question-asked':
+      return { ...view, progress: '', question: {
+        runId: event.runId, questionId: event.questionId, question: event.question, options: event.options,
+      } };
+    case 'question-answered':
+      return { ...view, question: null };
     case 'approval-required': {
       const approvals = view.approvals.some((entry) => entry.id === event.approval.id)
         ? view.approvals : [...view.approvals, event.approval];
@@ -358,7 +380,12 @@ export function applyEvent(view: AgentView, event: AgentEvent): AgentView {
     }
     case 'message-committed': {
       // The composer already showed the user's own turn.
-      if (event.message.role === 'user') return view;
+      if (event.message.role === 'user') {
+        // Except one the run picked up from the queue, which a replay can repeat.
+        const { steerId } = event.message;
+        return !steerId || view.messages.some(m => m.role === 'user' && m.steerId === steerId)
+          ? view : { ...view, messages: [...view.messages, event.message] };
+      }
       const next = event.message.role === 'assistant' ? { ...view, streaming: '', reasoning: '' } : view;
       // Replay after reopening or foreground resume still consumes deltas for saved messages.
       const message = event.message;

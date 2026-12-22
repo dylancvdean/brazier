@@ -153,7 +153,8 @@ export type AgentToolCallSummary = {
  * survives a runtime upgrade or replacement.
  */
 export type AgentMessage =
-  | { role: 'user'; text: string; timestamp: string }
+  /** `steerId` marks a message given to a run while it was working. */
+  | { role: 'user'; text: string; timestamp: string; steerId?: string }
   | {
       role: 'assistant'
       text: string
@@ -407,7 +408,12 @@ export type AgentSubagentProgressEvent = ChildEvent & {
   }
 }
 
+/** A question the run waits on until someone answers it. */
+export type AgentQuestion = { runId: string; questionId: string; question: string; options: string[] }
+
 export type AgentEvent =
+  | (EventBase & AgentQuestion & { type: 'question-asked' })
+  | (EventBase & { type: 'question-answered'; questionId: string; answer: string })
   | AgentRunStartedEvent
   | (EventBase & { type: 'run-resumed' | 'run-interrupted' })
   | AgentModelLoadingEvent

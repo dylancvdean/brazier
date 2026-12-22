@@ -12,7 +12,7 @@ import {
 import { AgentController } from './agent/controller.ts';
 import { agentApi } from './agent/rest.ts';
 import {
-  agentErrorText, applyEvent, argsPreview, followupState, emptyView, locationLine, PERMISSION_LABELS, permissionModesFor,
+  queuedTask, stillQueued, type QueuedTask, agentErrorText, applyEvent, argsPreview, followupState, emptyView, locationLine, PERMISSION_LABELS, permissionModesFor,
   CONTINUE_PROMPT, runIsActive, runWasInterrupted, selectableTools, summaryLine, unsentPrompt, transcriptRows, viewFromDetail,
   type AgentApproval, type AgentCapabilities, type AgentPermissionMode, type AgentSessionSummary, type AgentTool,
   type Delegation, type AgentSessionDetail, type AgentView, type TimelineEntry,
@@ -377,6 +377,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
         await api.events(session, run, watch.after, signal, event => {
           if (signal.aborted || session !== activeId.current || event.sequence <= watch.after) return;
           watch.after = event.sequence;
+          if (event.type === 'message-committed') settleQueue([event.message]);
           setView(current => ({ ...applyEvent(current, event), running: true }));
         }, () => {
           if (signal.aborted || session !== activeId.current) return;
@@ -390,6 +391,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
         const detail = await api.session(session, signal);
         if (signal.aborted || !isLive || !mounted.current || session !== activeId.current) return;
         replace(detail.session);
+        settleQueue(detail.messages.map(record => record.payload));
         const nextLive = allRuns.find(item => item.id !== run && runIsActive(item.status));
         if (nextLive) {
           setView(viewFromDetail(detail));
@@ -482,6 +484,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     }).then(({ detail, allRuns }) => {
       if (!wanted() || activeId.current !== id) return;
       replace(detail.session);
+      settleQueue(detail.messages.map(record => record.payload));
       const live = allRuns.find(item => runIsActive(item.status));
       if (live) {
         setRunningElsewhere(false);
@@ -565,12 +568,22 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
   // Host-owned runs outlive this screen, so switching tasks or starting a new task stays unlocked.
   const navLocked = !!busy || (view.running && !watch);
   // Tasks sent while the agent is working; they run in order once it is done.
-  const [queued, setQueued] = useState<string[]>([]);
-  const queue = useRef<string[]>([]);
-  const setQueue = (next: string[]) => { queue.current = next; setQueued(next); };
+  const [queued, setQueued] = useState<QueuedTask[]>([]);
+  const queue = useRef<QueuedTask[]>([]);
+  const setQueue = (next: QueuedTask[]) => { queue.current = next; setQueued(next); };
+  /** Drops what the run has already read. */
+  const settleQueue = (messages: Parameters<typeof stillQueued>[1]) => {
+    const left = stillQueued(queue.current, messages);
+    if (left.length < queue.current.length) setQueue(left);
+  };
+  const removeQueued = (index: number) => {
+    const task = queue.current[index];
+    setQueue(queue.current.filter((_, at) => at !== index));
+    if (active && watch && task) void api.unsteer(active.id, watch.run, task.id).catch(() => undefined);
+  };
   /** Puts `first` and everything queued back in the composer, ahead of what is typed there. */
   const unsend = (first: string[] = []) => {
-    const unsent = [...first, ...queue.current];
+    const unsent = [...first, ...queue.current.map(task => task.text)];
     setQueue([]);
     if (unsent.length) setText((current) => [...unsent, current].filter(Boolean).join('\n\n'));
   };
@@ -761,7 +774,14 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     if (!model) return setError('Choose a model before starting a task.');
     if (!workspace) return setError('Choose a folder on the host first. The agent works inside it.');
     setText('');
-    if (locked) return setQueue([...queue.current, prompt]);
+    if (active && view.question) return void answer(prompt);
+    if (locked) {
+      const task = queuedTask(prompt);
+      setQueue([...queue.current, task]);
+      // A refusal needs no handling: the task stays queued and is sent when the run ends.
+      if (active && watch && !watch.stopping) void api.steer(active.id, watch.run, task).catch(() => undefined);
+      return;
+    }
     Keyboard.dismiss();
     void send(prompt);
   }
@@ -771,10 +791,25 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     if (locked || runningElsewhere || !queued.length) return;
     if (view.error || error) return unsend();
     setQueue(queued.slice(1));
-    void send(queued[0]);
+    void send(queued[0].text, queued[0].id);
   }, [locked, runningElsewhere, queued]);
 
-  async function send(prompt: string) {
+  async function answer(reply: string) {
+    const question = view.question;
+    if (!active || !question || deciding) return;
+    setDeciding(true);
+    try {
+      await api.answer(active.id, question.runId, question.questionId, reply);
+      setView((current) => ({ ...current, question: null }));
+    } catch (cause) {
+      setText((current) => current || reply);
+      report(cause);
+    } finally {
+      setDeciding(false);
+    }
+  }
+
+  async function send(prompt: string, runId?: string) {
     cancelResync();
     followBottom();
     let session = active;
@@ -800,7 +835,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     let hosted = false;
     try {
       try {
-        const run = await api.start(id, prompt);
+        const run = await api.start(id, prompt, runId);
         hosted = true;
         followRun(id, run.id);
         return;
@@ -873,7 +908,8 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
   async function stop(interrupt = false, index?: number) {
     if (!active || watch?.stopping) return;
     if (interrupt) {
-      const prompt = index === undefined ? text.trim() : queue.current[index];
+      const typed = text.trim();
+      const prompt = index === undefined ? typed && queuedTask(typed) : queue.current[index];
       if (!watch || !prompt) return;
       setError('');
       setQueue([prompt, ...queue.current.filter((_, at) => at !== index)]);
@@ -937,7 +973,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
   const childApproval = watch && view.delegations.some(child => child.parentRunId === watch.run &&
     (child.status === 'awaiting-approval' || child.approvalId || child.approvals?.length));
   const status = busy || (childApproval && 'A subagent needs approval…') || view.progress || (runningElsewhere ? 'Running elsewhere. Reopen this task to refresh.'
-    : view.running ? view.approvals.length ? 'Waiting for your approval…' : 'Working…' : '');
+    : view.running ? view.approvals.length ? 'Waiting for your approval…' : view.question ? 'Waiting for your answer…' : 'Working…' : '');
   const blank = !view.delegations.length && rows.length === 0 && !view.running && !queued.length;
   const modelName = (id: string) => friendlyName(id, models.find((entry) => entry.id === id)?.name);
   const runtimes = (['light', 'heavy'] as const).flatMap((id) => {
@@ -1016,20 +1052,28 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
               (entry.approvalId === approval.id || (!entry.approvalId && entry.tool === approval.tool))
               && (entry.status === 'reviewing' || entry.status === 'awaiting-approval'))?.reviewNote}
             onDecide={(...args) => void decide(...args)} />)}
+        {view.question ? <View style={styles.assistant}>
+          <Text selectable style={styles.body}>{view.question.question}</Text>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
+            {view.question.options.map(option =>
+              <Action key={option} small label={option} disabled={deciding} onPress={() => void answer(option)} />)}
+          </View>
+          <Text style={styles.listMeta}>{view.question.options.length ? 'Or type your own answer below.' : 'Type your answer below.'}</Text>
+        </View> : null}
         {view.summary && !view.running ? <Text style={styles.listMeta}>Done · {summaryLine(view.summary)}</Text> : null}
         {unfinished ? <View style={{ gap: 6, alignItems: 'flex-start' }}>
           <Text style={styles.listMeta}>{view.error ? 'This task stopped before it finished.'
             : 'This task was interrupted before it finished.'}</Text>
           <Action small icon={Play} label="Continue" quiet onPress={() => void resume()} />
         </View> : null}
-        <Queued messages={queued} onSendNow={watch && !watch.stopping ? index => void stop(true, index) : undefined} onRemove={(index) => setQueue(queued.filter((_, at) => at !== index))} />
+        <Queued messages={queued.map(task => task.text)} onSendNow={watch && !watch.stopping ? index => void stop(true, index) : undefined} onRemove={removeQueued} />
       </ScrollView>
       {atBottom ? null : <JumpToLatest onPress={() => { followBottom(); scroll.current?.scrollToEnd({ animated: true }); }} />}
     </View>}
-    {watch && view.running && text.trim() && !watch.stopping ?
+    {watch && view.running && !view.question && text.trim() && !watch.stopping ?
       <View style={{ flexDirection: 'row', justifyContent: 'center', paddingVertical: 4 }}><Action small label="Interrupt and send" quiet onPress={() => void stop(true)} /></View> : null}
     {status ? <Busy inline label={status} /> : null}
-    <Composer input={<TextInput accessibilityLabel="Task" placeholder={active ? 'Give it more to do' : 'Describe a task'}
+    <Composer input={<TextInput accessibilityLabel="Task" placeholder={view.question ? 'Your answer' : active ? 'Give it more to do' : 'Describe a task'}
       style={styles.composeInput} value={text} onChangeText={setText} multiline />}
       tools={<>
         {chip(workspace ? folderName(workspace) : 'Folder', workspace ? `Folder, ${workspace}` : 'Choose folder', 'workspace')}
@@ -1039,7 +1083,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
       actions={<>
         {voiceHost ? <VoiceButton host={voiceHost} mode="dictate" insert={words => setText(old => [old, words].filter(Boolean).join(' '))} /> : null}
         {view.running ? <StopButton onPress={() => void stop()} /> : null}
-        {!view.running || text.trim() ? <SendButton label={locked ? 'Queue task' : 'Send'} disabled={runningElsewhere || !text.trim()} onPress={submit} /> : null}
+        {!view.running || text.trim() ? <SendButton label={view.question ? 'Answer' : locked ? 'Steer task' : 'Send'} disabled={runningElsewhere || !text.trim()} onPress={submit} /> : null}
       </>} />
 
     {(() => {
