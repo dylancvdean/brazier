@@ -46,9 +46,9 @@ pub fn definitions_with(flag: &PackFlag) -> Value {
                 } else {
                     "sandbox"
                 },
-                // Power tools are the optional "Heavy" mode surface. Light
-                // mode never exposes them; the Manage → Agent page toggles them.
-                "power_tool": POWER_TOOLS.contains(&name),
+                // The optional "Heavy" mode surface. Light mode never exposes
+                // it; the Manage → Agent page toggles it.
+                "power_tool": POWER_TOOLS.contains(&name) || EXTRA_TOOLS.contains(&name),
                 // The pi-shaped core.
                 "pi_tool": PI_TOOLS.contains(&name),
                 // Offered in Light mode. Everything else needs Heavy mode.
@@ -1189,9 +1189,34 @@ pub const POWER_TOOLS: &[&str] = &[
     "lsp_diagnostics",
 ];
 
-/// Names of every power tool, for the daemon's mode-aware defaults.
+/// Heavy tools that stay in the sandbox and do what `bash` and `read` also do.
+pub const EXTRA_TOOLS: &[&str] = &[
+    "workspace_info",
+    "fs_stat",
+    "fs_mkdir",
+    "fs_copy",
+    "fs_move",
+    "fs_delete",
+];
+
+/// The optional tools a new Heavy task starts with. The others repeat what
+/// `bash` can do, and describing them all makes every prompt about 3,800
+/// tokens longer, which costs small local models speed and context.
+pub const DEFAULT_POWER_TOOLS: &[&str] = &[
+    "git_log",
+    "git_show",
+    "web_search",
+    "web_fetch",
+    "lsp_diagnostics",
+];
+
+/// Names of every optional Heavy tool.
 pub fn power_tool_names() -> Vec<String> {
-    POWER_TOOLS.iter().map(|name| (*name).to_owned()).collect()
+    POWER_TOOLS
+        .iter()
+        .chain(EXTRA_TOOLS)
+        .map(|name| (*name).to_owned())
+        .collect()
 }
 
 /// The editable application default. Each shortcut is expanded from live

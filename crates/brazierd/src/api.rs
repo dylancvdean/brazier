@@ -4795,21 +4795,31 @@ async fn load_enabled_power_tools(state: &AppState) -> ApiResult<Vec<String>> {
         .application_preference(AGENT_PREFERENCE_KEY)
         .await
         .map_err(ApiError::internal)?;
-    // Nothing configured yet: Heavy mode starts with every power tool on.
-    // An explicit list (even an empty one) is respected as-is.
-    let names = match stored {
-        None => crate::agent_tools::power_tool_names(),
-        Some(value) => match value.get("power_tools") {
-            Some(array) => array
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|entry| entry.as_str().map(str::to_owned))
-                .collect(),
-            None => crate::agent_tools::power_tool_names(),
-        },
+    let default = || {
+        crate::agent_tools::DEFAULT_POWER_TOOLS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect()
     };
-    Ok(names)
+    let Some(list) = stored
+        .as_ref()
+        .and_then(|value| value["power_tools"].as_array())
+    else {
+        return Ok(default());
+    };
+    let names: Vec<String> = list
+        .iter()
+        .filter_map(|entry| entry.as_str().map(str::to_owned))
+        .collect();
+    // Every power tool used to be on by default, and saving any agent setting
+    // stored that list. Without a version it says nothing about the user.
+    let old_default = stored
+        .as_ref()
+        .is_some_and(|value| value["power_tools_version"].is_null())
+        && crate::agent_tools::POWER_TOOLS
+            .iter()
+            .all(|name| names.iter().any(|saved| saved == name));
+    Ok(if old_default { default() } else { names })
 }
 
 fn agent_prompt_default(stored: Option<&Value>) -> &str {
@@ -4926,6 +4936,7 @@ async fn update_agent_preference(
             &json!({
                 "default_runtime_id": runtime_id,
                 "power_tools": power_tools,
+                "power_tools_version": 2,
                 "default_agent_prompt": custom,
                 "command_rules": command_rules,
                 "hooks": hooks,
@@ -22397,16 +22408,29 @@ mod tests {
     #[tokio::test]
     async fn agent_default_runtime_preference_is_persisted() {
         let dir = tempdir().unwrap();
-        let app = router(test_state(dir.path()).await);
+        let state = test_state(dir.path()).await;
+        let db = state.db.clone();
+        let app = router(state);
         let (status, initial) = get_request(&app, "/api/v1/preferences/agent").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(initial["default_runtime_id"], "light");
-        // Nothing configured yet: Heavy mode defaults to every power tool on.
-        let all_power_tools: Vec<String> = crate::agent_tools::power_tool_names();
-        assert_eq!(
-            initial["power_tools"],
-            serde_json::to_value(all_power_tools).unwrap()
-        );
+        // Nothing configured yet: Heavy mode starts with a small set.
+        let small = json!(crate::agent_tools::DEFAULT_POWER_TOOLS);
+        assert_eq!(initial["power_tools"], small);
+        // The old default, stored along with some other setting, is not a choice.
+        let old = json!({"power_tools": crate::agent_tools::POWER_TOOLS});
+        db.set_application_preference(AGENT_PREFERENCE_KEY, &old)
+            .await
+            .unwrap();
+        let (_, saved) = get_request(&app, "/api/v1/preferences/agent").await;
+        assert_eq!(saved["power_tools"], small);
+        // The same list is one when the user saves it now.
+        let mut every = crate::agent_tools::power_tool_names();
+        every.sort();
+        let chosen = json!({"default_runtime_id":"heavy","power_tools":every});
+        json_request(&app, "PUT", "/api/v1/preferences/agent", chosen).await;
+        let (_, saved) = get_request(&app, "/api/v1/preferences/agent").await;
+        assert_eq!(saved["power_tools"], json!(every));
 
         let (status, body) = json_request(
             &app,
@@ -23045,7 +23069,8 @@ done
             json!({
                 "workspace_path": workspace.path().display().to_string(),
                 "model": "gguf:test",
-                "runtime_id": "heavy"
+                "runtime_id": "heavy",
+                "enabled_tools": ["fs_delete"]
             }),
         )
         .await;

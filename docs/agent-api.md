@@ -52,6 +52,11 @@ literal path parameters, not request fields.
 | `GET U/events?after=0` | Optional `Last-Event-ID` header overrides `after` | `200`, `text/event-stream` |
 | `POST U/approvals/{approval_id}` | Decision, below | `200`, existing daemon approval object |
 | `POST U/cancel` | No body | `202` if cancellation is signaled, otherwise `200`; both return a run object |
+| `POST U/steer` | `{"id":"client-id","text":"Also update the docs","images":[]}` | `202`; `409` once the run no longer takes messages |
+| `DELETE U/steer/{steer_id}` | — | Takes back a message the run has not read yet |
+| `POST U/questions/{question_id}` | `{"answer":"Use SQLite"}` | Answers a `question-asked` event |
+| `POST /api/v1/agent/sessions/{session_id}/fork` | `{"message_id":"optional"}` | `200`, a new session with the transcript up to that message |
+| `POST /api/v1/agent/sessions/{session_id}/undo`, `/redo` | No body | `200`, `{"session":...,"changed_paths":[...]}`; `409` if nothing can be undone |
 | `POST U/resume` | No body | `202`, same run ID and sequence space; `409` if not resumable |
 
 `runId` is optional and may contain 1–128 ASCII letters, digits, hyphens and
@@ -85,6 +90,76 @@ work remains and clears the goal on a verified result. A blocker, an
 inconclusive check or repeated attempts to finish without further actions
 pause work and retain the goal for the next user message. Cancellation stops
 the run. These checks do not grant new permissions.
+
+### Steering and questions
+
+`steer` hands a message to a running agent, which reads it before its next
+model turn. Keep the same `id` when retrying. If the run has ended, send the
+message as a new run with that `id` as its `runId`: a message the agent already
+read returns the run that read it instead of starting another.
+
+An agent can ask a question with its `ask_user` tool. The run emits
+`question-asked` with `questionId`, `question` and `options`, waits for the
+answer, then emits `question-answered`. Cancelling the run withdraws the
+question. Subagents cannot ask.
+
+### Plan and review turns
+
+In a Heavy session, run text starting with `/plan <task>` or `/review [what]`
+starts a turn that is offered only tools that change nothing. The next ordinary
+message works normally. Light sessions answer `400`.
+
+### Undo
+
+A Heavy run in a Git workspace records the files just before its first tool
+that may change them, and again when it ends. `undo` puts back the difference
+for the latest such run and `redo` applies it again, up to 20 runs. Later edits
+to other parts of the files are kept. If the files no longer match, nothing
+changes and the answer is `409`. Ignored files are not recorded, and edits
+someone else makes during the run count as part of it.
+
+### Workspace checks and skills
+
+`PUT /api/v1/agent/workspaces/check` with
+`{"workspace_path":"/path","command":"npm test"}` sets a command that runs
+before a task that edited files may finish. It is an ordinary `bash` call with
+the usual approvals. A failure goes back to the agent, up to three times.
+
+Skills are folders with a `SKILL.md`, found in the workspace and home folders
+`.agents/skills`, `.claude/skills` and `.codex/skills`, and in Brazier's own
+data folder. `GET/POST /api/v1/skills` and `PUT/DELETE /api/v1/skills/{id}`
+manage them and need host management access.
+
+### Heavy instructions, rules and hooks
+
+Besides the workspace's own `AGENTS.md` or `CLAUDE.md`, Heavy agents get the
+host owner's file (`AGENTS.md` in Brazier's data folder, else the one in
+`~/.agents`, `~/.codex` or `~/.claude`). A nested file is added to the result
+of the first tool call that touches its folder.
+
+`PUT /api/v1/preferences/agent` accepts `command_rules` and `hooks`, one entry
+per line. Leaving a field out keeps what is stored.
+
+```text
+allow cargo test
+deny git push
+```
+
+Rules match the first words of a `command` argument. `allow` skips the
+approval for a single plain command without network access or paths outside the
+workspace. `deny` refuses a command found anywhere in the line, in every
+permission mode. Deny rules prevent accidents; they are not a sandbox.
+
+```text
+before bash: ./check-command.sh
+after edit: npx prettier --write src
+finish: say done
+```
+
+Hooks run on the host, outside the sandbox, in the workspace, for up to 60
+seconds, with JSON on standard input (`event`, `session_id`, `tool`,
+`arguments`, `output`). A failing `before` hook stops the tool. What an `after`
+hook prints is added to the tool's result.
 
 ### Tool images
 
