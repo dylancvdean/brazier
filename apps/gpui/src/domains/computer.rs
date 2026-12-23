@@ -207,6 +207,16 @@ fn pill(label: impl Into<SharedString>, highlighted: bool, cx: &App) -> Div {
         .when(highlighted, |d| d.text_color(cx.theme().primary))
 }
 
+/// What stops desktop control on this computer. The safety helper listens for
+/// it, and makes the same choice.
+pub(crate) fn stop_key() -> &'static str {
+    if cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        "Ctrl+Shift+Esc"
+    } else {
+        "Esc"
+    }
+}
+
 fn target_label(target: &Value) -> (&'static str, Glyph) {
     match target.as_str() {
         Some("desktop") => ("This Computer", Glyph::Monitor),
@@ -668,17 +678,10 @@ impl Desktop {
             .when(!local, |d| d.child(caption("Unattended modes require the local desktop owner.", cx)));
         if let Some(option) = self.staged_permission().filter(|_| local) {
             let (label, detail) = permission_labels(option);
-            let warning = match option {
-                Mode::SkipPermissions => format!(
-                    "{detail} Only use this mode with a trusted task. The orange safety indicator and Esc emergency stop remain active."
-                ),
-                Mode::AllowAll => format!(
-                    "{detail} Only use this mode with a trusted task. The orange safety indicator and Esc emergency stop remain active."
-                ),
-                _ => format!(
-                    "{detail} Only use this mode with a trusted task. The orange safety indicator and Esc emergency stop remain active."
-                ),
-            };
+            let warning = format!(
+                "{detail} Only use this mode with a trusted task. The orange safety indicator and {} emergency stop remain active.",
+                stop_key()
+            );
             picker = picker
                 .child(notice(&warning, cx).mx_0())
                 .child(toolbar()
@@ -845,14 +848,14 @@ impl Desktop {
         section_card(cx)
             .child(section_title("Allow this session to control this computer?"))
             .child(caption(
-                "The model can see your display and request mouse and keyboard actions. The orange safety indicator stays visible until control is released. Press Esc anywhere to stop.",
+                format!("The model can see your display and request mouse and keyboard actions. The orange safety indicator stays visible until control is released. Press {} anywhere to stop.", stop_key()),
                 cx,
             ))
             .child(caption(format!("Task: {task}"), cx))
             .child(caption(format!("Permission mode: {mode_detail}"), cx))
             .when(browser::mode_is_elevated(mode), |d| {
                 d.child(crate::ember::notice_kind(
-                    "Unattended mode: the model can act without asking first. Only continue with a trusted task; the safety indicator and Esc emergency stop remain active.",
+                    format!("Unattended mode: the model can act without asking first. Only continue with a trusted task; the safety indicator and {} emergency stop remain active.", stop_key()),
                     crate::ember::NoticeKind::Warning,
                     cx,
                 ).mx_0())
@@ -1026,7 +1029,7 @@ impl Desktop {
         }
         body = body.child(
             notice(
-                "The orange safety indicator stays visible while desktop control is active. Press Esc anywhere to stop and revoke control.",
+                &format!("The orange safety indicator stays visible while desktop control is active. Press {} anywhere to stop and revoke control.", stop_key()),
                 cx,
             )
             .mx_0(),
@@ -1700,7 +1703,7 @@ impl Desktop {
             let mut resume = section_card(cx)
                 .child(section_title("Continue desktop session"))
                 .child(caption(
-                    "Each Continued run gets a fresh safety indicator, Esc stop, and a hard limit of 12 steps or 10 minutes.",
+                    format!("Each Continued run gets a fresh safety indicator, {} stop, and a hard limit of 12 steps or 10 minutes.", stop_key()),
                     cx,
                 ))
                 .child(self.adapter_selector(cx));

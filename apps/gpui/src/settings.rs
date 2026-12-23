@@ -2204,7 +2204,7 @@ impl Desktop {
                     }),
             )
             .child(hint(
-                "Sessions see your whole screen, so hide anything private. Press Esc to stop at any time. Each run ends after 12 steps or 10 minutes.",
+                format!("Sessions see your whole screen, so hide anything private. Press {} to stop at any time. Each run ends after 12 steps or 10 minutes.", crate::domains::computer::stop_key()),
                 cx,
             ));
         let guard = &self.panel["input_guard"];

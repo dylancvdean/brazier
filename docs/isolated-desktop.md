@@ -70,9 +70,9 @@ go to the isolated desktop, and the agent would wait while the user has control.
 
 ## Safety overlay and approvals
 
-- The overlay and its Escape key exist because the agent shares the user's
+- The overlay and its emergency stop key exist because the agent shares the user's
   pointer and keyboard. Here it does not, so neither is used. **Stop Computer
-  Use** in the chat ends the desktop. Escape does not.
+  Use** in the chat ends the desktop. The key does not.
 - Actions ask for approval as they do for the other targets.
 - `launch_app` runs a command as the user. In chat it asks every time, even with
   "Allow for this session" or "Chat acts without asking". The full command is shown.

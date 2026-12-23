@@ -767,7 +767,7 @@ impl ComputerBroker {
             );
         if needs_desktop_authority && !desktop_authorized {
             let result = self.located_result(Self::refusal(
-                "Desktop control is locked because the always-visible safety overlay and Esc emergency stop are not active.",
+                "Desktop control is locked because the always-visible safety overlay and emergency stop are not active.",
             ));
             self.record(&request.session_id, request.action, result.clone())
                 .await?;

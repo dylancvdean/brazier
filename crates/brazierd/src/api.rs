@@ -5785,7 +5785,7 @@ async fn set_computer_safety_authority(
     }
     if body.active && !crate::computer_exec::safety_overlay_is_ready(&state.data_dir) {
         return Err(ApiError::bad_request(
-            "desktop safety authority requires the always-visible overlay and Esc emergency stop to be READY",
+            "desktop safety authority requires the always-visible overlay and emergency stop to be READY",
         ));
     }
     state
