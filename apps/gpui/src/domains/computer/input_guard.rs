@@ -110,8 +110,24 @@ mod linux {
         Ok(staged)
     }
 
-    fn needs_staging(uid: u32, mode: u32) -> Result<bool> {
-        if uid != 0 {
+    /// Whether a file is on a FUSE mount, as everything in an AppImage is.
+    fn on_fuse(path: &Path) -> Result<bool> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: the path is NUL-terminated, and statfs fills the buffer when it returns 0.
+        let stats = unsafe {
+            if libc::statfs(path.as_ptr(), stats.as_mut_ptr()) != 0 {
+                return Err(io::Error::last_os_error()).context("Inspect the bundled Input Guard");
+            }
+            stats.assume_init()
+        };
+        Ok(stats.f_type == libc::FUSE_SUPER_MAGIC)
+    }
+
+    fn needs_staging(uid: u32, mode: u32, fuse: bool) -> Result<bool> {
+        // Root cannot read another user's FUSE mount, whoever its files claim to belong to.
+        if uid != 0 || fuse {
             return Ok(true);
         }
         ensure!(mode & 0o022 == 0, "The root-owned Input Guard must not be writable by group or other users.");
@@ -122,7 +138,7 @@ mod linux {
         let source = std::env::current_exe()?.with_file_name("brazier-input-guard");
         let metadata = std::fs::metadata(&source).context("Find the bundled Input Guard. For a development build, run cargo build -p brazier-input-guard")?;
         ensure!(metadata.is_file(), "The bundled Input Guard is not a regular file.");
-        let staged = if needs_staging(metadata.uid(), metadata.mode())? {
+        let staged = if needs_staging(metadata.uid(), metadata.mode(), on_fuse(&source)?)? {
             Some(stage_helper(&source)?)
         } else {
             None
@@ -140,15 +156,24 @@ mod linux {
                 .output(),
         ).await.context("Input Guard installation timed out")?
             .context("Launch pkexec to install the Input Guard")?;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        ensure!(output.status.success(), "{}", if stderr.trim().is_empty() {
-            "Administrator authorization was cancelled or the Input Guard could not be installed."
-        } else {
-            stderr.trim()
-        });
+        if !output.status.success() {
+            anyhow::bail!(install_failure(output.status.code(), &String::from_utf8_lossy(&output.stderr)));
+        }
         let status = status().await;
-        ensure!(status.ready, "{}", status.detail);
+        ensure!(status.ready, "The keyboard safety fallback was installed but is not working: {}", status.detail);
         Ok(status)
+    }
+
+    fn install_failure(code: Option<i32>, stderr: &str) -> String {
+        // pkexec exits with 126 when the password prompt is dismissed.
+        if code == Some(126) {
+            return "The keyboard safety fallback was not changed because administrator approval was cancelled.".into();
+        }
+        let reason = match stderr.trim() {
+            "" => "the installer gave no reason",
+            stderr => stderr,
+        };
+        format!("Could not install the keyboard safety fallback to {INSTALLED_PATH}: {reason}")
     }
 
     #[cfg(test)]
@@ -156,13 +181,24 @@ mod linux {
         use super::*;
 
         #[test]
-        fn stages_only_non_root_sources_and_rejects_writable_root_sources() -> Result<()> {
-            assert!(!needs_staging(0, 0o755)?);
-            assert!(needs_staging(1000, 0o755)?);
+        fn stages_what_root_cannot_read_and_rejects_writable_root_sources() -> Result<()> {
+            assert!(!needs_staging(0, 0o755, false)?);
+            assert!(needs_staging(1000, 0o755, false)?);
+            // An AppImage shows its files as root-owned.
+            assert!(needs_staging(0, 0o755, true)?);
             for mode in [0o775, 0o757] {
-                assert!(needs_staging(0, mode).is_err());
+                assert!(needs_staging(0, mode, false).is_err());
             }
             Ok(())
+        }
+
+        #[test]
+        fn install_failures_say_what_happened() {
+            assert!(install_failure(Some(126), "Error executing command").contains("approval was cancelled"));
+            let failed = install_failure(Some(1), "install: cannot stat 'x'\n");
+            assert!(failed.starts_with("Could not install the keyboard safety fallback"));
+            assert!(failed.ends_with("install: cannot stat 'x'"));
+            assert!(install_failure(None, "").ends_with("gave no reason"));
         }
 
         #[test]
