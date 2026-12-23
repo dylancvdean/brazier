@@ -1238,8 +1238,8 @@ async fn agent_tools_use_the_chat_popover_and_apply_at_once(cx: &mut TestAppCont
             view.read(cx).fields.agent_settings.enabled_tools.clone()
         };
         // A change is kept without a Save button.
-        w.click(("agent-tool-toggle", 1usize), cx);
-        assert_eq!(chosen(view, cx), Some(vec!["read".into(), "mcp/math/add".into()]));
+        w.click(("agent-tool-toggle", 0usize), cx);
+        assert_eq!(chosen(view, cx), Some(vec!["bash".into(), "mcp/math/add".into()]));
         // A model that cannot see images cannot have the computer.
         w.click(("agent-tool-toggle", 2usize), cx);
         assert_eq!(chosen(view, cx).unwrap().len(), 2);

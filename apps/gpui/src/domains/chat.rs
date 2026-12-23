@@ -2348,11 +2348,15 @@ impl Desktop {
                     cx.notify();
                 })));
         }
-        if self.options.private || cfg!(windows) || self.model.is_empty() {
+        // Without tools there is nothing to turn on, and the list says so already.
+        if self.options.private
+            || cfg!(windows)
+            || self.model.is_empty()
+            || !self.supports_chat_tools()
+        {
             return body;
         }
         let available = self.chat_computer_available();
-        let supports_tools = self.supports_chat_tools();
         let enabled = available && self.chat_computer.enabled;
         let desktop_available = self.chat_desktop_available();
         body.child(
@@ -2368,7 +2372,7 @@ impl Desktop {
                         });
                         cx.notify();
                     })))
-                .child(hint(if available || !supports_tools {
+                .child(hint(if available {
                     "Let the model use a browser or this computer. You review its actions in Chat."
                 } else {
                     NEEDS_VISION

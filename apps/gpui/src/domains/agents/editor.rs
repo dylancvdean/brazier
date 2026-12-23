@@ -532,7 +532,7 @@ impl Desktop {
                         view.change_agent_tools(Vec::clear, window, cx);
                     }))))
             .child(hint(
-                "The agent can use the tools you turn on, in this task only. It still asks for approval as set by the task's permissions.",
+                "For this task only. The task's permissions still decide what needs approval.",
                 cx,
             ));
         let mut groups: Vec<(String, Vec<(usize, &Value)>)> = Vec::new();
