@@ -18,6 +18,8 @@ pub const FARA_DISPLAY_SIZE: f64 = 1000.0;
 pub enum ComputerTarget {
     Browser,
     Desktop,
+    /// A desktop of the agent's own, which the user does not see. Linux only.
+    Isolated,
 }
 
 impl ComputerTarget {
@@ -25,6 +27,7 @@ impl ComputerTarget {
         match self {
             Self::Browser => "browser",
             Self::Desktop => "desktop",
+            Self::Isolated => "isolated",
         }
     }
 }
@@ -176,6 +179,10 @@ pub enum ComputerAction {
     },
     /// Go back one page in the browser's history.
     HistoryBack,
+    /// Run a command line in the isolated desktop.
+    LaunchApp {
+        command: String,
+    },
     Memorize {
         fact: String,
     },
@@ -305,6 +312,7 @@ impl ComputerAction {
             Self::VisitUrl { .. } => "visit_url",
             Self::WebSearch { .. } => "web_search",
             Self::HistoryBack => "history_back",
+            Self::LaunchApp { .. } => "launch_app",
             Self::Memorize { .. } => "memorize",
             Self::AskUser { .. } => "ask_user",
             Self::Terminate { .. } => "terminate",
@@ -331,6 +339,7 @@ impl ComputerAction {
                     // A search sends its words to another site. Scrolling,
                     // moving the pointer and going back submit nothing.
                     | Self::WebSearch { .. }
+                    | Self::LaunchApp { .. }
             ),
             ComputerPermissionMode::BrowserOnly | ComputerPermissionMode::Ask => !matches!(
                 self,
@@ -375,13 +384,17 @@ impl ComputerAction {
         }))
     }
 
-    /// Desktop target never accepts browser-only actions.
+    /// Desktops never accept browser-only actions, and only the isolated one
+    /// starts apps by command.
     pub fn allowed_on(&self, target: ComputerTarget) -> bool {
         !matches!(
             (target, self),
             (
-                ComputerTarget::Desktop,
+                ComputerTarget::Desktop | ComputerTarget::Isolated,
                 Self::VisitUrl { .. } | Self::WebSearch { .. } | Self::HistoryBack
+            ) | (
+                ComputerTarget::Browser | ComputerTarget::Desktop,
+                Self::LaunchApp { .. }
             )
         )
     }

@@ -5640,8 +5640,16 @@ async fn create_computer_session(
     }
     let target = match body.target.as_deref().unwrap_or("browser") {
         "desktop" => crate::computer_types::ComputerTarget::Desktop,
+        "isolated" => crate::computer_types::ComputerTarget::Isolated,
         _ => crate::computer_types::ComputerTarget::Browser,
     };
+    if target == crate::computer_types::ComputerTarget::Isolated {
+        // It runs commands on this computer, so only its own app may start one.
+        require_local_control(&state, &auth, &headers, client_is_loopback(&client))?;
+        if let Some(missing) = crate::computer_isolated::missing_requirement() {
+            return Err(ApiError::bad_request(missing));
+        }
+    }
     let permission_mode = match body.permission_mode.as_deref().unwrap_or("ask") {
         "browser-only" => crate::computer_types::ComputerPermissionMode::BrowserOnly,
         "skip-permissions" => crate::computer_types::ComputerPermissionMode::SkipPermissions,
@@ -6590,6 +6598,29 @@ struct DeleteModelRequest {
     model_id: String,
 }
 
+/// Whether weights from the same repository as this GGUF are on their way. They
+/// will need the projector and drafters that it leaves behind.
+async fn another_build_is_downloading(state: &AppState, model_id: &str) -> ApiResult<bool> {
+    let Some(repo) = model_id
+        .starts_with("gguf:")
+        .then(|| models_store::managed_repo_id(model_id))
+        .flatten()
+    else {
+        return Ok(false);
+    };
+    let jobs = state
+        .db
+        .list_download_jobs(1_000)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(jobs.iter().any(|job| {
+        job.kind == "gguf"
+            && matches!(job.status.as_str(), "pending" | "downloading" | "paused")
+            && job.repo_id.eq_ignore_ascii_case(&repo)
+            && !models_store::is_companion_filename(&job.filename)
+    }))
+}
+
 async fn delete_local_model(
     State(state): State<AppState>,
     Json(request): Json<DeleteModelRequest>,
@@ -6603,8 +6634,14 @@ async fn delete_local_model(
     let _path = models_store::path_for_model_id(&state.data_dir, &request.model_id, &extra_paths)
         .map_err(ApiError::bad_request)?;
     state.runtime.release_model(&request.model_id).await;
-    models_store::delete_model(&state.data_dir, &request.model_id, &extra_paths)
-        .map_err(ApiError::bad_request)?;
+    let keep_companions = another_build_is_downloading(&state, &request.model_id).await?;
+    models_store::delete_model_with(
+        &state.data_dir,
+        &request.model_id,
+        &extra_paths,
+        keep_companions,
+    )
+    .map_err(ApiError::bad_request)?;
     let _ = model_bindings::clear_binding(&state.data_dir, &request.model_id).await;
     state.invalidate_models_cache().await;
     Ok(Json(json!({ "deleted": request.model_id })))
@@ -19193,6 +19230,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deleting_a_build_keeps_what_a_downloading_one_will_need() {
+        let repo = "prism-ml/Ternary-Bonsai-2-2B-gguf";
+        for (status, filename, kept) in [
+            ("downloading", "model-Q2_0.gguf", true),
+            ("paused", "model-Q2_0.gguf", true),
+            ("cancelled", "model-Q2_0.gguf", false),
+            // A projector on its own needs no other projector.
+            ("downloading", "mmproj-other.gguf", false),
+        ] {
+            let dir = tempdir().unwrap();
+            let state = test_state(dir.path()).await;
+            state
+                .db
+                .create_queued_download_job(crate::db::QueuedDownloadJobInput {
+                    repo_id: repo,
+                    filename,
+                    revision: "main",
+                    kind: "gguf",
+                    payload: None,
+                    label: None,
+                    status,
+                })
+                .await
+                .unwrap();
+            let file = |name| models_store::download_destination(dir.path(), repo, name).unwrap();
+            let weights = file("model-PQ2_0.gguf");
+            let companions = [file("mmproj-Q8_0.gguf"), file("MTP/mtp-model.gguf")];
+            std::fs::create_dir_all(companions[1].parent().unwrap()).unwrap();
+            for path in companions.iter().chain([&weights]) {
+                std::fs::write(path, b"gguf").unwrap();
+            }
+            let request = DeleteModelRequest {
+                model_id: format!("gguf:{repo}/model-PQ2_0.gguf"),
+            };
+            let _ = delete_local_model(State(state), Json(request))
+                .await
+                .unwrap();
+            assert!(!weights.exists());
+            // The download moves its file into this folder when it finishes.
+            assert_eq!(weights.parent().unwrap().exists(), kept);
+            for path in &companions {
+                assert_eq!(
+                    path.exists(),
+                    kept,
+                    "{status} {filename} {}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn download_list_exposes_group_without_private_payload() {
         let dir = tempdir().unwrap();
         let state = test_state(dir.path()).await;
@@ -20550,6 +20639,23 @@ mod tests {
             setup["browser"]["requirement"]
                 .as_str()
                 .is_some_and(|text| text.contains("Chromium"))
+        );
+        // Without proof from the local app, nothing starts a desktop that can
+        // run commands.
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/computer/sessions")
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 42_000))))
+            .body(Body::from(json!({ "target": "isolated" }).to_string()))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            if cfg!(windows) {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::FORBIDDEN
+            }
         );
 
         let (status, session) = json_request(

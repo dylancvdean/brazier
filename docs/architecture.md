@@ -379,6 +379,10 @@ approvals so an interrupted task can be resumed after restart. Desktop drivers p
 Recording/Accessibility and Linux X11/Wayland portals and fail closed until both
 capture and input are granted.
 
+On Linux an experimental third target, off by default, is a separate desktop that
+the user does not see. It is not a security boundary. See
+[Isolated desktop](isolated-desktop.md).
+
 Workspace mode visibility (Chat, Agent, Generate, Voice, Computer) and app
 update preferences live under Manage → Customization.
 

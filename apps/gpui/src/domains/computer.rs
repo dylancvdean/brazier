@@ -208,10 +208,10 @@ fn pill(label: impl Into<SharedString>, highlighted: bool, cx: &App) -> Div {
 }
 
 fn target_label(target: &Value) -> (&'static str, Glyph) {
-    if target == "desktop" {
-        ("This Computer", Glyph::Monitor)
-    } else {
-        ("Browser", Glyph::Globe)
+    match target.as_str() {
+        Some("desktop") => ("This Computer", Glyph::Monitor),
+        Some("isolated") => ("Isolated Desktop", Glyph::Monitor),
+        _ => ("Browser", Glyph::Globe),
     }
 }
 
@@ -1640,6 +1640,19 @@ impl Desktop {
                     ),
             );
         }
+        if session["target"] == "isolated" {
+            body = body.child(caption(
+                "This desktop belongs to a chat. Control and stop it there.",
+                cx,
+            ));
+            if let Some((_, image)) = self.preview.as_ref().filter(|(key, _)| key == id) {
+                body = body.child(
+                    card(cx, radius::GROUP)
+                        .overflow_hidden()
+                        .child(image_preview(image.clone())),
+                );
+            }
+        }
         let desktop_session = session["target"] == "desktop";
         if desktop_session {
             if data["local_control"] != true {
@@ -2469,6 +2482,8 @@ pub(crate) fn format_computer_action(action: &Value, cx: &App) -> Div {
         "visit_url" => format!("Open {}", truncate(&text(&action["url"]), 160)),
         "web_search" => format!("Search the web for {}", truncate(&text(&action["query"]), 120)),
         "history_back" => "Go back one page".into(),
+        // In full, since this is what the person allows to run.
+        "launch_app" => format!("Run {}", text(&action["command"])),
         "screenshot" => "Look at the page".into(),
         "wait" => format!(
             "Wait {:.1} s",

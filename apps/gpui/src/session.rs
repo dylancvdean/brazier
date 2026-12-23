@@ -1561,6 +1561,8 @@ impl ComputerTurn {
         restore_browser: bool,
     ) -> Result<(String, Option<Value>)> {
         let action = chat_computer_action(call, target, restore_browser)?;
+        // This runs a command as the person, so no standing permission covers it.
+        let trusted = trusted && !matches!(action, ComputerAction::LaunchApp { .. });
         let action_json = serde_json::to_value(&action)?;
         if self.session.is_none() {
             let session = computer::create_session(api, model, target).await?;
@@ -1580,7 +1582,7 @@ impl ComputerTurn {
         let requires_approval = action.requires_approval(ComputerPermissionMode::Ask);
         if !requires_approval && !trusted {
             let location = json!({
-                "kind": if target == "desktop" { "desktop" } else { "browser" },
+                "kind": target,
             });
             let decision = ask_computer(
                 events,

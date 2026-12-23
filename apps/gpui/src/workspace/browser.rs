@@ -1192,6 +1192,9 @@ fn supported_tool_actions(target: ComputerTarget) -> Vec<&'static str> {
     if target == ComputerTarget::Browser {
         actions.extend(["visit_url", "web_search", "history_back"]);
     }
+    if target == ComputerTarget::Isolated {
+        actions.push("launch_app");
+    }
     actions.extend([
         "pause_and_memorize_fact",
         "ask_user_question",
@@ -1207,12 +1210,18 @@ pub(crate) fn build_computer_use_tool(
     viewport: Option<(f64, f64)>,
 ) -> Value {
     let detail = coordinate_detail(space, viewport);
-    let description = if target == ComputerTarget::Desktop {
-        format!("Perform one GUI action on the visible desktop using {detail}.")
-    } else {
-        format!("Perform one action in the isolated browser using {detail}.")
+    let description = match target {
+        ComputerTarget::Desktop => {
+            format!("Perform one GUI action on the visible desktop using {detail}.")
+        }
+        ComputerTarget::Isolated => {
+            format!("Perform one GUI action on your own separate desktop using {detail}.")
+        }
+        ComputerTarget::Browser => {
+            format!("Perform one action in the isolated browser using {detail}.")
+        }
     };
-    json!({
+    let mut tool = json!({
         "type": "function",
         "function": {
             "name": "computer_use",
@@ -1258,7 +1267,14 @@ pub(crate) fn build_computer_use_tool(
                 }
             }
         }
-    })
+    });
+    if target == ComputerTarget::Isolated {
+        tool["function"]["parameters"]["properties"]["command"] = json!({
+            "type": "string",
+            "description": "One shell command line that starts an app when action is \"launch_app\"."
+        });
+    }
+    tool
 }
 
 fn scale_number(

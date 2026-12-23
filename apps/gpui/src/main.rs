@@ -5365,7 +5365,7 @@ impl Desktop {
                     // Desktop sessions have no browser screencast; restore the
                     // newest recorded capture so reopened history still has a
                     // live-looking viewport.
-                    if data["session"]["target"] == "desktop" {
+                    if data["session"]["target"] != "browser" {
                         let latest =
                             panels::entries(&data["steps"])
                                 .iter()

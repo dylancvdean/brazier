@@ -52,7 +52,10 @@ fn macos_tcc_states() -> (OsPermissionState, OsPermissionState) {
     (screen, input)
 }
 
-fn result(status: ComputerActionStatus, message: Option<String>) -> ComputerActionResult {
+pub(crate) fn result(
+    status: ComputerActionStatus,
+    message: Option<String>,
+) -> ComputerActionResult {
     ComputerActionResult {
         status,
         message,
@@ -167,7 +170,7 @@ pub fn desktop_permitted(status: &OsPermissionStatus) -> bool {
 pub async fn request_os_permissions() -> Result<OsPermissionStatus, String> {
     #[cfg(target_os = "linux")]
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        crate::computer_portal::request_permissions().await?;
+        crate::computer_portal::host().request_permissions().await?;
     }
     #[cfg(target_os = "macos")]
     {
@@ -287,25 +290,23 @@ async fn screenshot() -> Result<ComputerActionResult, String> {
         let bytes = mac_screenshot_bytes().await?;
         #[cfg(target_os = "linux")]
         let bytes = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            crate::computer_portal::screenshot().await?
+            crate::computer_portal::host().screenshot().await?
         } else {
             tokio::task::spawn_blocking(crate::computer_x11::screenshot)
                 .await
                 .map_err(|error| error.to_string())??
         };
-        Ok(ComputerActionResult {
-            status: ComputerActionStatus::Ok,
-            message: None,
-            screenshot_base64: Some(STANDARD.encode(&bytes)),
-            mime_type: Some("image/png".into()),
-            viewport: png_viewport(&bytes),
-            url: None,
-            title: None,
-            needs_approval: false,
-            approval_id: None,
-            execution_location: None,
-            decided_by_client_id: None,
-        })
+        Ok(png_result(bytes))
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn png_result(bytes: Vec<u8>) -> ComputerActionResult {
+    ComputerActionResult {
+        screenshot_base64: Some(STANDARD.encode(&bytes)),
+        mime_type: Some("image/png".into()),
+        viewport: png_viewport(&bytes),
+        ..result(ComputerActionStatus::Ok, None)
     }
 }
 
@@ -509,7 +510,7 @@ async fn linux_action(
     cancel: Option<&crate::computer_browser::ActionCancel>,
 ) -> Result<(), String> {
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        return wayland_action(action, viewport, cancel).await;
+        return wayland_action(crate::computer_portal::host(), action, viewport, cancel).await;
     }
     if let ComputerAction::Type { text } = action {
         // In pieces, so Esc stops a long text partway.
@@ -554,27 +555,26 @@ async fn linux_action(
     .map_err(|error| error.to_string())?
 }
 #[cfg(target_os = "linux")]
-async fn wayland_action(
+pub(crate) async fn wayland_action(
+    portal: &crate::computer_portal::Portal,
     action: &ComputerAction,
     viewport: &ComputerViewport,
     cancel: Option<&crate::computer_browser::ActionCancel>,
 ) -> Result<(), String> {
-    use crate::computer_portal as portal;
-
-    let point = |x: f64, y: f64| portal::stream_point(viewport, x, y);
+    let point = |x: f64, y: f64| portal.stream_point(viewport, x, y);
     match action {
-        ComputerAction::MouseMove { x, y } => portal::pointer_motion(point(*x, *y).await?).await,
+        ComputerAction::MouseMove { x, y } => portal.pointer_motion(point(*x, *y).await?).await,
         ComputerAction::LeftClick { x, y } => {
-            portal::pointer_button(point(*x, *y).await?, 272, 1).await
+            portal.pointer_button(point(*x, *y).await?, 272, 1).await
         }
         ComputerAction::RightClick { x, y } => {
-            portal::pointer_button(point(*x, *y).await?, 273, 1).await
+            portal.pointer_button(point(*x, *y).await?, 273, 1).await
         }
         ComputerAction::DoubleClick { x, y } => {
-            portal::pointer_button(point(*x, *y).await?, 272, 2).await
+            portal.pointer_button(point(*x, *y).await?, 272, 2).await
         }
         ComputerAction::TripleClick { x, y } => {
-            portal::pointer_button(point(*x, *y).await?, 272, 3).await
+            portal.pointer_button(point(*x, *y).await?, 272, 3).await
         }
         ComputerAction::LeftClickDrag {
             start_x,
@@ -583,17 +583,23 @@ async fn wayland_action(
             end_y,
         } => {
             let start = point(*start_x, *start_y).await?;
-            portal::pointer_drag(start, point(*end_x, *end_y).await?).await
+            portal
+                .pointer_drag(start, point(*end_x, *end_y).await?)
+                .await
         }
         ComputerAction::Scroll {
             x,
             y,
             delta_x,
             delta_y,
-        } => portal::scroll(point(*x, *y).await?, *delta_x, *delta_y).await,
-        ComputerAction::Type { text } => portal::type_text(text, cancel).await,
+        } => {
+            portal
+                .scroll(point(*x, *y).await?, *delta_x, *delta_y)
+                .await
+        }
+        ComputerAction::Type { text } => portal.type_text(text, cancel).await,
         ComputerAction::Keypress { keys } => {
-            portal::press(&crate::computer_keys::chord(keys)?).await
+            portal.press(&crate::computer_keys::chord(keys)?).await
         }
         _ => Err("This action is not available through the Wayland desktop portal.".into()),
     }
@@ -664,7 +670,7 @@ pub async fn execute_desktop_action(
     }
 }
 
-async fn cancellable_desktop_sleep(
+pub(crate) async fn cancellable_desktop_sleep(
     duration: std::time::Duration,
     cancel: Option<&crate::computer_browser::ActionCancel>,
 ) -> Result<(), String> {

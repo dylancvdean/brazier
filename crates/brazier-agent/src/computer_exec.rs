@@ -26,6 +26,7 @@ use uuid::Uuid;
 use crate::{
     computer_browser::{ActionCancel, BrowserSessionRegistry, SharedBrowserRegistry},
     computer_desktop::{self, desktop_permitted},
+    computer_isolated::IsolatedDesktop,
     computer_policy::{self, ComputerPolicyDecision, ComputerPolicyRequest},
 };
 
@@ -64,6 +65,8 @@ pub struct PendingComputerApproval {
 struct LiveSession {
     record: ComputerSession,
     browser_id: Option<String>,
+    /// Started by the first action that needs it.
+    isolated: Option<Arc<IsolatedDesktop>>,
     steps: Vec<ComputerStep>,
     /// Durable approval audit records. The historical field name is retained
     /// in the on-disk format; decided entries remain here and cannot be reused.
@@ -160,6 +163,7 @@ impl ComputerBroker {
                             LiveSession {
                                 record: item.record,
                                 browser_id: None,
+                                isolated: None,
                                 steps: item.steps,
                                 pending: item.pending,
                                 action_gate: Arc::new(Mutex::new(())),
@@ -268,15 +272,23 @@ impl ComputerBroker {
         Ok(())
     }
 
-    /// Close Chromium pipes before the daemon waits for blocking reader tasks.
+    /// Close Chromium pipes before the daemon waits for blocking reader tasks,
+    /// and end the isolated desktops.
     pub async fn close_browsers(&self) {
-        let ids: Vec<_> = self
-            .sessions
-            .lock()
-            .await
-            .values_mut()
-            .filter_map(|s| s.browser_id.take())
-            .collect();
+        let (ids, desktops): (Vec<_>, Vec<_>) = {
+            let mut sessions = self.sessions.lock().await;
+            (
+                sessions
+                    .values_mut()
+                    .filter_map(|s| s.browser_id.take())
+                    .collect(),
+                sessions
+                    .values_mut()
+                    .filter_map(|s| s.isolated.take())
+                    .collect(),
+            )
+        };
+        futures::future::join_all(desktops.iter().map(|desktop| desktop.stop())).await;
         for id in ids {
             self.browsers.close(&id).await;
         }
@@ -378,6 +390,7 @@ impl ComputerBroker {
             LiveSession {
                 record: record.clone(),
                 browser_id,
+                isolated: None,
                 steps: Vec::new(),
                 pending: HashMap::new(),
                 action_gate: Arc::new(Mutex::new(())),
@@ -398,6 +411,10 @@ impl ComputerBroker {
             .with_context(|| format!("unknown computer session {id}"))?;
         if let Some(browser_id) = session.browser_id {
             self.browsers.close(&browser_id).await;
+        }
+        session.cancel.trip();
+        if let Some(desktop) = session.isolated {
+            desktop.stop().await;
         }
         self.screencasts.lock().await.remove(id);
         self.persist().await
@@ -571,6 +588,10 @@ impl ComputerBroker {
                 .get(session_id)
                 .context("Unknown browser session")?;
             anyhow::ensure!(
+                session.record.target == ComputerTarget::Browser,
+                "This session has no browser."
+            );
+            anyhow::ensure!(
                 !session.cancel.is_cancelled(),
                 "Session stopped. Send a new task to continue."
             );
@@ -610,6 +631,40 @@ impl ComputerBroker {
         }
         session.browser_id = Some(id.clone());
         Ok(id)
+    }
+
+    async fn ensure_isolated(&self, session_id: &str) -> Result<Arc<IsolatedDesktop>> {
+        let (current, viewport) = {
+            let sessions = self.sessions.lock().await;
+            let session = sessions
+                .get(session_id)
+                .with_context(|| format!("unknown computer session {session_id}"))?;
+            (session.isolated.clone(), session.record.viewport.clone())
+        };
+        if let Some(desktop) = current {
+            if desktop.is_alive().await {
+                return Ok(desktop);
+            }
+            desktop.stop().await;
+        }
+        let desktop = Arc::new(
+            IsolatedDesktop::start(&viewport)
+                .await
+                .map_err(anyhow::Error::msg)?,
+        );
+        {
+            // The session may have been stopped or deleted meanwhile, and then
+            // nothing else would end this desktop.
+            let mut sessions = self.sessions.lock().await;
+            if let Some(session) = sessions.get_mut(session_id)
+                && !session.cancel.is_cancelled()
+            {
+                session.isolated = Some(desktop.clone());
+                return Ok(desktop);
+            }
+        }
+        desktop.stop().await;
+        bail!("Session stopped while starting the isolated desktop")
     }
 
     fn refusal(reason: impl Into<String>) -> ComputerActionResult {
@@ -906,6 +961,19 @@ impl ComputerBroker {
                     Some(cancel.as_ref()),
                 )
                 .await),
+                ComputerTarget::Isolated => match self.ensure_isolated(&request.session_id).await {
+                    Ok(desktop) => Ok(desktop
+                        .execute(
+                            &driver_action,
+                            &viewport,
+                            request
+                                .settle_delay_ms
+                                .unwrap_or_else(|| self.action_settle_delay_ms()),
+                            Some(cancel.as_ref()),
+                        )
+                        .await),
+                    Err(error) => Err(error),
+                },
             },
         };
         match executed {
@@ -1084,7 +1152,7 @@ impl ComputerBroker {
     /// its global Escape hatch in addition to aborting the model request.
     pub async fn stop(&self, session_id: &str) -> Result<()> {
         let mut denied: Vec<(String, ComputerAction)> = Vec::new();
-        let (target, browser) = {
+        let (target, browser, isolated) = {
             let mut sessions = self.sessions.lock().await;
             let session = sessions
                 .get_mut(session_id)
@@ -1100,15 +1168,22 @@ impl ComputerBroker {
                     denied.push((pending.id.clone(), pending.action.clone()));
                 }
             }
-            (session.record.target, session.browser_id.take())
+            (
+                session.record.target,
+                session.browser_id.take(),
+                session.isolated.take(),
+            )
         };
+        if let Some(desktop) = isolated {
+            desktop.stop().await;
+        }
         if let Some(browser) = browser {
             self.browsers.close(&browser).await;
             self.screencasts.lock().await.remove(session_id);
         }
         #[cfg(target_os = "linux")]
         if target == ComputerTarget::Desktop && std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            crate::computer_portal::close_session().await;
+            crate::computer_portal::host().close_session().await;
             crate::computer_portal::clear_restore_token();
         }
         #[cfg(not(target_os = "linux"))]
@@ -1139,7 +1214,7 @@ impl ComputerBroker {
         }
         #[cfg(target_os = "linux")]
         if had_desktop && std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            crate::computer_portal::close_session().await;
+            crate::computer_portal::host().close_session().await;
             crate::computer_portal::clear_restore_token();
         }
         let _ = had_desktop;
@@ -1359,6 +1434,62 @@ mod tests {
             result.decided_by_client_id.as_deref(),
             Some("desktop-client")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_isolated_session_asks_before_a_command_and_stops_its_desktop() {
+        if let Some(missing) = crate::computer_isolated::missing_requirement() {
+            eprintln!("skipped: {missing}");
+            return;
+        }
+        let broker = ComputerBroker::new();
+        let session = broker
+            .create_session(
+                None,
+                ComputerTarget::Isolated,
+                None,
+                ComputerPermissionMode::Ask,
+                None,
+            )
+            .await
+            .unwrap();
+        let made = tempfile::tempdir().unwrap();
+        let file = made.path().join("ran");
+        let asked = broker
+            .execute(ComputerExecRequest {
+                session_id: session.id.clone(),
+                action: ComputerAction::LaunchApp {
+                    command: format!("touch '{}'", file.display()),
+                },
+                approval_id: None,
+                settle_delay_ms: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(asked.status, ComputerActionStatus::NeedsApproval);
+        // Asking starts nothing.
+        assert!(broker.sessions.lock().await[&session.id].isolated.is_none());
+
+        let ran = broker
+            .decide_approval(&asked.approval_id.unwrap(), true, None, "owner")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ran.status, ComputerActionStatus::Ok, "{:?}", ran.message);
+        assert!(ran.screenshot_base64.is_some());
+        assert!(file.exists());
+
+        let desktop = broker.sessions.lock().await[&session.id]
+            .isolated
+            .clone()
+            .unwrap();
+        assert!(desktop.is_alive().await);
+        broker.stop(&session.id).await.unwrap();
+        assert!(!desktop.is_alive().await);
+        let refused = broker.screenshot(&session.id).await.unwrap();
+        assert_eq!(refused.status, ComputerActionStatus::Refused);
+        assert!(broker.subscribe_screencast(&session.id).await.is_err());
     }
 
     #[tokio::test]

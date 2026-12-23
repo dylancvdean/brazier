@@ -1938,6 +1938,19 @@ pub fn delete_model(
     model_id: &str,
     extra_library_paths: &[PathBuf],
 ) -> anyhow::Result<PathBuf> {
+    delete_model_with(data_dir, model_id, extra_library_paths, false)
+}
+
+/// [`delete_model`], leaving projectors and drafters in place on request.
+///
+/// A build that is still downloading is not in its folder yet, so the last
+/// finished one looks like the only user of the companions they share.
+pub fn delete_model_with(
+    data_dir: &Path,
+    model_id: &str,
+    extra_library_paths: &[PathBuf],
+    keep_companions: bool,
+) -> anyhow::Result<PathBuf> {
     if model_id.starts_with("remote:") {
         anyhow::bail!("remote models are not files on this machine");
     }
@@ -1969,6 +1982,9 @@ pub fn delete_model(
             }
             std::fs::remove_file(sibling)
                 .map_err(|error| anyhow::anyhow!("delete {}: {error}", sibling.display()))?;
+        }
+        if keep_companions {
+            return Ok(path);
         }
         // Drop companion mmproj files only when no other weight GGUFs remain
         // in the directory (other quants may still need the projector).
