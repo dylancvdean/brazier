@@ -307,6 +307,8 @@ struct CdpPipe {
     /// Pending command responses keyed by request id.
     pending: Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<anyhow::Result<Value>>>>>,
     events: broadcast::Sender<CdpEvent>,
+    /// How long one command may take to answer.
+    reply_timeout: Duration,
 }
 
 impl CdpPipe {
@@ -320,6 +322,8 @@ impl CdpPipe {
             page_session_id: String::new(),
             pending,
             events,
+            // The first answer comes only once the browser is running.
+            reply_timeout: LAUNCH_TIMEOUT,
         }
     }
 
@@ -360,13 +364,13 @@ impl CdpPipe {
         let mut bytes = message.to_string().into_bytes();
         bytes.push(0);
         timeout(
-            Duration::from_secs(10),
+            self.reply_timeout,
             self.writer.lock().await.write_all(&bytes),
         )
         .await
         .context("timed out sending Chromium command")?
         .context("send Chromium command")?;
-        match timeout(Duration::from_secs(10), rx.recv()).await {
+        match timeout(self.reply_timeout, rx.recv()).await {
             Ok(Some(result)) => result,
             Ok(None) => {
                 self.pending.lock().await.remove(&request_id);
@@ -539,6 +543,7 @@ impl CdpBrowserSession {
             }
         };
         pipe.page_session_id = page_session_id;
+        pipe.reply_timeout = REPLY_TIMEOUT;
         Ok(Self {
             id: Uuid::new_v4().to_string(),
             viewport,
@@ -913,8 +918,11 @@ fn remove_profile(profile_dir: &std::path::Path) {
     });
 }
 
-/// A cold start on a busy machine takes far longer than a warm one.
-const LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
+/// A cold start on a busy machine takes far longer than a warm one. A browser
+/// that quits is noticed at once, so only one that hangs takes this long.
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a running browser may take to answer.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Keep the end of what the browser prints, and keep its pipe from filling.
 fn recent_output(stderr: Option<tokio::process::ChildStderr>) -> Arc<std::sync::Mutex<String>> {
@@ -936,9 +944,10 @@ fn recent_output(stderr: Option<tokio::process::ChildStderr>) -> Arc<std::sync::
     recent
 }
 
+/// Runs until the browser has a page. The caller limits the time.
 async fn attach_page_session(pipe: &mut CdpPipe) -> Result<String> {
     // Poll Target.getTargets until the initial about:blank page appears.
-    for _ in 0..50 {
+    loop {
         let targets = pipe.call_browser("Target.getTargets", json!({})).await?;
         let page = targets
             .get("targetInfos")
@@ -965,7 +974,6 @@ async fn attach_page_session(pipe: &mut CdpPipe) -> Result<String> {
         }
         sleep(Duration::from_millis(100)).await;
     }
-    bail!("Chromium has no controllable page")
 }
 
 async fn cancellable_sleep(duration: Duration, cancel: Option<&ActionCancel>) -> Result<()> {
