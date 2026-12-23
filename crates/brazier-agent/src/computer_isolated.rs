@@ -49,7 +49,7 @@ const LAUNCH: Duration = Duration::from_millis(700);
 
 /// Variables that point at the person's own desktop, or at the libraries inside
 /// Brazier's AppImage, which the system's programs must not load.
-const DROPPED_ENV: [&str; 12] = [
+const DROPPED_ENV: [&str; 13] = [
     "APPDIR",
     "APPIMAGE",
     "LD_LIBRARY_PATH",
@@ -62,6 +62,7 @@ const DROPPED_ENV: [&str; 12] = [
     "PIPEWIRE_REMOTE",
     "PIPEWIRE_RUNTIME_DIR",
     "PULSE_SERVER",
+    "ZDOTDIR",
 ];
 
 pub struct IsolatedDesktop {
@@ -312,7 +313,12 @@ fn prepare(dir: &Path) -> std::io::Result<()> {
     for name in ["run", "home", "home/Pictures"] {
         private.create(dir.join(name))?;
     }
-    Ok(())
+    // Without a file of its own zsh opens with a setup menu, which swallows the
+    // first keys typed into a terminal.
+    std::fs::write(
+        dir.join("home/.zshrc"),
+        "# Keeps zsh from asking to set itself up.\n",
+    )
 }
 
 fn spawn(dir: &Path, size: &ComputerViewport) -> std::io::Result<(Child, ChildStdin)> {
@@ -385,6 +391,16 @@ window.fullscreen()
 window.show_all()
 Gtk.main()
 "#;
+
+    #[test]
+    fn terminals_open_without_a_setup_menu() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("desktop");
+        prepare(&dir).unwrap();
+        // zsh asks only when the home folder has none of its startup files.
+        assert!(dir.join("home/.zshrc").is_file());
+        assert!(DROPPED_ENV.contains(&"ZDOTDIR"));
+    }
 
     fn viewport() -> ComputerViewport {
         ComputerViewport {
