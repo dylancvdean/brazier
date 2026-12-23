@@ -2955,11 +2955,11 @@ mod tests {
 
         let drafts = draft_options_for_model(dir.path(), &[], &id, &[], None);
         assert_eq!(drafts.options.len(), 2);
-        assert_eq!(drafts.auto.unwrap().value, draft.to_string_lossy());
+        assert_eq!(Path::new(&drafts.auto.unwrap().value), draft);
 
         let projectors = projector_options_for_model(dir.path(), &[], &id);
         assert_eq!(projectors.options.len(), 2);
-        assert_eq!(projectors.auto.unwrap().value, projector.to_string_lossy());
+        assert_eq!(Path::new(&projectors.auto.unwrap().value), projector);
     }
 
     #[test]
