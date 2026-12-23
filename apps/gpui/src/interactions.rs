@@ -1190,6 +1190,11 @@ async fn chat_says_why_a_model_cannot_use_a_computer(cx: &mut TestAppContext) {
                 cx.notify();
             });
             w.render_frame(cx);
+            // Windows has no Computer Use in chat, whatever the model.
+            if cfg!(windows) {
+                assert!(w.try_find("chat-computer").is_none());
+                continue;
+            }
             // Always listed, and only on for a model that can use it.
             assert!(w.try_find("chat-computer").is_some());
             assert_eq!(
