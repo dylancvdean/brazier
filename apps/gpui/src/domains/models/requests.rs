@@ -498,6 +498,7 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
             let (
                 placement,
                 draft_options,
+                projector_options,
                 chat_template,
                 adapters,
                 runtime_settings,
@@ -518,6 +519,17 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
                 async {
                     match checked(
                         api.request(Method::GET, "/api/v1/models/draft-options")
+                            .query(&[("model_id", id.as_str())]),
+                    )
+                    .await
+                    {
+                        Ok(response) => response.json::<Value>().await.unwrap_or(Value::Null),
+                        Err(_) => Value::Null,
+                    }
+                },
+                async {
+                    match checked(
+                        api.request(Method::GET, "/api/v1/models/projector-options")
                             .query(&[("model_id", id.as_str())]),
                     )
                     .await
@@ -553,6 +565,7 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
                 "profile": profile,
                 "placement": placement,
                 "draft_options": draft_options,
+                "projector_options": projector_options,
                 "chat_template": chat_template,
                 "adapters": adapters["data"],
                 "runtime_settings": runtime_settings,

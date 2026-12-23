@@ -695,6 +695,55 @@ pub struct DraftOptions {
     pub options: Vec<DraftOption>,
 }
 
+/// What to store in a profile to select `path` for a model in `root`: relative
+/// to the model's folder when it is inside, which is how the engine reads it.
+fn companion_value(root: Option<&Path>, path: &Path) -> String {
+    root.and_then(|root| path.strip_prefix(root).ok())
+        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// The vision projectors a model can load.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectorOptions {
+    /// What the default rule picks, when there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto: Option<DraftOption>,
+    pub options: Vec<DraftOption>,
+}
+
+/// The projectors installed beside a model, in the order the default rule
+/// prefers them.
+pub fn projector_options_for_model(
+    data_dir: &Path,
+    extra_paths: &[PathBuf],
+    model_id: &str,
+) -> ProjectorOptions {
+    let options: Vec<DraftOption> = path_for_model_id(data_dir, model_id, extra_paths)
+        .map(|model| {
+            projectors_beside(&model)
+                .into_iter()
+                .map(|path| DraftOption {
+                    value: companion_value(model.parent(), &path),
+                    label: path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    kind: "companion".into(),
+                    loadable: true,
+                    size_bytes: std::fs::metadata(&path).ok().map(|meta| meta.len()),
+                    note: None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    ProjectorOptions {
+        auto: options.first().cloned(),
+        options,
+    }
+}
+
 /// The draft choices a model can attach to: same-directory drafter companions
 /// plus smaller installed models of the same tokenizer family.
 ///
@@ -734,12 +783,7 @@ pub fn draft_options_for_model(
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            // The stored value is relative to the model's folder, which is how
-            // the engine resolves it.
-            let value = model_directory
-                .and_then(|root| path.strip_prefix(root).ok())
-                .map(|relative| relative.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            let value = companion_value(model_directory, &path);
             let loadable = !is_mainline_incompatible_draft(&path);
             options.push(DraftOption {
                 value,
@@ -796,13 +840,8 @@ pub fn draft_options_for_model(
         .as_deref()
         .and_then(crate::models_store::draft_model_for_model)
         .and_then(|draft| {
-            options.iter().find(|option| {
-                let name = draft
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or_default();
-                option.value == name
-            })
+            let value = companion_value(model_directory, &draft);
+            options.iter().find(|option| option.value == value)
         })
         .cloned();
 
@@ -962,17 +1001,33 @@ pub fn is_projector_file(path: &Path) -> bool {
     is_projector(path)
 }
 
+/// The projector a model loads by default: the smallest in the nearest folder.
 pub fn projector_for_model(model_path: &Path) -> Option<PathBuf> {
+    projectors_beside(model_path).into_iter().next()
+}
+
+/// Every projector a model could load, nearest folder first, then smallest.
+fn projectors_beside(model_path: &Path) -> Vec<PathBuf> {
     companion_directories(model_path)
         .into_iter()
         .filter_map(|directory| std::fs::read_dir(directory).ok())
-        .flat_map(|entries| entries.flatten())
-        .map(|entry| entry.path())
-        .find(|path| {
-            path.extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
-                && is_projector(path)
+        .flat_map(|entries| {
+            let mut projectors: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
+                        && is_projector(path)
+                })
+                .collect();
+            projectors.sort_by_cached_key(|path| {
+                let size = std::fs::metadata(path).map_or(u64::MAX, |meta| meta.len());
+                (size, path.clone())
+            });
+            projectors
         })
+        .collect()
 }
 
 /// Find the smallest same-family speculative draft beside a GGUF model.
@@ -2874,6 +2929,37 @@ mod tests {
             picked.current_label.as_deref(),
             Some("Qwen3.5-27B-dspark-Q4.gguf")
         );
+    }
+
+    /// A sharded build in its quant folder shares drafts and projectors with the
+    /// repository folder above it.
+    #[test]
+    fn auto_companions_are_found_above_a_quant_folder() {
+        let dir = tempdir().unwrap();
+        let root = gguf_root(dir.path());
+        let repo = root.join("unsloth").join("Qwen4-35B-A3B-GGUF");
+        let model = repo.join("UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf");
+        let draft = repo.join("MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf");
+        let projector = repo.join("mmproj-BF16.gguf");
+        for (path, bytes) in [
+            (&model, 9),
+            (&draft, 1),
+            (&repo.join("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"), 2),
+            (&projector, 1),
+            (&repo.join("mmproj-F32.gguf"), 2),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![0; bytes]).unwrap();
+        }
+        let id = model_id_for_path(&root, &model).unwrap();
+
+        let drafts = draft_options_for_model(dir.path(), &[], &id, &[], None);
+        assert_eq!(drafts.options.len(), 2);
+        assert_eq!(drafts.auto.unwrap().value, draft.to_string_lossy());
+
+        let projectors = projector_options_for_model(dir.path(), &[], &id);
+        assert_eq!(projectors.options.len(), 2);
+        assert_eq!(projectors.auto.unwrap().value, projector.to_string_lossy());
     }
 
     #[test]

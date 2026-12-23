@@ -872,6 +872,10 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
         .route("/api/v1/models/settings/reset", post(reset_model_settings))
         .route("/api/v1/models/chat-template", get(model_chat_template))
         .route("/api/v1/models/draft-options", get(model_draft_options))
+        .route(
+            "/api/v1/models/projector-options",
+            get(model_projector_options),
+        )
         .route("/api/v1/recommendations", get(model_recommendations))
         .route(
             "/api/v1/recommendations/setups",
@@ -7012,6 +7016,24 @@ async fn model_draft_options(
         current,
     );
     Ok(Json(json!(options)))
+}
+
+/// Vision projectors a model can load, and the one it loads by default.
+async fn model_projector_options(
+    State(state): State<AppState>,
+    Query(query): Query<ModelDraftOptionsQuery>,
+) -> Json<models_store::ProjectorOptions> {
+    let settings = state.runtime.settings().await;
+    let extra: Vec<PathBuf> = settings
+        .extra_model_library_paths
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    Json(models_store::projector_options_for_model(
+        &state.data_dir,
+        &extra,
+        &query.model_id,
+    ))
 }
 
 /// Resolve one repository-named recommendation against the Hub.

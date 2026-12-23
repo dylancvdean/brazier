@@ -495,8 +495,9 @@ pub fn plan_placement(
         (layers, cpu_moe, gpu, ram, ssd, gpu_capacity)
     };
 
-    let moe_cache_allowed = profile.and_then(|profile| profile.split_mode.as_deref())
-        != Some("tensor")
+    // An integrated GPU shares RAM with the CPU, so a cache only duplicates experts.
+    let moe_cache_allowed = !hardware.integrated_gpu()
+        && profile.and_then(|profile| profile.split_mode.as_deref()) != Some("tensor")
         && !profile.is_some_and(|profile| {
             profile
                 .extra_args
@@ -1065,6 +1066,21 @@ mod tests {
         .unwrap();
         assert_eq!(plan.n_cpu_moe, Some(1));
         assert_eq!(plan.moe_cache_bytes, Some(0));
+    }
+
+    #[test]
+    fn an_integrated_gpu_gets_no_expert_cache() {
+        let summary = summary("moe.gguf", &[(10 * GIB_BYTES, 20 * GIB_BYTES); 2], 0);
+        let mut hardware = hardware("linux", Some(45 * GIB_BYTES), Some(100 * GIB_BYTES));
+        let place = |hardware: &HardwareInfo| {
+            plan(&summary, hardware, None, RuntimeTarget::Vulkan).unwrap()
+        };
+        assert_ne!(place(&hardware).moe_cache_bytes, Some(0));
+        hardware.amd_apu = true;
+        let shared = place(&hardware);
+        assert_eq!(shared.moe_cache_bytes, Some(0));
+        assert_eq!(shared.n_cpu_moe, Some(1));
+        assert_eq!(shared.gpu_bytes, Some(40 * GIB_BYTES));
     }
 
     #[test]

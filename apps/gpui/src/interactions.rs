@@ -6029,6 +6029,47 @@ async fn zot_background_activity_load_more_is_visible_and_tasks_do_not_hide_tool
 }
 
 #[gpui_kit::test]
+async fn model_settings_pick_a_projector_and_put_context_first(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        let id = "gguf:org/model.gguf";
+        view.update(cx, |v, cx| {
+            v.page = Page::Profile(id.into());
+            v.panel = json!({
+                "projector_options": {
+                    "auto": {"value": "mmproj-BF16.gguf", "label": "mmproj-BF16.gguf"},
+                    "options": [
+                        {"value": "mmproj-BF16.gguf", "label": "mmproj-BF16.gguf"},
+                        {"value": "mmproj-F32.gguf", "label": "mmproj-F32.gguf"},
+                    ],
+                },
+            });
+            v.editor = crate::configure::Editor::open_with(
+                id,
+                &json!({"kind":"text"}),
+                &json!({}),
+                &json!({}),
+                &json!({}),
+                w,
+                cx,
+            );
+        });
+        w.render_frame(cx);
+        let top = |w: &mut Window, id: &'static str| w.find(id).bounds().origin.y;
+        assert!(top(w, "profile-group-context") < top(w, "projector-auto"));
+        assert!(top(w, "projector-auto") < top(w, "draft-model-auto"));
+        let chosen =
+            |cx: &App| view.read(cx).editor.collect(cx).unwrap()["vision_projector"].clone();
+        w.click(("projector-option", 1usize), cx);
+        assert_eq!(chosen(cx), "mmproj-F32.gguf");
+        w.click("projector-none", cx);
+        assert_eq!(chosen(cx), "none");
+        w.click("projector-auto", cx);
+        assert!(chosen(cx).is_null());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn configure_unsaved_changes_require_confirmation_before_leaving(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {

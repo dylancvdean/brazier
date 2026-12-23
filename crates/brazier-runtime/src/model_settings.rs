@@ -156,6 +156,9 @@ pub struct TextProfile {
     /// the main model; an absolute path can point elsewhere.
     /// `None` auto-detects a same-family dspark, dflash, or draft GGUF.
     pub speculative_draft_model: Option<String>,
+    /// Vision projector GGUF, resolved like `speculative_draft_model`. `None`
+    /// uses the smallest one beside the model, and `"none"` loads no projector.
+    pub vision_projector: Option<String>,
     /// Optional llama.cpp speculative type override. If unset, the type is
     /// inferred from the draft filename.
     pub speculative_draft_type: Option<String>,
@@ -216,9 +219,15 @@ pub struct TextProfile {
 }
 
 impl TextProfile {
+    /// Whether the user has turned the vision projector off.
+    fn without_projector(&self) -> bool {
+        self.vision_projector.as_deref().map(str::trim) == Some("none")
+    }
+
     /// Whether the user has overridden anything Brazier detected.
     pub fn overrides_capabilities(&self) -> bool {
         self.capability_vision.is_some()
+            || self.without_projector()
             || self.capability_reasoning.is_some()
             || self.capability_tools.is_some()
             || self.capability_computer_use.is_some()
@@ -226,7 +235,11 @@ impl TextProfile {
 
     /// Replace detected capabilities with the ones the user has set.
     pub fn apply_capabilities(&self, capabilities: &mut ModelCapabilities) {
-        if let Some(vision) = self.capability_vision {
+        // Without its projector the model cannot see images.
+        let vision = self
+            .capability_vision
+            .or_else(|| self.without_projector().then_some(false));
+        if let Some(vision) = vision {
             capabilities.input_modalities.retain(|mode| mode != "image");
             if vision {
                 capabilities.input_modalities.push("image".into());
@@ -610,16 +623,20 @@ fn validate_text(profile: &TextProfile) -> anyhow::Result<()> {
         &["draft-simple", "draft-dflash", "draft-dspark"],
         "speculative draft type",
     )?;
-    if let Some(path) = &profile.speculative_draft_model {
-        // An empty string means "no explicit draft" and is accepted for
+    for (path, name) in [
+        (&profile.speculative_draft_model, "speculative draft model"),
+        (&profile.vision_projector, "vision projector"),
+    ] {
+        // An empty string means "no explicit choice" and is accepted for
         // profiles written before the library gained a draft picker.
+        let path = path.as_deref().unwrap_or_default();
         anyhow::ensure!(
             path.trim().is_empty() || path.len() <= 4096,
-            "speculative draft model path is too long"
+            "{name} path is too long"
         );
         anyhow::ensure!(
             path.trim().is_empty() || !path.contains('\0'),
-            "speculative draft model path contains a control character"
+            "{name} path contains a control character"
         );
     }
     validate_loras(&profile.loras)?;

@@ -2270,7 +2270,7 @@ impl Runtime {
 
             if let Some(server) = guard.server.as_mut()
                 && server.model_path == model_path
-                && server.projector_path == models_store::projector_for_model(model_path)
+                && server.projector_path == crate::llama::projector_for_profile(profile, model_path)
                 && server.accepts_cache_scope(cache_root)
                 && server.launch_key == wanted_key
                 && server.is_running()

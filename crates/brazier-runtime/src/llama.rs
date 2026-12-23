@@ -912,6 +912,20 @@ pub fn response_usage(value: &serde_json::Value) -> Option<StreamUsage> {
         })
 }
 
+/// Say what llama.cpp's bare "Compute error." means and what to do about it.
+///
+/// It reports this when a backend fails partway through a batch. The model has
+/// already loaded by then, so the usual reason is GPU memory running out.
+fn explain_engine_error(message: String) -> String {
+    if !message.contains("Compute error") {
+        return message;
+    }
+    format!(
+        "The model stopped while computing a reply, most likely because the GPU ran out of memory. Lower the context length, turn off Parallel subagents, or close other apps, then try again. (llama.cpp: {})",
+        message.trim()
+    )
+}
+
 /// Parse one SSE `data:` payload including tool-call deltas and finish reason.
 pub fn parse_stream_chunk(data: &str) -> ChunkParse {
     let data = data.trim();
@@ -926,11 +940,13 @@ pub fn parse_stream_chunk(data: &str) -> ChunkParse {
     };
     if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
         let message = error["message"].as_str().or_else(|| error.as_str());
-        return ChunkParse::Error(match (message, error["code"].as_str()) {
-            (Some(message), Some(code)) => format!("{code}: {message}"),
-            (Some(message), None) => message.to_owned(),
-            (None, _) => error.to_string(),
-        });
+        return ChunkParse::Error(explain_engine_error(
+            match (message, error["code"].as_str()) {
+                (Some(message), Some(code)) => format!("{code}: {message}"),
+                (Some(message), None) => message.to_owned(),
+                (None, _) => error.to_string(),
+            },
+        ));
     }
     let prompt_progress = value
         .get("prompt_progress")
@@ -1812,6 +1828,10 @@ struct LaunchPlan {
     jinja: bool,
     mlock: bool,
     no_mmap: bool,
+    /// Map the model file so weights kept off an integrated GPU stay out of
+    /// its memory. llama.cpp's own choice there is pinned host memory, which
+    /// the driver counts against the same limit as the weights on the GPU.
+    map_host_weights: bool,
     gpu_memory_gib: Option<f32>,
     ram_memory_gib: Option<f32>,
     ssd_streaming: Option<bool>,
@@ -1873,7 +1893,11 @@ impl LaunchPlan {
             placement::plan_placement(&summary, &hardware, settings, profile, effective_target)?;
         let ssd_streaming = placement.ssd_bytes.is_some_and(|bytes| bytes > 0);
         let parallel = crate::model_settings::llama_parallel_slots(profile);
+        let map_host_weights = hardware.integrated_gpu()
+            && placement.gpu_layers != 0
+            && placement.total_bytes > placement.gpu_bytes;
         Ok(Self {
+            map_host_weights,
             context_size,
             batch_size: field(&|profile| profile.batch_size, settings.batch_size),
             ubatch_size: profile.and_then(|profile| profile.ubatch_size),
@@ -2036,6 +2060,15 @@ impl LaunchPlan {
         }
         if self.no_mmap {
             command.arg("--no-mmap");
+        }
+        if self.map_host_weights
+            && !self.mlock
+            && !self.no_mmap
+            && !self.extra_args.iter().any(|arg| {
+                matches!(arg.as_str(), "--load-mode" | "-lm") || arg.starts_with("--load-mode=")
+            })
+        {
+            command.arg("--load-mode").arg("mmap");
         }
         if let Some(value) = &self.rope_scaling {
             command.arg("--rope-scaling").arg(value);
@@ -2326,6 +2359,31 @@ fn mtp_enabled(profile: Option<&TextProfile>, model_path: Option<&Path>) -> bool
     })
 }
 
+/// A companion file named in a profile, resolved beside the model.
+fn configured_companion(path: &str, model_path: Option<&Path>) -> PathBuf {
+    let path = PathBuf::from(path);
+    match model_path.and_then(Path::parent) {
+        Some(parent) if !path.is_absolute() => parent.join(path),
+        _ => path,
+    }
+}
+
+/// The vision projector to load: the profile's choice, or the default one.
+pub(crate) fn projector_for_profile(
+    profile: Option<&TextProfile>,
+    model_path: &Path,
+) -> Option<PathBuf> {
+    let configured = profile
+        .and_then(|profile| profile.vision_projector.as_deref())
+        .map(str::trim)
+        .unwrap_or_default();
+    match configured {
+        "" => crate::models_store::projector_for_model(model_path),
+        "none" => None,
+        path => Some(configured_companion(path, Some(model_path))),
+    }
+}
+
 fn speculative_draft_for_model(
     profile: Option<&TextProfile>,
     model_path: Option<&Path>,
@@ -2340,16 +2398,7 @@ fn speculative_draft_for_model(
     if configured == Some("none") {
         return None;
     }
-    let configured = configured.map(|path| {
-        let path = PathBuf::from(path);
-        if path.is_absolute() {
-            path
-        } else if let Some(parent) = model_path.and_then(Path::parent) {
-            parent.join(path)
-        } else {
-            path
-        }
-    });
+    let configured = configured.map(|path| configured_companion(path, model_path));
     // Turning MTP off also covers a head that was found on its own; one the
     // person picked explicitly is still attached.
     let mtp_off = profile.and_then(|profile| profile.mtp) == Some(false);
@@ -2579,10 +2628,15 @@ impl LlamaServer {
             );
         }
         let mtp = mtp_enabled(profile, Some(model_path)) && speculative_draft.is_none();
-        let projector_path = crate::models_store::projector_for_model(model_path);
+        let projector_path = projector_for_profile(profile, model_path);
         if let Some(projector) = &projector_path
             && !mtp
         {
+            anyhow::ensure!(
+                projector.is_file(),
+                "The vision projector chosen for this model is missing: {}. Choose another one in the model's settings.",
+                projector.display()
+            );
             command.arg("--mmproj").arg(projector);
         }
         let effective_target = if settings.target == RuntimeTarget::Auto {
@@ -2958,7 +3012,9 @@ pub async fn chat_once(
         }
         if !status.is_success() {
             let text = String::from_utf8_lossy(&bytes);
-            anyhow::bail!("llama-server returned {status}: {text}");
+            anyhow::bail!(explain_engine_error(format!(
+                "llama-server returned {status}: {text}"
+            )));
         }
         return serde_json::from_slice(&bytes).context("decode llama-server chat");
     }
@@ -4513,6 +4569,78 @@ mod tests {
                 .unwrap()
                 .ends_with("mlock/no-mmap are off because the model doesn't fit in RAM.")
         );
+    }
+
+    #[test]
+    fn a_profile_chooses_the_vision_projector() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("model.gguf");
+        let small = dir.path().join("mmproj-BF16.gguf");
+        std::fs::write(dir.path().join("mmproj-F32.gguf"), b"larger").unwrap();
+        std::fs::write(&small, b"gguf").unwrap();
+        let chosen = |projector: Option<&str>| {
+            let profile = TextProfile {
+                vision_projector: projector.map(str::to_owned),
+                ..TextProfile::default()
+            };
+            projector_for_profile(Some(&profile), &model)
+        };
+        assert_eq!(projector_for_profile(None, &model), Some(small.clone()));
+        assert_eq!(chosen(Some("")), Some(small));
+        assert_eq!(chosen(Some("none")), None);
+        assert_eq!(
+            chosen(Some("mmproj-F32.gguf")),
+            Some(dir.path().join("mmproj-F32.gguf"))
+        );
+    }
+
+    #[test]
+    fn a_compute_error_says_what_to_do() {
+        let chunk = |message: &str| {
+            let data = serde_json::json!({"error": {"code": 500, "message": message}});
+            match parse_stream_chunk(&data.to_string()) {
+                ChunkParse::Error(error) => error,
+                _ => panic!("expected an error"),
+            }
+        };
+        let explained = chunk("Compute error.");
+        assert!(explained.contains("GPU ran out of memory"), "{explained}");
+        assert!(explained.ends_with("(llama.cpp: Compute error.)"));
+        assert_eq!(chunk("context is full"), "context is full");
+    }
+
+    #[test]
+    fn host_weights_are_mapped_unless_a_load_mode_was_chosen() {
+        let load_mode = |map: bool, no_mmap: bool, extra: &[&str]| {
+            let mut plan = LaunchPlan::resolve(
+                &RuntimeSettings::default(),
+                None,
+                Vec::new(),
+                RuntimeTarget::Vulkan,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+            plan.map_host_weights = map;
+            plan.no_mmap = no_mmap;
+            plan.extra_args = extra.iter().map(|arg| arg.to_string()).collect();
+            let mut command = Command::new("llama-server");
+            plan.apply(&mut command, false);
+            let args: Vec<String> = command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            args.windows(2)
+                .filter(|pair| pair[0] == "--load-mode")
+                .map(|pair| pair[1].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(load_mode(true, false, &[]), ["mmap"]);
+        assert!(load_mode(false, false, &[]).is_empty());
+        assert!(load_mode(true, true, &[]).is_empty());
+        assert_eq!(load_mode(true, false, &["--load-mode", "none"]), ["none"]);
     }
 
     #[test]

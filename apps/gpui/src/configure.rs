@@ -50,7 +50,7 @@ fn schema(model: &str) -> (&'static str, &'static str, &'static str, &'static st
             "text",
             "gpu_memory_gib ram_memory_gib context_size max_tokens temperature top_k top_p min_p typical_p repeat_penalty repeat_last_n presence_penalty frequency_penalty seed reasoning_budget_tokens threads gpu_layers batch_size ubatch_size max_subagents main_gpu n_cpu_moe cache_reuse defrag_threshold rope_freq_base rope_freq_scale yarn_orig_ctx mtp_draft_tokens dry_multiplier dry_base dry_allowed_length mirostat mirostat_tau mirostat_eta",
             "ssd_streaming enable_reasoning flash_attention parallel_subagents mtp mlock no_mmap jinja capability_vision capability_reasoning capability_tools capability_computer_use",
-            "system_prompt subagent_model research_model kv_cache_type_k kv_cache_type_v rope_scaling tensor_split split_mode speculative_draft_model speculative_draft_type stop chat_template extra_args",
+            "system_prompt subagent_model research_model kv_cache_type_k kv_cache_type_v rope_scaling tensor_split split_mode vision_projector speculative_draft_model speculative_draft_type stop chat_template extra_args",
         ),
     }
 }
@@ -1565,103 +1565,6 @@ impl Desktop {
         let is_llama_text_model = (id.starts_with("gguf:") || id.starts_with("gguf-ext:"))
             && self.editor.original["kind"].as_str().unwrap_or("text") == "text";
         if is_llama_text_model {
-            let draft_options = &self.panel["draft_options"];
-            let draft_model = self
-                .editor
-                .field_value("speculative_draft_model", cx)
-                .unwrap_or_default();
-            let auto_label = draft_options["auto"]["label"]
-                .as_str()
-                .filter(|label| !label.is_empty())
-                .map(|label| format!("Auto · {label}"))
-                .unwrap_or_else(|| "Auto · no draft installed".to_owned());
-            let mut model_choices = row()
-                .gap_2()
-                .flex_wrap()
-                .child(
-                    crate::ember::choice_button(
-                        "draft-model-auto",
-                        auto_label,
-                        draft_model.is_empty(),
-                        cx,
-                    )
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.editor
-                            .set_field_value("speculative_draft_model", "", window, cx);
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    crate::ember::choice_button(
-                        "draft-model-none",
-                        "None",
-                        draft_model == "none",
-                        cx,
-                    )
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.editor
-                            .set_field_value("speculative_draft_model", "none", window, cx);
-                        cx.notify();
-                    })),
-                );
-            let options = draft_options["options"].as_array();
-            let current_is_listed = options.is_some_and(|options| {
-                options
-                    .iter()
-                    .any(|option| option["value"].as_str() == Some(draft_model.as_str()))
-            });
-            if let Some(options) = options {
-                for (index, option) in options.iter().enumerate() {
-                    let Some(value) = option["value"].as_str() else {
-                        continue;
-                    };
-                    let mut label = option["label"].as_str().unwrap_or(value).to_owned();
-                    if option["kind"] == "family" {
-                        label.push_str(" · same family");
-                    }
-                    if option["loadable"] == false {
-                        label.push_str(" · needs a fork");
-                    }
-                    let selected = draft_model == value;
-                    let value = value.to_owned();
-                    model_choices = model_choices.child(
-                        crate::ember::choice_button(
-                            ("draft-model-option", index),
-                            label,
-                            selected,
-                            cx,
-                        )
-                        .on_click(cx.listener(
-                            move |view, _, window, cx| {
-                                view.editor.set_field_value(
-                                    "speculative_draft_model",
-                                    &value,
-                                    window,
-                                    cx,
-                                );
-                                cx.notify();
-                            },
-                        )),
-                    );
-                }
-            }
-            if !draft_model.is_empty() && draft_model != "none" && !current_is_listed {
-                let custom_label = format!("Custom · {draft_model}");
-                let custom_value = draft_model.clone();
-                model_choices = model_choices.child(
-                    crate::ember::choice_button("draft-model-custom", custom_label, true, cx)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.editor.set_field_value(
-                                "speculative_draft_model",
-                                &custom_value,
-                                window,
-                                cx,
-                            );
-                            cx.notify();
-                        })),
-                );
-            }
-
             let draft_type = self
                 .editor
                 .field_value("speculative_draft_type", cx)
@@ -1690,15 +1593,46 @@ impl Desktop {
                     })),
                 );
             }
+            // Changed most often, so it comes before the companion files.
+            body = body
+                .children(editor.rows_in(208., self.busy, |group| group == CONTEXT_GROUP, cx))
+                .child(
+                    section_card(cx)
+                        .child(heading("Vision projector"))
+                        .child(self.companion_choices(
+                            "vision_projector",
+                            ["projector-auto", "projector-none", "projector-custom"],
+                            "projector-option",
+                            &self.panel["projector_options"],
+                            "Auto · no projector installed",
+                            cx,
+                        ))
+                        .child(caption(
+                            "Lets the model see images. None saves its memory.",
+                            cx,
+                        )),
+                );
             body = body.child(
                 section_card(cx)
                     .child(heading("Draft model"))
-                    .child(model_choices)
+                    .child(self.companion_choices(
+                        "speculative_draft_model",
+                        ["draft-model-auto", "draft-model-none", "draft-model-custom"],
+                        "draft-model-option",
+                        &self.panel["draft_options"],
+                        "Auto · no draft installed",
+                        cx,
+                    ))
                     .child(caption("Draft type", cx))
                     .child(type_choices),
             );
         }
-        body = body.children(editor.rows(208., self.busy, cx));
+        body = body.children(editor.rows_in(
+            208.,
+            self.busy,
+            |group| !is_llama_text_model || group != CONTEXT_GROUP,
+            cx,
+        ));
         let engines: &[&str] = if id.starts_with("gguf") {
             &["llama.cpp"]
         } else if id.starts_with("mlx") {
@@ -1724,6 +1658,67 @@ impl Desktop {
         body
     }
 }
+
+impl Desktop {
+    /// Auto, None and each installed file for a setting that names a companion GGUF.
+    fn companion_choices(
+        &self,
+        key: &'static str,
+        [auto_id, none_id, custom_id]: [&'static str; 3],
+        option_id: &'static str,
+        available: &Value,
+        nothing_installed: &'static str,
+        cx: &Context<Self>,
+    ) -> Div {
+        let current = self.editor.field_value(key, cx).unwrap_or_default();
+        let choice = |id: gpui::ElementId, label: String, value: String| {
+            crate::ember::choice_button(id, label, current == value, cx).on_click(cx.listener(
+                move |view, _, window, cx| {
+                    view.editor.set_field_value(key, &value, window, cx);
+                    cx.notify();
+                },
+            ))
+        };
+        let auto_label = available["auto"]["label"]
+            .as_str()
+            .filter(|label| !label.is_empty())
+            .map(|label| format!("Auto · {label}"))
+            .unwrap_or_else(|| nothing_installed.to_owned());
+        let mut choices = row()
+            .gap_2()
+            .flex_wrap()
+            .child(choice(auto_id.into(), auto_label, String::new()))
+            .child(choice(none_id.into(), "None".into(), "none".into()));
+        let mut listed = current.is_empty() || current == "none";
+        for (index, option) in available["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let Some(value) = option["value"].as_str() else {
+                continue;
+            };
+            let mut label = option["label"].as_str().unwrap_or(value).to_owned();
+            if option["kind"] == "family" {
+                label.push_str(" · same family");
+            }
+            if option["loadable"] == false {
+                label.push_str(" · needs a fork");
+            }
+            listed |= current == value;
+            choices = choices.child(choice((option_id, index).into(), label, value.to_owned()));
+        }
+        if !listed {
+            let label = format!("Custom · {current}");
+            choices = choices.child(choice(custom_id.into(), label, current.clone()));
+        }
+        choices
+    }
+}
+
+/// Settings group shown first because it is changed most often.
+const CONTEXT_GROUP: &str = "Context";
 
 fn placement_gb(bytes: &Value) -> String {
     bytes
@@ -1759,19 +1754,22 @@ fn profile_group(key: &str) -> &'static str {
         "max_subagents" | "subagent_model" | "research_model" | "parallel_subagents" => "Agent",
         "system_prompt" | "chat_template" | "negative_prompt" | "initial_prompt"
         | "persona_text" => "Prompts and conditioning",
-        "context_size" | "max_tokens" | "batch_size" | "ubatch_size" | "gpu_layers"
-        | "gpu_memory_gib" | "ram_memory_gib" | "max_vram" | "threads" | "main_gpu"
-        | "tensor_split" | "split_mode" | "kv_cache_type_k" | "kv_cache_type_v"
-        | "rope_freq_base" | "rope_freq_scale" | "yarn_orig_ctx" | "rope_scaling"
-        | "ssd_streaming" | "stream_layers" | "offload_to_cpu" | "vae_on_cpu" | "clip_on_cpu"
-        | "auto_fit" | "n_cpu_moe" | "mlock" | "no_mmap" | "skip_layers" | "params_backend"
-        | "vae_tiling" | "diffusion_fa" => "Memory and placement",
+        "context_size" | "max_tokens" => CONTEXT_GROUP,
+        "batch_size" | "ubatch_size" | "gpu_layers" | "gpu_memory_gib" | "ram_memory_gib"
+        | "max_vram" | "threads" | "main_gpu" | "tensor_split" | "split_mode"
+        | "kv_cache_type_k" | "kv_cache_type_v" | "rope_freq_base" | "rope_freq_scale"
+        | "yarn_orig_ctx" | "rope_scaling" | "ssd_streaming" | "stream_layers"
+        | "offload_to_cpu" | "vae_on_cpu" | "clip_on_cpu" | "auto_fit" | "n_cpu_moe" | "mlock"
+        | "no_mmap" | "skip_layers" | "params_backend" | "vae_tiling" | "diffusion_fa" => {
+            "Memory and placement"
+        }
         "flash_attention"
         | "jinja"
         | "cache_reuse"
         | "defrag_threshold"
         | "mtp"
         | "mtp_draft_tokens"
+        | "vision_projector"
         | "speculative_draft_model"
         | "speculative_draft_type" => "Loading and speculative decoding",
         "beam_size"
@@ -1794,17 +1792,18 @@ fn profile_group(key: &str) -> &'static str {
 
 fn profile_group_rank(key: &str) -> usize {
     match profile_group(key) {
-        "Sampling and generation" => 0,
-        "Repetition" => 1,
-        "Reasoning" => 2,
-        "Capabilities" => 3,
-        "Agent" => 4,
-        "Memory and placement" => 5,
-        "Loading and speculative decoding" => 6,
-        "Transcription" => 7,
-        "Prompts and conditioning" => 8,
-        "Engine options" => 9,
-        _ => 10,
+        CONTEXT_GROUP => 0,
+        "Sampling and generation" => 1,
+        "Repetition" => 2,
+        "Reasoning" => 3,
+        "Capabilities" => 4,
+        "Agent" => 5,
+        "Memory and placement" => 6,
+        "Loading and speculative decoding" => 7,
+        "Transcription" => 8,
+        "Prompts and conditioning" => 9,
+        "Engine options" => 10,
+        _ => 11,
     }
 }
 
@@ -1870,6 +1869,7 @@ fn profile_field_label(key: &str) -> String {
         "rope_scaling" => "RoPE scaling".to_owned(),
         "tensor_split" => "Tensor split".to_owned(),
         "split_mode" => "Split mode".to_owned(),
+        "vision_projector" => "Vision projector".to_owned(),
         "speculative_draft_model" => "Draft model".to_owned(),
         "speculative_draft_type" => "Speculative draft type".to_owned(),
         "chat_template" => "Chat template (Jinja)".to_owned(),
@@ -2280,14 +2280,31 @@ impl Editor {
     }
 
     pub(crate) fn rows(&self, label_width: f32, disabled: bool, cx: &Context<Desktop>) -> Vec<Div> {
+        self.rows_in(label_width, disabled, |_| true, cx)
+    }
+
+    /// The fields of the groups `shown` accepts.
+    fn rows_in(
+        &self,
+        label_width: f32,
+        disabled: bool,
+        shown: impl Fn(&str) -> bool,
+        cx: &Context<Desktop>,
+    ) -> Vec<Div> {
         let mut rows = Vec::new();
         let mut current_group = "";
         let mut group_open = true;
         for (fi, (key, is_area)) in self.order.iter().enumerate() {
-            if matches!(*key, "speculative_draft_model" | "speculative_draft_type") {
+            if matches!(
+                *key,
+                "vision_projector" | "speculative_draft_model" | "speculative_draft_type"
+            ) {
                 continue;
             }
             let group = profile_group(key);
+            if !shown(group) {
+                continue;
+            }
             if group != current_group {
                 current_group = group;
                 group_open = self.group_open(group);

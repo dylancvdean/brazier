@@ -117,7 +117,9 @@ on the device when they fit; remaining device budget caches hot CPU-resident
 experts, host RAM holds the rest, and SSD overflow uses llama.cpp's direct-I/O
 expert reader. Unified-memory systems do not duplicate experts in a separate
 device cache: backbone and resident experts share the unified pool, while
-Engram uses CPU placement and lazy mmap reads when the pool is too small.
+Engram uses CPU placement and lazy mmap reads when the pool is too small. On
+integrated Linux GPUs, weights kept on the CPU are memory-mapped, because pinned
+host buffers count against the same limit as the weights on the GPU.
 Explicit profile placement and extra llama.cpp arguments remain overrides.
 
 **Remote servers.** A configured OpenAI-compatible endpoint is a fourth source
