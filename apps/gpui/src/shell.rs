@@ -510,6 +510,7 @@ pub enum Picker {
     Settings,
     Inference,
     Tools,
+    AgentTools,
     Welcome,
 }
 
@@ -1432,6 +1433,7 @@ impl Desktop {
             self.restore_connections();
         }
         self.picker = None;
+        self.close_agent_tools();
         self.confirm_delete = false;
         self.delete_confirm.disarm();
         if let Some(focus) = self.picker_return.take() {
@@ -2478,9 +2480,14 @@ impl Desktop {
                     }),
             );
         }
-        if let Some(picker @ (Picker::Settings | Picker::Tools | Picker::Inference)) = self.picker {
-            let tools = picker == Picker::Tools;
-            let title = if tools {
+        if let Some(
+            picker @ (Picker::Settings | Picker::Tools | Picker::AgentTools | Picker::Inference),
+        ) = self.picker
+        {
+            let tools = matches!(picker, Picker::Tools | Picker::AgentTools);
+            let title = if picker == Picker::AgentTools {
+                "Agent tools"
+            } else if tools {
                 "Tools and memory"
             } else if picker == Picker::Inference {
                 if self
@@ -2496,7 +2503,9 @@ impl Desktop {
                 "Chat settings"
             };
             let body = column().id(title).gap_3().flex_shrink_0();
-            let contents = if tools && self.tools_request {
+            let contents = if picker == Picker::AgentTools {
+                self.agent_tools_panel(body, cx)
+            } else if tools && self.tools_request {
                 body.child(caption("Loading tools…", cx))
             } else if tools {
                 self.tools_panel(body, cx)

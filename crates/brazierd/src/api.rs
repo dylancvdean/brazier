@@ -13708,6 +13708,7 @@ fn agent_tool_definitions(data_dir: &std::path::Path) -> Value {
             definitions.push(json!({
                 "name": name,
                 "label": format!("{} · {}", server.name, tool_name),
+                "server_name": server.name,
                 "description": description,
                 "input_schema": schema,
                 // MCP servers are configured host processes. Agent mode never

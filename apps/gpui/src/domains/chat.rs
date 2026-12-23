@@ -30,6 +30,64 @@ pub(crate) fn clipboard_image_type(format: ImageFormat) -> Option<(&'static str,
     })
 }
 
+/// Why Computer Use is off for a model without image input.
+pub(crate) const NEEDS_VISION: &str = "This model can't see images, so it can't use a computer. Choose a vision model, or add a vision projector in this model's settings.";
+
+/// The heading over one group in a list of tools, in chat and in agent tasks.
+pub(crate) fn tool_group_label(title: String, cx: &App) -> impl IntoElement + use<> {
+    let mut slug = String::new();
+    for ch in title.to_lowercase().chars() {
+        let ch = if ch.is_ascii_alphanumeric() { ch } else { '-' };
+        if ch != '-' || !slug.ends_with('-') {
+            slug.push(ch);
+        }
+    }
+    crate::observed(
+        crate::ember::section_label(title.clone(), cx)
+            .id(format!("tools-group-{}", slug.trim_matches('-')))
+            .aria_label(title)
+            .pt_2()
+            .border_t_1()
+            .border_color(cx.theme().border),
+    )
+}
+
+/// One tool: its switch, a badge when it uses the network, and what it does.
+pub(crate) fn tool_row(
+    toggle: impl IntoElement,
+    network: Option<usize>,
+    description: String,
+    cx: &App,
+) -> Div {
+    column()
+        .pt_2()
+        .gap_1()
+        .child(row().gap_2().flex_wrap().child(toggle).when_some(network, |r, index| {
+            r.child(crate::observed(
+                div()
+                    .id(("tool-network", index))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_color(cx.theme().info)
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(
+                            "Network access · sends data off this computer",
+                        )
+                        .build(window, cx)
+                    })
+                    .child(Icon::new(Glyph::Globe).small())
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Network"),
+                    ),
+            ))
+        }))
+        .when(!description.is_empty(), |d| d.child(hint(description, cx)))
+}
+
 pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<Desktop>) -> Div {
     match view.page {
         Page::Chat => pane.child(view.conversation(window, cx)),
@@ -2181,6 +2239,7 @@ impl Desktop {
                 "The model can use the tools you turn on, starting with your next message.",
                 cx,
             ));
+        body = self.chat_computer_options(body, cx);
         let mut this_computer: Vec<(usize, &Value)> = Vec::new();
         let mut bundled: Vec<(usize, &Value)> = Vec::new();
         let mut mcp: std::collections::BTreeMap<String, Vec<(usize, &Value)>> =
@@ -2216,24 +2275,7 @@ impl Desktop {
             if group.is_empty() {
                 return body;
             }
-            let group_id = {
-                let mut slug = String::new();
-                for ch in title.to_lowercase().chars() {
-                    let ch = if ch.is_ascii_alphanumeric() { ch } else { '-' };
-                    if ch != '-' || !slug.ends_with('-') {
-                        slug.push(ch);
-                    }
-                }
-                format!("tools-group-{}", slug.trim_matches('-'))
-            };
-            body = body.child(crate::observed(
-                crate::ember::section_label(title.clone(), cx)
-                    .id(group_id)
-                    .aria_label(title)
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border),
-            ));
+            body = body.child(tool_group_label(title, cx));
             for (i, tool) in group {
                 let name = text(&tool["name"]);
                 let title = tool["title"]
@@ -2247,9 +2289,6 @@ impl Desktop {
                 } else {
                     self.options.tools.contains(&name)
                 };
-                let network = tool["network"] == true;
-                let description = text(&tool["description"]);
-                let disabled = self.busy || !supports_tools;
                 let tooltip = unavailable_reason
                     .map(str::to_owned)
                     .unwrap_or_else(|| {
@@ -2259,61 +2298,31 @@ impl Desktop {
                             format!("Enable {name}")
                         }
                     });
-                body = body.child(
-                    column()
-                        .pt_2()
-                        .gap_1()
-                        .child(
-                            row()
-                                .gap_2()
-                                .flex_wrap()
-                                .child(
-                                    crate::ember::toggle(if is_memory { ElementId::from("recall") } else { ("tool", i).into() })
-                                        .label(title)
-                                        .checked(enabled)
-                                        .disabled(disabled)
-                                        .tooltip(tooltip)
-                                        .on_change(cx.listener(move |v, _, _, cx| {
-                                            if v.busy || !supports_tools {
-                                                return;
-                                            }
-                                            if is_memory {
-                                                v.options.memory = !v.options.memory;
-                                            } else if !v.options.tools.remove(&name) {
-                                                v.options.tools.insert(name.clone());
-                                            }
-                                            if !v.options.private {
-                                                v.remember();
-                                            }
-                                            cx.notify()
-                                        })),
-                                )
-                                .when(network, |r| {
-                                    r.child(crate::observed(
-                                        div()
-                                            .id(("tool-network", i))
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .text_color(cx.theme().info)
-                                            .tooltip(move |window, cx| {
-                                                gpui_kit::component::tooltip::Tooltip::new(
-                                                    "Network access · sends data off this computer",
-                                                )
-                                                .build(window, cx)
-                                            })
-                                            .child(Icon::new(Glyph::Globe).small())
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child("Network"),
-                                            ),
-                                    ))
-                                }),
-                        )
-                        .when(!description.is_empty(), |d| d.child(hint(description, cx))),
-                );
+                let toggle = crate::ember::toggle(if is_memory { ElementId::from("recall") } else { ("tool", i).into() })
+                    .label(title)
+                    .checked(enabled)
+                    .disabled(self.busy || !supports_tools)
+                    .tooltip(tooltip)
+                    .on_change(cx.listener(move |v, _, _, cx| {
+                        if v.busy || !supports_tools {
+                            return;
+                        }
+                        if is_memory {
+                            v.options.memory = !v.options.memory;
+                        } else if !v.options.tools.remove(&name) {
+                            v.options.tools.insert(name.clone());
+                        }
+                        if !v.options.private {
+                            v.remember();
+                        }
+                        cx.notify()
+                    }));
+                body = body.child(tool_row(
+                    toggle,
+                    (tool["network"] == true).then_some(i),
+                    text(&tool["description"]),
+                    cx,
+                ));
             }
             body
         };
@@ -2326,6 +2335,12 @@ impl Desktop {
         for (server, group) in mcp {
             body = render_group(body, format!("MCP server · {server}"), group);
         }
+        body
+    }
+
+    /// Computer Use in the chat tools list. It stays listed when the model cannot
+    /// use it, so the reason can be seen.
+    fn chat_computer_options(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         if self.chat_computer_active {
             body = body.child(control("stop-chat-computer", "Stop Computer Use", false, cx)
                 .on_click(cx.listener(|v, _, _, cx| {
@@ -2333,56 +2348,62 @@ impl Desktop {
                     cx.notify();
                 })));
         }
-        if self.chat_computer_available() {
-            let enabled = self.chat_computer.enabled;
-            let desktop_available = self.chat_desktop_available();
-            body = body.child(
-                column().gap(px(space::XS)).pt_2().border_t_1().border_color(cx.theme().border)
-                    .child(crate::ember::toggle("chat-computer")
-                        .label("Computer Use")
-                        .checked(enabled)
-                        .disabled(self.busy || !supports_tools)
+        if self.options.private || cfg!(windows) || self.model.is_empty() {
+            return body;
+        }
+        let available = self.chat_computer_available();
+        let supports_tools = self.supports_chat_tools();
+        let enabled = available && self.chat_computer.enabled;
+        let desktop_available = self.chat_desktop_available();
+        body.child(
+            column().gap(px(space::XS)).pt_2().border_t_1().border_color(cx.theme().border)
+                .child(crate::ember::toggle("chat-computer")
+                    .label("Computer Use")
+                    .checked(enabled)
+                    .disabled(self.busy || !available)
+                    .on_change(cx.listener(|v, _, _, cx| {
+                        v.update_chat_computer(ChatComputerConfig {
+                            enabled: !v.chat_computer.enabled,
+                            ..v.chat_computer.clone()
+                        });
+                        cx.notify();
+                    })))
+                .child(hint(if available || !supports_tools {
+                    "Let the model use a browser or this computer. You review its actions in Chat."
+                } else {
+                    NEEDS_VISION
+                }, cx))
+                .when(enabled, |settings| {
+                    settings.child(row().gap(px(space::XS)).children(
+                        [("browser", "Browser"), ("desktop", "This Computer")].into_iter()
+                            .chain(self.chat_isolated_available().then_some(("isolated", "Isolated Desktop")))
+                            .map(|(target, label)| {
+                                let selected = self.chat_computer.target == target;
+                                control(target, label, selected, cx)
+                                    .toggled(selected)
+                                    .disabled(self.busy || (target == "desktop" && !desktop_available))
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.update_chat_computer(ChatComputerConfig {
+                                            target: target.into(),
+                                            ..v.chat_computer.clone()
+                                        });
+                                        cx.notify();
+                                    }))
+                            }),
+                    )).child(crate::ember::toggle("chat-computer-without-asking")
+                        .label("Allow without asking")
+                        .checked(self.chat_computer.without_asking)
+                        .disabled(self.busy)
                         .on_change(cx.listener(|v, _, _, cx| {
                             v.update_chat_computer(ChatComputerConfig {
-                                enabled: !v.chat_computer.enabled,
+                                without_asking: !v.chat_computer.without_asking,
                                 ..v.chat_computer.clone()
                             });
                             cx.notify();
                         })))
-                    .child(hint("Let the model use a browser or this computer. You review its actions in Chat.", cx))
-                    .when(enabled, |settings| {
-                        settings.child(row().gap(px(space::XS)).children(
-                            [("browser", "Browser"), ("desktop", "This Computer")].into_iter()
-                                .chain(self.chat_isolated_available().then_some(("isolated", "Isolated Desktop")))
-                                .map(|(target, label)| {
-                                    let selected = self.chat_computer.target == target;
-                                    control(target, label, selected, cx)
-                                        .toggled(selected)
-                                        .disabled(self.busy || (target == "desktop" && !desktop_available))
-                                        .on_click(cx.listener(move |v, _, _, cx| {
-                                            v.update_chat_computer(ChatComputerConfig {
-                                                target: target.into(),
-                                                ..v.chat_computer.clone()
-                                            });
-                                            cx.notify();
-                                        }))
-                                }),
-                        )).child(crate::ember::toggle("chat-computer-without-asking")
-                            .label("Allow without asking")
-                            .checked(self.chat_computer.without_asking)
-                            .disabled(self.busy)
-                            .on_change(cx.listener(|v, _, _, cx| {
-                                v.update_chat_computer(ChatComputerConfig {
-                                    without_asking: !v.chat_computer.without_asking,
-                                    ..v.chat_computer.clone()
-                                });
-                                cx.notify();
-                            })))
-                            .child(hint("Actions run without a prompt in Chat.", cx))
-                    }),
-            );
-        }
-        body
+                        .child(hint("Actions run without a prompt in Chat.", cx))
+                }),
+        )
     }
 
     fn memories_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {

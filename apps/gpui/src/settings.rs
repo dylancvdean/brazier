@@ -1152,7 +1152,7 @@ impl Desktop {
                         content = content.child(divided(row, &mut first, cx));
                     }
                     div().child(caption(
-                        "Defaults for new Heavy tasks. Each task can change its own set in the Session tools menu.",
+                        "Defaults for new Heavy tasks. Each task can change its own set in the Agent tools menu.",
                         cx,
                     ))
                 }

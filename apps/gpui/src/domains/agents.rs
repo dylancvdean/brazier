@@ -1,6 +1,8 @@
 pub(crate) mod requests;
 mod commands;
 mod editor;
+#[cfg(test)]
+pub(crate) use editor::AgentTools;
 pub(crate) use editor::Editor;
 
 use crate::*;
@@ -2775,10 +2777,22 @@ impl Desktop {
         matches!(&self.page, Page::Agent(id) if self.queued_in_flight.contains_key(id))
     }
 
-    fn agent_tools_button(&self, cx: &Context<Self>) -> Button {
-        icon_button("agent-session-tools", Glyph::Wrench, "Session tools")
-            .disabled(!self.can_change_agent_model())
-            .on_click(cx.listener(|v, _, window, cx| v.open_agent_tools(window, cx)))
+    fn agent_tools_button(&self, cx: &Context<Self>) -> Div {
+        // A new task has the default tools until they are changed, and how many
+        // that is depends on the host.
+        let count = if self.page == Page::Agents {
+            self.fields.agent_settings.enabled_tools.as_ref().map(Vec::len)
+        } else {
+            self.panel["session"]["enabled_tools"].as_array().map(Vec::len)
+        };
+        self.composer_trigger(Picker::AgentTools,
+            icon_button("agent-session-tools", Glyph::Wrench, "Agent tools")
+                .disabled(!self.can_change_agent_model())
+                .w_auto()
+                .px(px(space::MD))
+                .label(count.map_or("Tools".to_owned(), |count| count.to_string()))
+                .tooltip(count.map_or("Agent tools".to_owned(), |count| format!("{count} tools enabled · Agent tools")))
+                .on_click(cx.listener(|v, _, window, cx| v.open_agent_tools(window, cx))))
     }
 
     fn agent_model_settings(&self, cx: &Context<Self>) -> Div {

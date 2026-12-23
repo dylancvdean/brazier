@@ -35,6 +35,8 @@ pub fn definitions_with(flag: &PackFlag) -> Value {
                 "name": name,
                 "label": label(name),
                 "description": description,
+                // `description` is written for the model; this is for people.
+                "summary": prompt_snippet(name),
                 "input_schema": schema,
                 "risk": spec.risk.as_str(),
                 "executes": spec.executes,

@@ -1173,6 +1173,100 @@ async fn chat_tools_panel_disables_memory_and_other_tools_for_text_only_models(
 }
 
 #[gpui_kit::test]
+async fn chat_says_why_a_model_cannot_use_a_computer(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        for (modalities, available) in [(json!(["text"]), false), (json!(["text", "image"]), true)]
+        {
+            view.update(cx, |v, cx| {
+                v.page = Page::Chat;
+                v.model = "qwen4".into();
+                v.models = vec![json!({"id":"qwen4","capabilities":{
+                    "tools":true,"input_modalities":modalities
+                }})];
+                v.chat_computer.enabled = true;
+                v.panel = json!({"data":[]});
+                v.picker = Some(Picker::Tools);
+                v.tools_request = false;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            // Always listed, and only on for a model that can use it.
+            assert!(w.try_find("chat-computer").is_some());
+            assert_eq!(
+                w.try_find("chat-computer-without-asking").is_some(),
+                available
+            );
+            w.click("chat-computer", cx);
+            assert_eq!(view.read(cx).chat_computer.enabled, !available);
+        }
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn agent_tools_use_the_chat_popover_and_apply_at_once(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agents;
+            v.model = "plain".into();
+            v.models = vec![json!({"id":"plain","capabilities":{"input_modalities":["text"]}})];
+            v.queue_client = Some(crate::session::QueueClient::fixture(0, v.runtime.clone()));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("agent-session-tools", cx);
+        assert!(view.read(cx).picker == Some(Picker::AgentTools));
+        view.update(cx, |v, cx| {
+            v.agent_editor = Default::default();
+            v.agent_editor.tools = Some(crate::domains::agents::AgentTools {
+                catalog: vec![
+                    json!({"name":"read","label":"Read","summary":"Read file contents"}),
+                    json!({"name":"bash","label":"Run"}),
+                    json!({"name":"computer_use","label":"Computer use","opt_in":true,"needs_vision":true}),
+                    json!({"name":"mcp/math/add","label":"Math · add","source":"mcp","server_name":"Math"}),
+                ],
+                selected: vec!["read".into(), "bash".into(), "mcp/math/add".into()],
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        for group in ["computer-use", "bundled", "mcp-server-math"] {
+            assert!(w.try_find(format!("tools-group-{group}")).is_some(), "{group}");
+        }
+        let chosen = |view: &Entity<Desktop>, cx: &App| {
+            view.read(cx).fields.agent_settings.enabled_tools.clone()
+        };
+        // A change is kept without a Save button.
+        w.click(("agent-tool-toggle", 1usize), cx);
+        assert_eq!(chosen(view, cx), Some(vec!["read".into(), "mcp/math/add".into()]));
+        // A model that cannot see images cannot have the computer.
+        w.click(("agent-tool-toggle", 2usize), cx);
+        assert_eq!(chosen(view, cx).unwrap().len(), 2);
+        view.update(cx, |v, cx| {
+            v.models[0]["capabilities"]["input_modalities"] = json!(["text", "image"]);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click(("agent-tool-toggle", 2usize), cx);
+        assert!(chosen(view, cx).unwrap().contains(&"computer_use".into()));
+        w.click("agent-tools-none", cx);
+        assert_eq!(chosen(view, cx), Some(vec![]));
+        // "All" leaves the computer for the user to turn on.
+        w.render_frame(cx);
+        w.click("agent-tools-all", cx);
+        assert_eq!(
+            chosen(view, cx),
+            Some(vec!["read".into(), "bash".into(), "mcp/math/add".into()])
+        );
+        view.update(cx, |v, cx| v.dismiss_picker(w, cx));
+        assert!(view.read(cx).picker.is_none());
+        assert!(view.read(cx).agent_editor.tools.is_none());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn composer_popovers_and_return(cx: &mut TestAppContext) {
     let mut requests = in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {

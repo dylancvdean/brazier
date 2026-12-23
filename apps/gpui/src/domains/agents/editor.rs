@@ -34,6 +34,7 @@ pub(super) fn permission_help(mode: &str) -> &'static str {
 pub(crate) struct Editor {
     pub(crate) scroll: ScrollHandle,
     pub(crate) expanded_tool: Option<String>,
+    pub(crate) tools: Option<AgentTools>,
     scope: Option<Scope>,
     content: Option<Content>,
     pending: bool,
@@ -46,10 +47,19 @@ struct Scope {
     workspace: String,
 }
 
+/// The tool list of the open task, or of the task being set up.
+#[derive(Default)]
+pub(crate) struct AgentTools {
+    pub(crate) catalog: Vec<Value>,
+    pub(crate) selected: Vec<String>,
+    /// What the task has now, to go back to when a change is refused.
+    pub(crate) saved: Vec<String>,
+    pub(crate) error: Option<String>,
+}
+
 enum Content {
     /// The workspace's prompt and the command that checks finished work.
     Prompt(Value, Entity<TextareaState>, Entity<InputState>),
-    Tools(Vec<Value>, Vec<String>),
     Artifact(String),
     Worktree(Value, bool),
 }
@@ -325,8 +335,10 @@ impl Desktop {
     }
 
     pub(super) fn open_agent_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_change_agent_model() {
+            return;
+        }
         let new = self.page == Page::Agents;
-        let model_id = if new { self.model.clone() } else { text(&self.panel["session"]["model"]) };
         let heavy = if new {
             self.fields.agent_settings.heavy
         } else {
@@ -335,33 +347,243 @@ impl Desktop {
                 Some("heavy" | "powerful")
             )
         };
-        let vision = self.models.iter().any(|m| {
-            m["id"] == model_id
-                && entries(&m["capabilities"]["input_modalities"]).iter().any(|mode| mode == "image")
-        });
         let selection = if new {
             self.fields.agent_settings.enabled_tools.clone()
         } else {
             self.panel["session"]["enabled_tools"].as_array().map(|items| items.iter().map(text).collect())
         };
         self.agent_editor.content = None;
+        self.agent_editor.tools = None;
+        if self.picker.is_none() {
+            self.picker_return = window.focused(cx);
+        }
+        self.picker = Some(crate::shell::Picker::AgentTools);
+        self.overlay_focus.focus(window, cx);
         self.agent_request(window, cx, move |api| async move {
-                let catalog = api.list("/api/v1/agent/tools").await?;
-                let selection = if heavy && selection.is_none() {
-                    let pref = crate::workspace::get(&api, crate::workspace::preferences::AGENT).await?;
-                    let host_tools = entries(&pref["power_tools"]);
-                    Some(catalog.iter().filter(|tool| tool["opt_in"] != true &&
-                        (tool["power_tool"] != true || host_tools.contains(&tool["name"])))
-                        .map(|tool| text(&tool["name"])).collect())
-                } else {
-                    selection
-                };
-                Ok(tool_selection(catalog, selection, heavy, vision))
+                Ok(async {
+                    let catalog = api.list("/api/v1/agent/tools").await?;
+                    let selection = if heavy && selection.is_none() {
+                        let pref = crate::workspace::get(&api, crate::workspace::preferences::AGENT).await?;
+                        let host_tools = entries(&pref["power_tools"]);
+                        Some(catalog.iter().filter(|tool| tool["opt_in"] != true &&
+                            (tool["power_tool"] != true || host_tools.contains(&tool["name"])))
+                            .map(|tool| text(&tool["name"])).collect())
+                    } else {
+                        selection
+                    };
+                    anyhow::Ok(tool_selection(catalog, selection, heavy))
+                }.await)
             },
-            move |view, (tools, selected), _, _| {
-                view.agent_editor.content = Some(Content::Tools(tools, selected));
+            |view, result, _, _| {
+                if view.picker != Some(crate::shell::Picker::AgentTools) {
+                    return;
+                }
+                view.agent_editor.tools = Some(match result {
+                    Ok((catalog, selected)) => AgentTools {
+                        catalog,
+                        saved: selected.clone(),
+                        selected,
+                        error: None,
+                    },
+                    Err(error) => AgentTools {
+                        error: Some(format!("The tools could not be loaded: {error:#}")),
+                        ..Default::default()
+                    },
+                });
             },
         );
+    }
+
+    /// Forget the tool list once its popover is closed and its last change is saved.
+    pub(crate) fn close_agent_tools(&mut self) {
+        if self.picker != Some(crate::shell::Picker::AgentTools) && !self.agent_editor.pending {
+            self.agent_editor.tools = None;
+        }
+    }
+
+    /// Change the tool selection and save it.
+    pub(crate) fn change_agent_tools(
+        &mut self,
+        change: impl FnOnce(&mut Vec<String>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_tools_locked() {
+            return;
+        }
+        if let Some(tools) = &mut self.agent_editor.tools {
+            change(&mut tools.selected);
+            tools.error = None;
+            self.save_agent_tools(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// A run keeps the tools it started with. A change still being saved locks
+    /// nothing: the next one is sent when that answer arrives.
+    fn agent_tools_locked(&self) -> bool {
+        self.busy
+            || self.agent_dispatching()
+            || entries(&self.panel["runs"]).iter().any(session::occupied_run)
+    }
+
+    fn save_agent_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pending = self.agent_editor.pending;
+        let locked = self.agent_tools_locked();
+        let Some(tools) = &mut self.agent_editor.tools else { return };
+        if tools.selected == tools.saved {
+            return;
+        }
+        let selected = tools.selected.clone();
+        let id = match &self.page {
+            Page::Agents => {
+                tools.saved = selected.clone();
+                self.fields.agent_settings.enabled_tools = Some(selected);
+                return;
+            }
+            Page::Agent(id) => id.clone(),
+            _ => return,
+        };
+        if pending {
+            return;
+        }
+        if locked {
+            tools.selected = tools.saved.clone();
+            return;
+        }
+        let patch = json!({"enabled_tools": &selected});
+        self.agent_request(
+            window,
+            cx,
+            move |api| async move {
+                Ok(async {
+                    anyhow::Ok(checked(session_patch(&id, patch, &api)?).await?.json::<Value>().await?)
+                }.await)
+            },
+            move |view, result, window, cx| {
+                match result {
+                    Ok(session) => {
+                        view.panel["session"] = session;
+                        if let Some(tools) = &mut view.agent_editor.tools {
+                            tools.saved = selected;
+                        }
+                        view.save_agent_tools(window, cx);
+                    }
+                    Err(error) => {
+                        let error = format!("The tool change was not saved: {error:#}");
+                        if view.picker == Some(crate::shell::Picker::AgentTools) {
+                            if let Some(tools) = &mut view.agent_editor.tools {
+                                tools.selected = tools.saved.clone();
+                                tools.error = Some(error);
+                            }
+                        } else {
+                            view.notice = error;
+                        }
+                    }
+                }
+                view.close_agent_tools();
+            },
+        );
+    }
+
+    pub(crate) fn agent_tools_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+        use crate::domains::chat::{NEEDS_VISION, tool_group_label, tool_row};
+        let Some(tools) = &self.agent_editor.tools else {
+            return body.child(match &self.agent_editor.error {
+                Some(error) => notice(error, cx).into_any_element(),
+                None => caption("Loading tools…", cx).into_any_element(),
+            });
+        };
+        if let Some(error) = &tools.error {
+            body = body.child(notice(error, cx));
+        }
+        if tools.catalog.is_empty() {
+            return body;
+        }
+        let model = if self.page == Page::Agents { json!(self.model) } else { self.panel["session"]["model"].clone() };
+        let vision = self.models.iter().any(|m| {
+            m["id"] == model
+                && entries(&m["capabilities"]["input_modalities"]).iter().any(|mode| mode == "image")
+        });
+        let locked = self.agent_tools_locked();
+        // Tools that are off until asked for stay out of "All", as in chat.
+        let regular: Vec<String> = tools.catalog.iter()
+            .filter(|tool| tool["opt_in"] != true)
+            .map(|tool| text(&tool["name"]))
+            .collect();
+        let all_selected = regular.iter().all(|name| tools.selected.contains(name));
+        let none_selected = tools.selected.is_empty();
+        body = body
+            .child(row().gap_2()
+                .child(control("agent-tools-all", "All", all_selected, cx)
+                    .disabled(locked || all_selected)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.change_agent_tools(|selected| {
+                            for name in &regular {
+                                if !selected.contains(name) {
+                                    selected.push(name.clone());
+                                }
+                            }
+                        }, window, cx);
+                    })))
+                .child(control("agent-tools-none", "None", none_selected, cx)
+                    .disabled(locked || none_selected)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.change_agent_tools(Vec::clear, window, cx);
+                    }))))
+            .child(hint(
+                "The agent can use the tools you turn on, in this task only. It still asks for approval as set by the task's permissions.",
+                cx,
+            ));
+        let mut groups: Vec<(String, Vec<(usize, &Value)>)> = Vec::new();
+        for (index, tool) in tools.catalog.iter().enumerate() {
+            let group = tool_group(tool);
+            match groups.iter_mut().find(|(title, _)| *title == group) {
+                Some((_, rows)) => rows.push((index, tool)),
+                None => groups.push((group, vec![(index, tool)])),
+            }
+        }
+        groups.sort_by_key(|(title, _)| match title.as_str() {
+            COMPUTER_GROUP => 0,
+            BUNDLED_GROUP => 1,
+            HOST_GROUP => 2,
+            _ => 3,
+        });
+        for (title, rows) in groups {
+            body = body.child(tool_group_label(title, cx));
+            for (index, tool) in rows {
+                let name = text(&tool["name"]);
+                let enabled = tools.selected.contains(&name);
+                let blind = tool["needs_vision"] == true && !vision;
+                let description = if blind { NEEDS_VISION.to_owned() } else { tool_summary(tool) };
+                let toggle = crate::ember::toggle(("agent-tool-toggle", index))
+                    .label(tool_label(tool))
+                    .checked(enabled)
+                    // A tool the model cannot use can still be turned off.
+                    .disabled(locked || (blind && !enabled))
+                    .tooltip(if locked {
+                        "Wait for the current run to finish.".to_owned()
+                    } else {
+                        format!("{} {name}", if enabled { "Disable" } else { "Enable" })
+                    })
+                    .on_change(cx.listener(move |view, on: &bool, window, cx| {
+                        let on = *on;
+                        view.change_agent_tools(|selected| {
+                            selected.retain(|tool| *tool != name);
+                            if on {
+                                selected.push(name.clone());
+                            }
+                        }, window, cx);
+                    }));
+                body = body.child(tool_row(
+                    toggle,
+                    tool_is_network(tool).then_some(index),
+                    description,
+                    cx,
+                ));
+            }
+        }
+        body
     }
 
     pub(super) fn permission_selector(&self, mode: &str, cx: &Context<Self>) -> Div {
@@ -531,6 +753,12 @@ impl Desktop {
     }
 
     pub(super) fn agent_editor_panel(&self, cx: &Context<Self>) -> Option<Div> {
+        // The tool list has its own popover, so it shows and saves nothing here.
+        if self.picker == Some(crate::shell::Picker::AgentTools)
+            || (self.agent_editor.pending && self.agent_editor.tools.is_some())
+        {
+            return None;
+        }
         if self.agent_editor.pending {
             return Some(
                 section_card(cx)
@@ -540,6 +768,9 @@ impl Desktop {
         }
         let state = &self.agent_editor;
         if !state.scope.as_ref().is_some_and(|scope| scope.current(self, cx)) {
+            return None;
+        }
+        if state.content.is_none() && state.error.is_none() {
             return None;
         }
         let mut header = row().w_full().gap(px(space::SM)).items_center();
@@ -605,105 +836,6 @@ impl Desktop {
                             .child(caption(text(&part["name"]), cx))
                             .child(div().text_size(px(type_scale::BODY)).child(text(&part["content"])))
                     }));
-            }
-            Some(Content::Tools(catalog, selected)) => {
-                let all_names: Vec<String> = catalog.iter().map(|tool| text(&tool["name"])).collect();
-                let all_selected = !all_names.is_empty()
-                    && all_names.iter().all(|name| selected.contains(name));
-                header = header.child(heading("Agent tools"));
-                body = body
-                    .child(caption("Changes apply to this task only. Tool approvals still follow its permission policy.", cx))
-                    .child(
-                        row().gap(px(space::SM)).flex_wrap()
-                            .child(control("agent-tools-all", "All", all_selected, cx)
-                                .disabled(all_selected)
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    if let Some(Content::Tools(_, tools)) = &mut view.agent_editor.content {
-                                        *tools = all_names.clone();
-                                        cx.notify();
-                                    }
-                                })))
-                            .child(control("agent-tools-none", "None", selected.is_empty(), cx)
-                                .disabled(selected.is_empty())
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    if let Some(Content::Tools(_, tools)) = &mut view.agent_editor.content {
-                                        tools.clear();
-                                        cx.notify();
-                                    }
-                                })))
-                            .child(caption(format!("{} of {} selected", selected.len(), catalog.len()), cx)),
-                    );
-                for group in ["Bundled", "This computer", "MCP"] {
-                    let mut group_rows = column().gap(px(space::SM));
-                    let mut any = false;
-                    for (index, tool) in catalog.iter().enumerate() {
-                        if tool_group(tool) != group {
-                            continue;
-                        }
-                        any = true;
-                        let name = text(&tool["name"]);
-                        let enabled = selected.contains(&name);
-                        let label = format!("{} · {}", text(&tool["label"]), text(&tool["risk"]));
-                        let description = text(&tool["description"]);
-                        let server = text(&tool["server_name"]);
-                        group_rows = group_rows.child(
-                            column().gap(px(space::XS)).child(
-                                row().gap(px(space::SM)).flex_wrap().min_w_0()
-                                    .child(
-                                        control(("agent-tool-toggle", index), label, enabled, cx)
-                                            .toggled(enabled)
-                                            .on_click(cx.listener(move |view, _, _, cx| {
-                                                if let Some(Content::Tools(_, tools)) = &mut view.agent_editor.content {
-                                                    if let Some(position) = tools.iter().position(|tool| tool == &name) {
-                                                        tools.remove(position);
-                                                    } else {
-                                                        tools.push(name.clone());
-                                                    }
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    )
-                                    .when(tool_is_network(tool), |r| {
-                                        r.child(crate::ember::badge("Network", crate::ember::Tone::Info, cx))
-                                    })
-                                    .when(tool["default_environment"] == "host" && group != "This computer", |r| {
-                                        r.child(crate::ember::badge("Host", crate::ember::Tone::Warning, cx))
-                                    })
-                                    .when(tool["source"] == "mcp", |r| {
-                                        r.child(crate::ember::badge(
-                                            if server.is_empty() { "MCP".to_owned() } else { format!("MCP · {server}") },
-                                            crate::ember::Tone::Neutral,
-                                            cx,
-                                        ))
-                                    }),
-                            )
-                            .when(!description.is_empty(), |d| d.child(hint(description, cx))),
-                        );
-                    }
-                    if any {
-                        body = body
-                            .child(crate::ember::section_label(group, cx).pt_2())
-                            .child(group_rows);
-                    }
-                }
-                body = body.child(
-                    control("save-agent-tools", "Save tool selection", true, cx).on_click(
-                        cx.listener(|view, _, window, cx| {
-                            if let Some(Content::Tools(_, tools)) = &view.agent_editor.content {
-                                let tools = tools.clone();
-                                match view.page.clone() {
-                                    Page::Agent(id) => view.patch_agent_session(id, json!({"enabled_tools":tools}), window, cx),
-                                    Page::Agents => {
-                                        view.fields.agent_settings.enabled_tools = Some(tools);
-                                        view.agent_editor = Editor::default();
-                                        cx.notify();
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }),
-                    ),
-                );
             }
             Some(Content::Artifact(output)) => {
                 header = header
@@ -809,13 +941,50 @@ impl Desktop {
     }
 }
 
-fn tool_group(tool: &Value) -> &'static str {
+const COMPUTER_GROUP: &str = "Computer Use";
+const BUNDLED_GROUP: &str = "Bundled";
+const HOST_GROUP: &str = "Outside the sandbox";
+
+fn tool_group(tool: &Value) -> String {
     if tool["source"] == "mcp" {
-        "MCP"
+        match tool["server_name"].as_str().filter(|server| !server.is_empty()) {
+            Some(server) => format!("MCP server · {server}"),
+            None => "MCP".into(),
+        }
+    } else if tool["name"] == "computer_use" {
+        COMPUTER_GROUP.into()
     } else if tool["default_environment"] == "host" {
-        "This computer"
+        HOST_GROUP.into()
     } else {
-        "Bundled"
+        BUNDLED_GROUP.into()
+    }
+}
+
+/// The group already names an MCP tool's server, so its label need not.
+fn tool_label(tool: &Value) -> String {
+    let label = text(&tool["label"]);
+    match tool["server_name"].as_str() {
+        Some(server) => label
+            .strip_prefix(server)
+            .and_then(|rest| rest.strip_prefix(" · "))
+            .map_or(label.clone(), str::to_owned),
+        None => label,
+    }
+}
+
+/// What a tool does, for people. A daemon from before summaries only has the
+/// text written for the model, whose first sentence says it.
+fn tool_summary(tool: &Value) -> String {
+    if let Some(summary) = tool["summary"].as_str().filter(|summary| !summary.is_empty()) {
+        return summary.to_owned();
+    }
+    let description = text(&tool["description"]);
+    if tool["source"] == "mcp" {
+        return description;
+    }
+    match description.split_once(". ") {
+        Some((first, _)) => format!("{first}."),
+        None => description,
     }
 }
 
@@ -831,14 +1000,13 @@ fn tool_is_network(tool: &Value) -> bool {
         || name == "computer_use"
 }
 
-fn tool_selection(catalog: Vec<Value>, selection: Option<Vec<String>>, heavy: bool, vision: bool) -> (Vec<Value>, Vec<String>) {
+fn tool_selection(catalog: Vec<Value>, selection: Option<Vec<String>>, heavy: bool) -> (Vec<Value>, Vec<String>) {
     let has_light = catalog
         .iter()
         .any(|tool| tool["light_tool"] == true || tool["simple_tool"] == true);
     let tools: Vec<_> = catalog.into_iter().filter(|tool| {
         let name = text(&tool["name"]);
-        (tool["needs_vision"] != true || vision)
-            && (heavy || if has_light {
+        heavy || (if has_light {
                 tool["light_tool"] == true || tool["simple_tool"] == true || tool["opt_in"] == true || name.starts_with("mcp/")
                     || selection.as_ref().is_some_and(|tools| tools.contains(&name))
             } else {
@@ -861,12 +1029,38 @@ mod tests {
         let host = json!({"name":"bash","default_environment":"host"});
         let mcp = json!({"name":"mcp/github/issues","source":"mcp","default_environment":"host"});
         assert_eq!(super::tool_group(&bundled), "Bundled");
-        assert_eq!(super::tool_group(&host), "This computer");
+        assert_eq!(super::tool_group(&host), "Outside the sandbox");
+        assert_eq!(super::tool_group(&json!({"name":"computer_use"})), "Computer Use");
         assert_eq!(super::tool_group(&mcp), "MCP");
         assert!(super::tool_is_network(&json!({"name":"web_search"})));
         assert!(super::tool_is_network(&json!({"name":"custom","network":true})));
         assert!(!super::tool_is_network(&json!({"name":"read","network":false})));
         assert!(super::permission_help("approve-for-me").contains("instructions"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn tool_rows_are_written_for_people() {
+        let read = json!({"name":"read","summary":"Read file contents","description":"Read a file. Long."});
+        assert_eq!(super::tool_summary(&read), "Read file contents");
+        assert_eq!(super::tool_summary(&json!({"description":"Read a file. Long."})), "Read a file.");
+        let mcp = json!({"source":"mcp","server_name":"Math","label":"Math · add","description":"Adds. Fast."});
+        assert_eq!(super::tool_label(&mcp), "add");
+        assert_eq!(super::tool_group(&mcp), "MCP server · Math");
+        assert_eq!(super::tool_summary(&mcp), "Adds. Fast.");
+    }
+
+    #[::core::prelude::v1::test]
+    fn computer_use_is_listed_in_both_modes_and_never_on_by_default() {
+        let catalog = vec![
+            json!({"name":"read","light_tool":true}),
+            json!({"name":"git_log","power_tool":true}),
+            json!({"name":"computer_use","opt_in":true,"needs_vision":true}),
+        ];
+        for heavy in [false, true] {
+            let (tools, selected) = super::tool_selection(catalog.clone(), None, heavy);
+            assert!(tools.iter().any(|tool| tool["name"] == "computer_use"));
+            assert!(!selected.contains(&"computer_use".to_owned()));
+        }
     }
 
     #[::core::prelude::v1::test]
