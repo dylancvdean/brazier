@@ -577,6 +577,9 @@ impl CdpBrowserSession {
     /// producing them and ends when the browser closes; a slow subscriber
     /// simply misses frames instead of backing up the pipe.
     async fn start_screencast(&mut self, frames: broadcast::Sender<String>) -> Result<()> {
+        // Listen first: a page that never changes sends only one frame, and it
+        // can arrive right behind the reply.
+        let mut events = self.pipe.subscribe_events();
         self.pipe
             .call(
                 "Page.startScreencast",
@@ -589,7 +592,6 @@ impl CdpBrowserSession {
                 }),
             )
             .await?;
-        let mut events = self.pipe.subscribe_events();
         let writer = self.pipe.writer_handle();
         tokio::spawn(async move {
             loop {
