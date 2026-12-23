@@ -2399,6 +2399,34 @@ async fn late_library_results_cannot_restore_the_previous_host(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+async fn desktop_control_lasts_until_the_connection_changes(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            let runtime = v.runtime.clone();
+            let library = |generation, local_control| {
+                let mut client = crate::session::QueueClient::fixture(generation, runtime.clone());
+                client.local_control = local_control;
+                Event::Library(
+                    vec![],
+                    vec![],
+                    vec![],
+                    serde_json::Value::Null,
+                    String::new(),
+                    client,
+                )
+            };
+            v.receive(library(0, true), w, cx);
+            v.receive(library(0, false), w, cx);
+            assert!(v.queue_client.as_ref().unwrap().local_control);
+            v.receive(Event::Host(1, "New host".into(), None, None), w, cx);
+            v.receive(library(1, false), w, cx);
+            assert!(!v.queue_client.as_ref().unwrap().local_control);
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn agent_run_recovery_buttons_follow_the_run_state(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         let set_runs = |status, resumable, w: &mut Window, cx: &mut App| {
