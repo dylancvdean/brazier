@@ -977,6 +977,13 @@ pub(crate) fn capability_patch(profile: &Value) -> Value {
     Value::Object(patch)
 }
 
+/// Whether saving `profile` over `original` changes what the model can do, so
+/// the model list has to be fetched again.
+pub(crate) fn changes_capabilities(profile: &Value, original: &Value) -> bool {
+    capability_patch(profile) != capability_patch(original)
+        || text(&profile["vision_projector"]) != text(&original["vision_projector"])
+}
+
 /// The part of `patch` that a saved profile did not keep. Daemons from before
 /// capability overrides were stored there drop the fields without an error.
 pub(crate) fn unsaved_capabilities(patch: &Value, saved: &Value) -> Value {

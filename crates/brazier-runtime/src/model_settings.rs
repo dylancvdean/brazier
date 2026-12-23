@@ -219,15 +219,19 @@ pub struct TextProfile {
 }
 
 impl TextProfile {
-    /// Whether the user has turned the vision projector off.
-    fn without_projector(&self) -> bool {
-        self.vision_projector.as_deref().map(str::trim) == Some("none")
+    /// Whether the user's projector choice lets the model see images: `Some(false)`
+    /// when they turned it off, `None` when Brazier picks one.
+    fn projector_vision(&self) -> Option<bool> {
+        match self.vision_projector.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(choice) => Some(choice != "none"),
+        }
     }
 
     /// Whether the user has overridden anything Brazier detected.
     pub fn overrides_capabilities(&self) -> bool {
         self.capability_vision.is_some()
-            || self.without_projector()
+            || self.projector_vision().is_some()
             || self.capability_reasoning.is_some()
             || self.capability_tools.is_some()
             || self.capability_computer_use.is_some()
@@ -235,10 +239,8 @@ impl TextProfile {
 
     /// Replace detected capabilities with the ones the user has set.
     pub fn apply_capabilities(&self, capabilities: &mut ModelCapabilities) {
-        // Without its projector the model cannot see images.
-        let vision = self
-            .capability_vision
-            .or_else(|| self.without_projector().then_some(false));
+        // A projector is what lets the model see images, wherever it is kept.
+        let vision = self.capability_vision.or_else(|| self.projector_vision());
         if let Some(vision) = vision {
             capabilities.input_modalities.retain(|mode| mode != "image");
             if vision {
@@ -1021,6 +1023,29 @@ pub fn resolve_control_net(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_projector_choice_decides_whether_a_model_sees_images() {
+        let vision = |projector: Option<&str>, detected: bool| {
+            let profile = TextProfile {
+                vision_projector: projector.map(str::to_owned),
+                ..Default::default()
+            };
+            let mut capabilities = crate::remote::capabilities();
+            capabilities.input_modalities = vec!["text".into()];
+            if detected {
+                capabilities.input_modalities.push("image".into());
+            }
+            profile.apply_capabilities(&mut capabilities);
+            capabilities.input_modalities.contains(&"image".to_owned())
+        };
+        for detected in [true, false] {
+            assert_eq!(vision(None, detected), detected);
+            assert_eq!(vision(Some(""), detected), detected);
+            assert!(!vision(Some("none"), detected));
+            assert!(vision(Some("/models/mmproj-BF16.gguf"), detected));
+        }
+    }
 
     #[test]
     fn research_model_is_optional_and_validated() {

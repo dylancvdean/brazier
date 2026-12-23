@@ -793,7 +793,7 @@ pub(crate) async fn execute(
                 &id,
                 &crate::configure::unsaved_capabilities(&patch, &saved),
             )?;
-            if patch != crate::configure::capability_patch(&original) {
+            if crate::configure::changes_capabilities(&profile, &original) {
                 let _ = crate::session::refresh(api, events).await;
             }
             *notice = if profile.is_null() { "Profile reset" } else { "Model settings saved" }.into();

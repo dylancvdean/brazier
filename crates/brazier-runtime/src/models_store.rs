@@ -1063,21 +1063,11 @@ pub fn draft_model_for_model(model_path: &Path) -> Option<PathBuf> {
     candidates.into_iter().next()
 }
 
-fn dir_has_projector(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let path = entry.path();
-        path.extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
-            && is_projector(&path)
-    })
-}
-
-fn gguf_capabilities(has_projector: bool, model_key: &str, model_path: &Path) -> ModelCapabilities {
+fn gguf_capabilities(model_key: &str, model_path: &Path) -> ModelCapabilities {
     let mut input_modalities = vec!["text".into()];
-    if has_projector {
+    // The same rule the engine loads by, so a model is never called text-only
+    // while its projector is in use.
+    if projector_for_model(model_path).is_some() {
         // mmproj enables vision only unless the checkpoint is a known audio LLM.
         input_modalities.push("image".into());
     }
@@ -1615,7 +1605,6 @@ fn collect_external_library(
     models: &mut Vec<ModelDescriptor>,
     seen_paths: &mut HashSet<PathBuf>,
 ) -> anyhow::Result<()> {
-    let has_projector = dir_has_projector(dir);
     let entries = std::fs::read_dir(dir)
         .map_err(|error| anyhow::anyhow!("read model directory {}: {error}", dir.display()))?;
     let mut ggufs = Vec::new();
@@ -1683,7 +1672,7 @@ fn collect_external_library(
             id,
             name,
             engine: "llama.cpp".to_owned(),
-            capabilities: gguf_capabilities(has_projector, &key, &path),
+            capabilities: gguf_capabilities(&key, &path),
             size_bytes: Some(size),
             read_only: true,
             library_label: Some(label.to_owned()),
@@ -1693,7 +1682,6 @@ fn collect_external_library(
 }
 
 fn collect_gguf(root: &Path, dir: &Path, models: &mut Vec<ModelDescriptor>) -> anyhow::Result<()> {
-    let has_projector = dir_has_projector(dir);
     let entries = std::fs::read_dir(dir)
         .map_err(|error| anyhow::anyhow!("read model directory {}: {error}", dir.display()))?;
     let mut ggufs = Vec::new();
@@ -1734,7 +1722,7 @@ fn collect_gguf(root: &Path, dir: &Path, models: &mut Vec<ModelDescriptor>) -> a
             id,
             name,
             engine: "llama.cpp".to_owned(),
-            capabilities: gguf_capabilities(has_projector, &key, &path),
+            capabilities: gguf_capabilities(&key, &path),
             size_bytes: Some(size),
             read_only: false,
             library_label: None,
@@ -2960,6 +2948,18 @@ mod tests {
         let projectors = projector_options_for_model(dir.path(), &[], &id);
         assert_eq!(projectors.options.len(), 2);
         assert_eq!(Path::new(&projectors.auto.unwrap().value), projector);
+
+        // The projector makes it a vision model, in Brazier's own library and
+        // in one the user added.
+        let sees_images = |models: &[ModelDescriptor]| {
+            assert_eq!(models.len(), 1);
+            models[0].capabilities.input_modalities == ["text", "image"]
+        };
+        assert!(sees_images(&list_local_models(dir.path(), &[]).unwrap()));
+        let elsewhere = tempdir().unwrap();
+        assert!(sees_images(
+            &list_local_models(elsewhere.path(), std::slice::from_ref(&root)).unwrap()
+        ));
     }
 
     #[test]

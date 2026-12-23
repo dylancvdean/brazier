@@ -462,10 +462,7 @@ impl Desktop {
                 let result =
                     domains::models::requests::save_profile(&api, &model, &profile, &original)
                         .await;
-                if result.is_ok()
-                    && configure::capability_patch(&profile)
-                        != configure::capability_patch(&original)
-                {
+                if result.is_ok() && configure::changes_capabilities(&profile, &original) {
                     let _ = crate::session::refresh(&api, &events).await;
                 }
                 result.map(|_| ()).map_err(|error| {
