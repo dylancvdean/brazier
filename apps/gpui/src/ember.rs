@@ -11,6 +11,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use std::rc::Rc;
 
+use crate::follow_focus::Followed;
 pub use crate::foundation::*;
 pub use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 
@@ -219,18 +220,19 @@ pub fn sync(window: &mut Window, cx: &mut App) {
     });
 }
 
-pub fn field(state: &Entity<InputState>, cx: &App) -> Input {
+pub fn field(state: &Entity<InputState>, cx: &App) -> Followed<Input> {
     // Same height as `control`, so a field and its button line up in a row.
     // `Input` has its own `h`, which only applies to multi-line text.
-    Styled::h(Input::new(state), px(CONTROL_HEIGHT))
+    let input = Followed::new(("field", state.entity_id()), Input::new(state));
+    Styled::h(input, px(CONTROL_HEIGHT))
         .bg(cx.theme().group_box)
         .px(px(space::MD))
         .rounded(px(radius::CONTROL))
         .text_size(px(type_scale::BODY))
 }
 
-pub fn text_area(state: &Entity<TextareaState>, cx: &App) -> Textarea {
-    Textarea::new(state)
+pub fn text_area(state: &Entity<TextareaState>, cx: &App) -> Followed<Textarea> {
+    Followed::new(("text-area", state.entity_id()), Textarea::new(state))
         // The component insets multi-line text itself; more padding here would
         // push it past the text of single-line fields.
         .bg(cx.theme().group_box)
@@ -243,12 +245,15 @@ pub fn spinner(cx: &App) -> Spinner {
     Spinner::new().small().color(cx.theme().muted_foreground)
 }
 
-pub fn toggle(id: impl Into<ElementId>) -> Switch {
-    Switch::new(id).small().text_size(px(type_scale::BODY))
+pub fn toggle(id: impl Into<ElementId>) -> Followed<Switch> {
+    let id = id.into();
+    Followed::new(id.clone(), Switch::new(id))
+        .small()
+        .text_size(px(type_scale::BODY))
 }
 
-pub fn slider(state: &Entity<SliderState>) -> Slider {
-    Slider::new(state).rounded(px(radius::CONTROL))
+pub fn slider(state: &Entity<SliderState>) -> Followed<Slider> {
+    Followed::new(("slider", state.entity_id()), Slider::new(state)).rounded(px(radius::CONTROL))
 }
 
 pub fn button(id: impl Into<ElementId>) -> Button {
@@ -258,6 +263,7 @@ pub fn button(id: impl Into<ElementId>) -> Button {
         .h(px(CONTROL_HEIGHT))
         .px(px(space::MD))
         .rounded(px(radius::CONTROL))
+        .child(crate::follow_focus::marker())
 }
 
 pub fn card(cx: &App, radius: f32) -> Div {
@@ -783,7 +789,7 @@ pub fn sidebar_search(
     state: &Entity<InputState>,
     label: impl Into<SharedString>,
     cx: &App,
-) -> Input {
+) -> Followed<Input> {
     field(state, cx)
         .small()
         .aria_label(label)

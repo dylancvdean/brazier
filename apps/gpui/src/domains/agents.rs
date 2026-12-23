@@ -126,8 +126,8 @@ pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<De
             v.attach_agent_paths(paths.paths().iter().cloned(), cx);
         }));
     match &view.page {
-        Page::Agents => pane.child(view.workspace_scroll().child(view.new_agent(cx))),
-        Page::Zots => pane.child(view.workspace_scroll().child(view.zots_workspace(window, cx))),
+        Page::Agents => pane.child(view.workspace_scroll(|scroll| scroll.child(view.new_agent(cx)))),
+        Page::Zots => pane.child(view.workspace_scroll(|scroll| scroll.child(view.zots_workspace(window, cx)))),
         Page::Agent(id) => {
             let mut width = view.workspace_width(window);
             if view.agent_team_open {
@@ -139,10 +139,11 @@ pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<De
             let compact = width < px(760.);
             let timeline = column().id("agent-timeline").w_full().max_w(px(WORKSPACE_WIDTH))
                 .p(px(space::LG)).gap(px(space::MD)).flex_shrink_0();
-            let scroll = view
-                .workspace_scroll()
-                .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
-                .child(view.agents_panel(timeline.pb(px(52.)), cx));
+            let scroll = view.workspace_scroll(|scroll| {
+                scroll
+                    .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                    .child(view.agents_panel(timeline.pb(px(52.)), cx))
+            });
             let chat = column().flex_1().min_w_0().h_full()
                 .child(view.agent_header(id, compact, cx))
                 .child(

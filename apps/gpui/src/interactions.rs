@@ -6663,3 +6663,39 @@ async fn plan_review_and_undo_need_a_heavy_task(cx: &mut TestAppContext) {
         .await;
     }
 }
+
+#[gpui_kit::test]
+async fn tab_scrolls_the_page_to_the_focused_control(cx: &mut TestAppContext) {
+    use gpui_kit::{Bounds, ScrollDelta, WindowBounds, point, px, size};
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(1000.), px(500.)),
+        ))),
+        ..Default::default()
+    };
+    in_workspace_with_options(cx, options, |view, _, w, cx| {
+        const LAST: &str = "computer-agent-without-asking";
+        open_settings(view, Section::Computer, json!({}), w, cx);
+        w.render_frame(cx);
+        assert!(!w.find(LAST).visible(), "it must start below the fold");
+
+        w.focus_next(cx);
+        let mut presses = 0;
+        while w.find(LAST).focused() != Some(true) {
+            assert!(presses < 100, "Tab never reached the control");
+            w.press("tab", cx);
+            presses += 1;
+        }
+        w.render_frame(cx);
+        assert!(w.find(LAST).visible(), "Tab left the page where it was");
+
+        // Focus stays behind when the page is scrolled by hand.
+        let before = w.find(LAST).bounds().top();
+        w.scroll(LAST, ScrollDelta::Pixels(point(px(0.), px(20.))), cx);
+        w.render_frame(cx);
+        w.render_frame(cx);
+        assert!(w.find(LAST).bounds().top() > before);
+    })
+    .await;
+}

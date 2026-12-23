@@ -172,14 +172,16 @@ pub(super) fn render(view: &Desktop, pane: Div, _window: &Window, cx: &Context<D
         _ => unreachable!(),
     };
     pane.child(
-        view.workspace_scroll().child(
-            column()
-                .w_full()
-                .max_w(px(868.))
-                .p(px(space::LG + space::SM))
-                .flex_shrink_0()
-                .child(body),
-        ),
+        view.workspace_scroll(|scroll| {
+            scroll.child(
+                column()
+                    .w_full()
+                    .max_w(px(868.))
+                    .p(px(space::LG + space::SM))
+                    .flex_shrink_0()
+                    .child(body),
+            )
+        }),
     )
 }
 

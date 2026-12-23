@@ -7,6 +7,7 @@ mod coordinator;
 mod daemon;
 mod domains;
 mod ember;
+mod follow_focus;
 mod foundation;
 mod hosts;
 mod inference;

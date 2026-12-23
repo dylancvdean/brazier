@@ -975,26 +975,28 @@ impl Desktop {
         }))
     }
 
-    pub(crate) fn workspace_scroll(&self) -> Stateful<Div> {
+    /// The page's scrolling area. It keeps the focused control in view.
+    pub(crate) fn workspace_scroll(
+        &self,
+        fill: impl FnOnce(Stateful<Div>) -> Stateful<Div>,
+    ) -> AnyElement {
         let scroll_id: SharedString = match &self.page {
             Page::Agent(id) => format!("agent-scroll-{id}").into(),
             _ => self.page.label().into(),
         };
-        column()
-            .id(scroll_id)
-            .when(self.page == Page::Generate, |body| {
-                body.track_scroll(&self.generation.scroll)
-            })
-            .when(matches!(self.page, Page::Agents), |body| {
-                body.track_scroll(&self.agent_editor.scroll)
-            })
-            .when(matches!(self.page, Page::Agent(_)), |body| {
-                body.track_scroll(&self.agent_scroll)
-            })
+        let handle = match &self.page {
+            Page::Generate => Some(self.generation.scroll.clone()),
+            Page::Agents => Some(self.agent_editor.scroll.clone()),
+            Page::Agent(_) => Some(self.agent_scroll.clone()),
+            _ => None,
+        };
+        let body = column()
+            .id(scroll_id.clone())
             .overflow_y_scroll()
             .flex_1()
             .min_h_0()
-            .items_center()
+            .items_center();
+        crate::follow_focus::follow_focus(scroll_id, fill(body), handle).into_any_element()
     }
 
     pub(crate) fn workspace_panel(
@@ -1050,8 +1052,8 @@ impl Desktop {
         }
         .id("form");
         let panel = render(body);
-        self.workspace_scroll()
-            .child(
+        self.workspace_scroll(|scroll| {
+            scroll.child(
                 outer
                     .when(!generate, |d| {
                         d.child(
@@ -1081,7 +1083,7 @@ impl Desktop {
                     })
                     .child(panel),
             )
-            .into_any_element()
+        })
     }
 }
 
