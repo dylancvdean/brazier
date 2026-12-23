@@ -1569,9 +1569,47 @@ impl Desktop {
                             );
                             cx.notify();
                         })),
-                    ),
+                    )
+                    .when(self.chat_isolated_available(), |group| group.child(
+                        choice_button(
+                            "computer-chat-isolated",
+                            "Isolated Desktop",
+                            chat_target == "isolated",
+                            cx,
+                        )
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.update_chat_computer(
+                                crate::domains::computer::chat_hook::ChatComputerConfig {
+                                    target: "isolated".into(),
+                                    ..v.chat_computer.clone()
+                                },
+                            );
+                            cx.notify();
+                        })),
+                    )),
                     cx,
                 );
+                let isolated = (cfg!(target_os = "linux") && desktop_available).then(|| {
+                    setting_row(
+                        "Isolated desktop (experimental)",
+                        Some("Lets chat open apps on a desktop you do not see, away from your screen, keyboard and mouse. Those apps can still read and change your files. Needs KDE's KWin and Bubblewrap."),
+                        crate::ember::toggle("computer-chat-isolated-desktop")
+                            .accessibility_label("Isolated desktop")
+                            .checked(chat.isolated_desktop)
+                            .disabled(self.busy)
+                            .on_change(cx.listener(|v, on, _, cx| {
+                                let mut config = v.chat_computer.clone();
+                                config.isolated_desktop = *on;
+                                if !*on && config.target == "isolated" {
+                                    config.target = "browser".into();
+                                }
+                                v.update_chat_computer(config);
+                                cx.notify();
+                            })),
+                        cx,
+                    )
+                });
                 body = body
                     .child(self.computer_setup_card(cx))
                     .child(self.computer_permissions_card(cx));
@@ -1580,9 +1618,10 @@ impl Desktop {
                         .child(card_heading("Chat and agent computer use"))
                         .child(availability)
                         .child(target)
+                        .children(isolated)
                         .child(setting_row(
                             "Chat acts without asking",
-                            Some("Chat can click and type without your approval while Brazier is open."),
+                            Some("Chat can click and type without your approval while Brazier is open. Starting an app on the isolated desktop always asks."),
                             crate::ember::toggle("computer-chat-without-asking")
                                 .accessibility_label("Chat acts without asking")
                                 .checked(chat.without_asking)

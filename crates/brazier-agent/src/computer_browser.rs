@@ -644,6 +644,9 @@ impl CdpBrowserSession {
                 wait_for_page_ready(&mut self.pipe).await?;
                 format!("Opened search for {query}")
             }
+            ComputerAction::LaunchApp { .. } => {
+                bail!("a browser session cannot start apps")
+            }
             ComputerAction::HistoryBack => {
                 let history = self
                     .pipe

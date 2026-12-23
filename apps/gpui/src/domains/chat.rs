@@ -142,6 +142,7 @@ impl Desktop {
         match self.chat_computer.target.as_str() {
             "browser" => Some("browser"),
             "desktop" if self.chat_desktop_available() => Some("desktop"),
+            "isolated" if self.chat_isolated_available() => Some("isolated"),
             _ => None,
         }
     }
@@ -150,6 +151,13 @@ impl Desktop {
         self.queue_client.as_ref().is_some_and(|client| {
             can_use_desktop_target(client.local_control && client.api().is_local(), cfg!(windows))
         })
+    }
+
+    /// Whether the isolated desktop is turned on and this computer can have one.
+    pub(crate) fn chat_isolated_available(&self) -> bool {
+        cfg!(target_os = "linux")
+            && self.chat_computer.isolated_desktop
+            && self.chat_desktop_available()
     }
 
     pub(crate) fn update_chat_computer(&mut self, config: ChatComputerConfig) {
@@ -966,19 +974,19 @@ impl Desktop {
                                             .child("Approval needed"),
                                     )
                                     .child(caption(
-                                        if proposal.target == "desktop" {
-                                            "Computer Use · This computer"
-                                        } else {
-                                            "Computer Use · Browser"
+                                        match proposal.target {
+                                            "desktop" => "Computer Use · This computer",
+                                            "isolated" => "Computer Use · Isolated desktop",
+                                            _ => "Computer Use · Browser",
                                         },
                                         cx,
                                     )),
                             )
                             .child(caption(
-                                if proposal.target == "desktop" {
-                                    "Brazier wants to control the desktop on this computer."
-                                } else {
-                                    "Brazier wants to operate the browser for this chat."
+                                match proposal.target {
+                                    "desktop" => "Brazier wants to control the desktop on this computer.",
+                                    "isolated" => "Brazier wants to use its own desktop. Apps there can still read and change your files.",
+                                    _ => "Brazier wants to operate the browser for this chat.",
                                 },
                                 cx,
                             ))
@@ -2345,6 +2353,7 @@ impl Desktop {
                     .when(enabled, |settings| {
                         settings.child(row().gap(px(space::XS)).children(
                             [("browser", "Browser"), ("desktop", "This Computer")].into_iter()
+                                .chain(self.chat_isolated_available().then_some(("isolated", "Isolated Desktop")))
                                 .map(|(target, label)| {
                                     let selected = self.chat_computer.target == target;
                                     control(target, label, selected, cx)

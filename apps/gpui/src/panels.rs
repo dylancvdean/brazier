@@ -320,10 +320,10 @@ pub(crate) fn computer_session_matches(item: &Value, query: &str) -> bool {
         text(&item["title"]),
         text(&item["id"]),
         text(&item["target"]),
-        if item["target"] == "desktop" {
-            "desktop".to_owned()
-        } else {
-            "browser".to_owned()
+        match item["target"].as_str() {
+            Some("desktop") => "desktop".to_owned(),
+            Some("isolated") => "isolated desktop".to_owned(),
+            _ => "browser".to_owned(),
         },
         model.clone(),
         crate::ember::model_name(&model),
@@ -597,10 +597,10 @@ impl Desktop {
                     parts.push(text(&item["status"]));
                 }
                 if !target.is_empty() {
-                    parts.push(if target == "desktop" {
-                        "Desktop".into()
-                    } else {
-                        "Browser".into()
+                    parts.push(match target.as_str() {
+                        "desktop" => "Desktop".into(),
+                        "isolated" => "Isolated desktop".into(),
+                        _ => "Browser".into(),
                     });
                 }
                 if !model.is_empty() {
@@ -618,7 +618,7 @@ impl Desktop {
                 Page::Steps(current) if computer_page => current == &id,
                 _ => false,
             };
-            let icon = if text(&item["target"]) == "desktop" {
+            let icon = if matches!(item["target"].as_str(), Some("desktop" | "isolated")) {
                 Glyph::Monitor
             } else {
                 Glyph::Globe

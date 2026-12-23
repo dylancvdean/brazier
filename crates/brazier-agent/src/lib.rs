@@ -25,6 +25,11 @@ pub mod computer_desktop;
 pub mod computer_exec;
 pub mod computer_fara;
 #[cfg(target_os = "linux")]
+pub mod computer_isolated;
+#[cfg(not(target_os = "linux"))]
+#[path = "computer_isolated_unsupported.rs"]
+pub mod computer_isolated;
+#[cfg(target_os = "linux")]
 mod computer_keys;
 #[cfg(target_os = "linux")]
 mod computer_outputs;

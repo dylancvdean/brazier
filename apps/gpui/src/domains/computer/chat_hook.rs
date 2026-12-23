@@ -15,6 +15,8 @@ pub(crate) struct ChatComputerConfig {
     pub enabled: bool,
     pub target: String,
     pub without_asking: bool,
+    /// Offer the experimental isolated desktop. Off by default, Linux only.
+    pub isolated_desktop: bool,
 }
 
 impl Default for ChatComputerConfig {
@@ -23,6 +25,7 @@ impl Default for ChatComputerConfig {
             enabled: false,
             target: "browser".into(),
             without_asking: false,
+            isolated_desktop: false,
         }
     }
 }
@@ -48,6 +51,10 @@ impl ChatComputerConfig {
                     config.without_asking =
                         value.as_bool().context("Expected without_asking boolean")?;
                 }
+                if let Some(value) = fields.get("isolated_desktop") {
+                    config.isolated_desktop =
+                        value.as_bool().context("Expected isolated_desktop boolean")?;
+                }
                 Ok(config)
             }
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
@@ -63,6 +70,7 @@ impl ChatComputerConfig {
                 "enabled": self.enabled,
                 "target": self.target,
                 "without_asking": self.without_asking,
+                "isolated_desktop": self.isolated_desktop,
             }))?,
         )
         .context("Save Chat Computer Use settings")
@@ -109,20 +117,33 @@ impl AgentComputerConfig {
     }
 }
 
+fn computer_target(target: &str) -> ComputerTarget {
+    match target {
+        "browser" => ComputerTarget::Browser,
+        "isolated" => ComputerTarget::Isolated,
+        _ => ComputerTarget::Desktop,
+    }
+}
+
 /// The Computer page's tool, plus a way for a chat to look at the screen first.
 pub(crate) fn tool_for_target(target: &str) -> Value {
     let mut tool = build_computer_use_tool(
-        if target == "browser" {
-            ComputerTarget::Browser
-        } else {
-            ComputerTarget::Desktop
-        },
+        computer_target(target),
         CoordinateSpace::Norm1000,
         None,
     );
     let function = &mut tool["function"];
+    let place = match target {
+        "isolated" => "isolated desktop",
+        _ => target,
+    };
+    let start = match target {
+        // Nothing is open on it at first.
+        "isolated" => "This desktop is yours alone and starts empty. Open apps with \"launch_app\".",
+        _ => "Start with \"screenshot\".",
+    };
     function["description"] = json!(format!(
-        "Run one action on the {target} and see the new screen. Start with \"screenshot\". Coordinates are [x, y] from 0 to 1000, starting at the top left. Do not retry an action the user declined."
+        "Run one action on the {place} and see the new screen. {start} Coordinates are [x, y] from 0 to 1000, starting at the top left. Do not retry an action the user declined."
     ));
     if let Some(actions) = function["parameters"]["properties"]["action"]["enum"].as_array_mut() {
         actions.insert(0, json!("screenshot"));
@@ -339,11 +360,7 @@ pub(crate) fn parse_action(call: &Value, target: &str) -> Result<ComputerAction>
     let action: ComputerAction =
         serde_json::from_value(action).context("Invalid computer action")?;
     ensure!(
-        action.allowed_on(if target == "browser" {
-            ComputerTarget::Browser
-        } else {
-            ComputerTarget::Desktop
-        }),
+        action.allowed_on(computer_target(target)),
         "Wrong computer target"
     );
     Ok(action)
@@ -354,7 +371,13 @@ pub(crate) async fn post(api: &Daemon, path: &str, body: Value) -> Result<Value>
 }
 
 pub(crate) async fn create_session(api: &Daemon, model: &str, target: &str) -> Result<String> {
-    let session = post(api, COMPUTER, json!({"title":"Chat","model_id":model,"target":target,"permission_mode":"ask"})).await?;
+    let request = if target == "isolated" {
+        api.local_request(COMPUTER)?
+    } else {
+        api.request(Method::POST, COMPUTER)
+    };
+    let body = json!({"title":"Chat","model_id":model,"target":target,"permission_mode":"ask"});
+    let session: Value = checked(request.json(&body)).await?.json().await?;
     let id = segment(session["id"].as_str().context("Missing computer session ID")?)?;
     ensure!(session["target"] == target && session["permission_mode"] == "ask", "Unexpected Computer Use session");
     Ok(id.to_owned())
@@ -414,6 +437,7 @@ mod tests {
             enabled: true,
             target: "desktop".into(),
             without_asking: false,
+            isolated_desktop: true,
         };
         config.save(dir.path())?;
         assert_eq!(ChatComputerConfig::load(dir.path())?, config);
@@ -421,6 +445,7 @@ mod tests {
         let legacy = ChatComputerConfig::load(dir.path())?;
         assert!(legacy.enabled);
         assert!(!legacy.without_asking);
+        assert!(!legacy.isolated_desktop);
         assert_eq!(legacy.target, "browser");
         fs::write(dir.path().join("chat-computer.json"), "{")?;
         assert!(ChatComputerConfig::load(dir.path()).is_err());
@@ -469,6 +494,14 @@ mod tests {
         );
         assert!(parse_action(&call(json!({"action":"key","keys":[]})), "browser").is_err());
         assert!(parse_action(&call(json!({"action":"ask_user_question"})), "browser").is_err());
+        let launch = call(json!({"action":"launch_app","command":"kcalc"}));
+        assert_eq!(
+            parse_action(&launch, "isolated").unwrap(),
+            ComputerAction::LaunchApp { command: "kcalc".into() }
+        );
+        assert!(parse_action(&launch, "desktop").is_err());
+        assert!(parse_action(&launch, "browser").is_err());
+        assert!(parse_action(&url, "isolated").is_err());
         let tool = tool_for_target("desktop");
         let names = tool["function"]["parameters"]["properties"]["action"]["enum"]
             .as_array().unwrap();

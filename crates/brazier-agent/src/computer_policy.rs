@@ -18,9 +18,7 @@ pub struct ComputerPolicyRequest<'a> {
 
 pub fn decide(request: &ComputerPolicyRequest<'_>) -> ComputerPolicyDecision {
     if !request.action.allowed_on(request.target) {
-        return ComputerPolicyDecision::Refuse(
-            "This action is only available for the browser target.",
-        );
+        return ComputerPolicyDecision::Refuse("This action is not available on this target.");
     }
 
     // These are broker-local control actions; they do not capture or inject
@@ -34,6 +32,13 @@ pub fn decide(request: &ComputerPolicyRequest<'_>) -> ComputerPolicyDecision {
         return ComputerPolicyDecision::Allow;
     }
 
+    if request.target == ComputerTarget::Isolated
+        && request.mode == ComputerPermissionMode::BrowserOnly
+    {
+        return ComputerPolicyDecision::Refuse(
+            "Desktop computer use is disabled in browser-only mode.",
+        );
+    }
     if request.target == ComputerTarget::Desktop {
         if request.mode == ComputerPermissionMode::BrowserOnly {
             return ComputerPolicyDecision::Refuse(
@@ -141,6 +146,43 @@ mod tests {
                 });
                 assert_eq!(decision, expected, "{} {}", action.kind(), mode.as_str());
             }
+        }
+    }
+
+    #[test]
+    fn the_isolated_desktop_asks_before_it_runs_a_command() {
+        let decision = |target, mode| {
+            decide(&ComputerPolicyRequest {
+                target,
+                mode,
+                action: &ComputerAction::LaunchApp {
+                    command: "kcalc".into(),
+                },
+                // It needs no access to the person's own desktop.
+                desktop_permitted: false,
+            })
+        };
+        for mode in [
+            ComputerPermissionMode::Ask,
+            ComputerPermissionMode::SkipPermissions,
+        ] {
+            assert_eq!(
+                decision(ComputerTarget::Isolated, mode),
+                ComputerPolicyDecision::Ask
+            );
+        }
+        for (target, mode) in [
+            (
+                ComputerTarget::Isolated,
+                ComputerPermissionMode::BrowserOnly,
+            ),
+            (ComputerTarget::Browser, ComputerPermissionMode::AllowAll),
+            (ComputerTarget::Desktop, ComputerPermissionMode::AllowAll),
+        ] {
+            assert!(matches!(
+                decision(target, mode),
+                ComputerPolicyDecision::Refuse(_)
+            ));
         }
     }
 

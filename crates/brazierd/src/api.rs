@@ -5639,8 +5639,16 @@ async fn create_computer_session(
     }
     let target = match body.target.as_deref().unwrap_or("browser") {
         "desktop" => crate::computer_types::ComputerTarget::Desktop,
+        "isolated" => crate::computer_types::ComputerTarget::Isolated,
         _ => crate::computer_types::ComputerTarget::Browser,
     };
+    if target == crate::computer_types::ComputerTarget::Isolated {
+        // It runs commands on this computer, so only its own app may start one.
+        require_local_control(&state, &auth, &headers, client_is_loopback(&client))?;
+        if let Some(missing) = crate::computer_isolated::missing_requirement() {
+            return Err(ApiError::bad_request(missing));
+        }
+    }
     let permission_mode = match body.permission_mode.as_deref().unwrap_or("ask") {
         "browser-only" => crate::computer_types::ComputerPermissionMode::BrowserOnly,
         "skip-permissions" => crate::computer_types::ComputerPermissionMode::SkipPermissions,
@@ -20438,6 +20446,23 @@ mod tests {
             setup["browser"]["requirement"]
                 .as_str()
                 .is_some_and(|text| text.contains("Chromium"))
+        );
+        // Without proof from the local app, nothing starts a desktop that can
+        // run commands.
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/computer/sessions")
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 42_000))))
+            .body(Body::from(json!({ "target": "isolated" }).to_string()))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            if cfg!(windows) {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::FORBIDDEN
+            }
         );
 
         let (status, session) = json_request(

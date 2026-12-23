@@ -25,9 +25,15 @@ pub(crate) struct Rect {
 struct Outputs(HashMap<u32, Rect>);
 
 /// The rectangle around every monitor, or `None` when the compositor does not
-/// say.
-pub(crate) fn desktop_bounds() -> Option<Rect> {
-    let connection = Connection::connect_to_env().ok()?;
+/// say. Without a socket this is the desktop the person is logged in to.
+pub(crate) fn desktop_bounds(socket: Option<&std::path::Path>) -> Option<Rect> {
+    let connection = match socket {
+        Some(path) => {
+            let stream = std::os::unix::net::UnixStream::connect(path).ok()?;
+            Connection::from_socket(stream).ok()?
+        }
+        None => Connection::connect_to_env().ok()?,
+    };
     let (globals, mut events) = registry_queue_init::<Outputs>(&connection).ok()?;
     let queue = events.handle();
     let manager: ZxdgOutputManagerV1 = globals.bind(&queue, 1..=3, ()).ok()?;

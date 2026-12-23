@@ -20,7 +20,7 @@ pub mod turns;
 pub use brazier_agent::{
     agent_computer, agent_exec, agent_hooks, agent_policy, agent_rules, agent_sandbox,
     agent_skills, agent_tools, agent_worktree, computer_browser, computer_desktop, computer_exec,
-    computer_fara, computer_policy,
+    computer_fara, computer_isolated, computer_policy,
 };
 pub use brazier_formats::{gguf_meta, wav};
 pub use brazier_protocol::{
