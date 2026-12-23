@@ -226,15 +226,19 @@ impl Desktop {
         let host = api.generation;
         let handle = self.runtime.spawn(async move {
             let settings = get(&api, preferences::RUNTIME).await?;
-            let profile = if model.is_empty() {
-                Value::Null
+            let (profile, detected) = if model.is_empty() {
+                (Value::Null, Value::Null)
             } else {
-                get(&api, PROFILES).await?["models"][&model].take()
+                let mut settings = get(&api, PROFILES).await?;
+                (
+                    settings["models"][&model].take(),
+                    settings["detected_capabilities"][&model].take(),
+                )
             };
             let residency = get(&api, "/api/v1/models/loaded").await.unwrap_or_default();
             let hardware = get(&api, "/api/v1/hardware").await.unwrap_or_default();
             let source = inference_source(&settings);
-            anyhow::Ok((source, profile, residency, settings, hardware))
+            anyhow::Ok((source, profile, detected, residency, settings, hardware))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
@@ -250,7 +254,7 @@ impl Desktop {
                     return;
                 };
                 match result {
-                    Ok((source, profile, residency, runtime_settings, hardware)) => {
+                    Ok((source, profile, detected, residency, runtime_settings, hardware)) => {
                         let form = Form::new(FIELDS, &source, w, cx);
                         let selected = source["context_size"].as_u64().unwrap_or_default();
                         let index = state
@@ -296,7 +300,13 @@ impl Desktop {
                             .capabilities["max_context_length"]
                             .as_u64()
                             .filter(|max| *max > 0);
-                        let capabilities = state.capabilities.clone();
+                        // The profile form shows what clearing an override
+                        // would restore, not the override.
+                        let capabilities = if detected.is_object() {
+                            detected
+                        } else {
+                            state.capabilities.clone()
+                        };
                         state.form = Some(form);
                         cx.subscribe_in(&context_input, w, move |v, _, event: &InputEvent, w, cx| {
                             if !matches!(
@@ -437,6 +447,7 @@ impl Desktop {
         let host = api.generation;
         state.error = None;
         state.saving = true;
+        let events = self.events_tx.clone();
         let handle = self.runtime.spawn(async move {
             if global_changed
                 && let Err(error) = preferences::save(
@@ -448,15 +459,22 @@ impl Desktop {
                 return (None, Err(error.context("Host defaults were not saved")));
             }
             let result = if let Some(profile) = profile {
-                domains::models::requests::save_profile(&api, &model, &profile, &original)
-                    .await
-                    .map_err(|error| {
-                        error.context(if global_changed {
-                            "Host defaults saved; model profile was not saved"
-                        } else {
-                            "Model profile was not saved"
-                        })
+                let result =
+                    domains::models::requests::save_profile(&api, &model, &profile, &original)
+                        .await;
+                if result.is_ok()
+                    && configure::capability_patch(&profile)
+                        != configure::capability_patch(&original)
+                {
+                    let _ = crate::session::refresh(&api, &events).await;
+                }
+                result.map(|_| ()).map_err(|error| {
+                    error.context(if global_changed {
+                        "Host defaults saved; model profile was not saved"
+                    } else {
+                        "Model profile was not saved"
                     })
+                })
             } else {
                 Ok(())
             };

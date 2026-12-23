@@ -1021,6 +1021,7 @@ pub async fn refresh(api: &Daemon, events: &Events) -> Result<()> {
 }
 
 async fn library(api: &Daemon, events: &Events) -> Result<Event> {
+    crate::configure::hand_over_capability_overrides(api).await;
     let (chats, models, jobs, modes, default_chat, session, welcome) = tokio::join!(
         api.list(CHATS),
         api.list("/v1/models"),

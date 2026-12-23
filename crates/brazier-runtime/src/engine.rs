@@ -505,30 +505,41 @@ impl Runtime {
 
     /// Capabilities for a model id, falling back to text-only when unknown.
     pub async fn model_capabilities(&self, model_id: &str) -> ModelCapabilities {
-        self.cached_models()
-            .await
-            .ok()
-            .and_then(|models| {
-                models
-                    .into_iter()
-                    .find(|model| model.id == model_id)
-                    .map(|model| model.capabilities)
-            })
-            .unwrap_or_else(|| ModelCapabilities {
-                input_modalities: vec!["text".into()],
-                output_modalities: vec!["text".into()],
-                streaming: true,
-                tools: true,
-                reasoning: false,
-                max_context_length: None,
-                reasoning_modes: Vec::new(),
-                harmony: false,
-                audio_input: None,
-                computer_use: false,
-            })
+        let listed = self.cached_models().await.ok().and_then(|models| {
+            models
+                .into_iter()
+                .find(|model| model.id == model_id)
+                .map(|model| model.capabilities)
+        });
+        if let Some(capabilities) = listed {
+            return capabilities;
+        }
+        // A remote that was asleep when models were listed, or that serves a
+        // model it does not list, still has the settings saved for it.
+        let mut capabilities = remote::capabilities();
+        if let Some(profile) = crate::model_settings::load(&self.data_dir).text(model_id) {
+            profile.apply_capabilities(&mut capabilities);
+        }
+        capabilities
     }
 
+    /// Every model, with the capabilities the user has set for it.
+    ///
+    /// Applied on each read rather than cached, so a changed setting takes
+    /// effect at once without asking every remote server for its list again.
     pub async fn cached_models(&self) -> anyhow::Result<Vec<ModelDescriptor>> {
+        let mut models = self.detected_models().await?;
+        let settings = crate::model_settings::load(&self.data_dir);
+        for model in &mut models {
+            if let Some(profile) = settings.text(&model.id) {
+                profile.apply_capabilities(&mut model.capabilities);
+            }
+        }
+        Ok(models)
+    }
+
+    /// Every model, with the capabilities Brazier worked out for itself.
+    pub async fn detected_models(&self) -> anyhow::Result<Vec<ModelDescriptor>> {
         let mut cache = self.models_cache.lock().await;
         if let Some(models) = cache.clone() {
             return Ok(models);
@@ -2715,28 +2726,7 @@ impl Runtime {
         emit(&load_tx, "ready", "Model ready — preparing media…").await;
         let settings = self.settings.lock().await.clone();
         let mut request = request.clone();
-        let model_caps = self
-            .cached_models()
-            .await
-            .ok()
-            .and_then(|models| {
-                models
-                    .into_iter()
-                    .find(|model| model.id == model_id)
-                    .map(|model| model.capabilities)
-            })
-            .unwrap_or_else(|| ModelCapabilities {
-                input_modalities: vec!["text".into()],
-                output_modalities: vec!["text".into()],
-                streaming: true,
-                tools: true,
-                reasoning: false,
-                max_context_length: None,
-                reasoning_modes: Vec::new(),
-                harmony: false,
-                audio_input: None,
-                computer_use: false,
-            });
+        let model_caps = self.model_capabilities(&model_id).await;
         let whisper_binary = self.whisper.lock().await.binary.clone().or_else(|| {
             whisper::resolve_binary(&self.data_dir, settings.whisper_binary.as_deref())
         });
@@ -2748,6 +2738,7 @@ impl Runtime {
             settings.whisper_model.as_deref(),
         );
         let media_ctx = MediaContext {
+            model_id: &model_id,
             data_dir: &self.data_dir,
             model_caps: &model_caps,
             features,
@@ -2871,28 +2862,7 @@ impl Runtime {
         load_tx: LoadNotifier,
     ) -> anyhow::Result<bool> {
         let settings = self.settings.lock().await.clone();
-        let model_caps = self
-            .cached_models()
-            .await
-            .ok()
-            .and_then(|models| {
-                models
-                    .into_iter()
-                    .find(|model| model.id == request.model)
-                    .map(|model| model.capabilities)
-            })
-            .unwrap_or_else(|| ModelCapabilities {
-                input_modalities: vec!["text".into()],
-                output_modalities: vec!["text".into()],
-                streaming: true,
-                tools: true,
-                reasoning: false,
-                max_context_length: None,
-                reasoning_modes: Vec::new(),
-                harmony: false,
-                audio_input: None,
-                computer_use: false,
-            });
+        let model_caps = self.model_capabilities(&request.model).await;
         let whisper_binary = self.whisper.lock().await.binary.clone().or_else(|| {
             whisper::resolve_binary(&self.data_dir, settings.whisper_binary.as_deref())
         });
@@ -2904,6 +2874,7 @@ impl Runtime {
             settings.whisper_model.as_deref(),
         );
         let media_ctx = MediaContext {
+            model_id: &request.model,
             data_dir: &self.data_dir,
             model_caps: &model_caps,
             features,

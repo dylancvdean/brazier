@@ -5818,10 +5818,16 @@ impl Desktop {
                     self.zot_load_detail(&id, cx);
                 }
             }
-            Event::Library(chats, models, downloads, modes, scope, client) => {
+            Event::Library(chats, models, downloads, modes, scope, mut client) => {
                 if client.api().generation != self.connection_generation {
                     return;
                 }
+                // Background refreshes carry no desktop authority. Until the
+                // connection changes, one of them does not take it away.
+                client.local_control |= self
+                    .queue_client
+                    .as_ref()
+                    .is_some_and(|current| current.local_control);
                 if modes.is_object() || scope != self.preference_scope {
                     self.set_modes(modes, cx);
                 }

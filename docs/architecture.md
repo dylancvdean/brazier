@@ -128,6 +128,12 @@ from. Nothing is discovered on the network, requests carry the model name the
 remote uses rather than Brazier's id, and keys live in `remote/connections.json`
 with restricted permissions and are never returned by the API.
 
+A remote server does not say what its models can do, so they are treated as
+text-only unless the name marks a computer-use model. The capability switches in
+a model's settings (Vision, Reasoning, Tools, Computer use) override that. They
+are stored by the daemon in `model-settings.json`, apply to local models too,
+and appear in the capabilities every client is given.
+
 **Vision** attachments hydrate to `image_url` data URLs when the chat model
 advertises `image`. **Video** uses system ffmpeg to sample frames into that
 vision path, optionally with batch ASR on the soundtrack.

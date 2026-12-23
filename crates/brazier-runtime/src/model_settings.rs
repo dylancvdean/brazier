@@ -9,6 +9,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::{self, AdapterKind};
+use crate::types::ModelCapabilities;
 
 /// Which family of settings a model takes, decided by its id and engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,12 +198,55 @@ pub struct TextProfile {
     /// because the context budget is shared across slots.
     pub parallel_subagents: Option<bool>,
 
+    // --- capabilities ---
+    // What the user says the model can do, over what Brazier detected. `None`
+    // keeps the detected answer. A remote server reports nothing about its
+    // models, so this is the only way to learn that one can see.
+    pub capability_vision: Option<bool>,
+    pub capability_reasoning: Option<bool>,
+    pub capability_tools: Option<bool>,
+    pub capability_computer_use: Option<bool>,
+
     // --- adapters ---
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub loras: Vec<LoraBinding>,
     /// Arguments appended to the server's command line verbatim.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extra_args: Vec<String>,
+}
+
+impl TextProfile {
+    /// Whether the user has overridden anything Brazier detected.
+    pub fn overrides_capabilities(&self) -> bool {
+        self.capability_vision.is_some()
+            || self.capability_reasoning.is_some()
+            || self.capability_tools.is_some()
+            || self.capability_computer_use.is_some()
+    }
+
+    /// Replace detected capabilities with the ones the user has set.
+    pub fn apply_capabilities(&self, capabilities: &mut ModelCapabilities) {
+        if let Some(vision) = self.capability_vision {
+            capabilities.input_modalities.retain(|mode| mode != "image");
+            if vision {
+                capabilities.input_modalities.push("image".into());
+            }
+        }
+        if let Some(reasoning) = self.capability_reasoning {
+            capabilities.reasoning = reasoning;
+            if !reasoning {
+                capabilities.reasoning_modes.clear();
+            } else if capabilities.reasoning_modes.is_empty() {
+                capabilities.reasoning_modes = vec!["off".into(), "on".into()];
+            }
+        }
+        if let Some(tools) = self.capability_tools {
+            capabilities.tools = tools;
+        }
+        if let Some(computer_use) = self.capability_computer_use {
+            capabilities.computer_use = computer_use;
+        }
+    }
 }
 
 /// Diffusion settings, shared by image and video models since sd-cli takes the

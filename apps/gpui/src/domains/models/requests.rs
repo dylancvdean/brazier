@@ -492,7 +492,9 @@ async fn archive_library(api: &Daemon, source: &'static str, refresh: bool) -> R
 pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
     Ok(match page {
         Page::Profile(id) => {
-            let profile = get(api, PROFILES).await?["models"][id].take();
+            let mut settings = get(api, PROFILES).await?;
+            let profile = settings["models"][id].take();
+            let detected = settings["detected_capabilities"][id].take();
             let (
                 placement,
                 draft_options,
@@ -540,8 +542,13 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
                 async { get(api, "/api/v1/hardware").await.unwrap_or(Value::Null) },
                 async { get(api, "/api/v1/capabilities").await.unwrap_or(Value::Null) },
             );
-            let capabilities =
-                crate::configure::capabilities_for_model(&capabilities, id);
+            // An overridden model is listed with the override; the defaults
+            // shown beside it are what clearing it would restore.
+            let capabilities = if detected.is_object() {
+                detected
+            } else {
+                crate::configure::capabilities_for_model(&capabilities, id)
+            };
             json!({
                 "profile": profile,
                 "placement": placement,
@@ -589,10 +596,11 @@ pub(crate) async fn save_profile(
     id: &str,
     profile: &Value,
     original: &Value,
-) -> Result<()> {
+) -> Result<Value> {
     let current = get(api, PROFILES).await?["models"][id].take();
     ensure!(
         current == *original
+            || crate::configure::merged_profile(&api.preference_scope(), id, &current) == *original
             || (current.is_null()
                 && original
                     .as_object()
@@ -601,14 +609,21 @@ pub(crate) async fn save_profile(
     );
     if profile.is_null() {
         post(api, &format!("{PROFILES}/reset"), json!({"model_id":id})).await?;
-    } else {
-        checked(
-            api.request(Method::PUT, PROFILES)
-                .json(&json!({"model_id":id,"profile":profile})),
-        )
-        .await?;
+        return Ok(Value::Null);
     }
-    Ok(())
+    put_profile(api, id, profile).await
+}
+
+/// Store a profile and return it as the daemon kept it.
+pub(crate) async fn put_profile(api: &Daemon, id: &str, profile: &Value) -> Result<Value> {
+    let mut saved = checked(
+        api.request(Method::PUT, PROFILES)
+            .json(&json!({"model_id":id,"profile":profile})),
+    )
+    .await?
+    .json::<Value>()
+    .await?;
+    Ok(saved["models"][id].take())
 }
 
 pub(crate) async fn execute(
@@ -757,18 +772,17 @@ pub(crate) async fn execute(
                 return Ok(None);
             }
         },
-        Profile(id, mut profile, mut original) => {
-            let scope = api.preference_scope();
-            let reset = profile.is_null();
-            let patch = if reset {
-                json!({})
-            } else {
-                crate::configure::capability_patch(&profile)
-            };
-            crate::configure::strip_capability_overrides(&mut profile);
-            crate::configure::strip_capability_overrides(&mut original);
-            save_profile(api, &id, &profile, &original).await?;
-            crate::configure::save_capability_overrides_for(&scope, &id, &patch)?;
+        Profile(id, profile, original) => {
+            let patch = crate::configure::capability_patch(&profile);
+            let saved = save_profile(api, &id, &profile, &original).await?;
+            crate::configure::save_capability_overrides_for(
+                &api.preference_scope(),
+                &id,
+                &crate::configure::unsaved_capabilities(&patch, &saved),
+            )?;
+            if patch != crate::configure::capability_patch(&original) {
+                let _ = crate::session::refresh(api, events).await;
+            }
             *notice = if profile.is_null() { "Profile reset" } else { "Model settings saved" }.into();
             Page::Profile(id)
         }
