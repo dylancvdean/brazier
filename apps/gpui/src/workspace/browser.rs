@@ -2657,6 +2657,11 @@ impl StreamAccumulator {
             for (position, call) in calls.iter().enumerate() {
                 let index = call["index"].as_u64().unwrap_or(position as u64) as usize;
                 let entry = self.tool_calls.entry(index).or_default();
+                // The host sends a call in numbered pieces and then once more
+                // whole, without a number. The whole one replaces the pieces.
+                if call["index"].is_null() {
+                    *entry = Default::default();
+                }
                 if let Some(id) = call["id"].as_str().filter(|id| !id.is_empty()) {
                     entry.id = Some(id.to_owned());
                 }
@@ -3537,6 +3542,45 @@ mod tests {
         assert!(context.contains("left click (39, 39)"));
         assert!(!context.contains("memory-0"));
         assert!(context.contains("memory-59"));
+    }
+
+    #[test]
+    fn a_whole_tool_call_after_its_pieces_is_not_added_to_them() -> Result<()> {
+        let arguments = r#"{"action":"right_click","coordinate":[353, 980]}"#;
+        let (start, end) = arguments.split_at(20);
+        let mut accumulator = StreamAccumulator::default();
+        for (delta, finish) in [
+            (
+                json!([{"index":0,"id":"a","type":"function","function":{"name":"computer_use","arguments":start}}]),
+                Value::Null,
+            ),
+            (
+                json!([{"index":0,"type":"function","function":{"arguments":end}}]),
+                Value::Null,
+            ),
+            (
+                json!([{"id":"a","type":"function","function":{"name":"computer_use","arguments":arguments}}]),
+                json!("tool_calls"),
+            ),
+        ] {
+            accumulator.apply(&json!({
+                "choices":[{"delta":{"tool_calls":delta},"finish_reason":finish}]
+            }))?;
+        }
+        let reply = accumulator.into_reply();
+        assert_eq!(reply.tool_calls.len(), 1);
+        assert_eq!(reply.tool_calls[0]["function"]["arguments"], arguments);
+        let prediction = prediction_from_reply(
+            &reply,
+            Adapter::Auto.resolve("gguf:unsloth/Qwen4-35B-A3B-GGUF"),
+            ComputerTarget::Desktop,
+            None,
+        )?;
+        assert_eq!(
+            prediction.action,
+            ComputerAction::RightClick { x: 353., y: 980. }
+        );
+        Ok(())
     }
 
     #[test]

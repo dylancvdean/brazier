@@ -6,14 +6,18 @@ use brazier_protocol::computer_types::{ComputerAction, ComputerTarget};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 use std::{fs, io::ErrorKind, path::{Path, PathBuf}};
+
+/// Everything a chat can control, in the order it is shown.
+pub(crate) const TARGETS: [&str; 3] = ["browser", "desktop", "isolated"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ChatComputerConfig {
     pub enabled: bool,
-    pub target: String,
+    /// Some of [`TARGETS`], and never none.
+    pub targets: BTreeSet<String>,
     pub without_asking: bool,
     /// Offer the experimental isolated desktop. Off by default, Linux only.
     pub isolated_desktop: bool,
@@ -23,7 +27,7 @@ impl Default for ChatComputerConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            target: "browser".into(),
+            targets: ["browser".into()].into(),
             without_asking: false,
             isolated_desktop: false,
         }
@@ -31,6 +35,24 @@ impl Default for ChatComputerConfig {
 }
 
 impl ChatComputerConfig {
+    pub(crate) fn allows(&self, target: &str) -> bool {
+        self.enabled && self.targets.contains(target)
+    }
+
+    /// Turn one target on or off. Without its last one Computer Use is off, and
+    /// that target is kept for when it is turned on again.
+    pub(crate) fn with_target(&self, target: &str, on: bool) -> Self {
+        let mut config = self.clone();
+        if on {
+            config.targets.insert(target.to_owned());
+        } else if config.targets.len() > 1 {
+            config.targets.remove(target);
+        } else if config.targets.contains(target) {
+            config.enabled = false;
+        }
+        config
+    }
+
     pub(crate) fn load(data_dir: &Path) -> Result<Self> {
         let path = data_dir.join("chat-computer.json");
         match fs::read(&path) {
@@ -44,8 +66,19 @@ impl ChatComputerConfig {
                 if let Some(value) = fields.get("enabled") {
                     config.enabled = value.as_bool().context("Expected enabled boolean")?;
                 }
-                if let Some(value) = fields.get("target") {
-                    config.target = value.as_str().context("Expected target string")?.to_owned();
+                // Before 0.5.9 a chat had one target.
+                let targets: Vec<&Value> = match fields.get("targets") {
+                    Some(value) => value.as_array().context("Expected targets list")?.iter().collect(),
+                    None => fields.get("target").into_iter().collect(),
+                };
+                let targets = targets
+                    .into_iter()
+                    .map(|value| value.as_str().context("Expected target string"))
+                    .filter(|target| target.as_ref().map_or(true, |target| TARGETS.contains(target)))
+                    .map(|target| target.map(str::to_owned))
+                    .collect::<Result<BTreeSet<_>>>()?;
+                if !targets.is_empty() {
+                    config.targets = targets;
                 }
                 if let Some(value) = fields.get("without_asking") {
                     config.without_asking =
@@ -68,7 +101,7 @@ impl ChatComputerConfig {
             data_dir.join("chat-computer.json"),
             serde_json::to_vec_pretty(&json!({
                 "enabled": self.enabled,
-                "target": self.target,
+                "targets": self.targets,
                 "without_asking": self.without_asking,
                 "isolated_desktop": self.isolated_desktop,
             }))?,
@@ -149,6 +182,95 @@ pub(crate) fn tool_for_target(target: &str) -> Value {
         actions.insert(0, json!("screenshot"));
     }
     tool
+}
+
+/// One tool for every target the person turned on. With more than one, each
+/// call says which it is for.
+pub(crate) fn tool_for_targets(targets: &[&str]) -> Value {
+    let mut tools = targets.iter().map(|target| tool_for_target(target));
+    let mut tool = tools.next().unwrap_or_default();
+    if targets.len() < 2 {
+        return tool;
+    }
+    let mut actions = Vec::new();
+    let mut properties = tool["function"]["parameters"]["properties"].take();
+    let first = properties["action"]["enum"].take();
+    for (action, more) in std::iter::once((first, Value::Null)).chain(tools.map(|mut tool| {
+        let mut more = tool["function"]["parameters"]["properties"].take();
+        (more["action"]["enum"].take(), more)
+    })) {
+        for action in action.as_array().into_iter().flatten() {
+            if !actions.contains(action) {
+                actions.push(action.clone());
+            }
+        }
+        if let (Some(properties), Value::Object(more)) = (properties.as_object_mut(), more) {
+            for (name, property) in more {
+                properties.entry(name).or_insert(property);
+            }
+        }
+    }
+    properties["action"]["enum"] = json!(actions);
+    let mut limits = String::new();
+    if targets.contains(&"browser") {
+        limits.push_str(" \"visit_url\", \"web_search\" and \"history_back\" work only in \"browser\".");
+    }
+    if targets.contains(&"isolated") {
+        limits.push_str(" \"launch_app\" works only on \"isolated\".");
+    }
+    properties["target"] = json!({
+        "type": "string",
+        "enum": targets,
+        "description": format!("Where to run the action.{limits}")
+    });
+    let places = targets
+        .iter()
+        .map(|target| match *target {
+            "browser" => "\"browser\" is a web browser of your own: use it for anything on the web.",
+            "isolated" => "\"isolated\" is a desktop of your own that starts empty: open apps there with \"launch_app\".",
+            _ => "\"desktop\" is the user's own screen: use it when the task is about their open apps or windows.",
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let function = &mut tool["function"];
+    function["description"] = json!(format!(
+        "Run one action on one target and see its new screen. {places} Each target has its own screen, so take a \"screenshot\" of it before your first action there. Coordinates are [x, y] from 0 to 1000, starting at the top left. Do not retry an action the user declined."
+    ));
+    function["parameters"]["properties"] = properties;
+    function["parameters"]["required"] = json!(["target", "action"]);
+    tool
+}
+
+fn call_arguments(call: &Value) -> Result<Value> {
+    let arguments = call
+        .get("function")
+        .and_then(|function| function.get("arguments"))
+        .or_else(|| call.get("arguments"));
+    match arguments {
+        Some(Value::String(raw)) => serde_json::from_str(raw).context("Invalid tool arguments JSON"),
+        Some(Value::Object(_)) => Ok(arguments.cloned().unwrap_or(Value::Null)),
+        _ => anyhow::bail!("Missing arguments"),
+    }
+}
+
+/// Which of the targets that are on a call is for. `known` is where it was
+/// already about to run.
+pub(crate) fn call_target(
+    call: &Value,
+    targets: &[&'static str],
+    known: Option<&str>,
+) -> Result<&'static str> {
+    let arguments = call_arguments(call)?;
+    let named = known.or_else(|| arguments["target"].as_str());
+    match (named, targets) {
+        (None, [target]) => Ok(target),
+        (None, _) => anyhow::bail!("Missing target. Use one of: {}", targets.join(", ")),
+        (Some(named), _) => targets
+            .iter()
+            .find(|target| **target == named)
+            .copied()
+            .with_context(|| format!("The target \"{named}\" is not turned on. Use one of: {}", targets.join(", "))),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -236,17 +358,7 @@ pub(crate) fn parse_action(call: &Value, target: &str) -> Result<ComputerAction>
         .or_else(|| call["name"].as_str())
         .context("Unknown client tool")?;
     ensure!(name == "computer_use", "Unknown client tool");
-    let arguments = call
-        .get("function")
-        .and_then(|function| function.get("arguments"))
-        .or_else(|| call.get("arguments"));
-    let args: Value = match arguments {
-        Some(Value::String(raw)) => {
-            serde_json::from_str(raw).context("Invalid tool arguments JSON")?
-        }
-        Some(Value::Object(_)) => arguments.cloned().unwrap_or(Value::Null),
-        _ => anyhow::bail!("Missing arguments"),
-    };
+    let args = call_arguments(call)?;
     let kind = args["action"].as_str().context("Missing action")?;
     let tool = tool_for_target(target);
     ensure!(
@@ -435,7 +547,7 @@ mod tests {
         );
         let config = ChatComputerConfig {
             enabled: true,
-            target: "desktop".into(),
+            targets: ["browser".into(), "desktop".into()].into(),
             without_asking: false,
             isolated_desktop: true,
         };
@@ -446,7 +558,13 @@ mod tests {
         assert!(legacy.enabled);
         assert!(!legacy.without_asking);
         assert!(!legacy.isolated_desktop);
-        assert_eq!(legacy.target, "browser");
+        assert_eq!(legacy.targets, ["browser".into()].into());
+        fs::write(
+            dir.path().join("chat-computer.json"),
+            r#"{"enabled":true,"target":"desktop"}"#,
+        )?;
+        let legacy = ChatComputerConfig::load(dir.path())?;
+        assert!(legacy.allows("desktop") && !legacy.allows("browser"));
         fs::write(dir.path().join("chat-computer.json"), "{")?;
         assert!(ChatComputerConfig::load(dir.path()).is_err());
         Ok(())
@@ -464,6 +582,45 @@ mod tests {
         assert!(parameters["properties"]["target"].is_null());
         assert_eq!(parameters["additionalProperties"], false);
         assert!(parameters["properties"]["without_asking"].is_null());
+    }
+
+    #[test]
+    fn targets_turn_on_together_and_the_last_one_turns_computer_use_off() {
+        let config = ChatComputerConfig { enabled: true, ..Default::default() };
+        let both = config.with_target("desktop", true);
+        assert!(both.allows("browser") && both.allows("desktop"));
+        let desktop = both.with_target("browser", false);
+        assert!(desktop.allows("desktop") && !desktop.allows("browser"));
+        let off = desktop.with_target("desktop", false);
+        assert!(!off.enabled);
+        assert_eq!(off.targets, desktop.targets);
+    }
+
+    #[test]
+    fn several_targets_share_one_tool_whose_calls_name_theirs() -> Result<()> {
+        assert_eq!(tool_for_targets(&["desktop"]), tool_for_target("desktop"));
+        let tool = tool_for_targets(&TARGETS);
+        let parameters = &tool["function"]["parameters"];
+        assert_eq!(parameters["required"], json!(["target", "action"]));
+        assert_eq!(parameters["properties"]["target"]["enum"], json!(TARGETS));
+        assert!(parameters["properties"]["command"].is_object());
+        let actions = parameters["properties"]["action"]["enum"].as_array().unwrap();
+        for name in ["screenshot", "left_click", "visit_url", "launch_app"] {
+            assert_eq!(actions.iter().filter(|action| *action == name).count(), 1, "{name}");
+        }
+
+        let call = |args: Value| json!({"function":{"name":"computer_use","arguments":args.to_string()}});
+        let click = call(json!({"target":"desktop","action":"left_click","coordinate":[10,20]}));
+        let both = ["browser", "desktop"];
+        assert_eq!(call_target(&click, &both, None)?, "desktop");
+        assert_eq!(parse_action(&click, "desktop")?, ComputerAction::LeftClick { x: 10., y: 20. });
+        // Never run an action somewhere other than where the model meant it.
+        assert!(call_target(&click, &["browser"], None).is_err());
+        let unnamed = call(json!({"action":"screenshot"}));
+        assert!(call_target(&unnamed, &both, None).is_err());
+        assert_eq!(call_target(&unnamed, &["browser"], None)?, "browser");
+        assert_eq!(call_target(&unnamed, &both, Some("desktop"))?, "desktop");
+        Ok(())
     }
 
     #[test]

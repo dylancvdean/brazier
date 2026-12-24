@@ -1201,9 +1201,86 @@ async fn chat_says_why_a_model_cannot_use_a_computer(cx: &mut TestAppContext) {
                 w.try_find("chat-computer-without-asking").is_some(),
                 available
             );
+            if available {
+                // Targets are independent switches.
+                let targets = |view: &Entity<Desktop>, cx: &App| {
+                    view.read(cx)
+                        .chat_computer
+                        .targets
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                };
+                view.update(cx, |v, cx| {
+                    v.chat_computer = v.chat_computer.with_target("desktop", true);
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                assert!(w.try_find("chat-computer-desktop").is_some());
+                assert_eq!(targets(view, cx), ["browser", "desktop"]);
+                w.click("chat-computer-browser", cx);
+                assert_eq!(targets(view, cx), ["desktop"]);
+                w.click("chat-computer-browser", cx);
+                assert_eq!(targets(view, cx), ["browser", "desktop"]);
+            }
             w.click("chat-computer", cx);
             assert_eq!(view.read(cx).chat_computer.enabled, !available);
         }
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn browser_work_that_ends_leaves_a_desktop_run_going(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let finish = |v: &mut Desktop,
+                      key: &str,
+                      result,
+                      w: &mut Window,
+                      cx: &mut gpui_kit::Context<Desktop>| {
+            let event = Event::OperationFinished(
+                v.connection_generation,
+                1,
+                crate::session::JobKind::Desktop,
+                key.into(),
+                result,
+            );
+            v.receive(event, w, cx);
+        };
+        view.update(cx, |v, _| {
+            v.start(Job::Work(Command::Suggest(
+                "deleted".into(),
+                v.computer.adapter,
+            )));
+            v.start(Job::Work(Command::Desktop(
+                "Close an app".into(),
+                "qwen4".into(),
+                v.computer.adapter,
+                brazier_protocol::computer_types::ComputerPermissionMode::AllowAll,
+            )));
+        });
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Suggest(..)))
+        ));
+        let Ok(Job::Controlled(Command::Desktop(..), mut stop)) = requests.try_recv() else {
+            panic!("expected a desktop run")
+        };
+        view.update(cx, |v, cx| {
+            let error = anyhow::anyhow!("404 Not Found · unknown computer session deleted");
+            finish(v, "work", Err(error), w, cx);
+            assert_eq!(v.page, Page::Control);
+        });
+        // A closed channel would stop the run.
+        assert!(matches!(
+            stop.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        view.update(cx, |v, cx| {
+            finish(v, "desktop", Ok(()), w, cx);
+            assert_eq!(v.page, Page::Computer);
+            assert!(v.foreground_controls.is_none());
+        });
     })
     .await;
 }

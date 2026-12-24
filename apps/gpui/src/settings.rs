@@ -1511,11 +1511,10 @@ impl Desktop {
             Computer => {
                 let chat = &self.chat_computer;
                 let desktop_available = self.chat_desktop_available();
-                let chat_target = chat.target.clone();
                 let agent_on = self.computer.agent_without_asking;
                 let availability = setting_row(
                     "Use a computer in chat",
-                    Some("Chat models can look at and control the target below."),
+                    Some("Chat models can look at and control what you turn on below."),
                         crate::ember::toggle("computer-chat-enabled")
                             .accessibility_label("Use a computer in chat")
                             .checked(chat.enabled)
@@ -1531,65 +1530,38 @@ impl Desktop {
                             })),
                     cx,
                 );
-                let target = setting_row(
-                    "Chat controls",
-                    Some(if desktop_available {
-                        "This Computer uses your own screen, keyboard and mouse."
-                    } else {
-                        "This Computer needs a local macOS or Linux host."
-                    }),
-                    crate::ember::group(cx)
-                    .child(
-                        choice_button("computer-chat-browser", "Browser", chat_target == "browser", cx)
-                            .disabled(self.busy)
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.update_chat_computer(
-                                    crate::domains::computer::chat_hook::ChatComputerConfig {
-                                        target: "browser".into(),
-                                        ..v.chat_computer.clone()
-                                    },
-                                );
+                let targets = [
+                    ("browser", "Browser", "Chat can use a browser of its own, separate from yours.", true),
+                    (
+                        "desktop",
+                        "This Computer",
+                        if desktop_available {
+                            "Chat can use your own screen, keyboard and mouse."
+                        } else {
+                            "Needs a local macOS or Linux host."
+                        },
+                        desktop_available,
+                    ),
+                    ("isolated", "Isolated Desktop", "Chat can use the desktop set up below.", true),
+                ]
+                .into_iter()
+                .filter(|(target, ..)| *target != "isolated" || self.chat_isolated_available())
+                .map(|(target, label, detail, available)| {
+                    setting_row(
+                        label,
+                        Some(detail),
+                        crate::ember::toggle(format!("computer-chat-{target}"))
+                            .accessibility_label(label)
+                            .checked(chat.targets.contains(target))
+                            .disabled(self.busy || !chat.enabled || !available)
+                            .on_change(cx.listener(move |v, on, _, cx| {
+                                v.update_chat_computer(v.chat_computer.with_target(target, *on));
                                 cx.notify();
                             })),
+                        cx,
                     )
-                    .child(
-                        choice_button(
-                            "computer-chat-desktop",
-                            "This Computer",
-                            chat_target == "desktop",
-                            cx,
-                        )
-                        .disabled(self.busy || !desktop_available)
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.update_chat_computer(
-                                crate::domains::computer::chat_hook::ChatComputerConfig {
-                                    target: "desktop".into(),
-                                    ..v.chat_computer.clone()
-                                },
-                            );
-                            cx.notify();
-                        })),
-                    )
-                    .when(self.chat_isolated_available(), |group| group.child(
-                        choice_button(
-                            "computer-chat-isolated",
-                            "Isolated Desktop",
-                            chat_target == "isolated",
-                            cx,
-                        )
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.update_chat_computer(
-                                crate::domains::computer::chat_hook::ChatComputerConfig {
-                                    target: "isolated".into(),
-                                    ..v.chat_computer.clone()
-                                },
-                            );
-                            cx.notify();
-                        })),
-                    )),
-                    cx,
-                );
+                })
+                .collect::<Vec<_>>();
                 let isolated = (cfg!(target_os = "linux") && desktop_available).then(|| {
                     setting_row(
                         "Isolated desktop (experimental)",
@@ -1601,8 +1573,11 @@ impl Desktop {
                             .on_change(cx.listener(|v, on, _, cx| {
                                 let mut config = v.chat_computer.clone();
                                 config.isolated_desktop = *on;
-                                if !*on && config.target == "isolated" {
-                                    config.target = "browser".into();
+                                if !*on {
+                                    config.targets.remove("isolated");
+                                    if config.targets.is_empty() {
+                                        config.targets.insert("browser".into());
+                                    }
                                 }
                                 v.update_chat_computer(config);
                                 cx.notify();
@@ -1617,7 +1592,7 @@ impl Desktop {
                     settings_card(cx)
                         .child(card_heading("Chat and agent computer use"))
                         .child(availability)
-                        .child(target)
+                        .children(targets)
                         .children(isolated)
                         .child(setting_row(
                             "Chat acts without asking",

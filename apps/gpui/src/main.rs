@@ -327,7 +327,8 @@ struct Desktop {
     pending_chat_jobs: std::collections::HashMap<String, PendingChatJob>,
     turn_coordinator_key: Option<String>,
     agent_correlations: std::collections::HashMap<(String, String), String>,
-    controls: std::collections::HashMap<session::JobKind, Vec<UnboundedSender<Job>>>,
+    /// How to stop each running job, with its operation key.
+    controls: std::collections::HashMap<session::JobKind, Vec<(String, UnboundedSender<Job>)>>,
     download_in_flight: usize,
     downloads: Vec<Value>,
     download_tracker: domains::models::downloads::DownloadTracker,
@@ -3445,7 +3446,7 @@ impl Desktop {
                 return;
             }
             if let Job::Send { options, .. } | Job::Regenerate { options, .. } = &job {
-                self.chat_computer_active |= options.chat_computer.is_some();
+                self.chat_computer_active |= !options.chat_computer.is_empty();
             }
             self.picker = None;
             self.confirm_delete = false;
@@ -3654,6 +3655,7 @@ impl Desktop {
         }
         .into();
         let kind = job.kind();
+        let key = job.operation_key();
         let exclusive = job.is_exclusive();
         let starts_generation = matches!(&job, Job::Work(Command::Generate(..)));
         let model_operation = match &job {
@@ -3674,7 +3676,10 @@ impl Desktop {
                 | Command::Voice(domains::voice::types::VoiceAction::Start(_))),
             ) => {
                 let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-                self.controls.entry(kind).or_default().push(tx.clone());
+                self.controls
+                    .entry(kind)
+                    .or_default()
+                    .push((key.clone(), tx.clone()));
                 self.foreground_controls = Some(tx);
                 Job::Controlled(action, rx)
             }
@@ -3707,10 +3712,7 @@ impl Desktop {
             }
         }
         if !sent {
-            self.controls.remove(&kind);
-            if self.controls.is_empty() {
-                self.foreground_controls = None;
-            }
+            self.release_control(kind, &key);
             self.voice_live = false;
             self.voice.on_done();
             self.dictating = false;
@@ -3729,6 +3731,26 @@ impl Desktop {
             _ => String::new(),
         };
         self.start_turn_with_id(id, job, chat, None, self.chat_revision);
+    }
+
+    /// Forget how to stop a job that ended. Dropping a control stops its job, so
+    /// those of other jobs of the same kind must stay.
+    fn release_control(&mut self, kind: session::JobKind, key: &str) {
+        if let Some(targets) = self.controls.get_mut(&kind) {
+            targets.retain(|(running, _)| running != key);
+            if targets.is_empty() {
+                self.controls.remove(&kind);
+            }
+        }
+        self.foreground_controls = self.any_control();
+    }
+
+    fn any_control(&self) -> Option<UnboundedSender<Job>> {
+        self.controls
+            .values()
+            .flatten()
+            .next()
+            .map(|(_, target)| target.clone())
     }
 
     fn foreground_control(&self, job: Job) {
@@ -3756,7 +3778,7 @@ impl Desktop {
         if simple.is_some() {
             for kind in &target_kinds {
                 if let Some(targets) = self.controls.get(kind) {
-                    for target in targets {
+                    for (_, target) in targets {
                         if let Some(copy) = copy(&job) {
                             let _ = target.send(copy);
                             sent = true;
@@ -3776,18 +3798,13 @@ impl Desktop {
     fn cancel_control(&mut self, kind: session::JobKind) {
         let mut sent = false;
         if let Some(targets) = self.controls.remove(&kind) {
-            for target in targets {
+            for (_, target) in targets {
                 let _ = target.send(Job::Stop);
                 sent = true;
             }
         }
         if !self.controls.is_empty() {
-            self.foreground_controls = self
-                .controls
-                .values()
-                .flat_map(|targets| targets.iter())
-                .next()
-                .cloned();
+            self.foreground_controls = self.any_control();
             return;
         }
         if sent {
@@ -3819,7 +3836,7 @@ impl Desktop {
     #[allow(dead_code)]
     fn cancel_foreground(&mut self) {
         for targets in self.controls.values() {
-            for target in targets {
+            for (_, target) in targets {
                 let _ = target.send(Job::Stop);
             }
         }
@@ -3867,13 +3884,7 @@ impl Desktop {
                 | JobKind::Media
                 | JobKind::Desktop
         ) {
-            self.controls.remove(&kind);
-            self.foreground_controls = self
-                .controls
-                .values()
-                .flat_map(|targets| targets.iter())
-                .next()
-                .cloned();
+            self.release_control(kind, &key);
         }
         if kind == JobKind::Download {
             self.download_in_flight = self.download_in_flight.saturating_sub(1);
@@ -3996,18 +4007,22 @@ impl Desktop {
             }
             JobKind::Desktop => {
                 self.desktop_in_flight = self.desktop_in_flight.saturating_sub(1);
-                self.decision = None;
-                let was_control = self.page == Page::Control;
-                if was_control {
-                    self.page = Page::Computer;
-                    self.panel = Value::Null;
-                }
-                if self
-                    .preview
-                    .as_ref()
-                    .is_some_and(|(key, _)| key == "desktop")
-                {
-                    self.preview = None;
+                // Work on a browser session can end while the desktop is in use.
+                let desktop_ended = key == "desktop";
+                let was_control = desktop_ended && self.page == Page::Control;
+                if desktop_ended {
+                    self.decision = None;
+                    if was_control {
+                        self.page = Page::Computer;
+                        self.panel = Value::Null;
+                    }
+                    if self
+                        .preview
+                        .as_ref()
+                        .is_some_and(|(key, _)| key == "desktop")
+                    {
+                        self.preview = None;
+                    }
                 }
                 if failed || was_control {
                     self.computer.auto_session = None;

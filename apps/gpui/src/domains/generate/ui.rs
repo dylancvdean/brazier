@@ -127,7 +127,7 @@ impl Desktop {
         self.generation.error = None;
         let mut sent = false;
         if let Some(targets) = self.controls.get(&session::JobKind::Generate) {
-            for target in targets {
+            for (_, target) in targets {
                 if target.send(Job::Stop).is_ok() {
                     sent = true;
                 }

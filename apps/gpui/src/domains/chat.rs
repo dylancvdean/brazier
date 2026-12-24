@@ -3,7 +3,7 @@ pub(crate) mod requests;
 pub(crate) mod rich_text;
 
 use crate::panels::{entries, form};
-use crate::domains::computer::chat_hook::{ChatComputerConfig, ChatComputerDecision, can_use_desktop_target};
+use crate::domains::computer::chat_hook::{ChatComputerConfig, ChatComputerDecision, TARGETS, can_use_desktop_target};
 use crate::shell::Picker;
 use crate::workspace::Action as A;
 use crate::*;
@@ -181,28 +181,31 @@ impl Desktop {
         if !self.supports_chat_tools() {
             options.memory = false;
         }
-        options.chat_computer = self.chat_computer_target();
+        options.chat_computer = self.chat_computer_targets();
         options.chat_computer_grants = self.chat_computer_grants.clone();
         options
     }
 
-    fn chat_computer_target(&self) -> Option<&'static str> {
+    fn chat_computer_targets(&self) -> Vec<&'static str> {
         if !self.chat_computer_available() {
-            return None;
+            return Vec::new();
         }
-        self.configured_chat_computer_target()
+        self.configured_chat_computer_targets()
     }
 
-    pub(crate) fn configured_chat_computer_target(&self) -> Option<&'static str> {
-        if !self.chat_computer.enabled || cfg!(windows) {
-            return None;
+    pub(crate) fn configured_chat_computer_targets(&self) -> Vec<&'static str> {
+        if cfg!(windows) {
+            return Vec::new();
         }
-        match self.chat_computer.target.as_str() {
-            "browser" => Some("browser"),
-            "desktop" if self.chat_desktop_available() => Some("desktop"),
-            "isolated" if self.chat_isolated_available() => Some("isolated"),
-            _ => None,
-        }
+        TARGETS
+            .into_iter()
+            .filter(|target| self.chat_computer.allows(target))
+            .filter(|target| match *target {
+                "desktop" => self.chat_desktop_available(),
+                "isolated" => self.chat_isolated_available(),
+                _ => true,
+            })
+            .collect()
     }
 
     pub(crate) fn chat_desktop_available(&self) -> bool {
@@ -225,7 +228,7 @@ impl Desktop {
             self.status = format!("{error:#}");
             return;
         }
-        if !config.enabled || config.target != self.chat_computer.target {
+        if !config.enabled || config.targets != self.chat_computer.targets {
             self.close_chat_computer();
         }
         self.chat_computer = config;
@@ -240,10 +243,11 @@ impl Desktop {
     }
 
     pub(crate) fn interrupted_chat_computer(&self, chat: &str) -> bool {
-        let Some(target) = self.configured_chat_computer_target() else { return false; };
+        let targets = self.configured_chat_computer_targets();
+        if targets.is_empty() { return false; }
         session::approval_journal(&self.preference_scope, chat)
             .and_then(|journal| journal.load())
-            .is_ok_and(|approval| approval.is_some_and(|approval| approval.target == target))
+            .is_ok_and(|approval| approval.is_some_and(|approval| targets.contains(&approval.target.as_str())))
     }
 
     pub(crate) fn resume_chat_computer(&mut self) {
@@ -253,7 +257,7 @@ impl Desktop {
             return;
         }
         let mut options = self.chat_turn_options();
-        options.chat_computer = self.configured_chat_computer_target();
+        options.chat_computer = self.configured_chat_computer_targets();
         self.start_turn(Job::ResumeComputer(self.chat.clone(), options));
         if self.streaming {
             self.streaming_chat = self.chat.clone();
@@ -1280,7 +1284,7 @@ impl Desktop {
         let weak = cx.weak_entity();
         let tools = self.options.tools.len()
             + usize::from(self.options.memory && !private && self.supports_chat_tools())
-            + usize::from(self.chat_computer_target().is_some());
+            + self.chat_computer_targets().len().min(1);
         let bar = row()
             .gap_2()
             .w_full()
@@ -2373,24 +2377,21 @@ impl Desktop {
                         cx.notify();
                     })))
                 .child(hint(if available {
-                    "Let the model use a browser or this computer. You review its actions in Chat."
+                    "Let the model use its own browser, this computer or both. You review its actions in Chat."
                 } else {
                     NEEDS_VISION
                 }, cx))
                 .when(enabled, |settings| {
-                    settings.child(row().gap(px(space::XS)).children(
+                    settings.child(row().gap(px(space::MD)).flex_wrap().children(
                         [("browser", "Browser"), ("desktop", "This Computer")].into_iter()
                             .chain(self.chat_isolated_available().then_some(("isolated", "Isolated Desktop")))
                             .map(|(target, label)| {
-                                let selected = self.chat_computer.target == target;
-                                control(target, label, selected, cx)
-                                    .toggled(selected)
+                                crate::ember::toggle(format!("chat-computer-{target}"))
+                                    .label(label)
+                                    .checked(self.chat_computer.targets.contains(target))
                                     .disabled(self.busy || (target == "desktop" && !desktop_available))
-                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                        v.update_chat_computer(ChatComputerConfig {
-                                            target: target.into(),
-                                            ..v.chat_computer.clone()
-                                        });
+                                    .on_change(cx.listener(move |v, on, _, cx| {
+                                        v.update_chat_computer(v.chat_computer.with_target(target, *on));
                                         cx.notify();
                                     }))
                             }),
