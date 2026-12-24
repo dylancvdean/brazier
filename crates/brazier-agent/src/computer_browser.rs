@@ -1740,7 +1740,9 @@ mod tests {
                     let body = if path.starts_with("/found") {
                         format!("<!doctype html><title>{path}</title>")
                     } else {
-                        r#"<!doctype html><title>start</title><style>*{position:absolute;margin:0}</style><form action=/found><input name=q style='left:10px;top:10px;width:300px' oninput='document.title="typed:"+this.value'></form><a href=/found?tab target=_blank style='left:10px;top:60px'>open in a new tab</a>"#.to_owned()
+                        // Going back may show the page as it was left or load it
+                        // again, which restores the field without an input event.
+                        r#"<!doctype html><title>start</title><style>*{position:absolute;margin:0}</style><body onpageshow='let q=document.forms[0].q;if(q.value)q.oninput()'><form action=/found><input name=q style='left:10px;top:10px;width:300px' oninput='document.title="typed:"+this.value'></form><a href=/found?tab target=_blank style='left:10px;top:60px'>open in a new tab</a>"#.to_owned()
                     };
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
