@@ -189,7 +189,7 @@ fn profile_field_help(key: &str) -> Option<String> {
             "On by default in Agent mode: reserves a generation slot per subagent plus one for continuous batching. Uses more KV memory; turn off to share one slot."
         }
         "mtp" => {
-            "Auto-detected for MTP GGUFs. Works alongside parallel subagents; cannot combine with image projectors."
+            "Auto-detected for MTP GGUFs. Works alongside parallel subagents and image projectors."
         }
         "mtp_draft_tokens" => {
             "Tokens the model predicts ahead per step. Blank adapts automatically to the active agent slot count."

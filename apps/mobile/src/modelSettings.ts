@@ -150,7 +150,7 @@ function textGroups({ engine, defaults }: FieldContext): FieldGroup[] {
         number('threads', 'Threads', { min: 1 }),
         { ...toggle('flash_attention', 'Flash attention'), defaultLabel: `Default · ${settings?.flash_attention ?? 'auto'}` },
         toggle('mtp', 'MTP speculative decoding',
-          'Auto-detected for MTP GGUFs. Works alongside parallel subagents; cannot combine with image projectors.'),
+          'Auto-detected for MTP GGUFs. Works alongside parallel subagents and image projectors.'),
         number('mtp_draft_tokens', 'MTP draft tokens', { min: 1, max: 6,
           hint: 'How many tokens the model predicts ahead. Leave blank to adapt automatically to the active agent count.' }),
         { type: 'draft', key: 'speculative_draft_model', label: 'Draft model',

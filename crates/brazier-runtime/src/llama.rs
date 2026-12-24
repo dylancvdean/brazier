@@ -2629,9 +2629,7 @@ impl LlamaServer {
         }
         let mtp = mtp_enabled(profile, Some(model_path)) && speculative_draft.is_none();
         let projector_path = projector_for_profile(profile, model_path);
-        if let Some(projector) = &projector_path
-            && !mtp
-        {
+        if let Some(projector) = &projector_path {
             anyhow::ensure!(
                 projector.is_file(),
                 "The vision projector chosen for this model is missing: {}. Choose another one in the model's settings.",
@@ -4591,6 +4589,46 @@ mod tests {
         assert_eq!(
             chosen(Some("mmproj-F32.gguf")),
             Some(dir.path().join("mmproj-F32.gguf"))
+        );
+    }
+
+    /// A GGUF with a built-in MTP head must still be given its projector, or
+    /// the library offers images that llama-server then refuses.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_mtp_model_still_loads_its_projector() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("Vision-27B-Q2_0-mtp.gguf");
+        let projector = dir.path().join("Vision-27B-mmproj-Q8_0.gguf");
+        std::fs::write(&model, b"gguf").unwrap();
+        std::fs::write(&projector, b"gguf").unwrap();
+        let log = dir.path().join("args.log");
+        let server = dir.path().join("llama-server");
+        std::fs::write(
+            &server,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 1\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = LlamaServer::start(&server, &model, &RuntimeSettings::default(), false).await;
+        assert!(started.is_err());
+        let args = std::fs::read_to_string(&log).unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--spec-type", "draft-mtp"]),
+            "{args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--mmproj", projector.to_str().unwrap()]),
+            "{args:?}"
         );
     }
 
