@@ -150,7 +150,7 @@ fn valid_repository(repository: &str) -> bool {
         && !repository.chars().any(char::is_control)
 }
 
-fn valid_revision(revision: &str) -> bool {
+pub(crate) fn valid_revision(revision: &str) -> bool {
     revision.is_empty()
         || (revision.len() <= 200
             && !revision.starts_with('-')

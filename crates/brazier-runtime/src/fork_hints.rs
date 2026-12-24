@@ -17,6 +17,9 @@ pub struct RuntimeForkHint {
     pub repository: String,
     pub trusted: bool,
     pub summary: String,
+    /// Commit or branch the documentation says to build, when it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +111,64 @@ pub fn extract_github_urls(text: &str) -> Vec<String> {
     urls
 }
 
+/// The commit or branch a README says to build `repository` at.
+///
+/// A fork's default branch is often plain upstream, so building it would not
+/// add the model support the README links it for. A commit checked out after
+/// the clone is the most exact, then the cloned branch, then a `/tree/` link.
+fn documented_revision(text: &str, repository: &str) -> Option<String> {
+    let clean = |revision: &str| {
+        let revision = revision.trim_matches(|ch| matches!(ch, '"' | '\'' | '`' | ',' | ';' | ')'));
+        (!revision.is_empty() && build_recipe::valid_revision(revision))
+            .then(|| revision.to_owned())
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let (mut branch, mut linked) = (None, None);
+    for (index, line) in lines.iter().enumerate() {
+        let Some(url) = extract_github_urls(line)
+            .into_iter()
+            .find(|url| normalize_github_repo_url(url).as_deref() == Some(repository))
+        else {
+            continue;
+        };
+        if linked.is_none() {
+            linked = ["/tree/", "/commit/"]
+                .iter()
+                .find_map(|marker| url.split_once(marker))
+                .and_then(|(_, revision)| clean(revision.split(['?', '#']).next()?));
+        }
+        if !line.contains("git clone") {
+            continue;
+        }
+        let checkout = lines[index..]
+            .iter()
+            .take_while(|line| !line.trim_start().starts_with("```"))
+            .enumerate()
+            // A second clone starts on another repository.
+            .take_while(|(offset, line)| *offset == 0 || !line.contains("git clone"))
+            .find_map(|(_, line)| {
+                let (_, args) = line
+                    .split_once("git checkout ")
+                    .or_else(|| line.split_once("git switch "))?;
+                clean(args.split_whitespace().find(|arg| !arg.starts_with('-'))?)
+            });
+        if checkout.is_some() {
+            return checkout;
+        }
+        if branch.is_none() {
+            let mut args = line.split_whitespace();
+            while let Some(arg) = args.next() {
+                if matches!(arg, "--branch" | "-b") {
+                    branch = args.next().and_then(clean);
+                } else if let Some(name) = arg.strip_prefix("--branch=") {
+                    branch = clean(name);
+                }
+            }
+        }
+    }
+    branch.or(linked)
+}
+
 /// Scan documentation text for links to non-official forks of supported runtimes.
 pub fn runtime_fork_hints_from_text(text: &str) -> Vec<RuntimeForkHint> {
     let mut hints = Vec::new();
@@ -136,6 +197,7 @@ pub fn runtime_fork_hints_from_text(text: &str) -> Vec<RuntimeForkHint> {
                 repository: repository.clone(),
                 trusted: false,
                 summary: format!("README links a custom {} fork", recipe.display_name),
+                revision: documented_revision(text, &repository),
             });
         }
     }
@@ -265,6 +327,40 @@ mod tests {
         assert_eq!(hints[0].engine, "llama.cpp");
         assert_eq!(hints[0].repository, "https://github.com/example/llama.cpp");
         assert!(!hints[0].trusted);
+    }
+
+    #[test]
+    fn fork_hints_carry_the_revision_the_readme_builds() {
+        let revision = |text: &str| runtime_fork_hints_from_text(text)[0].revision.clone();
+        let pinned = "Support is in https://github.com/ggml-org/llama.cpp/pull/32766.\n\
+            ```shell\n\
+            git clone --branch academia https://github.com/acme/llama.cpp.git llama.cpp-dory\n\
+            cd llama.cpp-dory\n\
+            git checkout --detach c7a2009584dc\n\
+            ```\n";
+        assert_eq!(revision(pinned).as_deref(), Some("c7a2009584dc"));
+        assert_eq!(
+            revision("git clone -b academia https://github.com/acme/llama.cpp").as_deref(),
+            Some("academia")
+        );
+        assert_eq!(
+            revision("Use [the fork](https://github.com/acme/llama.cpp/tree/feat/dory).")
+                .as_deref(),
+            Some("feat/dory")
+        );
+        assert_eq!(revision("See https://github.com/acme/llama.cpp"), None);
+        // Another repository's checkout, and a placeholder, are not this fork's.
+        assert_eq!(
+            revision(
+                "git clone https://github.com/acme/llama.cpp\n\
+                 git clone https://github.com/other/tool\ngit checkout v2"
+            ),
+            None
+        );
+        assert_eq!(
+            revision("git clone https://github.com/acme/llama.cpp\ngit checkout <commit>"),
+            None
+        );
     }
 
     #[test]

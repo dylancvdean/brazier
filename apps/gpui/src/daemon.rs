@@ -297,14 +297,43 @@ pub async fn checked(request: RequestBuilder) -> Result<Response> {
     let status = response.status();
     if !status.is_success() {
         let body = response.json::<Value>().await.unwrap_or_default();
-        bail!(
-            "{status} · {}",
-            body["error"]["message"]
-                .as_str()
-                .unwrap_or("Request failed")
-        )
+        let message = body["error"]["message"]
+            .as_str()
+            .unwrap_or("Request failed");
+        return Err(host_error(format!("{status} · {message}"), &body));
     }
     Ok(response)
+}
+
+/// A model the host could not load, with the runtime forks its README links.
+#[derive(Debug)]
+pub struct NeedsFork {
+    message: String,
+    pub forks: Vec<Value>,
+}
+
+impl std::fmt::Display for NeedsFork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NeedsFork {}
+
+/// The error a host reported in `body`, keeping any forks it suggested.
+pub fn host_error(message: String, body: &Value) -> anyhow::Error {
+    match body["brazier"]["fork_hints"].as_array() {
+        Some(forks) if !forks.is_empty() => NeedsFork {
+            // The same forks spelled out as text; the app has a button instead.
+            message: message
+                .split_once("\n\nThe model README links custom runtime forks:")
+                .map_or(message.as_str(), |(cause, _)| cause)
+                .to_owned(),
+            forks: forks.clone(),
+        }
+        .into(),
+        _ => anyhow::Error::msg(message),
+    }
 }
 
 #[cfg(test)]

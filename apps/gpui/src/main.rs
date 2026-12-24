@@ -400,7 +400,7 @@ struct Desktop {
     slash_index: usize,
     slash_dismissed: bool,
     chat_settings: inference::ChatSettingsState,
-    model_error: Option<String>,
+    model_error: Option<domains::chat::ModelFailure>,
     models_loaded: bool,
     hardware: Value,
     rename_chat: Entity<InputState>,
@@ -3994,11 +3994,10 @@ impl Desktop {
                         self.model_error = None;
                         self.apply_loaded_model(&destination, id);
                     } else {
-                        self.model_error = Some(
-                            error_text
-                                .clone()
-                                .unwrap_or_else(|| "The model could not be loaded.".into()),
-                        );
+                        self.model_error = result
+                            .as_ref()
+                            .err()
+                            .map(|error| domains::chat::ModelFailure::new(id, error));
                         self.refresh_residency(cx);
                     }
                 } else if result.is_ok() {
@@ -5114,6 +5113,7 @@ impl Desktop {
                 self.manage.build_hints.clear();
                 self.manage.build_id = None;
                 self.manage.build_trusted = false;
+                self.manage.build_model = None;
                 self.manage.build_error_plan = None;
                 self.tools_request = false;
                 self.desktop_in_flight = 0;
@@ -6114,6 +6114,19 @@ impl Desktop {
                 }
                 if let Some(error) = error_text.as_ref() {
                     self.status = format!("Chat stream failed: {error}");
+                    // The banner then offers the fork, so the composer's own
+                    // error only has to say what went wrong.
+                    let failure = result
+                        .as_ref()
+                        .err()
+                        .filter(|error| error.is::<daemon::NeedsFork>())
+                        .map(|error| domains::chat::ModelFailure::new(self.model.clone(), error));
+                    let summary = failure.as_ref().map(|failure| failure.summary());
+                    let error = summary.as_ref().unwrap_or(error);
+                    if let Some(failure) = failure {
+                        self.status = failure.message.clone();
+                        self.model_error = Some(failure);
+                    }
                     if let Some(pending) = self.pending_send.take() {
                         let matches_chat = pending.chat == chat_id
                             || pending.chat.is_empty()
@@ -6780,6 +6793,7 @@ impl Render for Desktop {
             && !self.status.is_empty()
             && !chat_progress
             && !brief_wait
+            && !(self.model_failure_in_page() && self.model_failure_is_status())
         {
             let raw = self.status.clone();
             let status_role = if notice_kind_for_text(&raw) == NoticeKind::Error {

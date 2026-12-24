@@ -6721,7 +6721,7 @@ async fn attach_model_projector(
 
 async fn model_bindings_list(State(state): State<AppState>) -> Json<Value> {
     let bindings = reconcile_model_bindings(&state).await;
-    Json(json!({ "bindings": bindings.bindings }))
+    Json(json!({ "bindings": bindings.bindings, "defaults": bindings.defaults }))
 }
 
 async fn reconcile_model_bindings(state: &AppState) -> model_bindings::ModelRuntimeBindings {
@@ -6753,15 +6753,13 @@ async fn update_model_binding(
     Json(request): Json<UpdateModelBindingRequest>,
 ) -> ApiResult<Json<Value>> {
     let bindings = if let Some(runtime_id) = request.runtime_id.filter(|id| !id.is_empty()) {
-        state
+        let bindings = state
             .runtime
-            .activate_runtime_by_id(&runtime_id)
+            .pair_model(&request.model_id, &runtime_id)
             .await
             .map_err(ApiError::bad_request)?;
         state.invalidate_runtimes_cache().await;
-        model_bindings::set_binding(&state.data_dir, &request.model_id, &runtime_id)
-            .await
-            .map_err(ApiError::internal)?
+        bindings
     } else {
         model_bindings::clear_binding(&state.data_dir, &request.model_id)
             .await
@@ -10515,11 +10513,49 @@ async fn activate_newly_built_runtime(state: &AppState, binary: &std::path::Path
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct BuildRuntimeQuery {
+    #[serde(default)]
+    stream: bool,
+    /// Assign the finished build to this model alone, instead of making it the
+    /// default for every model.
+    #[serde(default)]
+    model_id: Option<String>,
+}
+
+/// Put a finished build to use: for one model, or for all of them.
+async fn adopt_built_runtime(
+    state: &AppState,
+    binary: &std::path::Path,
+    model_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let Some(model_id) = model_id else {
+        activate_newly_built_runtime(state, binary).await;
+        return Ok(());
+    };
+    let active = state.runtime.active_runtimes().await;
+    let entry = runtimes::list(&state.data_dir, &active, None, false)
+        .into_iter()
+        .find(|entry| entry.path == binary.display().to_string())
+        .ok_or_else(|| anyhow::anyhow!("the build finished but is not in the runtime list"))?;
+    // The next load switches to it. Switching now would stop whatever model is
+    // running, which may have nothing to do with this build.
+    model_bindings::set_binding(&state.data_dir, model_id, &entry.id).await?;
+    Ok(())
+}
+
 async fn build_runtime(
     State(state): State<AppState>,
-    Query(query): Query<StreamQuery>,
+    Query(query): Query<BuildRuntimeQuery>,
     Json(request): Json<builds::BuildRequest>,
 ) -> Response {
+    let model_id = query.model_id.filter(|id| !id.is_empty());
+    if let Some(model_id) = &model_id
+        && runtimes::engine_for_model_id(model_id) != Some(request.engine.as_str())
+    {
+        return ApiError::bad_request(format!("`{model_id}` does not run on {}", request.engine))
+            .into_response();
+    }
     if !query.stream {
         return match builds::run_build_with_progress(
             &state.data_dir,
@@ -10531,7 +10567,10 @@ async fn build_runtime(
         {
             Ok(binary) => {
                 state.invalidate_runtimes_cache().await;
-                activate_newly_built_runtime(&state, &binary).await;
+                if let Err(error) = adopt_built_runtime(&state, &binary, model_id.as_deref()).await
+                {
+                    return ApiError::internal(error).into_response();
+                }
                 (
                     StatusCode::OK,
                     Json(json!({
@@ -10663,16 +10702,30 @@ async fn build_runtime(
                     return;
                 }
                 cache_state.invalidate_runtimes_cache().await;
-                activate_newly_built_runtime(&cache_state, &binary).await;
-                push_progress(
-                    &tx,
-                    terminal_rx.await.unwrap_or_else(|_| {
-                        ProgressEvent::done(json!({
-                            "binary": binary.display().to_string(),
-                            "status": "ready"
-                        }))
-                    }),
-                );
+                if let Err(error) =
+                    adopt_built_runtime(&cache_state, &binary, model_id.as_deref()).await
+                {
+                    push_progress(
+                        &tx,
+                        ProgressEvent::error(format!(
+                            "The build finished but could not be assigned to the model: {error}"
+                        )),
+                    );
+                    return;
+                }
+                let mut done = terminal_rx.await.unwrap_or_else(|_| {
+                    ProgressEvent::done(json!({
+                        "binary": binary.display().to_string(),
+                        "status": "ready"
+                    }))
+                });
+                // Tells the client this host assigned it; older ones do not.
+                if let Some(model_id) = model_id
+                    && let Some(Value::Object(result)) = &mut done.result
+                {
+                    result.insert("model_id".to_owned(), json!(model_id));
+                }
+                push_progress(&tx, done);
             }
             Err(report) => {
                 let _ = db.fail_download_job(&job_id, &report.message).await;
@@ -19250,6 +19303,46 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{imported}");
+    }
+
+    #[tokio::test]
+    async fn a_build_for_one_model_is_assigned_without_becoming_the_default() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let root = builds::builds_root(dir.path(), runtimes::ENGINE).join("fork-1");
+        let binary = root.join("install/bin").join(llama::binary_name());
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, b"").unwrap();
+        std::fs::write(
+            root.join("build.json"),
+            serde_json::to_vec(&json!({
+                "engine": runtimes::ENGINE,
+                "repository": "https://github.com/acme/llama.cpp",
+                "revision": "academia",
+                "target": "cpu",
+                "created_at": "1",
+                "binary": binary.display().to_string(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        adopt_built_runtime(&state, &binary, Some("gguf:acme/dory.gguf"))
+            .await
+            .unwrap();
+        let bindings = model_bindings::load(dir.path());
+        assert_eq!(bindings.get("gguf:acme/dory.gguf"), Some("source-fork-1"));
+        assert_ne!(state.runtime.active_runtimes().await.llama, Some(binary));
+
+        // A model of another engine is refused before anything is built.
+        let (status, _) = json_request(
+            &router(state),
+            "POST",
+            "/api/v1/runtimes/build?stream=true&model_id=mlx:acme/dory",
+            json!({"engine": runtimes::ENGINE, "repository": "https://github.com/acme/llama.cpp", "revision": "main"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

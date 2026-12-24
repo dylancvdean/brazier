@@ -1727,16 +1727,76 @@ impl Runtime {
         }
     }
 
-    /// Activate a runtime inventory entry into the slot its engine belongs to.
+    /// Activate a runtime inventory entry. This makes it the default for every model without a pairing of its own.
+    pub async fn activate_runtime_entry(
+        &self,
+        entry: &runtimes::RuntimeEntry,
+    ) -> anyhow::Result<PathBuf> {
+        let path = self.switch_runtime(entry).await?;
+        self.forget_default_runtime(&entry.engine).await;
+        Ok(path)
+    }
+
+    /// Switch to the runtime a model is paired with, remembering the default.
+    async fn activate_for_model(
+        &self,
+        entry: &runtimes::RuntimeEntry,
+        entries: &[runtimes::RuntimeEntry],
+    ) -> anyhow::Result<()> {
+        let default = entries
+            .iter()
+            .find(|other| other.engine == entry.engine && other.active)
+            .filter(|other| other.id != entry.id)
+            .map(|other| other.id.clone());
+        self.switch_runtime(entry).await?;
+        if let Some(default) = default {
+            let mut bindings = model_bindings::load(&self.data_dir);
+            if !bindings.defaults.contains_key(&entry.engine) {
+                bindings.defaults.insert(entry.engine.clone(), default);
+                model_bindings::save(&self.data_dir, &bindings).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn forget_default_runtime(&self, engine: &str) {
+        let mut bindings = model_bindings::load(&self.data_dir);
+        if bindings.defaults.remove(engine).is_some()
+            && let Err(error) = model_bindings::save(&self.data_dir, &bindings).await
+        {
+            tracing::warn!(engine, %error, "could not clear the remembered default runtime");
+        }
+    }
+
+    /// Undo a paired model's switch before a model without a pairing runs.
+    async fn restore_default_runtime(&self, model_id: &str) {
+        let Some(engine) = runtimes::engine_for_model_id(model_id) else {
+            return;
+        };
+        let bindings = model_bindings::load(&self.data_dir);
+        let Some(default) = bindings.defaults.get(engine) else {
+            return;
+        };
+        let path_env = std::env::var("PATH").ok();
+        let active = self.active_runtimes().await;
+        let entries = runtimes::list(&self.data_dir, &active, path_env.as_deref(), false);
+        if let Some(entry) = entries.iter().find(|entry| entry.id == *default)
+            && !entry.active
+            && let Err(error) = self.switch_runtime(entry).await
+        {
+            tracing::warn!(model_id, runtime_id = %entry.id, %error, "could not restore the default runtime");
+            return;
+        }
+        self.forget_default_runtime(engine).await;
+    }
+
+    /// Put a runtime into the slot its engine belongs to.
     ///
     /// The only dispatch point: an entry's engine decides which slot it fills,
     /// and an engine with no slot is refused rather than falling through. A
     /// missing arm here previously pinned a voice virtualenv interpreter as the
     /// llama-server binary, which then failed on the next chat request.
-    pub async fn activate_runtime_entry(
-        &self,
-        entry: &runtimes::RuntimeEntry,
-    ) -> anyhow::Result<PathBuf> {
+    async fn switch_runtime(&self, entry: &runtimes::RuntimeEntry) -> anyhow::Result<PathBuf> {
         let path = PathBuf::from(&entry.path);
         if entry.target.as_deref() == Some(RuntimeTarget::Rocm.as_str()) {
             self.verify_rocm_target(&path)?;
@@ -1755,19 +1815,22 @@ impl Runtime {
         }
     }
 
-    /// Activate a runtime by inventory id (used for per-model bindings).
-    pub async fn activate_runtime_by_id(&self, runtime_id: &str) -> anyhow::Result<()> {
+    /// Pair a model with a runtime and switch to it now. Models without a
+    /// pairing keep the default they had.
+    pub async fn pair_model(
+        &self,
+        model_id: &str,
+        runtime_id: &str,
+    ) -> anyhow::Result<model_bindings::ModelRuntimeBindings> {
         let path_env = std::env::var("PATH").ok();
         let active = self.active_runtimes().await;
-        let entry = runtimes::find(
-            &self.data_dir,
-            path_env.as_deref(),
-            runtime_id,
-            false,
-            &active,
-        )
-        .ok_or_else(|| anyhow::anyhow!("unknown runtime `{runtime_id}`"))?;
-        self.activate_runtime_entry(&entry).await.map(|_| ())
+        let entries = runtimes::list(&self.data_dir, &active, path_env.as_deref(), false);
+        let entry = entries
+            .iter()
+            .find(|entry| entry.id == runtime_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown runtime `{runtime_id}`"))?;
+        self.activate_for_model(entry, &entries).await?;
+        model_bindings::set_binding(&self.data_dir, model_id, runtime_id).await
     }
 
     /// Clear a runtime's explicit activation and stop its resident server.
@@ -1851,6 +1914,7 @@ impl Runtime {
     async fn apply_model_binding(&self, model_id: &str) -> anyhow::Result<()> {
         let bindings = model_bindings::load(&self.data_dir);
         let Some(runtime_id) = bindings.get(model_id).map(str::to_owned) else {
+            self.restore_default_runtime(model_id).await;
             return Ok(());
         };
         let path_env = std::env::var("PATH").ok();
@@ -1861,8 +1925,8 @@ impl Runtime {
             if entry.active {
                 return Ok(());
             }
-            match self.activate_runtime_entry(entry).await {
-                Ok(_) => return Ok(()),
+            match self.activate_for_model(entry, &entries).await {
+                Ok(()) => return Ok(()),
                 Err(error) => {
                     tracing::warn!(
                         model_id,
@@ -1891,8 +1955,8 @@ impl Runtime {
                 let _ = model_bindings::set_binding(&self.data_dir, model_id, &entry.id).await;
                 return Ok(());
             }
-            match self.activate_runtime_entry(entry).await {
-                Ok(_) => {
+            match self.activate_for_model(entry, &entries).await {
+                Ok(()) => {
                     let _ = model_bindings::set_binding(&self.data_dir, model_id, &entry.id).await;
                     return Ok(());
                 }
@@ -1936,8 +2000,7 @@ impl Runtime {
                     let Some(entry) = runtimes::find_for_fork(&self.data_dir, &active, hint) else {
                         continue;
                     };
-                    model_bindings::set_binding(&self.data_dir, &request.model, &entry.id).await?;
-                    self.activate_runtime_entry(&entry).await?;
+                    self.pair_model(&request.model, &entry.id).await?;
                     if let Some(tx) = &load_tx {
                         let _ = tx
                             .send(Ok(StreamEvent::Load {
@@ -4840,6 +4903,69 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("switched off"), "{error}");
+    }
+
+    /// Pairing one model with a fork must not move every other model onto it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_paired_fork_stays_with_its_model() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let managed = llama::managed_binary_path(dir.path());
+        let build = crate::builds::builds_root(dir.path(), runtimes::ENGINE).join("fork-1");
+        let fork = build.join("bin").join("llama-server");
+        for path in [&managed, &fork] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(
+            build.join("build.json"),
+            serde_json::to_vec(&crate::builds::BuildRecord {
+                engine: runtimes::ENGINE.into(),
+                repository: "https://github.com/acme/llama.cpp".into(),
+                revision: "academia".into(),
+                target: "cpu".into(),
+                created_at: "2026-12-01T00:00:00Z".into(),
+                binary: fork.display().to_string(),
+                name: None,
+                commit: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let runtime = Runtime::new(dir.path().to_path_buf(), reqwest::Client::new());
+        runtime.activate_binary(managed.clone()).await.unwrap();
+
+        runtime
+            .pair_model("gguf:acme/dory.gguf", "source-fork-1")
+            .await
+            .unwrap();
+        assert_eq!(runtime.active_runtimes().await.llama, Some(fork.clone()));
+        runtime
+            .apply_model_binding("gguf:other/plain.gguf")
+            .await
+            .unwrap();
+        assert_eq!(runtime.active_runtimes().await.llama, Some(managed.clone()));
+        runtime
+            .apply_model_binding("gguf:acme/dory.gguf")
+            .await
+            .unwrap();
+        assert_eq!(runtime.active_runtimes().await.llama, Some(fork.clone()));
+
+        // Choosing the fork for everything is still possible.
+        let active = runtime.active_runtimes().await;
+        let entries = runtimes::list(dir.path(), &active, None, false);
+        let entry = entries
+            .iter()
+            .find(|entry| entry.id == "source-fork-1")
+            .unwrap();
+        runtime.activate_runtime_entry(entry).await.unwrap();
+        runtime
+            .apply_model_binding("gguf:other/plain.gguf")
+            .await
+            .unwrap();
+        assert_eq!(runtime.active_runtimes().await.llama, Some(fork));
     }
 
     #[tokio::test]

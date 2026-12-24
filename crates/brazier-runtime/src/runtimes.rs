@@ -1315,6 +1315,7 @@ mod tests {
             repository: "https://github.com/example/llama.cpp".into(),
             trusted: false,
             summary: "test".into(),
+            revision: None,
         };
         let entry = find_for_fork(dir.path(), &ActiveRuntimes::default(), &hint).unwrap();
         assert_eq!(entry.id, "source-fork-1");

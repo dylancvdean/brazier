@@ -1344,7 +1344,7 @@ impl Build {
         })
     }
 
-    fn plan(&self, hardware: &Value, cx: &App) -> Result<Value> {
+    pub(crate) fn plan(&self, hardware: &Value, cx: &App) -> Result<Value> {
         let mut plan = self.source(cx);
         let engine = plan["engine"].as_str().unwrap_or_default();
         ensure!(
@@ -2522,11 +2522,45 @@ impl Desktop {
         }
         self.build.prefill(repository, revision, name, window, cx);
         self.manage.build_trusted = false;
+        self.manage.build_model = None;
         self.manage.build_error = None;
         self.manage.build_error_plan = None;
         self.manage.toolchain = Value::Null;
         self.start(Job::Work(Command::Visit(Page::Build)));
         cx.notify();
+    }
+
+    /// Open the build form filled in for a fork a model's README links, to be
+    /// assigned to that model alone. The user still confirms they trust it.
+    pub(crate) fn build_fork_for_model(
+        &mut self,
+        model: &str,
+        fork: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.manage.build_running {
+            self.notice = "Wait for the current work to finish, then build the fork.".into();
+            cx.notify();
+            return;
+        }
+        let engine = fork["engine"].as_str().unwrap_or_default();
+        let revision = fork["revision"]
+            .as_str()
+            .or_else(|| {
+                let known = ENGINES.iter().find(|(name, ..)| *name == engine);
+                known.map(|(_, _, revision)| *revision)
+            })
+            .unwrap_or_default();
+        self.prefill_build(
+            engine,
+            fork["repository"].as_str().unwrap_or_default(),
+            revision,
+            None,
+            window,
+            cx,
+        );
+        self.manage.build_model = Some(model.to_owned());
     }
 
     pub fn build_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
@@ -2554,6 +2588,9 @@ impl Desktop {
                     .tooltip(format!("{engine} · {repository}"))
                     .on_click(cx.listener(move |v, _, w, cx| {
                         let hw = v.manage.hardware.clone();
+                        if v.build.engine != i {
+                            v.manage.build_model = None;
+                        }
                         v.build.choose(i, &hw, w, cx);
                         v.manage.build_trusted = false;
                         cx.notify()
@@ -2890,34 +2927,67 @@ impl Desktop {
                 );
         }
         let can_build = trusted || self.manage.build_trusted;
+        if let Some(model) = &self.manage.build_model {
+            plan_card = plan_card.child(
+                row()
+                    .id("build-assignment")
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .child(caption(
+                        format!(
+                            "This build will be used for {} only. Other models keep their runtime.",
+                            crate::ember::model_name(model)
+                        ),
+                        cx,
+                    ))
+                    .child(
+                        control("build-for-all", "Use for All Models", false, cx)
+                            .disabled(self.manage.build_running)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.manage.build_model = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
         plan_card = plan_card.child(
             row()
                 .gap_2()
                 .flex_wrap()
                 .items_center()
                 .child(
-                    control("compile", "Build and activate", true, cx)
-                        .disabled(
-                            self.busy
-                                || self.manage.build_running
-                                || !trusted && !self.manage.build_trusted,
-                        )
-                        .tooltip(if can_build {
-                            format!("Build {} on {}", current_engine, self.host)
+                    control(
+                        "compile",
+                        if self.manage.build_model.is_some() {
+                            "Build and assign"
                         } else {
-                            "Confirm you trust the source repository first".into()
-                        })
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            match v.build.plan(&v.manage.hardware, cx) {
-                                Ok(plan) => {
-                                    v.manage.build_error = None;
-                                    v.manage.build_error_plan = None;
-                                    v.start_build_stream(plan, cx);
-                                }
-                                Err(error) => v.status = format!("{error:#}"),
+                            "Build and activate"
+                        },
+                        true,
+                        cx,
+                    )
+                    .disabled(
+                        self.busy
+                            || self.manage.build_running
+                            || !trusted && !self.manage.build_trusted,
+                    )
+                    .tooltip(if can_build {
+                        format!("Build {} on {}", current_engine, self.host)
+                    } else {
+                        "Confirm you trust the source repository first".into()
+                    })
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        match v.build.plan(&v.manage.hardware, cx) {
+                            Ok(plan) => {
+                                v.manage.build_error = None;
+                                v.manage.build_error_plan = None;
+                                v.start_build_stream(plan, cx);
                             }
-                            cx.notify();
-                        })),
+                            Err(error) => v.status = format!("{error:#}"),
+                        }
+                        cx.notify();
+                    })),
                 )
                 .when(!can_build, |r| {
                     r.child(caption("Confirm the trust checkbox to enable builds.", cx))
@@ -3027,7 +3097,7 @@ impl Desktop {
         }
         body.child(caption(
             format!(
-                "Build and activate on {}. Only build trusted source code.",
+                "Builds run on {}. Only build trusted source code.",
                 self.host
             ),
             cx,

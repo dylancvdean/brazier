@@ -100,24 +100,152 @@ pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<De
     }
 }
 
+/// A model that could not be loaded, and what might make it load.
+#[derive(Clone)]
+pub(crate) struct ModelFailure {
+    /// Empty when it is not known which model failed.
+    pub model: String,
+    pub message: String,
+    /// Runtime forks the model's README links.
+    pub forks: Vec<Value>,
+}
+
+impl ModelFailure {
+    pub fn new(model: String, error: &anyhow::Error) -> Self {
+        Self {
+            model,
+            message: format!("{error:#}"),
+            forks: error
+                .downcast_ref::<crate::daemon::NeedsFork>()
+                .map(|error| error.forks.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    fn has_log(&self) -> bool {
+        self.message.trim().contains('\n')
+    }
+
+    /// One sentence on the cause, picked out of the engine's startup log.
+    pub fn summary(&self) -> String {
+        if let Some((_, rest)) = self.message.split_once("unknown model architecture: '")
+            && let Some((architecture, _)) = rest.split_once('\'')
+        {
+            return format!(
+                "The runtime it uses doesn’t support the “{architecture}” architecture."
+            );
+        }
+        self.message
+            .lines()
+            .find_map(|line| line.split_once("error loading model: "))
+            .map(|(_, cause)| cause)
+            .or_else(|| self.message.lines().find(|line| !line.trim().is_empty()))
+            .unwrap_or("The model could not be loaded.")
+            .trim()
+            .trim_end_matches(':')
+            .to_owned()
+    }
+}
+
+/// An engine log as preformatted, selectable text.
+fn log_text(id: &'static str, log: &str) -> gpui_kit::component::text::TextView {
+    let escaped = log.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    gpui_kit::component::text::TextView::html(id, format!("<pre>{escaped}</pre>"))
+        .selectable(true)
+        .text_size(px(12.))
+}
+
 impl Desktop {
+    /// Whether the empty chat is showing the failed load itself.
+    pub(crate) fn model_failure_in_page(&self) -> bool {
+        self.page == Page::Chat
+            && self.model_error.is_some()
+            && self.messages.is_empty()
+            && self.reply.is_empty()
+            && !self.busy
+            && self.model_operation.is_none()
+            && !self.options.private
+            && self.sync_error.is_none()
+            && (self.models_loaded || !self.models.is_empty())
+    }
+
+    /// Whether the status line only repeats the failed load.
+    pub(crate) fn model_failure_is_status(&self) -> bool {
+        self.model_error
+            .as_ref()
+            .is_some_and(|failure| failure.message == self.status)
+    }
+
+    fn fork_buttons(&self, failure: &ModelFailure, cx: &Context<Self>) -> Vec<AnyElement> {
+        if failure.model.is_empty() {
+            return Vec::new();
+        }
+        failure
+            .forks
+            .iter()
+            .enumerate()
+            .map(|(index, fork)| {
+                let repository = text(&fork["repository"]);
+                let name = repository
+                    .trim_start_matches("https://github.com/")
+                    .to_owned();
+                let (model, fork) = (failure.model.clone(), fork.clone());
+                control(("build-fork", index), format!("Build {name}…"), index == 0, cx)
+                    .disabled(self.busy || self.manage.build_running)
+                    .tooltip(format!("Build {repository} and use it for this model only"))
+                    .on_click(cx.listener(move |v, _, window, cx| {
+                        v.build_fork_for_model(&model, &fork, window, cx);
+                    }))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    fn model_failure_log(&self, log: &str, cx: &Context<Self>) -> Div {
+        let key = "copy-model-error";
+        column()
+            .w_full()
+            .max_w(px(780.))
+            .gap_1()
+            .child(
+                row()
+                    .justify_between()
+                    .items_center()
+                    .child(caption("Engine log", cx))
+                    .child(crate::ember::copy_button(
+                        key,
+                        key,
+                        "Copy log",
+                        log.to_owned(),
+                        self.copy_feedback_is_copied(key),
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .id("model-error-log")
+                    .w_full()
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
+                    .child(log_text("model-error-text", log)),
+            )
+    }
+
     pub(crate) fn chat_status_notice(&self, cx: &Context<Self>) -> Div {
         let log = self.status.clone();
-        let escaped = log.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let forks = self
+            .model_error
+            .as_ref()
+            .filter(|_| self.model_failure_is_status())
+            .map(|failure| self.fork_buttons(failure, cx))
+            .unwrap_or_default();
         let details = div()
             .id("chat-status-details")
             .flex_1()
             .min_w_0()
             .max_h(px(144.))
             .overflow_y_scroll()
-            .child(
-                gpui_kit::component::text::TextView::html(
-                    "chat-status-text",
-                    format!("<pre>{escaped}</pre>"),
-                )
-                .selectable(true)
-                .text_size(px(12.)),
-            );
+            .child(log_text("chat-status-text", &log));
         #[cfg(test)]
         let details = {
             use gpui_kit::TestSupportExt as _;
@@ -127,6 +255,7 @@ impl Desktop {
         notice_body(details, notice_kind_for_text(&log), cx).mx_5().my_1()
             .flex_shrink_0()
             .items_start()
+            .children(forks)
             .child(
                 icon_button(
                     "copy-chat-status",
@@ -368,6 +497,7 @@ impl Desktop {
             } else if loading {
                 empty = empty.child(crate::ember::loading("Loading workspace…", cx));
             } else if let Some(error) = &self.model_error {
+                let forks = self.fork_buttons(error, cx);
                 empty = empty
                     .child(
                         Icon::new(Glyph::CircleAlert)
@@ -378,20 +508,39 @@ impl Desktop {
                         div()
                             .text_size(px(type_scale::TITLE))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Model failed to load"),
+                            .child(if error.model.is_empty() {
+                                "Model failed to load".to_owned()
+                            } else {
+                                format!("{} failed to load", crate::ember::model_name(&error.model))
+                            }),
                     )
                     .child(
-                        caption(error.clone(), cx)
-                            .max_w(px(460.))
-                            .text_center(),
+                        div()
+                            .max_w(px(640.))
+                            .text_center()
+                            .text_color(cx.theme().secondary_foreground)
+                            .child(error.summary()),
                     )
+                    .when(!forks.is_empty(), |d| {
+                        d.child(
+                            caption("The model’s README links a runtime fork that may support it.", cx)
+                                .text_center(),
+                        )
+                    })
                     .child(
                         row().gap_2().flex_wrap().justify_center()
+                            .children(forks)
                             .child(
-                                control("retry-model-load", "Retry", true, cx).on_click(
+                                control("retry-model-load", "Retry", error.forks.is_empty(), cx).on_click(
                                     cx.listener(|v, _, window, cx| {
-                                        if !v.model.is_empty() {
-                                            v.start(Job::Work(Command::Load(v.model.clone())));
+                                        let failed = v
+                                            .model_error
+                                            .as_ref()
+                                            .map(|failure| failure.model.clone())
+                                            .filter(|model| !model.is_empty())
+                                            .unwrap_or_else(|| v.model.clone());
+                                        if !failed.is_empty() {
+                                            v.start(Job::Work(Command::Load(failed)));
                                         } else {
                                             v.show_picker(Picker::Models, window, cx);
                                         }
@@ -406,7 +555,8 @@ impl Desktop {
                                     }),
                                 ),
                             ),
-                    );
+                    )
+                    .when(error.has_log(), |d| d.child(self.model_failure_log(&error.message, cx)));
             } else if chat_models == 0 && self.model.is_empty() {
                 empty = empty
                     .child(tile(false, cx))

@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct ModelRuntimeBindings {
     pub bindings: HashMap<String, String>,
+    /// The runtime each engine used before a paired model switched it, so models
+    /// without a pairing return to it rather than inherit another model's fork.
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub defaults: HashMap<String, String>,
 }
 
 impl ModelRuntimeBindings {

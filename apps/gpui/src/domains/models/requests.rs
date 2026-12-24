@@ -594,6 +594,7 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
             json!({"runtime_settings":settings,
                 "library_unavailable":unavailable,
                 "library_suggestions":paths.map(|mut p| p["suggestions"].take()),
+                "runtime_defaults":bindings.as_ref().map(|b| b["defaults"].clone()),
                 "bindings":bindings.map(|mut b| b["bindings"].take()),
                 "runtimes":runtimes,
                 "profiles":profiles.map(|mut p| p["models"].take()).unwrap_or_else(|| json!({}))})
@@ -997,7 +998,7 @@ fn load_event(line: &[u8], events: &UnboundedSender<Event>) -> Result<Option<Val
     };
     let event: Value = serde_json::from_slice(data)?;
     if let Some(error) = event["error"]["message"].as_str() {
-        anyhow::bail!("{error}");
+        return Err(crate::daemon::host_error(error.to_owned(), &event));
     }
     if event["status"] == "ready" {
         return Ok(Some(event));

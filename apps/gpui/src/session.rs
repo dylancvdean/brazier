@@ -1171,7 +1171,7 @@ fn round_frame(
     }
     let mut v: Value = serde_json::from_str(data)?;
     if let Some(msg) = v["error"]["message"].as_str() {
-        bail!("{msg}")
+        return Err(crate::daemon::host_error(msg.to_owned(), &v));
     }
     if v["choices"][0]["finish_reason"] == "tool_calls"
         && let Value::Array(calls) = v["choices"][0]["delta"]["tool_calls"].take()

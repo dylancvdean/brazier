@@ -911,7 +911,11 @@ async fn chat_empty_states_distinguish_setup_choose_model_and_offline(cx: &mut T
         assert!(w.try_find("open-connections").is_some());
         view.update(cx, |v, cx| {
             v.sync_error = None;
-            v.model_error = Some("Engine failed".into());
+            v.model_error = Some(crate::domains::chat::ModelFailure {
+                model: String::new(),
+                message: "Engine failed".into(),
+                forks: Vec::new(),
+            });
             v.model = "ready".into();
             cx.notify();
         });
@@ -6436,6 +6440,71 @@ async fn build_page_requires_trust_for_a_fork_before_enabling_build(cx: &mut Tes
         });
         w.render_frame(cx);
         assert!(view.read(cx).manage.build_trusted);
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn a_failed_load_offers_its_fork_for_that_model_only(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let model = "gguf:acme/dory/dory.gguf";
+        let log = "llama-server exited during startup with exit status: 1:\n\
+            0.00 E llama_model_load: error loading model: unknown model architecture: 'dory2'";
+        let error = crate::daemon::host_error(
+            format!("{log}\n\nThe model README links custom runtime forks:\n• llama.cpp"),
+            &json!({"brazier": {"fork_hints": [{
+                "engine": "llama.cpp",
+                "repository": "https://github.com/acme/llama.cpp",
+                "revision": "c7a2009584dc",
+            }]}}),
+        );
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.models = vec![json!({"id": "other"})];
+            v.models_loaded = true;
+            let failure = crate::domains::chat::ModelFailure::new(model.into(), &error);
+            assert_eq!(failure.message, log);
+            assert!(failure.summary().contains("dory2"));
+            v.status = failure.message.clone();
+            v.model_error = Some(failure);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        // The page shows the log once, with its own copy button.
+        assert!(w.try_find("copy-model-error").is_some());
+        assert!(w.try_find("copy-chat-status").is_none());
+
+        // Retry loads the model that failed, though none is selected.
+        w.click("retry-model-load", cx);
+        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::Load(id))) if id == model));
+        view.update(cx, |v, cx| {
+            v.model_operation = None;
+            v.model_error = Some(crate::domains::chat::ModelFailure::new(
+                model.into(),
+                &error,
+            ));
+            v.status.clear();
+            cx.notify();
+        });
+        w.render_frame(cx);
+
+        w.click(("build-fork", 0usize), cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Visit(Page::Build)))
+        ));
+        view.update(cx, |v, cx| {
+            let plan = v.build.plan(&v.manage.hardware, cx).unwrap();
+            assert_eq!(plan["repository"], "https://github.com/acme/llama.cpp");
+            assert_eq!(plan["revision"], "c7a2009584dc");
+            assert_eq!(v.manage.build_model.as_deref(), Some(model));
+            assert!(!v.manage.build_trusted);
+
+            // Finishing assigns the build and loads the model that was waiting.
+            v.finish_build(Some(model.into()));
+            assert!(v.notice.contains("assigned to dory"));
+        });
+        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::Load(id))) if id == model));
     })
     .await;
 }

@@ -1067,6 +1067,8 @@ pub struct ManageState {
     pub build_hints: Vec<String>,
     pub build_id: Option<String>,
     pub build_trusted: bool,
+    /// Assign the finished build to this model alone.
+    pub build_model: Option<String>,
     pub build_error_plan: Option<String>,
 }
 
@@ -1201,6 +1203,7 @@ impl ManageState {
             build_hints: Vec::new(),
             build_id: None,
             build_trusted: false,
+            build_model: None,
             build_error_plan: None,
         };
         for input in [
@@ -2075,6 +2078,14 @@ impl Desktop {
             map.insert("platform".into(), json!(platform));
             map.remove("trusted");
         }
+        let model = self.manage.build_model.clone();
+        let mut path = "/api/v1/runtimes/build?stream=true".to_owned();
+        if let Some(model) = &model {
+            let mut url = reqwest::Url::parse("http://host/").expect("a fixed URL parses");
+            url.query_pairs_mut().append_pair("model_id", model);
+            path.push_str(&format!("&{}", url.query().unwrap_or_default()));
+        }
+        let mut assigned = false;
         let platform = plan;
         let generation = self.connection_generation;
         self.manage.build_running = true;
@@ -2086,14 +2097,7 @@ impl Desktop {
         self.manage.build_error_plan = None;
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<Value>();
         let task = self.runtime.spawn(async move {
-            if let Err(error) = read_progress_events(
-                &client,
-                "/api/v1/runtimes/build?stream=true",
-                platform,
-                tx.clone(),
-            )
-            .await
-            {
+            if let Err(error) = read_progress_events(&client, &path, platform, tx.clone()).await {
                 let message = format!("{error:#}");
                 let _ = tx.unbounded_send(json!({
                     "phase": "error",
@@ -2105,6 +2109,7 @@ impl Desktop {
         });
         cx.spawn(async move |this, cx| {
             while let Some(event) = rx.next().await {
+                assigned |= event["done"] == true && event["result"]["model_id"].is_string();
                 let _ = this.update(cx, |v, cx| {
                     if v.connection_generation != generation {
                         return;
@@ -2182,14 +2187,36 @@ impl Desktop {
                     }
                 }
                 if v.manage.build_error.is_none() {
-                    v.notice = "Source build finished and the runtime is active.".into();
                     v.manage.build_error_plan = None;
+                    v.finish_build(model.filter(|_| assigned));
                 }
                 cx.notify();
             });
         })
         .detach();
         cx.notify();
+    }
+
+    /// Report a finished build, and load the model that was waiting for it.
+    pub(crate) fn finish_build(&mut self, assigned: Option<String>) {
+        let Some(model) = assigned else {
+            self.notice = "Source build finished and the runtime is active.".into();
+            return;
+        };
+        self.manage.build_model = None;
+        // Still showing as failed means nothing else was loaded meanwhile.
+        let waiting = self
+            .model_error
+            .as_ref()
+            .is_some_and(|failure| failure.model == model);
+        if waiting && self.model_operation.is_none() && !self.streaming {
+            self.start(Job::Work(Command::Load(model.clone())));
+        }
+        // Starting a load clears the notice.
+        self.notice = format!(
+            "Source build finished and assigned to {}.",
+            crate::ember::model_name(&model)
+        );
     }
 
     pub(crate) fn cancel_build_stream(&mut self, cx: &mut Context<Self>) {

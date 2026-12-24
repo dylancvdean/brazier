@@ -80,8 +80,12 @@ impl Desktop {
             );
         }
 
-        let active = runtimes.iter().find(|r| r["active"] == true);
-        let default = active
+        // A paired model's runtime can be the active one for now. What unpaired
+        // models use is the default the host will return to.
+        let default = self.panel["runtime_defaults"][engine].as_str();
+        let default = runtimes
+            .iter()
+            .find(|r| default.map_or(r["active"] == true, |id| r["id"] == id))
             .map(|r| format!("Default · {}", name(r)))
             .unwrap_or_else(|| "Default".to_owned());
         let tooltip = default.clone();
