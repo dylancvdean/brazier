@@ -15,6 +15,7 @@ pub mod agent_skills;
 pub mod agent_tools;
 pub mod agent_worktree;
 
+pub mod computer_android;
 #[cfg(unix)]
 pub mod computer_browser;
 #[cfg(not(unix))]
@@ -24,6 +25,7 @@ pub mod computer_desktop;
 #[cfg(feature = "execution")]
 pub mod computer_exec;
 pub mod computer_fara;
+pub mod computer_ios;
 #[cfg(target_os = "linux")]
 pub mod computer_isolated;
 #[cfg(not(target_os = "linux"))]

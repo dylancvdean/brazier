@@ -440,17 +440,30 @@ impl Desktop {
                 let summary = archive["summary"]
                     .as_str()
                     .or_else(|| archive["description"].as_str());
-                let job = self.downloads.iter().find(|job| {
-                    job["repo_id"] == id
-                        && matches!(job["kind"].as_str(), Some("knowledge" | "wikipedia"))
-                        && matches!(
-                            job["status"].as_str(),
-                            Some(
-                                "pending" | "queued" | "running" | "downloading" | "paused"
-                                    | "failed" | "completed" | "cancelled" | "canceled",
+                let job = self
+                    .downloads
+                    .iter()
+                    .filter(|job| {
+                        job["repo_id"] == id
+                            && matches!(job["kind"].as_str(), Some("knowledge" | "wikipedia"))
+                            && matches!(
+                                job["status"].as_str(),
+                                Some(
+                                    "pending" | "queued" | "running" | "downloading" | "paused"
+                                        | "failed" | "completed" | "cancelled" | "canceled",
+                                )
                             )
-                        )
-                });
+                    })
+                    .min_by_key(|job| {
+                        if matches!(
+                            job["status"].as_str(),
+                            Some("pending" | "queued" | "running" | "downloading" | "paused")
+                        ) {
+                            0u8
+                        } else {
+                            1u8
+                        }
+                    });
                 let status = job.map(|j| text(&j["status"])).unwrap_or_default();
                 let active = matches!(
                     status.as_str(),
@@ -471,7 +484,7 @@ impl Desktop {
                             if update_available {
                                 "Install update".to_owned()
                             } else {
-                                format!("Install · {:.1} MB", size as f64 / 1e6)
+                                format!("Install · {}", downloads::format_bytes(size))
                             },
                             A::InstallArchive(source, id.clone()),
                             cx,
@@ -511,8 +524,9 @@ impl Desktop {
                     );
                 }
                 let progress = job.and_then(|job| {
-                    let total = job["bytes_total"]
+                    let total = job["total_bytes"]
                         .as_u64()
+                        .or_else(|| job["bytes_total"].as_u64())
                         .or_else(|| archive["download_bytes"].as_u64())
                         .unwrap_or_default();
                     let done = job["bytes_downloaded"].as_u64().unwrap_or_default();
@@ -644,15 +658,18 @@ impl Desktop {
                         .when_some(job, |r, job| {
                             let status = text(&job["status"]);
                             let done = job["bytes_downloaded"].as_u64().unwrap_or_default();
-                            let total = job["bytes_total"].as_u64().unwrap_or(size);
+                            let total = job["total_bytes"]
+                                .as_u64()
+                                .or_else(|| job["bytes_total"].as_u64())
+                                .unwrap_or(size);
                             let error = text(&job["error"]);
                             r.child(caption(
                                 if total > 0 {
                                     format!(
-                                        "{} · {:.1} / {:.1} MB{}",
+                                        "{} · {} / {}{}",
                                         if status.is_empty() { "queued" } else { &status },
-                                        done as f64 / 1e6,
-                                        total as f64 / 1e6,
+                                        downloads::format_bytes(done),
+                                        downloads::format_bytes(total),
                                         if error.is_empty() {
                                             String::new()
                                         } else {
@@ -660,7 +677,15 @@ impl Desktop {
                                         }
                                     )
                                 } else if done > 0 {
-                                    format!("{status} · {:.1} MB · {error}", done as f64 / 1e6)
+                                    format!(
+                                        "{status} · {}{}",
+                                        downloads::format_bytes(done),
+                                        if error.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" · {error}")
+                                        }
+                                    )
                                 } else {
                                     format!("{status} {error}")
                                 },

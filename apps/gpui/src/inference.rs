@@ -40,7 +40,7 @@ pub(crate) const FIELDS: &[Field] = &[
 pub(crate) struct State {
     request: uuid::Uuid,
     pub(crate) model: String,
-    pub(crate) from_model_picker: bool,
+    pub(crate) return_picker: Option<Picker>,
     source: Value,
     capabilities: Value,
     context_presets: Vec<u64>,
@@ -155,7 +155,12 @@ pub(crate) fn host_changes(form: &Form, source: &Value, cx: &App) -> anyhow::Res
 
 impl Desktop {
     pub(crate) fn open_inference(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_model_inference(self.picker_model().to_owned(), false, window, cx);
+        let model = if self.page == Page::Chat && !self.model.is_empty() {
+            self.model.clone()
+        } else {
+            self.picker_model().to_owned()
+        };
+        self.open_model_inference(model, None, window, cx);
     }
 
     pub(crate) fn refresh_model_picker_profiles(&mut self, cx: &mut Context<Self>) {
@@ -183,7 +188,7 @@ impl Desktop {
     pub(crate) fn open_model_inference(
         &mut self,
         model: String,
-        from_model_picker: bool,
+        return_picker: Option<Picker>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -202,7 +207,7 @@ impl Desktop {
         self.inference = Some(State {
             request,
             model: model.clone(),
-            from_model_picker,
+            return_picker,
             source: Value::Null,
             capabilities,
             context_presets: presets,
@@ -560,7 +565,7 @@ impl Desktop {
             });
         };
         let disabled = state.saving || self.busy;
-        if state.from_model_picker {
+        if state.return_picker.is_some() {
             return body
                 .child(heading(model_name(&state.model)))
                 .child(caption(
@@ -878,7 +883,16 @@ impl Desktop {
                         let source = inference_source(&settings);
                         v.chat_settings.residency = residency;
                         v.chat_settings.loaded = true;
-                        v.install_chat_settings_form(request, source, window, cx);
+                        let form_dirty = v.chat_settings.form.as_ref().is_some_and(|form| {
+                            host_changes(form, &v.chat_settings.source, cx)
+                                .map(|patch| {
+                                    patch.as_object().is_some_and(|fields| !fields.is_empty())
+                                })
+                                .unwrap_or(true)
+                        });
+                        if !form_dirty {
+                            v.install_chat_settings_form(request, source, window, cx);
+                        }
                     }
                     Err(error) => {
                         if v.chat_settings.request == request {
@@ -1001,6 +1015,74 @@ impl Desktop {
         })
         .detach();
         state.form = Some(form);
+        // Sync sliders when numeric inputs are edited directly.
+        if let Some(form) = state.form.as_ref() {
+            let temp_slider_sync = temp_slider.clone();
+            let temp_input = form.inputs["temperature"].clone();
+            cx.subscribe_in(
+                &temp_input,
+                window,
+                move |v, input, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change)
+                        && v.chat_settings.request == request
+                        && let Ok(val) = input.read(cx).value().trim().parse::<f32>()
+                    {
+                        let clamped = val.clamp(0., 2.);
+                        if (temp_slider_sync.read(cx).value().start() - clamped).abs() > 0.005 {
+                            temp_slider_sync.update(cx, |slider, cx| {
+                                slider.set_value(clamped, window, cx);
+                            });
+                        }
+                    }
+                },
+            )
+            .detach();
+            let top_p_slider_sync = top_p_slider.clone();
+            let top_p_input = form.inputs["top_p"].clone();
+            cx.subscribe_in(
+                &top_p_input,
+                window,
+                move |v, input, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change)
+                        && v.chat_settings.request == request
+                        && let Ok(val) = input.read(cx).value().trim().parse::<f32>()
+                    {
+                        let clamped = val.clamp(0., 1.);
+                        if (top_p_slider_sync.read(cx).value().start() - clamped).abs() > 0.005 {
+                            top_p_slider_sync.update(cx, |slider, cx| {
+                                slider.set_value(clamped, window, cx);
+                            });
+                        }
+                    }
+                },
+            )
+            .detach();
+            let ctx_slider_sync = context_slider.clone();
+            let ctx_input = form.inputs["context_size"].clone();
+            let ctx_presets = state.context_presets.clone();
+            cx.subscribe_in(
+                &ctx_input,
+                window,
+                move |v, input, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change)
+                        && v.chat_settings.request == request
+                        && let Ok(val) = input.read(cx).value().trim().parse::<u64>()
+                        && let Some((idx, _)) = ctx_presets
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, preset)| preset.abs_diff(val))
+                    {
+                        let target = idx as f32;
+                        if (ctx_slider_sync.read(cx).value().start() - target).abs() > 0.5 {
+                            ctx_slider_sync.update(cx, |slider, cx| {
+                                slider.set_value(target, window, cx);
+                            });
+                        }
+                    }
+                },
+            )
+            .detach();
+        }
         state.temperature_slider = Some(temp_slider);
         state.top_p_slider = Some(top_p_slider);
         state.context_slider = Some(context_slider);
@@ -1097,7 +1179,7 @@ impl Desktop {
                     if model.is_empty() {
                         v.open_inference(window, cx);
                     } else {
-                        v.open_model_inference(model, true, window, cx);
+                        v.open_model_inference(model, Some(Picker::Settings), window, cx);
                     }
                 })),
             ),
@@ -1203,6 +1285,48 @@ impl Desktop {
                 )
         };
         body = body.child(heading("Sampling").mt_2());
+        let mut presets = row().gap_1().flex_wrap();
+        for (index, (label, temp, top_p)) in [
+            ("Coding", "0.15", "0.9"),
+            ("Balanced", "0.7", "0.95"),
+            ("Creative", "1", "0.98"),
+            ("Greedy", "0", "1"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let matches = |key, value: &str| {
+                form.inputs[key].read(cx).value().parse::<f32>().ok() == value.parse::<f32>().ok()
+            };
+            presets = presets.child(
+                choice_button(
+                    ("chat-settings-preset", index),
+                    label,
+                    matches("temperature", temp) && matches("top_p", top_p),
+                    cx,
+                )
+                .disabled(disabled)
+                .on_click(cx.listener(move |v, _, w, cx| {
+                    if let Some(form) = v.chat_settings.form.as_ref() {
+                        for (key, value) in [("temperature", temp), ("top_p", top_p)] {
+                            form.inputs[key].update(cx, |input, cx| input.set_value(value, w, cx));
+                        }
+                        if let Some(slider) = &v.chat_settings.temperature_slider
+                            && let Ok(val) = temp.parse::<f32>()
+                        {
+                            slider.update(cx, |s, cx| s.set_value(val, w, cx));
+                        }
+                        if let Some(slider) = &v.chat_settings.top_p_slider
+                            && let Ok(val) = top_p.parse::<f32>()
+                        {
+                            slider.update(cx, |s, cx| s.set_value(val, w, cx));
+                        }
+                        cx.notify();
+                    }
+                })),
+            );
+        }
+        body = body.child(presets);
         for (key, label, slider) in [
             ("temperature", "Temperature", &state.temperature_slider),
             ("top_p", "Top P", &state.top_p_slider),

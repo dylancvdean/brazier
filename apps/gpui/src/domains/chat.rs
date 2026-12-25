@@ -90,7 +90,29 @@ pub(crate) fn tool_row(
 
 pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<Desktop>) -> Div {
     match view.page {
-        Page::Chat => pane.child(view.conversation(window, cx)),
+        Page::Chat => {
+            if view.computer.live.open {
+                let remaining = view.workspace_width(window) - view.computer.live.width;
+                if remaining < px(ember::breakpoint::MIN_WORKSPACE) {
+                    return pane.child(view.render_live_sidebar(window, cx).w_full());
+                }
+                pane.child(
+                    row()
+                        .size_full()
+                        .min_h_0()
+                        .child(
+                            column()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .child(view.conversation(window, cx)),
+                        )
+                        .child(view.render_live_sidebar(window, cx)),
+                )
+            } else {
+                pane.child(view.conversation(window, cx))
+            }
+        }
         _ => pane.child(view.workspace_panel(cx, |body| match view.page {
             Page::Tools => view.tools_panel(body, cx),
             Page::Memories => view.memories_panel(body, cx),
@@ -401,10 +423,20 @@ impl Desktop {
             .track_scroll(&self.scroll)
             .overflow_y_scroll()
             .on_scroll(cx.listener(|v, _, _, cx| {
-                if !v.is_near_bottom() {
+                let y = v.scroll.offset().y;
+                let near = v.is_near_bottom();
+                let was_near = v.was_near_bottom;
+                if near {
+                    v.follow_stream = true;
+                } else if y > v.last_scroll_y {
+                    // Unpin only on genuine upward scroll, not when streamed content expands.
                     v.follow_stream = false;
                 }
-                cx.notify();
+                v.last_scroll_y = y;
+                v.was_near_bottom = near;
+                if was_near != near {
+                    cx.notify();
+                }
             }))
             .flex_1()
             .min_h_0()
@@ -703,7 +735,7 @@ impl Desktop {
                 model,
             } = display_row;
             let user = m["role"] == "user";
-            let id = branch_id.clone();
+            let id = text(&m["id"]);
             let label = if user { "You" } else { "Brazier" };
             let copy = body.clone();
             let copy_key = format!("copy-message-{i}");
@@ -768,8 +800,12 @@ impl Desktop {
                     .size(px(22.))
                     .text_color(cx.theme().muted_foreground)
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        if !view.busy && !view.streaming && !view.watching {
-                            view.leaf = Some(id.clone());
+                        if !view.busy
+                            && !view.streaming
+                            && !view.watching
+                            && view.edit_parent.is_none()
+                        {
+                            view.leaf = Some(branch_id.clone());
                             cx.notify()
                         }
                     })),
@@ -805,6 +841,7 @@ impl Desktop {
                                 if v.model_operation.is_some() {
                                     return;
                                 }
+                                v.regenerate_prev_leaf = Some(v.leaf.clone());
                                 v.leaf = Some(parent_turn.clone());
                                 v.start(Job::Regenerate {
                                     chat: v.chat.clone(),
@@ -820,7 +857,10 @@ impl Desktop {
             if user && !self.busy && !self.watching && !self.streaming {
                 let turn = text(&m["id"]);
                 let (original, restored) = session::edit_content(&m["content"]);
-                let parent = text(&m["parent_id"]);
+                let parent = m["parent_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
                 actions = actions.child(
                     icon_button(("edit", i), Glyph::Pencil, "Edit")
                         .ghost()
@@ -830,9 +870,7 @@ impl Desktop {
                             if v.streaming {
                                 return;
                             }
-                            if v.edit_snapshot.is_none()
-                                || v.edit_parent.as_deref() != Some(parent.as_str())
-                            {
+                            if v.edit_snapshot.is_none() {
                                 v.edit_snapshot = Some(EditSnapshot {
                                     tip: v.leaf.clone(),
                                     draft: v.draft.read(cx).value().to_string(),
@@ -842,7 +880,8 @@ impl Desktop {
                                 });
                             }
                             // Show only the context before the edited message.
-                            v.leaf = Some(parent.clone());
+                            // Empty string yields an empty branch when editing message #1.
+                            v.leaf = Some(parent.clone().unwrap_or_default());
                             v.options.clear_attachments();
                             v.options.restored = restored.clone();
                             v.edit_parent = Some(parent.clone());
@@ -864,6 +903,7 @@ impl Desktop {
                                 if v.streaming || v.model_operation.is_some() {
                                     return;
                                 }
+                                v.regenerate_prev_leaf = Some(v.leaf.clone());
                                 v.leaf = Some(turn.clone());
                                 v.start(Job::Regenerate {
                                     chat: v.chat.clone(),
@@ -1432,9 +1472,13 @@ impl Desktop {
                 || (!attached && self.draft.read(cx).value().trim().is_empty()));
         use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
         let weak = cx.weak_entity();
-        let tools = self.options.tools.len()
-            + usize::from(self.options.memory && !private && self.supports_chat_tools())
-            + self.chat_computer_targets().len().min(1);
+        let tools = if private {
+            0
+        } else {
+            self.options.tools.len()
+                + usize::from(self.options.memory && self.supports_chat_tools())
+                + self.chat_computer_targets().len().min(1)
+        };
         let bar = row()
             .gap_2()
             .w_full()
@@ -1463,7 +1507,7 @@ impl Desktop {
                             "Tools".to_owned()
                         })
                         .tooltip(if self.options.private {
-                            "Tools and memory · incognito changes are not saved".to_owned()
+                            "Tools and memory are unavailable in incognito chats".to_owned()
                         } else if tools > 0 {
                             format!("{tools} tools enabled · Tools and memory")
                         } else {
@@ -1634,20 +1678,7 @@ impl Desktop {
                 .child(
                     control("cancel-edit-message", "Cancel", false, cx).on_click(cx.listener(
                         |v, _, w, cx| {
-                            v.edit_parent = None;
-                            if let Some(snapshot) = v.edit_snapshot.take() {
-                                v.leaf = snapshot.tip;
-                                v.options.files = snapshot.files;
-                                v.options.clipboard_images = snapshot.images;
-                                v.options.restored = snapshot.restored;
-                                v.draft.update(cx, |s, cx| {
-                                    s.set_value(snapshot.draft, w, cx)
-                                });
-                            } else {
-                                v.options.clear_attachments();
-                                v.draft.update(cx, |s, cx| s.set_value("", w, cx));
-                            }
-                            cx.notify();
+                            v.cancel_edit_message(w, cx);
                         },
                     )),
                 )
@@ -1691,7 +1722,7 @@ impl Desktop {
         });
         let send_error = self.send_error.clone().map(|error| {
             let copy_key = "copy-send-error";
-            let retry = true;
+            let retry = self.failed_send.is_some() || self.failed_regenerate.is_some();
             crate::observed(row()
                 .id("composer-send-error")
                 .role(Role::Alert)
@@ -1727,9 +1758,15 @@ impl Desktop {
                             |v, _, window, cx| {
                                 if v.failed_send.is_some() {
                                     v.retry_failed_send(window, cx);
-                                } else {
+                                } else if let Some(regen) = v.failed_regenerate.take() {
                                     v.send_error = None;
-                                    v.send(window, cx);
+                                    v.regenerate_prev_leaf = Some(v.leaf.clone());
+                                    if let crate::ChatJobPayload::Regenerate { history, .. } = &regen
+                                        && let Some(tip) = history.last().and_then(|m| m["id"].as_str())
+                                    {
+                                        v.leaf = Some(tip.to_owned());
+                                    }
+                                    v.start(regen.into_job());
                                     cx.notify();
                                 }
                             },
@@ -1751,6 +1788,7 @@ impl Desktop {
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.send_error = None;
                             v.failed_send = None;
+                            v.failed_regenerate = None;
                             cx.notify();
                         })),
                 ))
@@ -1779,6 +1817,7 @@ impl Desktop {
                             .bg(cx.theme().accent.opacity(0.45))
                     })
                     .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
+                        cx.stop_propagation();
                         v.attach_paths(paths.paths().iter().cloned(), cx);
                     }))
                     .border_color(if focused {
@@ -1932,14 +1971,29 @@ impl Desktop {
                         if let Some(file) = files.first() {
                             view.start(Job::Work(A::Import(file.to_string_lossy().into_owned())));
                         }
-                    } else if images
-                        && files.iter().any(|p| {
-                            mime_guess::from_path(p).first_or_octet_stream().type_() != "image"
-                        })
-                    {
-                        view.attachment_error = Some(
-                            "Choose image files, or use the paperclip for other files.".into(),
-                        );
+                    } else if images {
+                        let (image_files, non_images): (Vec<_>, Vec<_>) =
+                            files.into_iter().partition(|p| {
+                                mime_guess::from_path(p).first_or_octet_stream().type_() == "image"
+                            });
+                        if !image_files.is_empty() {
+                            view.attach_paths(image_files, cx);
+                        }
+                        if !non_images.is_empty() {
+                            let msg = if non_images.len() == 1 {
+                                "Skipped 1 non-image file. Use the paperclip for other files."
+                                    .to_owned()
+                            } else {
+                                format!(
+                                    "Skipped {} non-image files. Use the paperclip for other files.",
+                                    non_images.len()
+                                )
+                            };
+                            view.attachment_error = Some(match view.attachment_error.take() {
+                                Some(existing) => format!("{existing} {msg}"),
+                                None => msg,
+                            });
+                        }
                     } else {
                         view.attach_paths(files, cx);
                     }
@@ -1952,6 +2006,37 @@ impl Desktop {
 
     fn can_attach(&self) -> bool {
         self.page == Page::Chat && !self.busy && !self.streaming && self.after_discard.is_none()
+    }
+
+    fn model_supports_image(&self) -> bool {
+        let Some(model) = self
+            .models
+            .iter()
+            .find(|model| model["id"] == self.model.as_str())
+        else {
+            return true;
+        };
+        entries(&model["capabilities"]["input_modalities"])
+            .iter()
+            .any(|mode| mode == "image")
+    }
+
+    pub(crate) fn cancel_edit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_parent = None;
+        if let Some(snapshot) = self.edit_snapshot.take() {
+            self.leaf = snapshot.tip;
+            self.options.files = snapshot.files;
+            self.options.clipboard_images = snapshot.images;
+            self.options.restored = snapshot.restored;
+            self.draft_nonempty = !snapshot.draft.trim().is_empty();
+            self.draft
+                .update(cx, |s, cx| s.set_value(snapshot.draft, window, cx));
+        } else {
+            self.options.clear_attachments();
+            self.draft_nonempty = false;
+            self.draft.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        cx.notify();
     }
 
     fn attachment_supported(&self, path: &std::path::Path) -> bool {
@@ -2005,6 +2090,7 @@ impl Desktop {
                         continue;
                     }
                     if !self.options.files.contains(&path) {
+                        self.attached_file_sizes.insert(path.clone(), meta.len());
                         self.options.files.push(path);
                         added += 1;
                     }
@@ -2054,12 +2140,19 @@ impl Desktop {
                 ClipboardEntry::Image(image) => {
                     handled = true;
                     if self.can_attach() {
-                        match session::validate_clipboard_image(image) {
-                            Ok(()) => self
-                                .options
-                                .clipboard_images
-                                .push(std::sync::Arc::new(image.clone())),
-                            Err(error) => skipped = Some(error.to_string()),
+                        if !self.model_supports_image() {
+                            skipped = Some(
+                                "This model cannot read images. Choose a vision model first."
+                                    .into(),
+                            );
+                        } else {
+                            match session::validate_clipboard_image(image) {
+                                Ok(()) => self
+                                    .options
+                                    .clipboard_images
+                                    .push(std::sync::Arc::new(image.clone())),
+                                Err(error) => skipped = Some(error.to_string()),
+                            }
                         }
                     }
                 }
@@ -2135,7 +2228,7 @@ impl Desktop {
                 .first_or_octet_stream()
                 .to_string();
             let glyph = Self::attachment_glyph(&name, &mime);
-            let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+            let size = self.attached_file_sizes.get(path).copied().unwrap_or(0);
             let wav = path
                 .extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("wav"));
@@ -2325,6 +2418,12 @@ impl Desktop {
     }
 
     pub(crate) fn tools_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+        if self.options.private {
+            return body.child(caption(
+                "Tools, memory, and Computer Use are disabled in incognito chats so nothing leaves or modifies this host.",
+                cx,
+            ));
+        }
         let rows = entries(&self.panel["data"]);
         let supports_tools = self.supports_chat_tools();
         let unavailable_reason = if !supports_tools {
@@ -2496,11 +2595,34 @@ impl Desktop {
     /// use it, so the reason can be seen.
     fn chat_computer_options(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         if self.chat_computer_active {
-            body = body.child(control("stop-chat-computer", "Stop Computer Use", false, cx)
-                .on_click(cx.listener(|v, _, _, cx| {
-                    v.close_chat_computer();
-                    cx.notify();
-                })));
+            body = body.child(
+                row()
+                    .flex_wrap()
+                    .gap(px(space::SM))
+                    .child(
+                        control("stop-chat-computer", "Stop Computer Use", false, cx).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.close_chat_computer();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        control(
+                            "open-chat-live-sidebar",
+                            if self.computer.live.open {
+                                "Hide Live View"
+                            } else {
+                                "Open Live View"
+                            },
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.toggle_live_sidebar(w, cx);
+                        })),
+                    ),
+            );
         }
         // Without tools there is nothing to turn on, and the list says so already.
         if self.options.private
@@ -2533,7 +2655,13 @@ impl Desktop {
                 }, cx))
                 .when(enabled, |settings| {
                     settings.child(row().gap(px(space::MD)).flex_wrap().children(
-                        [("browser", "Browser"), ("desktop", "This Computer")].into_iter()
+                        [
+                            ("browser", "Browser"),
+                            ("desktop", "This Computer"),
+                            ("android", "Android"),
+                            ("ios_simulator", "iOS Simulator"),
+                        ]
+                        .into_iter()
                             .chain(self.chat_isolated_available().then_some(("isolated", "Isolated Desktop")))
                             .map(|(target, label)| {
                                 crate::ember::toggle(format!("chat-computer-{target}"))
@@ -2847,23 +2975,47 @@ impl Desktop {
             let val = text(&m["text"]);
             let del_key = key.clone();
             let confirming = self.fields.deleting_memory.as_ref() == Some(&key);
-            let delete = if confirming {
-                task(
-                    ("delete-mem", i),
-                    "Confirm delete",
-                    A::DeleteMemory(key.clone()),
-                    cx,
-                )
-            } else {
-                icon_button(("delete-mem", i), Glyph::Trash, "Delete memory")
-                    .text_color(cx.theme().muted_foreground)
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.fields.deleting_memory = Some(del_key.clone());
-                        cx.notify()
-                    }))
-            };
-            let (delete_icon, delete_confirm) =
-                if confirming { (None, Some(delete)) } else { (Some(delete), None) };
+            let (delete_icon, delete_confirm): (Option<AnyElement>, Option<AnyElement>) =
+                if confirming {
+                    (
+                        None,
+                        Some(
+                            row()
+                                .gap_1()
+                                .child(
+                                    task(
+                                        ("delete-mem", i),
+                                        "Confirm delete",
+                                        A::DeleteMemory(key.clone()),
+                                        cx,
+                                    )
+                                    .danger(),
+                                )
+                                .child(
+                                    control(("cancel-delete-mem", i), "Cancel", false, cx)
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.fields.deleting_memory = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .into_any_element(),
+                        ),
+                    )
+                } else {
+                    (
+                        Some(
+                            icon_button(("delete-mem", i), Glyph::Trash, "Delete memory")
+                                .disabled(self.busy)
+                                .text_color(cx.theme().muted_foreground)
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.fields.deleting_memory = Some(del_key.clone());
+                                    cx.notify()
+                                }))
+                                .into_any_element(),
+                        ),
+                        None,
+                    )
+                };
             let edit = icon_button(("edit-mem", i), Glyph::Pencil, "Edit memory")
                 .text_color(cx.theme().muted_foreground)
                 .on_click(cx.listener(
@@ -2973,7 +3125,7 @@ impl Desktop {
                                 .justify_end()
                                 .gap_2()
                                 .child(caption("Delete this memory?", cx))
-                                .child(b.danger()),
+                                .child(b),
                         )
                     }),
             );

@@ -51,6 +51,7 @@ use workspace::{Action as Command, Page};
 enum AfterDiscard {
     New(bool),
     Start(Box<Job>),
+    Quit,
 }
 
 enum PendingNav {
@@ -319,6 +320,7 @@ struct Desktop {
     palette_recents: Vec<String>,
     picker_scroll: ScrollHandle,
     selected_index: usize,
+    last_palette_pointer: Option<Point<Pixels>>,
     agent_sessions: Vec<Value>,
     jobs: UnboundedSender<Job>,
     chats: Vec<Value>,
@@ -354,8 +356,14 @@ struct Desktop {
     model_is_explicit: bool,
     messages: Vec<Value>,
     leaf: Option<String>,
-    edit_parent: Option<String>,
+    edit_parent: Option<Option<String>>,
     edit_snapshot: Option<EditSnapshot>,
+    regenerate_prev_leaf: Option<Option<String>>,
+    active_regenerate: Option<ChatJobPayload>,
+    failed_regenerate: Option<ChatJobPayload>,
+    attached_file_sizes: std::collections::HashMap<std::path::PathBuf, u64>,
+    last_scroll_y: Pixels,
+    was_near_bottom: bool,
     delete_confirm: ember::InlineConfirm,
     details: std::collections::HashSet<String>,
     preference_scope: String,
@@ -366,7 +374,7 @@ struct Desktop {
     panel: Value,
     notice: String,
     appearance: Value,
-    new_title: Option<String>,
+    new_title: Option<(String, String)>,
     fast_model: bool,
     naming: std::collections::HashMap<String, tokio::task::AbortHandle>,
     settings: settings::Form,
@@ -1351,6 +1359,12 @@ impl Desktop {
             leaf: None,
             edit_parent: None,
             edit_snapshot: None,
+            regenerate_prev_leaf: None,
+            active_regenerate: None,
+            failed_regenerate: None,
+            attached_file_sizes: Default::default(),
+            last_scroll_y: px(0.),
+            was_near_bottom: true,
             delete_confirm: Default::default(),
             details: Default::default(),
             preference_scope: String::new(),
@@ -1490,6 +1504,7 @@ impl Desktop {
             manage_selected: 0,
             palette_recents: Vec::new(),
             selected_index: 0,
+            last_palette_pointer: None,
             picker_scroll: ScrollHandle::new(),
             agent_sessions: vec![],
             draft,
@@ -1760,8 +1775,8 @@ impl Desktop {
                 .or_else(|| {
                     self.new_title
                         .as_ref()
-                        .filter(|title| !title.trim().is_empty())
-                        .cloned()
+                        .filter(|(id, title)| id == &self.chat && !title.trim().is_empty())
+                        .map(|(_, title)| title.clone())
                 })
                 .unwrap_or_else(|| "Untitled chat".into());
             let title = title.replace(['\n', '\r'], " ");
@@ -1986,11 +2001,19 @@ impl Desktop {
     }
 
     fn store_current_draft(&mut self, cx: &App) {
-        if self.busy || self.streaming {
-            return;
-        }
         let key = self.draft_key();
-        let snapshot = self.current_draft_snapshot(cx);
+        // If the user switched chats mid-edit, preserve their original pre-edit draft
+        // rather than saving the historical edited message text as a new draft.
+        let snapshot = if let Some(edit) = self.edit_snapshot.take() {
+            DraftSnapshot {
+                text: edit.draft,
+                files: edit.files,
+                clipboard_images: edit.images,
+                restored: edit.restored,
+            }
+        } else {
+            self.current_draft_snapshot(cx)
+        };
         if snapshot.is_empty() {
             self.drafts.remove(&key);
         } else {
@@ -2045,8 +2068,13 @@ impl Desktop {
         self.attachment_error = None;
         self.send_error = None;
         self.failed_send = None;
+        self.failed_regenerate = None;
+        self.active_regenerate = None;
+        self.regenerate_prev_leaf = None;
         self.pending_send = None;
         self.follow_stream = false;
+        self.last_scroll_y = px(0.);
+        self.was_near_bottom = true;
         self.slash_index = 0;
         self.slash_dismissed = false;
         if private {
@@ -2097,6 +2125,7 @@ impl Desktop {
         self.options.reasoning_budget = None;
         self.options.reasoning_effort = None;
         self.options.clear_attachments();
+        self.attached_file_sizes.clear();
         self.draft.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.set_placeholder("Message Brazier…", window, cx)
@@ -2286,7 +2315,37 @@ impl Desktop {
             }
             "approval-required" => {
                 self.set_agent_session_status(session, "awaiting-approval");
-                if self.page != Page::Agent(session.to_owned()) {
+                if self.computer.agent_without_asking
+                    && event["approval"]["tool"] == "computer_use"
+                    && let Some(approval_id) = event["approval"]["id"].as_str()
+                {
+                    if let Some(client) = &self.queue_client {
+                        let api = client.api();
+                        let session_id = session.to_owned();
+                        let run_id = run.to_owned();
+                        let approval = approval_id.to_owned();
+                        self.runtime.spawn(async move {
+                            let Ok(sid) = crate::workspace::segment(&session_id) else {
+                                return;
+                            };
+                            let Ok(rid) = crate::workspace::segment(&run_id) else {
+                                return;
+                            };
+                            let Ok(aid) = crate::workspace::segment(&approval) else {
+                                return;
+                            };
+                            let path = format!(
+                                "{}/{sid}/runs/{rid}/approvals/{aid}/resolve",
+                                crate::workspace::AGENTS
+                            );
+                            let _ = crate::daemon::checked(
+                                api.request(reqwest::Method::POST, &path)
+                                    .json(&json!({"decision": "approve", "scope": "once"})),
+                            )
+                            .await;
+                        });
+                    }
+                } else if self.page != Page::Agent(session.to_owned()) {
                     let summary = event["approval"]["summary"]
                         .as_str()
                         .filter(|summary| !summary.is_empty())
@@ -2298,11 +2357,22 @@ impl Desktop {
             "approval-resolved" => {
                 self.set_agent_session_status(session, "running");
             }
-            "question-asked" if self.page != Page::Agent(session.to_owned()) => {
-                self.agent_background_outcome = Some(format!(
-                    "Background task is asking: {}",
-                    text(&event["question"])
-                ));
+            "question-asked" => {
+                self.set_agent_session_status(session, "awaiting-input");
+                if self.page != Page::Agent(session.to_owned()) {
+                    self.agent_background_outcome = Some(format!(
+                        "Background task is asking: {}",
+                        text(&event["question"])
+                    ));
+                }
+            }
+            "question-answered" => {
+                self.set_agent_session_status(session, "running");
+            }
+            "tool-started" | "tool-completed" => {
+                if event["tool"] == "computer_use" && self.page == Page::Agent(session.to_owned()) {
+                    self.check_agent_live_computer(session, true, cx);
+                }
             }
             // The run read a queued message, so it is no longer waiting.
             "message-committed" => {
@@ -2719,10 +2789,15 @@ impl Desktop {
     }
 
     pub(crate) fn follow_computer_preview(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.follow_computer_preview_quiet(id);
+        cx.notify();
+    }
+
+    pub(crate) fn follow_computer_preview_quiet(&mut self, id: &str) {
         if self
             .computer_stream
             .as_ref()
-            .is_some_and(|(_, current, _)| current == id)
+            .is_some_and(|(_, current, abort)| current == id && !abort.is_finished())
         {
             return;
         }
@@ -2734,7 +2809,36 @@ impl Desktop {
         let abort =
             session::follow_computer_stream(client, host, id.to_owned(), self.events_tx.clone());
         self.computer_stream = Some((host, id.to_owned(), abort));
+    }
+
+    /// Keep the live SSE screencast aligned with whichever interactive computer
+    /// session is visible (either `Page::Steps(id)` or the Live Device &
+    /// Browser Sidebar on Chat / Agent), and stop it otherwise.
+    pub(crate) fn sync_computer_stream(&mut self, cx: &mut Context<Self>) {
+        self.sync_computer_stream_quiet();
         cx.notify();
+    }
+
+    pub(crate) fn sync_computer_stream_quiet(&mut self) {
+        if let Page::Steps(id) = self.page.clone() {
+            if matches!(
+                self.panel["session"]["target"].as_str(),
+                Some("browser" | "android" | "ios_simulator" | "isolated")
+            ) {
+                self.follow_computer_preview_quiet(&id);
+                return;
+            }
+            self.abort_computer_stream();
+            return;
+        }
+        if self.supports_live_sidebar()
+            && self.computer.live.open
+            && let Some(id) = self.computer.live.session_id.clone()
+        {
+            self.follow_computer_preview_quiet(&id);
+            return;
+        }
+        self.abort_computer_stream();
     }
 
     fn streaming_here(&self) -> bool {
@@ -2848,6 +2952,13 @@ impl Desktop {
         self.open_confirm(ConfirmAction::RemoveTorrent(hash), window, cx);
     }
 
+    pub(crate) fn has_blocking_modal(&self) -> bool {
+        self.pending_confirm.is_some()
+            || self.settings.pending.is_some()
+            || self.after_discard.is_some()
+            || self.updater.is_confirming_install()
+    }
+
     fn guard_route_entry(
         &mut self,
         entry: &shell::Entry,
@@ -2866,6 +2977,7 @@ impl Desktop {
                 | shell::Entry::ChooseModel
                 | shell::Entry::Search
                 | shell::Entry::Manage
+                | shell::Entry::OpenSettings
                 | shell::Entry::Connections
                 | shell::Entry::Welcome
                 | shell::Entry::New
@@ -2955,6 +3067,12 @@ impl Desktop {
         {
             self.confirm_focus.open(true, window, cx);
             self.settings.pending = Some(crate::settings::PendingLeave::Entry(shell::Entry::Quit));
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.options.private && self.incognito_has_content(cx) {
+            self.after_discard = Some(AfterDiscard::Quit);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -3448,14 +3566,31 @@ impl Desktop {
             if let Job::Send { options, .. } | Job::Regenerate { options, .. } = &job {
                 self.chat_computer_active |= !options.chat_computer.is_empty();
             }
+            if let Job::Regenerate {
+                chat,
+                model,
+                history,
+                options,
+            } = &job
+            {
+                self.active_regenerate = Some(ChatJobPayload::Regenerate {
+                    chat: chat.clone(),
+                    model: model.clone(),
+                    history: history.clone(),
+                    options: options.clone(),
+                });
+                self.failed_regenerate = None;
+            } else {
+                self.active_regenerate = None;
+                self.regenerate_prev_leaf = None;
+            }
             self.picker = None;
             self.confirm_delete = false;
             self.edit_snapshot = None;
             self.sync_error = None;
             if self.streaming {
-                // Enter with a turn running queues behind it in the
-                // coordinator, unless the user is already stopping that turn.
-                if self.stopping {
+                // Only queue behind an active turn in the SAME conversation.
+                if self.stopping || !self.streaming_here() {
                     return;
                 }
                 self.submit_chat_job(job);
@@ -3524,6 +3659,9 @@ impl Desktop {
                 return;
             }
             self.after_discard = None;
+            // Leaving an empty incognito chat resets private mode so it does
+            // not leak into Manage, Export, or other workspaces.
+            self.options.private = false;
         }
         if matches!(
             job,
@@ -4431,9 +4569,10 @@ impl Desktop {
                     }
                 }
                 if self.streaming_revision != self.chat_revision {
+                    self.new_title = Some((id, title));
                     return;
                 }
-                self.new_title = Some(title);
+                self.new_title = Some((id.clone(), title));
                 self.fast_model = false;
                 if !self.options.private
                     && (self.page == Page::Chat || self.page == Page::Voice || self.voice_live)
@@ -4467,6 +4606,11 @@ impl Desktop {
                         .as_deref()
                         .is_none_or(|approval| pending["approval_id"] == approval)
                 };
+                if approval.is_none() && self.computer.auto_session.as_deref() == Some(id.as_str())
+                {
+                    self.computer.auto_session = None;
+                    self.computer.auto_armed = false;
+                }
                 if self
                     .pending_browser
                     .get(&id)
@@ -4636,13 +4780,17 @@ impl Desktop {
                 if host != self.connection_generation {
                     return;
                 }
-                if self.page != Page::Steps(session.clone()) {
+                let on_steps = self.page == Page::Steps(session.clone());
+                let in_live_sidebar = self.supports_live_sidebar()
+                    && self.computer.live.open
+                    && self.computer.live.session_id.as_deref() == Some(session.as_str());
+                if !on_steps && !in_live_sidebar {
                     return;
                 }
                 use base64::Engine as _;
                 if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
-                    let image = Image::from_bytes(ImageFormat::Jpeg, bytes);
-                    self.preview = Some((session, std::sync::Arc::new(image)));
+                    let image = domains::computer::sidebar::decode_frame_bytes(bytes);
+                    self.preview = Some((session, image));
                     cx.notify();
                 }
             }
@@ -4720,13 +4868,42 @@ impl Desktop {
                     } else {
                         self.zots.messages = messages;
                     }
-                    self.zots.activity = activity;
+                    if self.zots.activity.len() > activity.len()
+                        && let Some(last_fresh) = activity.last()
+                        && let Some(position) = self
+                            .zots
+                            .activity
+                            .iter()
+                            .position(|existing| existing["id"] == last_fresh["id"])
+                    {
+                        let mut merged = activity;
+                        merged.extend_from_slice(&self.zots.activity[position + 1..]);
+                        self.zots.activity = merged;
+                    } else if self.zots.activity.len() > activity.len() {
+                        let existing_ids: std::collections::HashSet<String> = activity
+                            .iter()
+                            .filter_map(|item| item["id"].as_str().map(str::to_owned))
+                            .collect();
+                        let mut merged = activity;
+                        for older in &self.zots.activity {
+                            if older["id"]
+                                .as_str()
+                                .is_none_or(|oid| !existing_ids.contains(oid))
+                            {
+                                merged.push(older.clone());
+                            }
+                        }
+                        self.zots.activity = merged;
+                    } else {
+                        self.zots.activity = activity;
+                    }
                     self.zots.messages_total = messages_total;
                     self.zots.messages_has_more =
                         messages_has_more || self.zots.messages.len() < messages_total as usize;
                     self.zots.activity_total = activity_total;
                     self.zots.activity_offset = self.zots.activity.len() as i64;
-                    self.zots.activity_has_more = activity_has_more;
+                    self.zots.activity_has_more =
+                        activity_has_more || (self.zots.activity.len() as i64) < activity_total;
                     if follow {
                         self.zots.scroll.scroll_to_bottom();
                     }
@@ -4810,7 +4987,29 @@ impl Desktop {
             Event::ChatComputerActive(chat, active) => {
                 if chat == self.chat {
                     self.chat_computer_active = active;
+                    if !active && self.computer.live.session_meta["title"] == "Chat" {
+                        self.computer.live.session_id = None;
+                        self.computer.live.session_meta = Value::Null;
+                        self.sync_computer_stream(cx);
+                    }
                 }
+            }
+            Event::ChatComputerSession(chat, _target, session_id) => {
+                if chat == self.chat && self.page == Page::Chat {
+                    self.attach_live_session_id(session_id, true, cx);
+                }
+            }
+            Event::LiveDevices(host, result) => {
+                self.apply_live_devices(host, result, cx);
+            }
+            Event::LiveSessionAttached(host, result) => {
+                self.apply_live_session_attached(host, result, window, cx);
+            }
+            Event::LiveActionDone(host, session_id, result) => {
+                self.apply_live_action_done(host, session_id, result, cx);
+            }
+            Event::LiveDeviceOp(host, result) => {
+                self.apply_live_device_op(host, result, cx);
             }
             Event::Stats(v) => {
                 self.chat_prefill = None;
@@ -4842,7 +5041,7 @@ impl Desktop {
             }
             Event::AgentCreated(id) => {
                 self.abort_agent_stream();
-                self.abort_computer_stream();
+                self.sync_computer_stream(cx);
                 self.agent_live_text.clear();
                 self.agent_live_reasoning.clear();
                 self.agent_progress = None;
@@ -5540,7 +5739,9 @@ impl Desktop {
                     let same_page = self.page == page;
                     let dirty =
                         same_page && self.settings.has_source() && self.settings.dirty(section, cx);
-                    let saved = !notice.is_empty();
+                    let prev_default_chat = self.settings.original_str("default_chat_model");
+                    let saved =
+                        self.settings.pending_save || notice.to_ascii_lowercase().contains("saved");
                     let keep_draft = same_page && dirty && !saved;
                     if keep_draft {
                         if !self.settings.source_matches(section, &data) {
@@ -5554,7 +5755,10 @@ impl Desktop {
                         self.settings = settings::Form::open(section, &data, window, cx);
                         self.settings.tab = tab;
                     }
-                    if section == settings::Section::Chat && !notice.is_empty() {
+                    if section == settings::Section::Chat
+                        && saved
+                        && text(&data["default_chat_model"]) != prev_default_chat
+                    {
                         self.model = text(&data["default_chat_model"]);
                         self.model_is_explicit = false;
                         if self.model.is_empty() {
@@ -5571,7 +5775,9 @@ impl Desktop {
                     self.settings = Default::default();
                 }
                 if page == Page::Agents {
-                    if let Some(runtime) = data["default_runtime_id"].as_str() {
+                    if self.page != Page::Agents
+                        && let Some(runtime) = data["default_runtime_id"].as_str()
+                    {
                         let heavy = matches!(runtime, "heavy" | "powerful");
                         if self.fields.agent_settings.heavy != heavy {
                             self.fields.agent_settings.enabled_tools = None;
@@ -5779,12 +5985,35 @@ impl Desktop {
                     _ => None,
                 };
                 let computer_page = match &self.page {
-                    Page::Steps(id) if self.panel["session"]["target"] == "browser" => {
+                    Page::Steps(id)
+                        if matches!(
+                            self.panel["session"]["target"].as_str(),
+                            Some("browser" | "android" | "ios_simulator" | "isolated")
+                        ) =>
+                    {
                         Some(id.clone())
                     }
                     Page::Control | Page::Steps(_) => None,
                     _ => None,
                 };
+                if matches!(self.page, Page::Steps(_)) {
+                    let typed_mem = self
+                        .computer
+                        .memory_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .to_owned();
+                    if !typed_mem.is_empty()
+                        && crate::panels::entries(&self.panel["memories"])
+                            .iter()
+                            .any(|item| item.as_str().map(str::trim) == Some(typed_mem.as_str()))
+                    {
+                        self.computer
+                            .memory_input
+                            .update(cx, |field, cx| field.set_value("", window, cx));
+                    }
+                }
                 if let Some(id) = computer_page {
                     // The task just sent is on the page now, so its box is
                     // free for the next one.
@@ -5806,12 +6035,15 @@ impl Desktop {
                         self.advance_computer_auto(cx);
                     }
                 } else {
-                    self.abort_computer_stream();
+                    self.sync_computer_stream(cx);
                     self.computer.auto_session = None;
                     self.computer.auto_armed = false;
                 }
                 if let Some(id) = agent_page {
                     self.auto_approve_agent_computer(cx);
+                    if self.computer.live.open {
+                        self.check_agent_live_computer(&id, false, cx);
+                    }
                     let live = self.panel["runs"]
                         .as_array()
                         .and_then(|runs| {
@@ -5934,11 +6166,13 @@ impl Desktop {
                             self.appearance = settings;
                         }
                     }
-                    if onboarding::Welcome::should_auto_open(
-                        host_welcome_completed,
-                        migrate_local,
-                        &self.models,
-                    ) {
+                    if !self.welcome.dismissed_for_session
+                        && onboarding::Welcome::should_auto_open(
+                            host_welcome_completed,
+                            migrate_local,
+                            &self.models,
+                        )
+                    {
                         self.open_welcome(window, cx);
                     }
                     if self.chat.is_empty()
@@ -5986,9 +6220,13 @@ impl Desktop {
                 let changed = self.chat != id;
                 let follow = changed || self.follow_stream || self.is_near_bottom();
                 if changed {
-                    self.search.update(cx, |s, cx| s.set_value("", window, cx));
-                    self.matches = None;
+                    let keep_rename = self
+                        .rename_chat_id
+                        .as_deref()
+                        .filter(|renaming| *renaming == id.as_str())
+                        .map(str::to_owned);
                     self.reset_chat(false, window, cx);
+                    self.rename_chat_id = keep_rename;
                 }
                 if self.options.private {
                     if let Some(pending) = &self.pending_send {
@@ -6008,7 +6246,27 @@ impl Desktop {
                         }
                     }
                 } else {
+                    // Keep any queued optimistic messages for a staged follow-up turn
+                    // so they aren't wiped before turn 2 starts.
+                    let staged_id = self
+                        .staged_pending_send
+                        .as_ref()
+                        .map(|s| s.optimistic_id.clone());
+                    let preserved: Vec<Value> = staged_id
+                        .and_then(|id| {
+                            self.messages
+                                .iter()
+                                .find(|m| m["id"] == id.as_str())
+                                .cloned()
+                        })
+                        .into_iter()
+                        .collect();
                     self.messages = messages;
+                    for queued in preserved {
+                        if !self.messages.iter().any(|m| m["id"] == queued["id"]) {
+                            self.messages.push(queued);
+                        }
+                    }
                 }
                 self.load_chat_images(cx);
                 self.clear_thinking();
@@ -6177,7 +6435,15 @@ impl Desktop {
                             }
                         }
                     } else if self.streaming_revision == self.chat_revision && !was_stopping {
-                        self.send_error = Some(format!("Chat stream failed · {error}"));
+                        if let Some(prev_leaf) = self.regenerate_prev_leaf.take() {
+                            self.leaf = prev_leaf;
+                        }
+                        if let Some(regen) = self.active_regenerate.take() {
+                            self.failed_regenerate = Some(regen);
+                        }
+                        if self.failed_send.is_some() || self.failed_regenerate.is_some() {
+                            self.send_error = Some(format!("Chat stream failed · {error}"));
+                        }
                     }
                 } else if self.pending_send.as_ref().is_some_and(|pending| {
                     pending.chat == chat_id
@@ -6189,10 +6455,18 @@ impl Desktop {
                 }
                 if result.is_ok() {
                     self.failed_send = None;
+                    self.failed_regenerate = None;
+                    self.active_regenerate = None;
+                    self.regenerate_prev_leaf = None;
                     self.send_error = None;
                 }
                 self.follow_stream = false;
-                if let Some(expected) = self.new_title.take()
+                let matching_title = self
+                    .new_title
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &chat_id);
+                if matching_title
+                    && let Some((_, expected)) = self.new_title.take()
                     && result.is_ok()
                     && self.streaming
                     && !self.options.private
@@ -6231,9 +6505,15 @@ impl Desktop {
                 self.chat_tools.clear();
                 self.live_segments.clear();
                 if self.streaming_revision == self.chat_revision {
-                    self.status = error_text
-                        .map(|error| format!("Chat stream failed: {error}"))
-                        .unwrap_or_default();
+                    // Avoid duplicate top+bottom error banners when composer-send-error
+                    // is already showing the failure (keep status for NeedsFork logs).
+                    self.status = if self.send_error.is_some() && self.model_error.is_none() {
+                        String::new()
+                    } else {
+                        error_text
+                            .map(|error| format!("Chat stream failed: {error}"))
+                            .unwrap_or_default()
+                    };
                 }
                 if chat_id != self.chat {
                     self.resume_chat_computer();
@@ -6523,6 +6803,21 @@ impl Desktop {
         {
             return;
         }
+        // Prevent sending in a different chat while another chat is streaming
+        // (would orphan the active turn), and prevent rapid double-Enter before
+        // the first turn is accepted (which would create duplicate chats / fake parents).
+        if self.streaming {
+            if !self.streaming_here() {
+                self.notice =
+                    "Wait for the active reply to finish or stop it before sending in another conversation."
+                        .into();
+                cx.notify();
+                return;
+            }
+            if self.staged_pending_send.is_some() {
+                return;
+            }
+        }
         let draft_text = self.draft.read(cx).value().to_string();
         let prompt = draft_text.trim().to_owned();
         if self.try_run_slash_command(&prompt, window, cx) {
@@ -6538,9 +6833,25 @@ impl Desktop {
         if prompt.is_empty() && !self.options.has_attachments() {
             return;
         }
-        let target = self.edit_parent.clone().or_else(|| self.leaf.clone());
-        self.edit_parent = None;
-        let history = branch(&self.messages, target.as_deref());
+        let editing = self.edit_parent.take();
+        let (branching, history, optimistic_parent) = match editing {
+            Some(None) => (true, Vec::new(), None),
+            Some(Some(parent)) => {
+                let h = branch(&self.messages, Some(&parent));
+                (true, h, Some(parent))
+            }
+            None => {
+                let leaf = self.leaf.clone();
+                let h = branch(&self.messages, leaf.as_deref());
+                let parent = leaf.clone().or_else(|| {
+                    h.last()
+                        .and_then(|message| message["id"].as_str())
+                        .filter(|id| !id.starts_with("pending-"))
+                        .map(str::to_owned)
+                });
+                (leaf.is_some(), h, parent)
+            }
+        };
         let draft = DraftSnapshot {
             text: draft_text,
             files: self.options.files.clone(),
@@ -6566,12 +6877,6 @@ impl Desktop {
         } else {
             prompt.clone()
         };
-        let optimistic_parent = target.clone().or_else(|| {
-            history
-                .last()
-                .and_then(|message| message["id"].as_str())
-                .map(str::to_owned)
-        });
         let optimistic = json!({
             "id": optimistic_id,
             "role": "user",
@@ -6597,9 +6902,11 @@ impl Desktop {
         self.draft_nonempty = false;
         self.drafts.remove(&self.draft_key());
         self.options.clear_attachments();
+        self.attached_file_sizes.clear();
         self.attachment_error = None;
         self.send_error = None;
         self.failed_send = None;
+        self.failed_regenerate = None;
         self.follow_stream = true;
         self.scroll.scroll_to_bottom();
         self.start(Job::Send {
@@ -6607,7 +6914,7 @@ impl Desktop {
             model: self.model.clone(),
             prompt,
             options,
-            branching: target.is_some(),
+            branching,
             history,
         });
         cx.notify();
@@ -6744,6 +7051,9 @@ impl Render for Desktop {
                                         Some(AfterDiscard::New(private)) => {
                                             v.reset_chat(private, w, cx);
                                             v.draft.read(cx).focus_handle(cx).focus(w, cx);
+                                        }
+                                        Some(AfterDiscard::Quit) => {
+                                            cx.quit();
                                         }
                                         None => {}
                                     }
@@ -7253,11 +7563,20 @@ fn main() {
             px(saved["window_width"].as_f64().unwrap_or(1280.) as f32).max(min_size.width),
             px(saved["window_height"].as_f64().unwrap_or(780.) as f32).max(min_size.height),
         );
-        let display = cx.primary_display().map(|display| display.visible_bounds());
         let restore = match (saved["window_x"].as_f64(), saved["window_y"].as_f64()) {
             (Some(x), Some(y)) => Bounds::new(point(px(x as f32), px(y as f32)), saved_size),
             _ => WindowBounds::centered(None, saved_size, cx).get_bounds(),
         };
+        let center = point(
+            restore.origin.x + restore.size.width / 2.,
+            restore.origin.y + restore.size.height / 2.,
+        );
+        let display = cx
+            .displays()
+            .into_iter()
+            .map(|display| display.visible_bounds())
+            .find(|bounds| bounds.contains(&center) || bounds.contains(&restore.origin))
+            .or_else(|| cx.primary_display().map(|display| display.visible_bounds()));
         let restore = shell::clamp_window_bounds(restore, display, min_size);
         let maximized = saved["window_maximized"].as_bool().unwrap_or(false);
         let window_bounds = if maximized {

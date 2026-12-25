@@ -1370,7 +1370,7 @@ impl Desktop {
             queue = queue.child(self.setup_row(setup, false, cx));
         }
         for (i, group) in groups.iter().enumerate() {
-            queue = queue.child(self.download_job_row("modal-dl", i, group, false, cx));
+            queue = queue.child(self.download_job_row("page-dl", i, group, false, cx));
         }
         content
             .child(queue)
@@ -3571,7 +3571,8 @@ impl Desktop {
                             download_files.push(draft.to_owned());
                         }
                     }
-                    let queued = download_files
+                    let queued = group
+                        .files
                         .iter()
                         .any(|file| file_queued(&self.downloads, repo, file));
                     let busy_this = queued
@@ -3844,7 +3845,7 @@ impl Desktop {
                             .gap_1()
                             .child(
                                 control(
-                                    "check-hf-access",
+                                    "files-check-hf-access",
                                     if self.manage.access_loading {
                                         "Checking…"
                                     } else {

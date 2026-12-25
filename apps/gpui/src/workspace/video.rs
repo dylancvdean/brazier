@@ -662,9 +662,12 @@ async fn segment(
         }
         return video(source, request, duration, updates, None).await;
     }
-    let device = cpal::default_host()
-        .default_output_device()
-        .context("No audio output device")?;
+    let Some(device) = cpal::default_host().default_output_device() else {
+        if source.audio_only {
+            anyhow::bail!("No audio output device");
+        }
+        return video(source, request, duration, updates, None).await;
+    };
     let config = device.default_output_config()?;
     let rate = config.sample_rate().0;
     let channels = usize::from(config.channels()).min(2);

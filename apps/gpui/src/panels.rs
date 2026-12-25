@@ -320,9 +320,12 @@ pub(crate) fn computer_session_matches(item: &Value, query: &str) -> bool {
         text(&item["title"]),
         text(&item["id"]),
         text(&item["target"]),
+        text(&item["device_name"]),
         match item["target"].as_str() {
             Some("desktop") => "desktop".to_owned(),
             Some("isolated") => "isolated desktop".to_owned(),
+            Some("android") => "android emulator adb".to_owned(),
+            Some("ios_simulator") => "ios simulator xcode".to_owned(),
             _ => "browser".to_owned(),
         },
         model.clone(),
@@ -348,7 +351,7 @@ impl Desktop {
             return self.generation_history(cx);
         }
         let agent_page = matches!(self.page, Page::Agents | Page::Agent(_));
-        let computer_page = matches!(self.page, Page::Computer | Page::Steps(_));
+        let computer_page = matches!(self.page, Page::Computer | Page::Steps(_) | Page::Control);
         let title = if agent_page {
             "Agent Sessions"
         } else if computer_page {
@@ -600,6 +603,8 @@ impl Desktop {
                     parts.push(match target.as_str() {
                         "desktop" => "Desktop".into(),
                         "isolated" => "Isolated desktop".into(),
+                        "android" => "Android".into(),
+                        "ios_simulator" => "iOS Simulator".into(),
                         _ => "Browser".into(),
                     });
                 }
@@ -618,7 +623,10 @@ impl Desktop {
                 Page::Steps(current) if computer_page => current == &id,
                 _ => false,
             };
-            let icon = if matches!(item["target"].as_str(), Some("desktop" | "isolated")) {
+            let icon = if matches!(
+                item["target"].as_str(),
+                Some("desktop" | "isolated" | "android" | "ios_simulator")
+            ) {
                 Glyph::Monitor
             } else {
                 Glyph::Globe

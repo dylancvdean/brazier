@@ -42,6 +42,12 @@ pub struct ComputerExecRequest {
     /// settled frame.
     #[serde(default)]
     pub settle_delay_ms: Option<u64>,
+    /// Direct interactive input from the user clicking, scrolling, or typing
+    /// inside the live viewport. On non-Desktop targets this bypasses model
+    /// approval prompts (while still honoring hard policy refusals) and records
+    /// the step with role `"user_input"` so it never consumes model step budget.
+    #[serde(default)]
+    pub user_initiated: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingComputerApproval {
@@ -94,14 +100,19 @@ struct PersistedSession {
     pending: HashMap<String, PendingComputerApproval>,
 }
 
+struct ScreencastEntry {
+    tx: tokio::sync::broadcast::Sender<String>,
+    last_frame: Arc<std::sync::Mutex<Option<String>>>,
+}
+
 pub struct ComputerBroker {
     browsers: SharedBrowserRegistry,
     sessions: Mutex<HashMap<String, LiveSession>>,
-    /// Live browser frames keyed by session id. The relay keeps a sender here
-    /// so every SSE subscriber shares one Chromium screencast per session.
-    screencasts: Mutex<HashMap<String, tokio::sync::broadcast::Sender<String>>>,
+    /// Live frames keyed by session id. Every SSE subscriber shares one
+    /// Chromium screencast or adaptive device capture loop per session.
+    screencasts: Arc<Mutex<HashMap<String, ScreencastEntry>>>,
     /// Serializes starting a screencast so concurrent subscribers cannot begin
-    /// a second relay (double-acking) for the same browser.
+    /// a second relay (double-acking) for the same browser or device.
     screencast_start: Mutex<()>,
     approvals_changed: Arc<Notify>,
     persist_path: Option<PathBuf>,
@@ -192,7 +203,7 @@ impl ComputerBroker {
         Self {
             browsers: Arc::new(BrowserSessionRegistry::new()),
             sessions: Mutex::new(sessions),
-            screencasts: Mutex::new(HashMap::new()),
+            screencasts: Arc::new(Mutex::new(HashMap::new())),
             screencast_start: Mutex::new(()),
             approvals_changed: Arc::new(Notify::new()),
             persist_path,
@@ -273,14 +284,17 @@ impl ComputerBroker {
     }
 
     /// Close Chromium pipes before the daemon waits for blocking reader tasks,
-    /// and end the isolated desktops.
+    /// end isolated desktops, and shut down Android emulators this daemon booted.
     pub async fn close_browsers(&self) {
         let (ids, desktops): (Vec<_>, Vec<_>) = {
             let mut sessions = self.sessions.lock().await;
             (
                 sessions
                     .values_mut()
-                    .filter_map(|s| s.browser_id.take())
+                    .filter_map(|s| {
+                        s.cancel.trip();
+                        s.browser_id.take()
+                    })
                     .collect(),
                 sessions
                     .values_mut()
@@ -288,10 +302,12 @@ impl ComputerBroker {
                     .collect(),
             )
         };
+        self.screencasts.lock().await.clear();
         futures::future::join_all(desktops.iter().map(|desktop| desktop.stop())).await;
         for id in ids {
             self.browsers.close(&id).await;
         }
+        crate::computer_android::shutdown_owned_emulators().await;
     }
 
     pub async fn list_sessions(&self) -> Vec<ComputerSession> {
@@ -351,29 +367,103 @@ impl ComputerBroker {
         viewport: Option<ComputerViewport>,
         owner_client_id: &str,
     ) -> Result<ComputerSession> {
+        self.create_session_for_device(
+            title,
+            target,
+            model_id,
+            permission_mode,
+            viewport,
+            owner_client_id,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_session_for_device(
+        &self,
+        title: Option<String>,
+        target: ComputerTarget,
+        model_id: Option<String>,
+        permission_mode: ComputerPermissionMode,
+        viewport: Option<ComputerViewport>,
+        owner_client_id: &str,
+        device_id: Option<String>,
+    ) -> Result<ComputerSession> {
         anyhow::ensure!(
             !owner_client_id.trim().is_empty(),
             "computer session owner is required"
         );
-        let viewport = viewport.unwrap_or_default();
-        let browser_id = if target == ComputerTarget::Browser {
-            Some(self.browsers.open(viewport.clone()).await?)
-        } else {
-            None
-        };
-        let (url, title_page) = match &browser_id {
-            Some(id) => {
-                let (_, url, page) = self.browsers.snapshot(id).await?;
-                (url, page)
+        let mut viewport = viewport.unwrap_or_default();
+        let mut browser_id = None;
+        let mut url = None;
+        let mut title_page = None;
+        let mut resolved_device_id = None;
+        let mut resolved_device_name = None;
+
+        match target {
+            ComputerTarget::Browser => {
+                let opened = self.browsers.open(viewport.clone()).await?;
+                let (_, page_url, page_title) = self.browsers.snapshot(&opened).await?;
+                browser_id = Some(opened);
+                url = page_url;
+                title_page = page_title;
             }
-            None => (None, None),
+            ComputerTarget::Android => {
+                let device = crate::computer_android::resolve_device(device_id.as_deref()).await?;
+                if let Ok((_, actual_vp)) =
+                    crate::computer_android::capture_png(&device.serial).await
+                {
+                    viewport = actual_vp;
+                } else {
+                    viewport = ComputerViewport {
+                        width: 1080,
+                        height: 2400,
+                        device_pixel_ratio: Some(1.0),
+                    };
+                }
+                let display = device.display_name();
+                resolved_device_id = Some(device.serial);
+                resolved_device_name = Some(display.clone());
+                title_page = Some(display);
+            }
+            ComputerTarget::IosSimulator => {
+                let device = crate::computer_ios::resolve_device(device_id.as_deref()).await?;
+                if let Ok((_, actual_vp)) = crate::computer_ios::capture_png(&device.udid).await {
+                    viewport = actual_vp;
+                } else {
+                    viewport = ComputerViewport {
+                        width: 1179,
+                        height: 2556,
+                        device_pixel_ratio: Some(1.0),
+                    };
+                }
+                let display = device.display_name();
+                resolved_device_id = Some(device.udid);
+                resolved_device_name = Some(display.clone());
+                title_page = Some(display);
+            }
+            ComputerTarget::Desktop | ComputerTarget::Isolated => {}
+        }
+
+        let default_title = match target {
+            ComputerTarget::Android => format!(
+                "Android · {}",
+                resolved_device_name.as_deref().unwrap_or("Device")
+            ),
+            ComputerTarget::IosSimulator => format!(
+                "iOS · {}",
+                resolved_device_name.as_deref().unwrap_or("Simulator")
+            ),
+            ComputerTarget::Isolated => "Isolated desktop".into(),
+            ComputerTarget::Browser | ComputerTarget::Desktop => "Computer task".into(),
         };
         let now = now_stamp();
         let id = Uuid::new_v4().to_string();
         let record = ComputerSession {
             id: id.clone(),
             owner_client_id: owner_client_id.to_owned(),
-            title: title.unwrap_or_else(|| "Computer task".into()),
+            title: title.unwrap_or(default_title),
             target,
             model_id,
             permission_mode,
@@ -382,6 +472,8 @@ impl ComputerBroker {
             updated_at: now,
             url,
             title_page,
+            device_id: resolved_device_id,
+            device_name: resolved_device_name,
             running: false,
             memories: Vec::new(),
         };
@@ -420,27 +512,201 @@ impl ComputerBroker {
         self.persist().await
     }
 
-    /// Subscribe to a browser session's live screencast frames (base64 JPEG).
-    /// Starts Chromium's screencast on first use and fans every subscriber out
-    /// from the single relay, so the daemon pushes one stream per session.
+    /// Return the most recent frame captured by an active screencast so newly
+    /// attached SSE subscribers immediately see the current viewport even when
+    /// the screen is static.
+    pub async fn cached_screencast_frame(&self, session_id: &str) -> Option<String> {
+        let entry_frame = {
+            let map = self.screencasts.lock().await;
+            map.get(session_id).map(|e| Arc::clone(&e.last_frame))
+        }?;
+        entry_frame.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    /// Subscribe to a session's live screencast frames (base64 JPEG for browser
+    /// sessions, base64 PNG for Android, iOS Simulator, and isolated desktops).
+    /// Starts the relay on first use and fans every subscriber out from one
+    /// capture loop per session.
     pub async fn subscribe_screencast(
         &self,
         session_id: &str,
     ) -> Result<tokio::sync::broadcast::Receiver<String>> {
-        let _start = self.screencast_start.lock().await;
-        if let Some(frames) = self.screencasts.lock().await.get(session_id) {
-            return Ok(frames.subscribe());
+        enum PollSource {
+            Android(String),
+            IosSimulator(String),
+            Isolated(Arc<IsolatedDesktop>, ComputerViewport),
         }
-        let browser_id = self.ensure_browser(session_id).await?;
-        let (frames, _) = tokio::sync::broadcast::channel(16);
-        self.browsers
-            .start_screencast(&browser_id, frames.clone())
-            .await?;
-        self.screencasts
-            .lock()
-            .await
-            .insert(session_id.to_owned(), frames.clone());
-        Ok(frames.subscribe())
+
+        let _start = self.screencast_start.lock().await;
+        if let Some(entry) = self.screencasts.lock().await.get(session_id) {
+            return Ok(entry.tx.subscribe());
+        }
+        let (target, device_id, viewport, cancel, gate) = {
+            let sessions = self.sessions.lock().await;
+            let session = sessions
+                .get(session_id)
+                .with_context(|| format!("unknown computer session {session_id}"))?;
+            anyhow::ensure!(
+                !session.cancel.is_cancelled(),
+                "Session stopped. Send a new task to continue."
+            );
+            (
+                session.record.target,
+                session.record.device_id.clone(),
+                session.record.viewport.clone(),
+                Arc::clone(&session.cancel),
+                Arc::clone(&session.action_gate),
+            )
+        };
+
+        let last_frame = Arc::new(std::sync::Mutex::new(None::<String>));
+        let (frames, rx) = tokio::sync::broadcast::channel(16);
+
+        match target {
+            ComputerTarget::Browser => {
+                let browser_id = self.ensure_browser(session_id).await?;
+                self.browsers
+                    .start_screencast(&browser_id, frames.clone())
+                    .await?;
+            }
+            ComputerTarget::Android | ComputerTarget::IosSimulator | ComputerTarget::Isolated => {
+                let source = match target {
+                    ComputerTarget::Android => {
+                        let serial = match device_id {
+                            Some(serial) => serial,
+                            None => crate::computer_android::resolve_device(None).await?.serial,
+                        };
+                        PollSource::Android(serial)
+                    }
+                    ComputerTarget::IosSimulator => {
+                        let udid = match device_id {
+                            Some(udid) => udid,
+                            None => crate::computer_ios::resolve_device(None).await?.udid,
+                        };
+                        PollSource::IosSimulator(udid)
+                    }
+                    ComputerTarget::Isolated => {
+                        let desktop = self.ensure_isolated(session_id).await?;
+                        PollSource::Isolated(desktop, viewport)
+                    }
+                    _ => unreachable!(),
+                };
+                let screencasts = Arc::clone(&self.screencasts);
+                let sid = session_id.to_owned();
+                let tx = frames.clone();
+                let cached = Arc::clone(&last_frame);
+                tokio::spawn(async move {
+                    use base64::{Engine as _, engine::general_purpose::STANDARD};
+                    use std::{
+                        collections::hash_map::DefaultHasher,
+                        hash::{Hash, Hasher},
+                        time::Duration,
+                    };
+                    let mut last_hash: Option<u64> = None;
+                    let mut idle_ticks: u32 = 0;
+                    let mut consecutive_errors: u32 = 0;
+                    loop {
+                        if cancel.is_cancelled() || tx.receiver_count() == 0 {
+                            break;
+                        }
+                        let captured: Result<Vec<u8>> = match &source {
+                            PollSource::Android(serial) => {
+                                let _g = gate.lock().await;
+                                crate::computer_android::capture_png(serial)
+                                    .await
+                                    .map(|(png, _)| png)
+                            }
+                            PollSource::IosSimulator(udid) => {
+                                let _g = gate.lock().await;
+                                crate::computer_ios::capture_png(udid)
+                                    .await
+                                    .map(|(png, _)| png)
+                            }
+                            PollSource::Isolated(desktop, vp) => {
+                                if !desktop.is_alive().await {
+                                    Err(anyhow::anyhow!("isolated desktop stopped"))
+                                } else {
+                                    let _g = gate.lock().await;
+                                    let res = desktop
+                                        .execute(
+                                            &ComputerAction::Screenshot,
+                                            vp,
+                                            0,
+                                            Some(cancel.as_ref()),
+                                        )
+                                        .await;
+                                    match res.screenshot_base64 {
+                                        Some(b64) => {
+                                            STANDARD.decode(b64).context("decode isolated frame")
+                                        }
+                                        None => {
+                                            Err(anyhow::anyhow!(res.message.unwrap_or_else(|| {
+                                                "isolated desktop capture failed".into()
+                                            })))
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        match captured {
+                            Ok(png) => {
+                                consecutive_errors = 0;
+                                let mut hasher = DefaultHasher::new();
+                                png.hash(&mut hasher);
+                                let hash = hasher.finish();
+                                if last_hash != Some(hash) {
+                                    last_hash = Some(hash);
+                                    idle_ticks = 0;
+                                    let encoded = STANDARD.encode(&png);
+                                    if let Ok(mut guard) = cached.lock() {
+                                        *guard = Some(encoded.clone());
+                                    }
+                                    let _ = tx.send(encoded);
+                                } else {
+                                    idle_ticks = idle_ticks.saturating_add(1);
+                                }
+                            }
+                            Err(_) => {
+                                consecutive_errors = consecutive_errors.saturating_add(1);
+                                if consecutive_errors >= 8 {
+                                    break;
+                                }
+                            }
+                        }
+                        if cancel.is_cancelled() || tx.receiver_count() == 0 {
+                            break;
+                        }
+                        let delay_ms = if consecutive_errors > 0 {
+                            1_000
+                        } else if idle_ticks < 6 {
+                            350
+                        } else {
+                            850
+                        };
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    let mut map = screencasts.lock().await;
+                    if map
+                        .get(&sid)
+                        .is_some_and(|existing| existing.tx.same_channel(&tx))
+                    {
+                        map.remove(&sid);
+                    }
+                });
+            }
+            ComputerTarget::Desktop => {
+                bail!("Live screencast is not available for host desktop sessions.");
+            }
+        }
+
+        self.screencasts.lock().await.insert(
+            session_id.to_owned(),
+            ScreencastEntry {
+                tx: frames,
+                last_frame,
+            },
+        );
+        Ok(rx)
     }
     pub async fn list_steps(&self, id: &str) -> Result<Vec<ComputerStep>> {
         let sessions = self.sessions.lock().await;
@@ -693,6 +959,17 @@ impl ComputerBroker {
         action: ComputerAction,
         result: ComputerActionResult,
     ) -> Result<()> {
+        self.record_with_role(session_id, "tool", action, result)
+            .await
+    }
+
+    async fn record_with_role(
+        &self,
+        session_id: &str,
+        role: &str,
+        action: ComputerAction,
+        result: ComputerActionResult,
+    ) -> Result<()> {
         {
             let mut sessions = self.sessions.lock().await;
             let session = sessions
@@ -717,7 +994,7 @@ impl ComputerBroker {
             session.steps.push(ComputerStep {
                 id: Uuid::new_v4().to_string(),
                 session_id: session_id.to_owned(),
-                role: "tool".into(),
+                role: role.to_owned(),
                 content: result
                     .message
                     .clone()
@@ -734,7 +1011,7 @@ impl ComputerBroker {
     pub async fn execute(&self, request: ComputerExecRequest) -> Result<ComputerActionResult> {
         let gate = self.action_gate(&request.session_id).await?;
         let _gate = gate.lock().await;
-        let (target, mode, viewport, desktop_authorized) = {
+        let (target, mode, viewport, desktop_authorized, device_id) = {
             let sessions = self.sessions.lock().await;
             let session = sessions
                 .get(&request.session_id)
@@ -747,15 +1024,27 @@ impl ComputerBroker {
                 session.record.permission_mode,
                 session.record.viewport.clone(),
                 session.desktop_authorized,
+                session.record.device_id.clone(),
             )
+        };
+        let direct_user_input = request.user_initiated && target != ComputerTarget::Desktop;
+        let step_role = if direct_user_input {
+            "user_input"
+        } else {
+            "tool"
         };
         if let Err(reason) = request.action.check_points() {
             let result = self.located_result(ComputerActionResult {
                 status: ComputerActionStatus::Error,
                 ..Self::refusal(reason)
             });
-            self.record(&request.session_id, request.action, result.clone())
-                .await?;
+            self.record_with_role(
+                &request.session_id,
+                step_role,
+                request.action,
+                result.clone(),
+            )
+            .await?;
             return Ok(result);
         }
         let needs_desktop_authority = target == ComputerTarget::Desktop
@@ -794,10 +1083,16 @@ impl ComputerBroker {
                     reason.into()
                 };
                 let result = self.located_result(Self::refusal(detail));
-                self.record(&request.session_id, request.action, result.clone())
-                    .await?;
+                self.record_with_role(
+                    &request.session_id,
+                    step_role,
+                    request.action,
+                    result.clone(),
+                )
+                .await?;
                 return Ok(result);
             }
+            ComputerPolicyDecision::Ask if direct_user_input => {}
             ComputerPolicyDecision::Ask if request.approval_id.is_none() => {
                 let approval_id = Uuid::new_v4().to_string();
                 let pending = PendingComputerApproval {
@@ -974,6 +1269,52 @@ impl ComputerBroker {
                         .await),
                     Err(error) => Err(error),
                 },
+                ComputerTarget::Android => {
+                    let resolved = match device_id {
+                        Some(serial) => Ok(serial),
+                        None => crate::computer_android::resolve_device(None)
+                            .await
+                            .map(|d| d.serial),
+                    };
+                    match resolved {
+                        Ok(serial) => {
+                            crate::computer_android::execute_android_action(
+                                &serial,
+                                &driver_action,
+                                &viewport,
+                                request
+                                    .settle_delay_ms
+                                    .unwrap_or_else(|| self.action_settle_delay_ms()),
+                                Some(cancel.as_ref()),
+                            )
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                ComputerTarget::IosSimulator => {
+                    let resolved = match device_id {
+                        Some(udid) => Ok(udid),
+                        None => crate::computer_ios::resolve_device(None)
+                            .await
+                            .map(|d| d.udid),
+                    };
+                    match resolved {
+                        Ok(udid) => {
+                            crate::computer_ios::execute_ios_action(
+                                &udid,
+                                &driver_action,
+                                &viewport,
+                                request
+                                    .settle_delay_ms
+                                    .unwrap_or_else(|| self.action_settle_delay_ms()),
+                                Some(cancel.as_ref()),
+                            )
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
             },
         };
         match executed {
@@ -981,8 +1322,13 @@ impl ComputerBroker {
                 result.approval_id = consumed_approval_id.clone();
                 result.execution_location = Some(result_location);
                 result.decided_by_client_id = decided_by_client_id;
-                self.record(&request.session_id, request.action, result.clone())
-                    .await?;
+                self.record_with_role(
+                    &request.session_id,
+                    step_role,
+                    request.action,
+                    result.clone(),
+                )
+                .await?;
                 Ok(result)
             }
             Err(error) => {
@@ -999,8 +1345,13 @@ impl ComputerBroker {
                     execution_location: Some(result_location),
                     decided_by_client_id,
                 };
-                self.record(&request.session_id, request.action, result.clone())
-                    .await?;
+                self.record_with_role(
+                    &request.session_id,
+                    step_role,
+                    request.action,
+                    result.clone(),
+                )
+                .await?;
                 Ok(result)
             }
         }
@@ -1070,18 +1421,19 @@ impl ComputerBroker {
                 action,
                 approval_id: Some(approval_id.into()),
                 settle_delay_ms: None,
+                user_initiated: false,
             })
             .await?;
         self.approvals_changed.notify_waiters();
         Ok(Some(result))
     }
 
-    /// Only the live broker can attest that a browser decision is outstanding.
+    /// Only the live broker can attest that a session decision is outstanding.
     /// Step history can contain client-supplied results and expired requests.
     pub async fn pending_browser_approval(&self, id: &str) -> Option<PendingComputerApproval> {
         let sessions = self.sessions.lock().await;
         let session = sessions.get(id)?;
-        if session.record.target != ComputerTarget::Browser || session.cancel.is_cancelled() {
+        if session.record.target == ComputerTarget::Desktop || session.cancel.is_cancelled() {
             return None;
         }
         session
@@ -1115,36 +1467,98 @@ impl ComputerBroker {
             action: ComputerAction::Screenshot,
             approval_id: None,
             settle_delay_ms: None,
+            user_initiated: false,
         })
         .await
     }
 
-    /// Capture the current browser viewport without appending a durable step.
+    /// Capture the current viewport without appending a durable step.
     ///
-    /// The renderer polls this while a browser session is idle so the page
-    /// updates live under the user's cursor (hover menus, form typing, streamed
-    /// content) rather than only after an action. Unlike `screenshot`, nothing
-    /// is recorded: live previews must not leak into the model's trajectory or
-    /// flood the step log.
+    /// The renderer polls this while a session is idle so the viewport updates
+    /// live under the user's cursor rather than only after an action. Unlike
+    /// `screenshot`, nothing is recorded: live previews must not leak into the
+    /// model's trajectory or flood the step log.
     pub async fn live_screenshot(&self, session_id: &str) -> Result<ComputerActionResult> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
         let gate = self.action_gate(session_id).await?;
         let _gate = gate.lock().await;
-        let target = self
-            .sessions
-            .lock()
-            .await
-            .get(session_id)
-            .with_context(|| format!("unknown computer session {session_id}"))?
-            .record
-            .target;
-        if target != ComputerTarget::Browser {
-            bail!("live preview is only available for browser sessions");
-        }
-        let id = self.ensure_browser(session_id).await?;
-        let result = self
-            .browsers
-            .execute(&id, &ComputerAction::Screenshot, 0, None)
-            .await?;
+        let (target, device_id, device_name, viewport, cancelled) = {
+            let sessions = self.sessions.lock().await;
+            let session = sessions
+                .get(session_id)
+                .with_context(|| format!("unknown computer session {session_id}"))?;
+            (
+                session.record.target,
+                session.record.device_id.clone(),
+                session.record.device_name.clone(),
+                session.record.viewport.clone(),
+                session.cancel.is_cancelled(),
+            )
+        };
+        anyhow::ensure!(!cancelled, "Session stopped. Send a new task to continue.");
+        let result = match target {
+            ComputerTarget::Browser => {
+                let id = self.ensure_browser(session_id).await?;
+                self.browsers
+                    .execute(&id, &ComputerAction::Screenshot, 0, None)
+                    .await?
+            }
+            ComputerTarget::Android => {
+                let serial = match device_id {
+                    Some(serial) => serial,
+                    None => crate::computer_android::resolve_device(None).await?.serial,
+                };
+                let (png, actual_viewport) = crate::computer_android::capture_png(&serial).await?;
+                if let Some(session) = self.sessions.lock().await.get_mut(session_id) {
+                    session.record.viewport = actual_viewport.clone();
+                }
+                ComputerActionResult {
+                    status: ComputerActionStatus::Ok,
+                    message: None,
+                    screenshot_base64: Some(STANDARD.encode(&png)),
+                    mime_type: Some("image/png".into()),
+                    viewport: Some(actual_viewport),
+                    url: None,
+                    title: device_name.or(Some(serial)),
+                    needs_approval: false,
+                    approval_id: None,
+                    execution_location: None,
+                    decided_by_client_id: None,
+                }
+            }
+            ComputerTarget::IosSimulator => {
+                let udid = match device_id {
+                    Some(udid) => udid,
+                    None => crate::computer_ios::resolve_device(None).await?.udid,
+                };
+                let (png, actual_viewport) = crate::computer_ios::capture_png(&udid).await?;
+                if let Some(session) = self.sessions.lock().await.get_mut(session_id) {
+                    session.record.viewport = actual_viewport.clone();
+                }
+                ComputerActionResult {
+                    status: ComputerActionStatus::Ok,
+                    message: None,
+                    screenshot_base64: Some(STANDARD.encode(&png)),
+                    mime_type: Some("image/png".into()),
+                    viewport: Some(actual_viewport),
+                    url: None,
+                    title: device_name.or(Some(udid)),
+                    needs_approval: false,
+                    approval_id: None,
+                    execution_location: None,
+                    decided_by_client_id: None,
+                }
+            }
+            ComputerTarget::Isolated => {
+                let desktop = self.ensure_isolated(session_id).await?;
+                desktop
+                    .execute(&ComputerAction::Screenshot, &viewport, 0, None)
+                    .await
+            }
+            ComputerTarget::Desktop => {
+                bail!("Live preview is not available for host desktop sessions.");
+            }
+        };
         Ok(self.located_result(result))
     }
 
@@ -1179,8 +1593,8 @@ impl ComputerBroker {
         }
         if let Some(browser) = browser {
             self.browsers.close(&browser).await;
-            self.screencasts.lock().await.remove(session_id);
         }
+        self.screencasts.lock().await.remove(session_id);
         #[cfg(target_os = "linux")]
         if target == ComputerTarget::Desktop && std::env::var_os("WAYLAND_DISPLAY").is_some() {
             crate::computer_portal::host().close_session().await;
@@ -1366,6 +1780,7 @@ mod tests {
                 },
                 approval_id: None,
                 settle_delay_ms: None,
+                user_initiated: false,
             })
             .await
             .unwrap();
@@ -1464,6 +1879,7 @@ mod tests {
                 },
                 approval_id: None,
                 settle_delay_ms: None,
+                user_initiated: false,
             })
             .await
             .unwrap();
@@ -1577,6 +1993,7 @@ mod tests {
                 action: ComputerAction::LeftClick { x: 1.0, y: 1.0 },
                 approval_id: None,
                 settle_delay_ms: None,
+                user_initiated: false,
             })
             .await
             .unwrap();
@@ -1611,6 +2028,7 @@ mod tests {
                 action: ComputerAction::LeftClick { x: 1., y: 1. },
                 approval_id: None,
                 settle_delay_ms: None,
+                user_initiated: false,
             })
             .await
             .unwrap();
@@ -1681,6 +2099,7 @@ mod tests {
                 action,
                 approval_id: Some(approval_id),
                 settle_delay_ms: None,
+                user_initiated: false,
             })
             .await
             .expect_err("an undecided id must not authorize execution");
@@ -1710,6 +2129,7 @@ mod tests {
                 action: ComputerAction::LeftClick { x: 1.0, y: 1.0 },
                 approval_id: None,
                 settle_delay_ms: None,
+                user_initiated: false,
             })
             .await
             .unwrap();
@@ -1775,5 +2195,111 @@ mod tests {
             let sessions = broker.sessions.lock().await;
             assert!(!sessions.get(&session.id).unwrap().cancel.is_cancelled());
         }
+    }
+
+    #[tokio::test]
+    async fn user_initiated_bypasses_ask_for_non_desktop_and_records_user_input_role() {
+        let broker = ComputerBroker::new();
+        let session = broker
+            .create_session(
+                None,
+                ComputerTarget::Desktop,
+                None,
+                ComputerPermissionMode::Ask,
+                None,
+            )
+            .await
+            .unwrap();
+        // Flip to Android in-memory so the test exercises policy & role
+        // recording without requiring a physical device.
+        broker
+            .sessions
+            .lock()
+            .await
+            .get_mut(&session.id)
+            .unwrap()
+            .record
+            .target = ComputerTarget::Android;
+
+        // Model-initiated actions still require approval in Ask mode.
+        let model_res = broker
+            .execute(ComputerExecRequest {
+                session_id: session.id.clone(),
+                action: ComputerAction::LeftClick { x: 100.0, y: 200.0 },
+                approval_id: None,
+                settle_delay_ms: None,
+                user_initiated: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(model_res.status, ComputerActionStatus::NeedsApproval);
+        assert!(broker.pending_browser_approval(&session.id).await.is_some());
+
+        // Direct user input bypasses Ask (runs Memorize cleanly) and records role "user_input".
+        let user_res = broker
+            .execute(ComputerExecRequest {
+                session_id: session.id.clone(),
+                action: ComputerAction::Memorize {
+                    fact: "direct-input".into(),
+                },
+                approval_id: None,
+                settle_delay_ms: Some(0),
+                user_initiated: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(user_res.status, ComputerActionStatus::Ok);
+        let steps = broker.list_steps(&session.id).await.unwrap();
+        assert_eq!(steps.last().unwrap().role, "user_input");
+
+        // Hard refusals (BrowserOnly on Android) are STILL enforced even when user_initiated.
+        broker
+            .update_session(&session.id, ComputerPermissionMode::BrowserOnly)
+            .await
+            .unwrap();
+        let refused = broker
+            .execute(ComputerExecRequest {
+                session_id: session.id.clone(),
+                action: ComputerAction::LeftClick { x: 100.0, y: 200.0 },
+                approval_id: None,
+                settle_delay_ms: Some(0),
+                user_initiated: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(refused.status, ComputerActionStatus::Refused);
+    }
+
+    #[tokio::test]
+    async fn user_initiated_never_bypasses_desktop_safety_overlay() {
+        let broker = ComputerBroker::new();
+        let session = broker
+            .create_session(
+                None,
+                ComputerTarget::Desktop,
+                None,
+                ComputerPermissionMode::AllowAll,
+                None,
+            )
+            .await
+            .unwrap();
+        let refused = broker
+            .execute(ComputerExecRequest {
+                session_id: session.id,
+                action: ComputerAction::LeftClick { x: 10.0, y: 10.0 },
+                approval_id: None,
+                settle_delay_ms: Some(0),
+                user_initiated: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(refused.status, ComputerActionStatus::Refused);
+        assert!(
+            refused
+                .message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("safety overlay")
+        );
     }
 }

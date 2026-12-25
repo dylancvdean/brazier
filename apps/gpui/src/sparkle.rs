@@ -19,9 +19,17 @@ impl Updater {
         Self
     }
 
+    pub fn is_confirming_install(&self) -> bool {
+        false
+    }
+
     pub fn check(&self) {
         // SAFETY: only called by main-thread GPUI actions.
         unsafe { brazier_check_for_updates() }
+    }
+
+    pub fn check_manual(&self) {
+        self.check();
     }
 
     pub fn banner(
@@ -45,27 +53,31 @@ impl Updater {
             )
         };
         body.child(
-            control("check-updates", "Check for Updates…", true, cx)
-                .on_click(cx.listener(|v, _, _, _| v.updater.check())),
-        )
-        .child(
-            crate::ember::toggle("auto-check")
-                .label("Check for updates automatically")
-                .checked(checks)
-                .on_change(cx.listener(move |_, enabled, _, cx| {
-                    unsafe { brazier_set_automatic_checks(*enabled) };
-                    cx.notify();
-                })),
-        )
-        .child(
-            crate::ember::toggle("auto-download")
-                .label("Download updates automatically")
-                .checked(downloads)
-                .disabled(!checks)
-                .on_change(cx.listener(move |_, enabled, _, cx| {
-                    unsafe { brazier_set_automatic_downloads(*enabled) };
-                    cx.notify();
-                })),
+            crate::ember::section_card(cx)
+                .child(crate::heading("Desktop updates"))
+                .child(
+                    control("check-updates", "Check for Updates…", true, cx)
+                        .on_click(cx.listener(|v, _, _, _| v.updater.check())),
+                )
+                .child(
+                    crate::ember::toggle("auto-check")
+                        .label("Check for updates automatically")
+                        .checked(checks)
+                        .on_change(cx.listener(move |_, enabled, _, cx| {
+                            unsafe { brazier_set_automatic_checks(*enabled) };
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    crate::ember::toggle("auto-download")
+                        .label("Download updates automatically")
+                        .checked(downloads)
+                        .disabled(!checks)
+                        .on_change(cx.listener(move |_, enabled, _, cx| {
+                            unsafe { brazier_set_automatic_downloads(*enabled) };
+                            cx.notify();
+                        })),
+                ),
         )
     }
 }

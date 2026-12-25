@@ -89,7 +89,10 @@ impl Desktop {
         }
         if turn {
             let heavy = match self.page {
-                Page::Agent(_) => self.panel["session"]["runtime_id"] == "heavy",
+                Page::Agent(_) => matches!(
+                    self.panel["session"]["runtime_id"].as_str(),
+                    Some("heavy" | "powerful")
+                ),
                 _ => self.fields.agent_settings.heavy,
             };
             let problem = if !heavy {

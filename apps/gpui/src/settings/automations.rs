@@ -1007,7 +1007,7 @@ impl Desktop {
             .get("window_end_hour")
             .map(|input| input.read(cx).value().to_string())
             .unwrap_or_default();
-        let enabled = !start_value.trim().is_empty() && !end_value.trim().is_empty();
+        let enabled = !start_value.trim().is_empty() || !end_value.trim().is_empty();
         let timezone = self.panel["system_timezone"]
             .as_str()
             .filter(|zone| !zone.is_empty())
@@ -1091,8 +1091,10 @@ impl Desktop {
             };
             let raw = input.read(cx).value().trim().to_owned();
             let current = raw.parse::<i64>().ok();
-            let human = if unit == "GiB" {
-                mib_to_gib_label(current.unwrap_or_default())
+            let human = if unit == "GiB" || unit == "MiB" {
+                current
+                    .map(mib_to_gib_label)
+                    .unwrap_or_else(|| "Not limited".into())
             } else {
                 current
                     .map(|value| format!("{value}%"))
@@ -1537,7 +1539,7 @@ impl Desktop {
                         let max_path = format!("access/users/{user_id}");
                         let max_policy = policy.clone();
                         let make_max_change = |delta: i64, path: String, policy: Value| {
-                            let new_max = (max_additional + delta).max(0);
+                            let new_max = (max_additional + delta).clamp(0, 100);
                             let patch = json!({
                                 "persistent_agent_allowed": policy["persistent_agent_allowed"],
                                 "additional_agents_allowed": policy["additional_agents_allowed"],
@@ -1572,7 +1574,7 @@ impl Desktop {
                                                 "Decrease maximum additional Zots for {}",
                                                 text(&member["user_name"])
                                             ))
-                                            .disabled(self.busy || max_additional <= 0)
+                                            .disabled(self.busy || dirty || max_additional <= 0)
                                             .on_click(cx.listener(move |v, _, _, cx| {
                                                 v.start(Job::Work(Command::Configure(
                                                     minus_change.clone(),
@@ -1590,7 +1592,7 @@ impl Desktop {
                                                 "Increase maximum additional Zots for {}",
                                                 text(&member["user_name"])
                                             ))
-                                            .disabled(self.busy || max_additional >= 1000)
+                                            .disabled(self.busy || dirty || max_additional >= 100)
                                             .on_click(cx.listener(move |v, _, _, cx| {
                                                 v.start(Job::Work(Command::Configure(
                                                     plus_change.clone(),
@@ -1601,6 +1603,8 @@ impl Desktop {
                                 }),
                         );
                         if !is_admin {
+                            let extra_path = path.clone();
+                            let extra_policy = policy.clone();
                             let toggle = crate::ember::toggle(("zot-access", i))
                                 .checked(effective["persistent_agent_allowed"] == true)
                                 .label(format!("Allow {} to use Zot", text(&member["user_name"])))
@@ -1615,7 +1619,29 @@ impl Desktop {
                                     v.start(Job::Work(Command::Configure(change)));
                                     cx.notify()
                                 }));
-                            access_row = access_row.child(toggle);
+                            let extra_toggle = crate::ember::toggle(("zot-extra-access", i))
+                                .checked(effective["additional_agents_allowed"] == true)
+                                .label(format!(
+                                    "Allow {} to create additional Zots",
+                                    text(&member["user_name"])
+                                ))
+                                .disabled(
+                                    self.busy
+                                        || dirty
+                                        || effective["persistent_agent_allowed"] != true,
+                                )
+                                .on_change(cx.listener(move |v, on, _, cx| {
+                                    let patch = json!({
+                                        "persistent_agent_allowed": extra_policy["persistent_agent_allowed"],
+                                        "additional_agents_allowed": *on,
+                                        "max_additional_agents": extra_policy["max_additional_agents"]
+                                    });
+                                    let change =
+                                        Change::Automation(Method::PUT, extra_path.clone(), patch);
+                                    v.start(Job::Work(Command::Configure(change)));
+                                    cx.notify()
+                                }));
+                            access_row = access_row.child(toggle).child(extra_toggle);
                         }
                         members = members.child(
                             access_row

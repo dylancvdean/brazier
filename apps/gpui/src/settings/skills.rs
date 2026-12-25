@@ -21,6 +21,14 @@ pub(super) fn change(existing: &Value, patch: Value) -> Result<Option<Change>> {
             body["id"].is_null() || body["id"] == existing["id"],
             "A skill can't be renamed. Add a new one instead."
         );
+        for (key, label) in [
+            ("description", "Describe when to use the skill."),
+            ("instructions", "Write the skill's instructions."),
+        ] {
+            if let Some(value) = body.get(key) {
+                ensure!(!text(value).trim().is_empty(), "{label}");
+            }
+        }
         body["id"] = existing["id"].clone();
     }
     Ok(Some(Change::Integration(
@@ -67,6 +75,12 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         if let Some(existing) = &self.settings.editing {
+            let fields = schema::fields(Skills);
+            let editable_fields = if existing.is_null() {
+                fields
+            } else {
+                &fields[1..]
+            };
             return body.child(
                 settings_card(cx)
                     .child(card_heading(if existing.is_null() {
@@ -74,7 +88,16 @@ impl Desktop {
                     } else {
                         format!("Edit {}", text(&existing["id"]))
                     }))
-                    .child(self.settings_fields(schema::fields(Skills), cx)),
+                    .when(!existing.is_null(), |card| {
+                        card.child(caption(
+                            format!(
+                                "Skill name: {} (cannot be renamed after creation)",
+                                text(&existing["id"])
+                            ),
+                            cx,
+                        ))
+                    })
+                    .child(self.settings_fields(editable_fields, cx)),
             );
         }
         body = body.child(

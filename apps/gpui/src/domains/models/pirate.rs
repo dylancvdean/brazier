@@ -978,7 +978,7 @@ impl Desktop {
                 let hash_for_toggle = hash.clone();
                 let server_selected_for_toggle = server_selected.clone();
                 files_col = files_col.child(
-                    crate::ember::toggle(("pirate-torrent-file", i * 128 + fi))
+                    crate::ember::toggle(("pirate-torrent-file", i * 1024 + fi))
                         .label(format!(
                             "{} · {}",
                             path_for_toggle,

@@ -77,6 +77,8 @@ fn tray(tx: Sender) -> anyhow::Result<TrayIcon> {
         .with_tooltip("Brazier")
         .with_menu(Box::new(menu))
         .build()?;
+    #[cfg(windows)]
+    let click_tx = tx.clone();
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event| {
         let request = match event.id.as_ref() {
             "show" => Request::Show,
@@ -84,6 +86,22 @@ fn tray(tx: Sender) -> anyhow::Result<TrayIcon> {
             _ => return,
         };
         let _ = tx.unbounded_send(request);
+    })));
+    #[cfg(windows)]
+    tray_icon::TrayIconEvent::set_event_handler(Some(std::sync::Arc::new(move |event| {
+        if matches!(
+            event,
+            tray_icon::TrayIconEvent::Click {
+                button: tray_icon::MouseButton::Left,
+                button_state: tray_icon::MouseButtonState::Up,
+                ..
+            } | tray_icon::TrayIconEvent::DoubleClick {
+                button: tray_icon::MouseButton::Left,
+                ..
+            }
+        ) {
+            let _ = click_tx.unbounded_send(Request::Show);
+        }
     })));
     Ok(tray)
 }
@@ -161,6 +179,16 @@ pub fn attach(
     let quit_view = weak.clone();
     window.on_window_should_close(cx, move |window, cx| {
         if let Some(view) = weak.upgrade() {
+            // If no tray icon is available on Linux/Windows, allow normal quit
+            // (guarded by unsaved-edit / incognito checks) instead of trapping the window.
+            let should_quit = cfg!(not(target_os = "macos")) && view.read(cx).tray.is_none();
+            if should_quit {
+                view.update(cx, |v, cx| {
+                    v.stop_interactive_capture();
+                    v.request_quit(window, cx);
+                });
+                return false;
+            }
             view.read(cx).background(window, cx);
         }
         false
@@ -170,14 +198,21 @@ pub fn attach(
         while let Some(request) = rx.next().await {
             match request {
                 Request::Show => {
-                    let _ = handle.update(cx, |_, window, cx| show(window, cx));
+                    let _ = handle.update(cx, |_, window, cx| {
+                        show(window, cx);
+                        if let Some(view) = quit_view.upgrade() {
+                            view.update(cx, |v, cx| v.sync_computer_stream(cx));
+                        }
+                    });
                 }
                 Request::Quit => {
                     let deferred = handle
                         .update(cx, |_, window, cx| {
                             if let Some(view) = quit_view.upgrade() {
                                 view.update(cx, |view, cx| {
-                                    if view.has_unsaved_edits(cx) {
+                                    if view.has_unsaved_edits(cx)
+                                        || (view.options.private && view.incognito_has_content(cx))
+                                    {
                                         show(window, cx);
                                         view.request_quit(window, cx);
                                         true
@@ -211,8 +246,21 @@ fn show(window: &mut Window, cx: &mut App) {
 
 impl Desktop {
     pub(super) fn stop_interactive_capture(&self) {
-        if self.dictating || self.voice_live || (self.busy && self.page == Page::Control) {
+        if self.dictating
+            || self.voice_live
+            || self.page == Page::Control
+            || self
+                .controls
+                .contains_key(&crate::session::JobKind::Desktop)
+        {
             self.foreground_control(Job::Stop);
+        }
+        if self.chat_computer_active {
+            let turn = self.streaming_this_chat().then_some(self.turn_id).flatten();
+            let _ = self.jobs.send(Job::CloseComputer(self.chat.clone(), turn));
+        }
+        if let Some((_, _, abort)) = &self.computer_stream {
+            abort.abort();
         }
     }
 

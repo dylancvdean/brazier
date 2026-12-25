@@ -20,6 +20,10 @@ pub enum ComputerTarget {
     Desktop,
     /// A desktop of the agent's own, which the user does not see. Linux only.
     Isolated,
+    /// An Android Emulator or USB/network ADB device (cross-platform).
+    Android,
+    /// An Xcode iOS Simulator on macOS.
+    IosSimulator,
 }
 
 impl ComputerTarget {
@@ -28,7 +32,13 @@ impl ComputerTarget {
             Self::Browser => "browser",
             Self::Desktop => "desktop",
             Self::Isolated => "isolated",
+            Self::Android => "android",
+            Self::IosSimulator => "ios_simulator",
         }
+    }
+
+    pub fn is_mobile(self) -> bool {
+        matches!(self, Self::Android | Self::IosSimulator)
     }
 }
 
@@ -384,14 +394,17 @@ impl ComputerAction {
         }))
     }
 
-    /// Desktops never accept browser-only actions, and only the isolated one
-    /// starts apps by command.
+    /// Desktops never accept browser-only actions; web search is browser-only;
+    /// launching apps is supported on the isolated desktop and mobile simulators/devices.
     pub fn allowed_on(&self, target: ComputerTarget) -> bool {
         !matches!(
             (target, self),
             (
                 ComputerTarget::Desktop | ComputerTarget::Isolated,
                 Self::VisitUrl { .. } | Self::WebSearch { .. } | Self::HistoryBack
+            ) | (
+                ComputerTarget::Android | ComputerTarget::IosSimulator,
+                Self::WebSearch { .. }
             ) | (
                 ComputerTarget::Browser | ComputerTarget::Desktop,
                 Self::LaunchApp { .. }
@@ -473,6 +486,10 @@ pub struct ComputerSession {
     pub owner_client_id: String,
     pub title: String,
     pub target: ComputerTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
     pub model_id: Option<String>,
     pub permission_mode: ComputerPermissionMode,
     pub viewport: ComputerViewport,
@@ -599,6 +616,26 @@ mod tests {
         };
         assert!(!action.allowed_on(ComputerTarget::Desktop));
         assert!(action.allowed_on(ComputerTarget::Browser));
+        assert!(action.allowed_on(ComputerTarget::Android));
+        assert!(action.allowed_on(ComputerTarget::IosSimulator));
+        assert!(
+            ComputerAction::LaunchApp {
+                command: "com.android.settings".into()
+            }
+            .allowed_on(ComputerTarget::Android)
+        );
+        assert!(
+            ComputerAction::LaunchApp {
+                command: "com.apple.mobilesafari".into()
+            }
+            .allowed_on(ComputerTarget::IosSimulator)
+        );
+        assert!(
+            !ComputerAction::WebSearch {
+                query: "weather".into()
+            }
+            .allowed_on(ComputerTarget::Android)
+        );
     }
 
     #[test]

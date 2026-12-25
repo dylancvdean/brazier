@@ -83,11 +83,13 @@ register_domains! {
     computer => {
         pages: [Page::Computer, Page::Control, Page::Steps(_)],
         actions: [Action::Permissions, Action::RevokeDesktop, Action::Desktop(..),
-            Action::ResumeDesktop(..), Action::StartBrowser(..), Action::SetComputerPermission(..),
-            Action::BrowserTask(..), Action::Suggest(..),
-            Action::RefreshPreview(..), Action::Submit(..), Action::Review(..),
-            Action::StopComputer(_), Action::DeleteComputer(_), Action::SetupInputGuard,
-            Action::RequestComputerOsPermissions, Action::ComputerSetupInstall(..),
-            Action::ComputerSetupCancel(_), Action::ComputerTransfer(..)]
+            Action::ResumeDesktop(..), Action::StartBrowser(..), Action::StartComputerTarget { .. },
+            Action::SetComputerPermission(..), Action::BrowserTask(..), Action::Suggest(..),
+            Action::RefreshPreview(..), Action::Submit(..), Action::DirectInput(..),
+            Action::SaveComputerMemory(..), Action::ClearComputerMemories(..),
+            Action::Review(..), Action::StopComputer(_), Action::DeleteComputer(_),
+            Action::SetupInputGuard, Action::RequestComputerOsPermissions,
+            Action::ComputerSetupInstall(..), Action::ComputerSetupCancel(_),
+            Action::ComputerTransfer(..)]
     },
 }

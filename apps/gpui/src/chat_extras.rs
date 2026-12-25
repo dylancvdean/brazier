@@ -418,6 +418,9 @@ pub fn display_rows(path: Vec<Value>) -> Vec<DisplayRow> {
                     assistant = Some(new_assistant(message.clone()));
                 }
                 let row = assistant.as_mut().expect("assistant row");
+                if !message_id.is_empty() {
+                    row.branch_id = message_id.clone();
+                }
                 row.has_array_content |= message["content"].is_array();
                 if row.model.is_empty() {
                     let model = text(&message["model"]);
@@ -649,6 +652,29 @@ fn residency_bars(residency: &Value, cx: &App) -> Option<Div> {
     if !labels.is_empty() {
         bars = bars.child(caption(labels.join(" · "), cx));
     }
+    let mut extras = Vec::new();
+    if let Some(cap) = residency["gpu_capacity_bytes"].as_u64().filter(|&c| c > 0)
+        && gpu > 0
+    {
+        let pct = ((gpu as f64 / cap as f64) * 100.0).round() as u64;
+        extras.push(format!(
+            "VRAM {} / {} ({pct}%)",
+            format_bytes(gpu),
+            format_bytes(cap)
+        ));
+    }
+    if let Some(tokens) = residency["aggregate_context_tokens"]
+        .as_u64()
+        .filter(|&t| t > 0)
+    {
+        extras.push(format!("Context {} tok", format_count(tokens)));
+    }
+    if let Some(slots) = residency["parallel_slots"].as_u64().filter(|&s| s > 1) {
+        extras.push(format!("{slots} slots"));
+    }
+    if !extras.is_empty() {
+        bars = bars.child(caption(extras.join(" · "), cx));
+    }
     Some(bars)
 }
 
@@ -859,7 +885,7 @@ impl Desktop {
         }
         let value = draft.value().to_string();
         let matches = matching_slash_commands(&value);
-        if matches.is_empty() {
+        if matches.is_empty() || self.slash_dismissed {
             return;
         }
         match key.key.as_str() {
@@ -891,9 +917,6 @@ impl Desktop {
             }
             "tab" | "enter" if !key.modifiers.modified() => {}
             _ => return,
-        }
-        if self.slash_dismissed {
-            return;
         }
         let selected = matches
             .get(self.slash_index.min(matches.len().saturating_sub(1)))
@@ -974,7 +997,16 @@ impl Desktop {
             "/incognito" => self.new_chat(!self.options.private, window, cx),
             "/model" => self.show_picker(Picker::Models, window, cx),
             "/settings" => self.open_chat_settings(window, cx),
-            "/unload" => self.start(Job::Work(Command::Unload)),
+            "/unload" => {
+                if self.residency["model_id"]
+                    .as_str()
+                    .is_none_or(|id| id.trim().is_empty())
+                {
+                    self.status = "No model is currently loaded.".into();
+                } else {
+                    self.start(Job::Work(Command::Unload));
+                }
+            }
             "/export" => {
                 if self.options.private {
                     self.status = "Export is unavailable for incognito chats.".into();
@@ -1532,7 +1564,8 @@ mod tests {
         let rows = super::display_rows(path);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].branch_id, "u");
-        assert_eq!(rows[1].branch_id, "a1");
+        assert_eq!(rows[1].branch_id, "a2");
+        assert_eq!(rows[1].message["id"], "a1");
         assert_eq!(rows[1].answer, "Final answer");
         assert_eq!(rows[1].trace.reasoning, "thinking");
         assert_eq!(rows[1].trace.tools.len(), 1);
@@ -1565,7 +1598,8 @@ mod tests {
         let rows = super::display_rows(path);
         assert_eq!(rows.len(), 2);
         let row = &rows[1];
-        assert_eq!(row.branch_id, "a1");
+        assert_eq!(row.branch_id, "a4");
+        assert_eq!(row.message["id"], "a1");
         assert_eq!(row.model, "gguf:test.gguf");
         assert_eq!(row.trace.reasoning, "I think more");
         assert_eq!(row.trace.tools.len(), 1);

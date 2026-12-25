@@ -125,16 +125,30 @@ pub(crate) async fn execute(
             Page::Computer
         }
         Desktop(goal, model, adapter, mode) => {
-            *notice = control::run(api, goal, model, adapter, mode, events, jobs).await?;
-            Page::Computer
+            let (session_id, message) =
+                control::run(api, goal, model, adapter, mode, events, jobs).await?;
+            *notice = message;
+            session_id.map(Page::Steps).unwrap_or(Page::Computer)
         }
         ResumeDesktop(id, adapter, follow_up) => {
-            *notice = control::resume(api, id, adapter, follow_up, events, jobs).await?;
-            Page::Computer
+            let (session_id, message) =
+                control::resume(api, id, adapter, follow_up, events, jobs).await?;
+            *notice = message;
+            Page::Steps(session_id)
         }
         StartBrowser(goal, model, mode) => {
             Page::Steps(browser::create(api, goal, model, "browser", mode).await?)
         }
+        StartComputerTarget {
+            goal,
+            model,
+            target,
+            mode,
+            device_id,
+        } => Page::Steps(
+            browser::create_with_device(api, goal, model, &target, mode, device_id.as_deref())
+                .await?,
+        ),
         SetComputerPermission(id, mode, proposal) => {
             let data = browser::history(api, &id).await?;
             anyhow::ensure!(data["pending"].is_null(), "Review the pending step before changing permissions");
@@ -170,6 +184,30 @@ pub(crate) async fn execute(
             return browser::submit(api, id, proposal, events)
                 .await
                 .map(|()| None);
+        }
+        DirectInput(id, action) => {
+            return browser::direct_input(api, id, action, true, events)
+                .await
+                .map(|()| None);
+        }
+        SaveComputerMemory(id, fact) => {
+            crate::workspace::put(
+                api,
+                &format!("{COMPUTER}/{}/memories", segment(&id)?),
+                json!({"memory": fact}),
+            )
+            .await?;
+            *notice = "Saved note to session memory".into();
+            Page::Steps(id)
+        }
+        ClearComputerMemories(id) => {
+            checked(api.request(
+                Method::DELETE,
+                &format!("{COMPUTER}/{}/memories", segment(&id)?),
+            ))
+            .await?;
+            *notice = "Cleared session notes".into();
+            Page::Steps(id)
         }
         Review(id, pending, approve) => {
             let approval = segment(

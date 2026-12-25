@@ -84,7 +84,7 @@ pub(crate) async fn run(
     mode: ComputerPermissionMode,
     events: &UnboundedSender<Event>,
     jobs: &mut UnboundedReceiver<Job>,
-) -> Result<String> {
+) -> Result<(Option<String>, String)> {
     require_desktop_mode(mode)?;
     ensure!(!model.is_empty(), "Select a vision model");
     ensure!(
@@ -98,10 +98,10 @@ pub(crate) async fn run(
     );
     let mut overlay = tokio::select! {
     r=SafetyOverlay::start()=>r?,
-    _=jobs.recv()=>return Ok("Stopped".into())
+    _=jobs.recv()=>return Ok((None, "Stopped".into()))
     };
     let id = browser::create(api, goal.clone(), model.clone(), "desktop", mode).await?;
-    execute_session(
+    let message = execute_session(
         api,
         &id,
         goal,
@@ -114,7 +114,8 @@ pub(crate) async fn run(
         Vec::new(),
         Vec::new(),
     )
-    .await
+    .await?;
+    Ok((Some(id), message))
 }
 
 struct ResumeContext {
@@ -251,7 +252,7 @@ pub(crate) async fn resume(
     follow_up: Option<String>,
     events: &UnboundedSender<Event>,
     jobs: &mut UnboundedReceiver<Job>,
-) -> Result<String> {
+) -> Result<(String, String)> {
     let id = segment(&id)?.to_owned();
     ensure!(
         api.is_local() && !cfg!(windows),
@@ -282,9 +283,9 @@ pub(crate) async fn resume(
     }
     let mut overlay = tokio::select! {
     r=SafetyOverlay::start()=>r?,
-    _=jobs.recv()=>return Ok("Stopped".into())
+    _=jobs.recv()=>return Ok((id, "Stopped".into()))
     };
-    execute_session(
+    let message = execute_session(
         api,
         &id,
         context.goal,
@@ -297,7 +298,8 @@ pub(crate) async fn resume(
         context.recent,
         context.updates,
     )
-    .await
+    .await?;
+    Ok((id, message))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -388,7 +390,7 @@ async fn panel_data(api: &Daemon, id: &str, goal: &str, extra: Value) -> Option<
             panel.insert(key.clone(), value.clone());
         }
         if !panel.contains_key("local_control") || panel["local_control"] != true {
-            panel.insert("local_control".to_owned(), json!(api.is_local()));
+            panel.insert("local_control".to_owned(), json!(api.has_local_control()));
         }
     }
     Some(data)
@@ -588,13 +590,22 @@ async fn steps(
         };
         progress(api, id, goal, events, step, detail).await;
         if let ComputerAction::Terminate { response } = action {
-            let message = response.unwrap_or_else(|| "Task ended".into());
-            post(
-                api,
-                &format!("{base}/steps"),
-                json!({"role":"assistant","content":message}),
-            )
-            .await?;
+            let message = response.clone().unwrap_or_else(|| "Task ended".into());
+            let exec_res = checked(api.request(Method::POST, "/api/v1/computer/exec").json(
+                &json!({
+                    "session_id": id,
+                    "action": ComputerAction::Terminate { response: Some(message.clone()) }
+                }),
+            ))
+            .await;
+            if exec_res.is_err() {
+                post(
+                    api,
+                    &format!("{base}/steps"),
+                    json!({"role":"assistant","content":message}),
+                )
+                .await?;
+            }
             progress(
                 api,
                 id,

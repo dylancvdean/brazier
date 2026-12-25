@@ -2410,6 +2410,10 @@ impl SessionCoordinator {
         error_category: Option<&str>,
     ) {
         let response = self.response(correlation_id).cloned();
+        if self.diagnostics.len() >= 500 {
+            let overflow = self.diagnostics.len() - 499;
+            self.diagnostics.drain(..overflow);
+        }
         self.diagnostics.push(DiagnosticRecord {
             conversation_id: self
                 .conversation_id

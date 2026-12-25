@@ -6985,3 +6985,93 @@ async fn tab_scrolls_the_page_to_the_focused_control(cx: &mut TestAppContext) {
     })
     .await;
 }
+
+#[gpui_kit::test]
+async fn live_device_sidebar_toggles_across_chat_and_agent_and_shows_devices(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, _, w, cx| {
+        // Initially closed on Chat; toolbar toggle opens it.
+        w.render_frame(cx);
+        assert!(w.try_find("live-sidebar-toggle").is_some());
+        assert!(w.try_find("live-tab-browser").is_none());
+
+        w.click("live-sidebar-toggle", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).computer.live.open);
+        assert!(w.try_find("live-tab-browser").is_some());
+        assert!(w.try_find("live-tab-android").is_some());
+        assert!(w.try_find("live-tab-ios_simulator").is_some());
+
+        // Populate discovered Android + iOS devices and verify switching tabs renders them.
+        view.update(cx, |v, cx| {
+            let host_gen = v.connection_generation;
+            v.apply_live_devices(
+                host_gen,
+                Ok(json!({
+                    "browser": {"available": true},
+                    "isolated": {"available": false},
+                    "android": {
+                        "available": true,
+                        "devices": [{"serial": "emulator-5554", "state": "device", "model": "Pixel_8", "is_emulator": true, "online": true}],
+                        "avds": ["Pixel_8_API_35"]
+                    },
+                    "ios_simulator": {
+                        "available": true,
+                        "supported_os": true,
+                        "simctl_available": true,
+                        "idb_available": true,
+                        "devices": [{"udid": "SIM-1", "name": "iPhone 16 Pro", "runtime": "iOS 18.2", "state": "Booted", "available": true, "booted": true}]
+                    }
+                })),
+                cx,
+            );
+        });
+        w.click("live-tab-android", cx);
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).computer.live.target, "android");
+        assert!(w.try_find(("live-android-dev", 0usize)).is_some());
+        assert!(w.try_find(("live-boot-avd", 0usize)).is_some());
+
+        w.click("live-tab-ios_simulator", cx);
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).computer.live.target, "ios_simulator");
+        assert!(w.try_find(("live-ios-dev", 0usize)).is_some());
+
+        // Also docks beside an active Agent workspace.
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("agent-1".into());
+            v.panel = json!({"session":{"id":"agent-1","title":"Mobile QA"},"data":[],"runs":[]});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("live-tab-ios_simulator").is_some());
+
+        // Closing via the sidebar X button hides it cleanly.
+        w.click("live-sidebar-close", cx);
+        w.render_frame(cx);
+        assert!(!view.read(cx).computer.live.open);
+        assert!(w.try_find("live-tab-browser").is_none());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn computer_control_page_keeps_computer_sessions_sidebar(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Control;
+            v.panel = json!({
+                "session": {"id": "desk-1", "target": "desktop"},
+                "sessions": [{"id": "desk-1", "title": "Desktop task", "target": "desktop"}],
+                "steps": []
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("add-computer").is_some());
+        assert!(w.try_find(("history-item", 0usize)).is_some());
+        assert!(w.try_find("zot-new").is_none());
+    })
+    .await;
+}

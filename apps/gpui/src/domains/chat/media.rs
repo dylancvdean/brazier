@@ -4,6 +4,7 @@ use anyhow::{Context as _, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::{
     collections::{HashMap, HashSet},
+    hash::{Hash as _, Hasher as _},
     sync::Arc,
     time::Duration,
 };
@@ -12,13 +13,25 @@ use tokio::io::AsyncWriteExt as _;
 #[derive(Default)]
 pub(crate) struct ChatMedia {
     images: HashMap<String, Result<Arc<Image>, String>>,
-    private_images: HashMap<(String, usize), Option<Arc<Image>>>,
+    private_images: HashMap<u64, Option<Arc<Image>>>,
     loading: HashSet<String>,
     saves: HashMap<String, Result<(), String>>,
     saving: HashSet<String>,
     fullscreen: Option<(String, Arc<Image>, FocusHandle)>,
     player: Option<(String, ChatPlayback)>,
     remote_images: HashSet<String>,
+}
+
+impl ChatMedia {
+    pub(crate) fn has_fullscreen(&self) -> bool {
+        self.fullscreen.is_some()
+    }
+}
+
+fn data_url_key(url: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut hasher);
+    hasher.finish()
 }
 
 enum ChatPlayback {
@@ -168,35 +181,51 @@ async fn playback_source(
 
 impl Desktop {
     pub(crate) fn load_chat_images(&mut self, cx: &mut Context<Self>) {
+        let mut blobs = Vec::new();
+        let mut inspect_part = |part: &Value, private_images: &mut HashMap<u64, Option<Arc<Image>>>| {
+            if part["type"] == "image_url"
+                && let Some(url) = part["image_url"]["url"].as_str()
+                && url.starts_with("data:")
+            {
+                private_images
+                    .entry(data_url_key(url))
+                    .or_insert_with(|| private_image(part));
+            } else if part["type"] == "private_attachment" {
+                for nested in part["parts"].as_array().into_iter().flatten() {
+                    if nested["type"] == "image_url"
+                        && let Some(url) = nested["image_url"]["url"].as_str()
+                        && url.starts_with("data:")
+                    {
+                        private_images
+                            .entry(data_url_key(url))
+                            .or_insert_with(|| private_image(nested));
+                    }
+                }
+            }
+            let blob = &part["brazier_blob"];
+            if let (Some(hash), Some(format)) = (
+                blob["sha256"].as_str(),
+                blob["mime_type"].as_str().and_then(image_format),
+            ) {
+                blobs.push((hash.to_owned(), format));
+            }
+        };
         for message in &self.messages {
-            let Some(id) = message["id"].as_str() else {
-                continue;
-            };
-            for (index, part) in message["content"].as_array().into_iter().flatten().enumerate() {
-                if part["type"] == "image_url" {
-                    self.chat_media
-                        .private_images
-                        .entry((id.to_owned(), index))
-                        .or_insert_with(|| private_image(part));
+            for part in message["content"].as_array().into_iter().flatten() {
+                inspect_part(part, &mut self.chat_media.private_images);
+            }
+            for call in message["tool_calls"].as_array().into_iter().flatten() {
+                for part in call["media"].as_array().into_iter().flatten() {
+                    inspect_part(part, &mut self.chat_media.private_images);
+                }
+                for part in call["function"]["media"].as_array().into_iter().flatten() {
+                    inspect_part(part, &mut self.chat_media.private_images);
                 }
             }
         }
         if self.options.private {
             return;
         }
-        let blobs: Vec<_> = self
-            .messages
-            .iter()
-            .filter_map(|message| message["content"].as_array())
-            .flatten()
-            .filter_map(|part| {
-                let blob = &part["brazier_blob"];
-                Some((
-                    blob["sha256"].as_str()?.to_owned(),
-                    image_format(blob["mime_type"].as_str()?)?,
-                ))
-            })
-            .collect();
         for (hash, format) in blobs {
             if !self.chat_media.images.contains_key(&hash) {
                 self.load_chat_image(hash, format, cx);
@@ -432,12 +461,15 @@ impl Desktop {
                 match kind {
                     "image_url" => {
                         let url = part["image_url"]["url"].as_str().unwrap_or_default();
-                        let decoded = self
-                            .chat_media
-                            .private_images
-                            .get(&(message_id.clone(), part_index))
-                            .and_then(|cached| cached.clone())
-                            .or_else(|| private_image(part));
+                        let decoded = if url.starts_with("data:") {
+                            self.chat_media
+                                .private_images
+                                .get(&data_url_key(url))
+                                .and_then(|cached| cached.clone())
+                                .or_else(|| private_image(part))
+                        } else {
+                            None
+                        };
                         if let Some(image) = decoded {
                             cards = cards.child(
                                 column()
@@ -486,7 +518,17 @@ impl Desktop {
                             .as_array()
                             .into_iter()
                             .flatten()
-                            .find_map(private_image)
+                            .find_map(|nested| {
+                                let url = nested["image_url"]["url"].as_str()?;
+                                if !url.starts_with("data:") {
+                                    return None;
+                                }
+                                self.chat_media
+                                    .private_images
+                                    .get(&data_url_key(url))
+                                    .and_then(|cached| cached.clone())
+                                    .or_else(|| private_image(nested))
+                            })
                         {
                             card = card.child(Self::chat_image_preview(
                                 eid("expand-image"),
@@ -504,12 +546,15 @@ impl Desktop {
             match kind {
                 "image_url" => {
                     let url = part["image_url"]["url"].as_str().unwrap_or_default();
-                    let decoded = self
-                        .chat_media
-                        .private_images
-                        .get(&(message_id.clone(), part_index))
-                        .and_then(|cached| cached.clone())
-                        .or_else(|| private_image(part));
+                    let decoded = if url.starts_with("data:") {
+                        self.chat_media
+                            .private_images
+                            .get(&data_url_key(url))
+                            .and_then(|cached| cached.clone())
+                            .or_else(|| private_image(part))
+                    } else {
+                        None
+                    };
                     if let Some(image) = decoded {
                         cards = cards.child(
                             column()
@@ -748,21 +793,27 @@ impl Desktop {
             column()
                 .id("chat-image-overlay")
                 .track_focus(focus)
+                .focus_trap("chat-image-focus-trap", focus)
                 .absolute()
                 .inset_0()
                 .occlude()
-                .bg(cx.theme().background)
+                .bg(cx.theme().background.opacity(0.96))
                 .p(px(space::LG))
                 .gap(px(space::MD))
-                .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.close_chat_image(window, cx);
+                }))
+                .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
                         view.close_chat_image(window, cx);
+                        window.prevent_default();
                         cx.stop_propagation();
                     }
                 }))
                 .child(
                     row()
                         .gap(px(space::MD))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(div().flex_1().min_w_0().truncate().child(name.clone()))
                         .child(
                             icon_button("close-image", Glyph::X, "Close image preview").on_click(
@@ -773,16 +824,23 @@ impl Desktop {
                         ),
                 )
                 .child(
-                    img(image.clone())
-                        .size_full()
+                    div()
                         .flex_1()
                         .min_h_0()
-                        .object_fit(ObjectFit::Contain),
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            img(image.clone())
+                                .size_full()
+                                .object_fit(ObjectFit::Contain),
+                        ),
                 ),
         )
     }
 
-    fn close_chat_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn close_chat_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.chat_media.fullscreen = None;
         self.draft.read(cx).focus_handle(cx).focus(window, cx);
         cx.notify();

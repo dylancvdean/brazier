@@ -40,12 +40,13 @@ const ACTIONS: &[&str] = &[
     "visit_url",
     "web_search",
     "history_back",
+    "launch_app",
     "wait",
 ];
 
 pub fn description() -> &'static str {
-    "Look at and control a web browser on the computer the agent runs on, one action per call. \
-     Start with \"screenshot\" to see it. After every action you are shown a new screenshot. \
+    "Look at and control a web browser, Android device/emulator, macOS Xcode iOS Simulator, or isolated desktop on the computer the agent runs on, one action per call. \
+     Defaults to \"browser\" when \"target\" is omitted. Start with \"screenshot\" to see it. After every action you are shown a new screenshot. \
      Coordinates are [x, y] from 0 to 1000, with [0, 0] the top-left corner. The user is asked \
      before each action and may decline it; if they do, do not retry it."
 }
@@ -56,15 +57,18 @@ pub fn schema() -> Value {
         "additionalProperties": false,
         "required": ["action"],
         "properties": {
+            "target": { "type": "string", "enum": ["browser", "android", "ios_simulator", "isolated"], "description": "Where to run the action (default \"browser\")." },
+            "device_id": { "type": "string", "description": "Optional Android ADB serial or iOS Simulator UDID when target is \"android\" or \"ios_simulator\"." },
             "action": { "type": "string", "enum": ACTIONS, "description": "The single action to perform." },
             "coordinate": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Target [x, y], or the end point of a drag. Optional for \"scroll\", which then scrolls the middle of the page." },
             "start_coordinate": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Start [x, y] of a left_click_drag." },
             "text": { "type": "string", "description": "Text to enter for \"type\"." },
-            "keys": { "type": "array", "items": { "type": "string" }, "description": "Key or chord for \"key\", e.g. [\"Enter\"] or [\"Ctrl\", \"L\"]." },
+            "keys": { "type": "array", "items": { "type": "string" }, "description": "Key or chord for \"key\", e.g. [\"Enter\"], [\"Ctrl\", \"L\"], or mobile buttons [\"Home\"], [\"Back\"], [\"Recents\"]." },
             "delta_x": { "type": "number", "description": "Horizontal scroll amount in pixels for \"scroll\"; positive scrolls right." },
             "delta_y": { "type": "number", "description": "Vertical scroll amount in pixels for \"scroll\"; positive scrolls down, negative scrolls up (default 400)." },
             "url": { "type": "string", "description": "Full URL for \"visit_url\"." },
-            "query": { "type": "string", "description": "Search text for \"web_search\"." },
+            "query": { "type": "string", "description": "Search text for \"web_search\" (browser only)." },
+            "command": { "type": "string", "description": "App package name (Android), bundle identifier (iOS Simulator), or shell command (isolated desktop) for \"launch_app\"." },
             "milliseconds": { "type": "integer", "minimum": 100, "maximum": 30000, "description": "Duration to wait in milliseconds for \"wait\" (default 1000)." }
         }
     })
@@ -156,6 +160,9 @@ pub fn action(arguments: &Value) -> Result<ComputerAction> {
             query: text(arguments, "query")?.to_owned(),
         },
         "history_back" => ComputerAction::HistoryBack,
+        "launch_app" => ComputerAction::LaunchApp {
+            command: text(arguments, "command")?.to_owned(),
+        },
         "wait" => ComputerAction::Wait {
             milliseconds: arguments
                 .get("milliseconds")
@@ -205,10 +212,17 @@ pub fn summary(arguments: &Value) -> String {
             format!("search the web for {}", quoted(&query, 80))
         }
         Ok(ComputerAction::HistoryBack) => "go back one page".to_owned(),
+        Ok(ComputerAction::LaunchApp { command }) => format!("launch {}", quoted(&command, 80)),
         Ok(ComputerAction::Wait { .. }) => "wait".to_owned(),
         _ => "run an action".to_owned(),
     };
-    format!("Computer use in a browser on this computer: {what}")
+    let where_label = match arguments.get("target").and_then(Value::as_str) {
+        Some("android") => "an Android device on this computer",
+        Some("ios_simulator") => "an iOS Simulator on this computer",
+        Some("isolated") => "an isolated desktop on this computer",
+        _ => "a browser on this computer",
+    };
+    format!("Computer use in {where_label}: {what}")
 }
 
 /// What the model gets back: a line of text and the new screenshot.
@@ -237,23 +251,70 @@ pub async fn close(broker: &ComputerBroker, agent_session_id: &str) {
     }
 }
 
+/// List the active Computer Use sessions owned by an agent session.
 #[cfg(feature = "execution")]
-async fn open(broker: &ComputerBroker, owner: &str, model: &str) -> Result<String> {
+pub async fn sessions_for_agent(
+    broker: &ComputerBroker,
+    agent_session_id: &str,
+) -> Vec<brazier_protocol::computer_types::ComputerSession> {
+    let owner = session_owner(agent_session_id);
+    broker
+        .list_sessions()
+        .await
+        .into_iter()
+        .filter(|session| session.owner_client_id == owner)
+        .collect()
+}
+
+#[cfg(feature = "execution")]
+fn requested_target(arguments: &Value) -> Result<ComputerTarget> {
+    match arguments
+        .get("target")
+        .and_then(Value::as_str)
+        .unwrap_or("browser")
+    {
+        "browser" => Ok(ComputerTarget::Browser),
+        "android" => Ok(ComputerTarget::Android),
+        "ios_simulator" => Ok(ComputerTarget::IosSimulator),
+        "isolated" => Ok(ComputerTarget::Isolated),
+        other => bail!(
+            "Unsupported computer_use target `{other}`. Use one of: browser, android, ios_simulator, isolated."
+        ),
+    }
+}
+
+#[cfg(feature = "execution")]
+async fn open(
+    broker: &ComputerBroker,
+    owner: &str,
+    model: &str,
+    target: ComputerTarget,
+    device_id: Option<String>,
+) -> Result<String> {
+    let title = match target {
+        ComputerTarget::Browser => "Agent · Browser",
+        ComputerTarget::Android => "Agent · Android",
+        ComputerTarget::IosSimulator => "Agent · iOS Simulator",
+        ComputerTarget::Isolated => "Agent · Isolated Desktop",
+        ComputerTarget::Desktop => "Agent",
+    };
     Ok(broker
-        .create_session_owned(
-            Some("Agent".to_owned()),
-            ComputerTarget::Browser,
+        .create_session_for_device(
+            Some(title.to_owned()),
+            target,
             Some(model.to_owned()),
             ComputerPermissionMode::AllowAll,
             None,
             owner,
+            device_id,
         )
         .await?
         .id)
 }
 
 /// Run one call in the agent session's Computer Use session, opening it on
-/// first use.
+/// first use (keyed by target + optional device_id so an agent can drive both
+/// a browser and a mobile simulator in the same task).
 #[cfg(feature = "execution")]
 pub async fn run(
     broker: &ComputerBroker,
@@ -261,17 +322,28 @@ pub async fn run(
     model: &str,
     arguments: &Value,
 ) -> Result<Outcome> {
+    let target = requested_target(arguments)?;
+    let device_id = arguments
+        .get("device_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let action = action(arguments)?;
     let owner = session_owner(agent_session_id);
     let existing = broker
         .list_sessions()
         .await
         .into_iter()
-        .find(|session| session.owner_client_id == owner)
+        .find(|session| {
+            session.owner_client_id == owner
+                && session.target == target
+                && (device_id.is_none() || session.device_id == device_id)
+        })
         .map(|session| session.id);
     let session_id = match existing {
         Some(id) => id,
-        None => open(broker, &owner, model).await?,
+        None => open(broker, &owner, model, target, device_id).await?,
     };
     let took_screenshot = action == ComputerAction::Screenshot;
     // The broker reopens the browser of a session kept from before a restart,
@@ -282,6 +354,7 @@ pub async fn run(
             action,
             approval_id: None,
             settle_delay_ms: None,
+            user_initiated: false,
         })
         .await?;
     if !matches!(
@@ -381,7 +454,8 @@ mod tests {
                 "text": "a",
                 "keys": ["Enter"],
                 "url": "https://example.com",
-                "query": "q"
+                "query": "q",
+                "command": "com.android.settings"
             });
             assert!(action(&arguments).is_ok(), "{name}");
         }

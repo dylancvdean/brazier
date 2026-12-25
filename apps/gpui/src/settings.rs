@@ -4,7 +4,7 @@ pub mod appearance;
 mod automations;
 mod integrations;
 pub(crate) mod schema;
-mod server;
+pub(crate) mod server;
 mod skills;
 use super::*;
 use anyhow::{Result, ensure};
@@ -82,6 +82,10 @@ pub struct Form {
 impl Form {
     pub(crate) fn has_source(&self) -> bool {
         self.original.as_object().is_some_and(|map| !map.is_empty())
+    }
+
+    pub(crate) fn original_str(&self, key: &str) -> String {
+        self.original[key].as_str().unwrap_or_default().to_owned()
     }
 }
 
@@ -1164,7 +1168,11 @@ impl Desktop {
 
     pub fn settings_leave_dialog(&self, section: Section, cx: &Context<Self>) -> Div {
         let editing = self.settings.has_editor(section);
-        let change = if editing || section == Server {
+        let change = if section == Server && self.server_keys_missing() {
+            Err(anyhow::anyhow!(
+                "Generate an API key before enabling the server with key authentication."
+            ))
+        } else if editing || section == Server {
             self.settings.current_change(section, cx)
         } else {
             Ok(None)
@@ -1214,6 +1222,7 @@ impl Desktop {
                             } else {
                                 let pending = v.settings.pending.take();
                                 v.after_configure = pending;
+                                v.settings.pending_save = true;
                                 v.start(Job::Work(Command::Configure(change)));
                             }
                             cx.notify();
@@ -1704,6 +1713,113 @@ impl Desktop {
                 "Chromium-family browser ready for isolated browser sessions. Desktop sessions use the OS permissions below.",
                 cx,
             ));
+        }
+
+        let android = &setup["android"];
+        let ios = &setup["ios_simulator"];
+        let isolated = &setup["isolated"];
+        if android.is_object() || ios.is_object() || isolated.is_object() {
+            let mut devices_box = settings_inset(cx).child(crate::ember::section_label(
+                "Mobile devices & isolated desktop",
+                cx,
+            ));
+            if android.is_object() {
+                let adb_ok = android["available"] == true;
+                let online_count = entries(&android["devices"])
+                    .iter()
+                    .filter(|d| d["online"] == true)
+                    .count();
+                let avd_count = entries(&android["avds"]).len();
+                let summary = if adb_ok {
+                    format!("Android ready · {online_count} online · {avd_count} AVDs")
+                } else {
+                    "Android `adb` not found".to_owned()
+                };
+                devices_box = devices_box
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap(px(space::SM))
+                            .child(crate::ember::badge(
+                                summary,
+                                if adb_ok {
+                                    crate::ember::Tone::Success
+                                } else {
+                                    crate::ember::Tone::Neutral
+                                },
+                                cx,
+                            ))
+                            .when_some(
+                                android["adb_path"].as_str().filter(|s| !s.is_empty()),
+                                |r, p| r.child(caption(p.to_owned(), cx)),
+                            ),
+                    )
+                    .when(!adb_ok, |b| {
+                        b.when_some(android["requirement"].as_str(), |b, req| {
+                            b.child(hint(req.to_owned(), cx))
+                        })
+                    });
+            }
+            if ios.is_object() {
+                let sim_ok = ios["available"] == true;
+                let idb_ok = ios["idb_available"] == true;
+                let booted = entries(&ios["devices"])
+                    .iter()
+                    .filter(|d| d["booted"] == true)
+                    .count();
+                let total = entries(&ios["devices"]).len();
+                let label = if sim_ok && idb_ok {
+                    format!("iOS Simulator ready · {booted}/{total} booted · idb")
+                } else if sim_ok {
+                    format!("iOS Simulator (simctl) · {booted}/{total} booted")
+                } else if ios["supported_os"] == true {
+                    "Xcode simctl not found".to_owned()
+                } else {
+                    "iOS Simulator (macOS host only)".to_owned()
+                };
+                devices_box = devices_box
+                    .child(crate::ember::badge(
+                        label,
+                        if sim_ok && idb_ok {
+                            crate::ember::Tone::Success
+                        } else if sim_ok {
+                            crate::ember::Tone::Warning
+                        } else {
+                            crate::ember::Tone::Neutral
+                        },
+                        cx,
+                    ))
+                    .when_some(
+                        ios["requirement"]
+                            .as_str()
+                            .or_else(|| ios["input_hint"].as_str())
+                            .filter(|s| !s.is_empty()),
+                        |b, msg| b.child(hint(msg.to_owned(), cx)),
+                    );
+            }
+            if isolated.is_object() && cfg!(target_os = "linux") {
+                let iso_ok = isolated["available"] == true;
+                devices_box = devices_box
+                    .child(crate::ember::badge(
+                        if iso_ok {
+                            "Isolated Desktop ready"
+                        } else {
+                            "Isolated Desktop missing dependencies"
+                        },
+                        if iso_ok {
+                            crate::ember::Tone::Success
+                        } else {
+                            crate::ember::Tone::Neutral
+                        },
+                        cx,
+                    ))
+                    .when(!iso_ok, |b| {
+                        b.when_some(isolated["requirement"].as_str(), |b, req| {
+                            b.child(hint(req.to_owned(), cx))
+                        })
+                    });
+            }
+            card = card.child(devices_box);
         }
 
         let recommended = &setup["recommended"];

@@ -391,10 +391,7 @@ async fn mac_action(
             let (end_x, end_y) = mac_logical_point(viewport, *end_x, *end_y);
             return mac_mouse_drag(start_x, start_y, end_x, end_y).await;
         }
-        ComputerAction::Keypress { keys } => format!(
-            "tell application \"System Events\" to key code {}",
-            mac_key(keys)?
-        ),
+        ComputerAction::Keypress { keys } => mac_keypress_script(keys)?,
         ComputerAction::Scroll { delta_y, .. } => format!(
             "tell application \"System Events\" to scroll {}",
             -delta_y.round() as i64
@@ -484,18 +481,114 @@ async fn mac_post_mouse_events(body: String) -> Result<(), String> {
     .await
     .map(|_| ())
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+fn mac_keypress_script(keys: &[String]) -> Result<String, String> {
+    if keys.is_empty() {
+        return Err("empty macOS key combination".into());
+    }
+    let mut modifiers = Vec::new();
+    for m in &keys[..keys.len().saturating_sub(1)] {
+        match m.trim().to_ascii_lowercase().as_str() {
+            "cmd" | "command" | "meta" | "super" => modifiers.push("command down"),
+            "ctrl" | "control" => modifiers.push("control down"),
+            "alt" | "opt" | "option" => modifiers.push("option down"),
+            "shift" => modifiers.push("shift down"),
+            _ => {}
+        }
+    }
+    let code = mac_key(keys)?;
+    if modifiers.is_empty() {
+        Ok(format!(
+            "tell application \"System Events\" to key code {code}"
+        ))
+    } else {
+        Ok(format!(
+            "tell application \"System Events\" to key code {code} using {{{}}}",
+            modifiers.join(", ")
+        ))
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn mac_key(keys: &[String]) -> Result<u16, String> {
     let key = keys
         .last()
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
     match key.as_str() {
         "escape" | "esc" => Ok(53),
         "enter" | "return" => Ok(36),
         "tab" => Ok(48),
-        "space" => Ok(49),
+        "space" | " " => Ok(49),
         "backspace" => Ok(51),
+        "delete" | "forwarddelete" => Ok(117),
+        "arrowleft" | "left" => Ok(123),
+        "arrowright" | "right" => Ok(124),
+        "arrowdown" | "down" => Ok(125),
+        "arrowup" | "up" => Ok(126),
+        "home" => Ok(115),
+        "end" => Ok(119),
+        "pageup" | "page_up" => Ok(116),
+        "pagedown" | "page_down" => Ok(121),
+        "a" => Ok(0),
+        "s" => Ok(1),
+        "d" => Ok(2),
+        "f" => Ok(3),
+        "h" => Ok(4),
+        "g" => Ok(5),
+        "z" => Ok(6),
+        "x" => Ok(7),
+        "c" => Ok(8),
+        "v" => Ok(9),
+        "b" => Ok(11),
+        "q" => Ok(12),
+        "w" => Ok(13),
+        "e" => Ok(14),
+        "r" => Ok(15),
+        "y" => Ok(16),
+        "t" => Ok(17),
+        "1" => Ok(18),
+        "2" => Ok(19),
+        "3" => Ok(20),
+        "4" => Ok(21),
+        "6" => Ok(22),
+        "5" => Ok(23),
+        "=" => Ok(24),
+        "9" => Ok(25),
+        "7" => Ok(26),
+        "-" => Ok(27),
+        "8" => Ok(28),
+        "0" => Ok(29),
+        "]" => Ok(30),
+        "o" => Ok(31),
+        "u" => Ok(32),
+        "[" => Ok(33),
+        "i" => Ok(34),
+        "p" => Ok(35),
+        "l" => Ok(37),
+        "j" => Ok(38),
+        "'" => Ok(39),
+        "k" => Ok(40),
+        ";" => Ok(41),
+        "\\" => Ok(42),
+        "," => Ok(43),
+        "/" => Ok(44),
+        "n" => Ok(45),
+        "m" => Ok(46),
+        "." => Ok(47),
+        "`" => Ok(50),
+        "f1" => Ok(122),
+        "f2" => Ok(120),
+        "f3" => Ok(99),
+        "f4" => Ok(118),
+        "f5" => Ok(96),
+        "f6" => Ok(97),
+        "f7" => Ok(98),
+        "f8" => Ok(100),
+        "f9" => Ok(101),
+        "f10" => Ok(109),
+        "f11" => Ok(103),
+        "f12" => Ok(111),
         _ => Err(format!(
             "unsupported macOS key combination: {}",
             keys.join("+")
@@ -741,5 +834,22 @@ mod tests {
             device_pixel_ratio: Some(2.0),
         };
         assert_eq!(mac_logical_point(&viewport, 1440.0, 900.0), (720.0, 450.0));
+    }
+
+    #[test]
+    fn generates_macos_applescript_key_chords_with_modifiers() {
+        assert_eq!(
+            mac_keypress_script(&["Enter".into()]).unwrap(),
+            "tell application \"System Events\" to key code 36"
+        );
+        assert_eq!(
+            mac_keypress_script(&["Cmd".into(), "L".into()]).unwrap(),
+            "tell application \"System Events\" to key code 37 using {command down}"
+        );
+        assert_eq!(
+            mac_keypress_script(&["Cmd".into(), "Shift".into(), "Z".into()]).unwrap(),
+            "tell application \"System Events\" to key code 6 using {command down, shift down}"
+        );
+        assert!(mac_keypress_script(&[]).is_err());
     }
 }

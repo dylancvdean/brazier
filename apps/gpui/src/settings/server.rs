@@ -7,12 +7,13 @@ fn valid_key_name(name: &str) -> bool {
 
 const NO_KEY_WARNING: &str = "Anyone who can reach this server can call Brazier, including agent and management APIs. Keep this off only on an isolated, trusted network.";
 
-fn curl_snippet(port: u16, model: &str, key_required: bool) -> String {
+pub(crate) fn curl_snippet(base_url: &str, model: &str, key_required: bool) -> String {
     let model = if model.trim().is_empty() {
         "local-model"
     } else {
         model.trim()
     };
+    let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let body = json!({
         "model": model,
         "messages": [{"role":"user","content":"Hello"}]
@@ -20,7 +21,7 @@ fn curl_snippet(port: u16, model: &str, key_required: bool) -> String {
     .to_string()
     .replace('\'', "'\\''");
     let mut lines = vec![
-        format!("curl http://127.0.0.1:{port}/v1/chat/completions \\"),
+        format!("curl {endpoint} \\"),
         "  -H \"Content-Type: application/json\" \\".to_owned(),
     ];
     if key_required {
@@ -118,6 +119,22 @@ impl Form {
 }
 
 impl Desktop {
+    pub(crate) fn server_keys_missing(&self) -> bool {
+        let draft = &self.settings.draft;
+        let enabled = draft["enabled"] == true;
+        let localhost = draft["localhost_only"] != false;
+        let require_key = !localhost || draft["require_api_key"] != false;
+        let has_keys = self.panel["clients"].as_array().is_some_and(|clients| {
+            clients.iter().any(|client| {
+                client["revoked_at"].is_null()
+                    && client["scopes"]
+                        .as_array()
+                        .is_some_and(|scopes| scopes.iter().any(|scope| scope == "inference"))
+            })
+        });
+        enabled && require_key && !has_keys
+    }
+
     pub(super) fn server_panel(&self, body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         if self.panel["remote"] == true {
             let host = self.host_name().to_owned();
@@ -230,7 +247,7 @@ impl Desktop {
                     .or_else(|| self.models.iter().find(|model| crate::panels::chat_model(model)))
                     .map(|model| text(&model["id"]))
                     .unwrap_or_default();
-                let port = port.unwrap_or(7614);
+                let snippet = curl_snippet(&url, &model, require_key);
                 card.child(row().gap(px(space::SM)).flex_wrap().child(url.clone())
                     .when(enabled, |bar| {
                         bar.child(copy("copy-url", "Copy URL", url, url_copied, cx))
@@ -238,7 +255,7 @@ impl Desktop {
                                 "copy-curl",
                                 "copy-curl",
                                 "Copy curl",
-                                curl_snippet(port, &model, require_key),
+                                snippet,
                                 curl_copied,
                                 cx,
                             ))
@@ -539,12 +556,12 @@ mod tests {
 
     #[test]
     fn curl_snippet_uses_the_port_model_and_optional_key() {
-        let plain = super::curl_snippet(7614, "", false);
+        let plain = super::curl_snippet("http://127.0.0.1:7614/v1", "", false);
         assert!(plain.contains("http://127.0.0.1:7614/v1/chat/completions"));
         assert!(plain.contains("\"model\":\"local-model\""));
         assert!(!plain.contains("Authorization"));
-        let keyed = super::curl_snippet(8080, "gguf:org/model.gguf", true);
-        assert!(keyed.contains("http://127.0.0.1:8080/v1/chat/completions"));
+        let keyed = super::curl_snippet("https://192.168.1.5:8080/v1", "gguf:org/model.gguf", true);
+        assert!(keyed.contains("https://192.168.1.5:8080/v1/chat/completions"));
         assert!(keyed.contains("\"model\":\"gguf:org/model.gguf\""));
         assert!(keyed.contains("Authorization: Bearer $BRAZIER_API_KEY"));
     }

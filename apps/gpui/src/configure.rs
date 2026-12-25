@@ -1650,10 +1650,14 @@ impl Desktop {
             &[]
         };
         if !engines.is_empty() {
-            let adapters: Vec<Value> = self.panel["adapters"]
-                .as_array()
-                .cloned()
-                .unwrap_or_else(|| self.manage.adapters.clone());
+            let adapters: Vec<Value> = if !self.manage.adapters.is_empty() {
+                self.manage.adapters.clone()
+            } else {
+                self.panel["adapters"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            };
             body = body.children(editor.adapter_rows(
                 &adapters,
                 engines,
@@ -2402,7 +2406,7 @@ impl Editor {
                         let value = opt_val.clone();
                         btns = btns.child(
                             control(
-                                ("model-option", fi * 128 + oi),
+                                ("model-option", fi * 1024 + oi),
                                 opt_label,
                                 current == opt_val,
                                 cx,

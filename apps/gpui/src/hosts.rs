@@ -413,11 +413,13 @@ impl Desktop {
     }
 
     pub fn open_connections(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.picker = Some(Picker::Connections);
-        self.underlying_connections = Some(std::mem::replace(
-            &mut self.connections,
-            connections::Connections::new(w, cx),
-        ));
+        if self.picker != Some(Picker::Connections) {
+            self.picker = Some(Picker::Connections);
+            self.underlying_connections = Some(std::mem::replace(
+                &mut self.connections,
+                connections::Connections::new(w, cx),
+            ));
+        }
         self.connections.name.read(cx).focus_handle(cx).focus(w, cx);
         cx.notify();
     }
@@ -1102,19 +1104,39 @@ impl Desktop {
                         }));
                     }
                     items.push(PopupMenuItem::separator());
+                    let forget_name = profile.name.clone();
                     items.push(
-                        PopupMenuItem::new("Forget Host")
+                        PopupMenuItem::new("Forget Host…")
                             .danger()
                             .disabled(selected)
                             .on_click({
                                 let weak = weak.clone();
-                                move |_, _, cx| {
+                                move |_, window, cx| {
                                     let id = id.clone();
-                                    let _ = weak.update(cx, |view, cx| {
-                                        view.hosts.saved.retain(|p| p.id != id);
-                                        view.start(Job::Work(Command::Forget(id.clone())));
-                                        cx.notify();
-                                    });
+                                    let forget_name = forget_name.clone();
+                                    let answer = window.prompt(
+                                        PromptLevel::Warning,
+                                        "Forget saved host?",
+                                        Some(&format!(
+                                            "Remove {forget_name} and any saved credentials for it from this device?"
+                                        )),
+                                        &[
+                                            PromptButton::Cancel("Cancel".into()),
+                                            PromptButton::Other("Forget Host".into()),
+                                        ],
+                                        cx,
+                                    );
+                                    let weak = weak.clone();
+                                    cx.spawn(async move |cx| {
+                                        if answer.await == Ok(1) {
+                                            let _ = weak.update(cx, |view, cx| {
+                                                view.hosts.saved.retain(|p| p.id != id);
+                                                view.start(Job::Work(Command::Forget(id.clone())));
+                                                cx.notify();
+                                            });
+                                        }
+                                    })
+                                    .detach();
                                 }
                             }),
                     );

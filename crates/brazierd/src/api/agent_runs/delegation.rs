@@ -171,6 +171,7 @@ pub(super) async fn manage(
                 ));
             }
             job.enqueue(&state, &run, trimmed).await?;
+            state.agent_runs.changed.notify_waiters();
         }
     }
     Ok((StatusCode::ACCEPTED, Json(job.describe())))
@@ -543,6 +544,8 @@ impl Supervisor {
                         "risk": approval.risk,
                         "status": approval.status,
                         "summary": approval.summary,
+                        "environment": approval.environment,
+                        "execution_location": approval.execution_location,
                     })
                 })
                 .collect();
@@ -587,8 +590,8 @@ impl Supervisor {
                 "name": self.name,
                 "childRunId": run.id,
                 "model": model,
-                "prompt": prompt,
-                "task": prompt,
+                "prompt": effective_prompt,
+                "task": effective_prompt,
                 "status": current.status,
                 "approvalId": current.approval_id,
                 "error": current.error,

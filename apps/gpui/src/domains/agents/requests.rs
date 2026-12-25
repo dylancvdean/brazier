@@ -248,12 +248,14 @@ pub(crate) async fn execute(
                 .json::<Value>()
                 .await?;
             let id = text(&created["id"]);
-            events.unbounded_send(Event::AgentCreated(id.clone()))?;
             ensure!(!worktree || created["runtime_metadata"]["worktree"].is_object(), "Worktree isolation could not be verified; no run was started.");
             if let Some(path) = git_path.as_deref() {
                 let _ = remember_worktree_preference(&preferences, path, worktree);
             }
-            run_agent(api, &id, prompt, images, events).await?;
+            events.unbounded_send(Event::AgentCreated(id.clone()))?;
+            if let Err(error) = run_agent(api, &id, prompt, images, events).await {
+                *notice = format!("Session created, but the first run failed to start: {error:#}");
+            }
             Page::Agent(id)
         }
         SetAgentModel(id, model) => {
@@ -290,10 +292,17 @@ pub(crate) async fn execute(
             .await?
             .json()
             .await?;
-            let files = result["applied"]["changed_files"].as_u64()
+            let already_up_to_date = result["already_up_to_date"] == true
+                || result["applied"]["already_up_to_date"] == true;
+            let files = result["changed_paths"]
+                .as_array()
+                .map(|a| a.len() as u64)
+                .or_else(|| result["changed_files"].as_u64())
+                .or_else(|| result["applied"]["changed_files"].as_u64())
                 .or_else(|| result["applied"]["files"].as_u64())
                 .or_else(|| result["applied"]["changed_paths"].as_array().map(|a| a.len() as u64));
             *notice = match files {
+                _ if already_up_to_date => "Source checkout is already up to date".into(),
                 Some(0) => "Source checkout is already up to date".into(),
                 Some(count) => format!(
                     "Applied {count} {} to source checkout",

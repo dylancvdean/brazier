@@ -62,6 +62,22 @@ fn is_wav_path(path: &std::path::Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
 }
 
+fn decode_agent_data_url(url: &str) -> Option<std::sync::Arc<Image>> {
+    use base64::Engine as _;
+    let rest = url.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(";base64,")?;
+    let format = match meta.to_ascii_lowercase().as_str() {
+        "image/png" => ImageFormat::Png,
+        "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
+        "image/webp" => ImageFormat::Webp,
+        "image/gif" => ImageFormat::Gif,
+        "image/bmp" => ImageFormat::Bmp,
+        _ => return None,
+    };
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+    Some(std::sync::Arc::new(Image::from_bytes(format, bytes)))
+}
+
 /// The part of a long transcript that is laid out. Every drawn message costs
 /// time on every frame, so older ones wait until they are asked for.
 #[derive(Default)]
@@ -128,14 +144,43 @@ pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<De
             v.attach_agent_paths(paths.paths().iter().cloned(), cx);
         }));
     match &view.page {
-        Page::Agents => pane.child(view.workspace_scroll(|scroll| scroll.child(view.new_agent(cx)))),
+        Page::Agents => {
+            let main = view.workspace_scroll(|scroll| scroll.child(view.new_agent(cx)));
+            if view.computer.live.open {
+                let remaining = view.workspace_width(window) - view.computer.live.width;
+                if remaining < px(ember::breakpoint::MIN_WORKSPACE) {
+                    return pane.child(view.render_live_sidebar(window, cx).w_full());
+                }
+                pane.child(
+                    row()
+                        .size_full()
+                        .min_h_0()
+                        .child(column().flex_1().min_w_0().h_full().child(main))
+                        .child(view.render_live_sidebar(window, cx)),
+                )
+            } else {
+                pane.child(main)
+            }
+        }
         Page::Zots => pane.child(view.workspace_scroll(|scroll| scroll.child(view.zots_workspace(window, cx)))),
         Page::Agent(id) => {
             let mut width = view.workspace_width(window);
-            if view.agent_team_open {
-                width -= px(TEAM_WIDTH);
+            let show_live = view.computer.live.open;
+            let mut show_team = view.agent_team_open;
+            if show_live {
+                width -= view.computer.live.width;
                 if width < px(ember::breakpoint::MIN_WORKSPACE) {
-                    return pane.child(view.agent_team(cx).w_full());
+                    return pane.child(view.render_live_sidebar(window, cx).w_full());
+                }
+            }
+            if show_team {
+                if show_live && width - px(TEAM_WIDTH) < px(ember::breakpoint::MIN_WORKSPACE) {
+                    show_team = false;
+                } else {
+                    width -= px(TEAM_WIDTH);
+                    if width < px(ember::breakpoint::MIN_WORKSPACE) {
+                        return pane.child(view.agent_team(cx).w_full());
+                    }
                 }
             }
             let compact = width < px(760.);
@@ -162,10 +207,14 @@ pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<De
                         ),
                 )
                 .child(view.agent_composer(cx));
-            pane.child(row().size_full().min_h_0().child(chat)
-                .when(view.agent_team_open, |r| {
-                    r.child(view.agent_team(cx))
-                }))
+            pane.child(
+                row()
+                    .size_full()
+                    .min_h_0()
+                    .child(chat)
+                    .when(show_team, |r| r.child(view.agent_team(cx)))
+                    .when(show_live, |r| r.child(view.render_live_sidebar(window, cx))),
+            )
         }
         _ => unreachable!(),
     }
@@ -383,14 +432,20 @@ impl Desktop {
                     Ok(value) => {
                         let detail = if let Some(terminated) = value["terminated_processes"].as_u64() {
                             let expired = value["expired_approvals"].as_u64().unwrap_or(0);
-                            format!(
-                                "Stop requested · {terminated} processes terminated · {expired} approvals expired"
-                            )
+                            if terminated == 0 && expired == 0 {
+                                "Stop requested for the running task.".to_owned()
+                            } else {
+                                format!(
+                                    "Stop requested · {terminated} processes terminated · {expired} approvals expired"
+                                )
+                            }
                         } else if let Some(summary) = value["summary"].as_str() {
                             summary.to_owned()
                         } else {
                             "Stop requested for the running task.".to_owned()
                         };
+                        view.followups.remove(&id);
+                        view.paused_queues.remove(&id);
                         view.set_agent_session_status(&id, "cancelled");
                         view.agent_outcomes.insert(id.clone(), detail.clone());
                         view.notice = detail;
@@ -509,7 +564,7 @@ impl Desktop {
             .when(!is_subagent && has_messages, |r| r.child(
                 task("fork-agent", "Fork task", A::ForkAgent(id.to_owned()), cx)
                     .ghost()
-                    .disabled(self.busy)
+                    .disabled(self.busy || active)
                     .tooltip("Continue from here in a copy, leaving this task as it is"),
             )
             .child(
@@ -565,9 +620,10 @@ impl Desktop {
             return;
         }
         let Some(api) = self.queue_client.as_ref().map(|client| client.api()) else {
-            self.start(Job::Work(A::DeleteAgent(id, false)));
+            self.open_delete_agent_confirm(id, Ok(json!({"worktree": null})), window, cx);
             return;
         };
+        let generation = self.connection_generation;
         let request_id = id.clone();
         let handle = self.runtime.spawn(async move {
             let path = format!(
@@ -585,6 +641,9 @@ impl Desktop {
         cx.spawn_in(window, async move |this, cx| {
             let fetched = handle.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = this.update_in(cx, |view, window, cx| {
+                if view.connection_generation != generation {
+                    return;
+                }
                 view.open_delete_agent_confirm(id.clone(), fetched, window, cx);
             });
         })
@@ -616,43 +675,48 @@ impl Desktop {
             }
         };
         let worktree = response["worktree"].clone();
-        if !worktree.is_object() {
-            self.start(Job::Work(A::DeleteAgent(id, false)));
-            cx.notify();
-            return;
-        }
-        let discard = worktree["has_discardable_changes"] == true;
-        let exists = worktree["exists"] != false;
-        let dirty = worktree["dirty"] == true;
-        let ahead = worktree["ahead_of_source"] == true;
-        let branch = text(&worktree["branch"]);
-        let path = text(&worktree["path"]);
-        let message = if !exists {
-            format!(
-                "This task uses a managed worktree at {path}, but the checkout no longer exists. Deleting the session removes its record and transcript. This cannot be undone."
-            )
-        } else if discard {
-            format!(
-                "This task uses a managed worktree on branch {branch} at {path}. It has unapplied changes that will be discarded when the worktree is removed. This cannot be undone."
-            )
-        } else if ahead {
-            format!(
-                "This task uses a managed worktree on branch {branch} at {path}. It has no unapplied changes; committed work stays recoverable on branch {branch} after the worktree is removed."
-            )
-        } else if dirty {
-            format!(
-                "This task uses a managed worktree on branch {branch} at {path}. Its changes are already reflected in the source checkout, so removing the worktree will not discard source changes."
+        let (discard, message, confirm_label) = if !worktree.is_object() {
+            (
+                false,
+                "Delete this agent session and its transcript? This cannot be undone.".to_owned(),
+                "Delete session",
             )
         } else {
-            format!(
-                "This task uses a managed worktree on branch {branch} at {path}. No unapplied changes will be discarded; the worktree is removed and its branch is kept."
-            )
+            let discard = worktree["has_discardable_changes"] == true;
+            let exists = worktree["exists"] != false;
+            let dirty = worktree["dirty"] == true;
+            let ahead = worktree["ahead_of_source"] == true;
+            let branch = text(&worktree["branch"]);
+            let path = text(&worktree["path"]);
+            let message = if !exists {
+                format!(
+                    "This task uses a managed worktree at {path}, but the checkout no longer exists. Deleting the session removes its record and transcript. This cannot be undone."
+                )
+            } else if discard {
+                format!(
+                    "This task uses a managed worktree on branch {branch} at {path}. It has unapplied changes that will be discarded when the worktree is removed. This cannot be undone."
+                )
+            } else if ahead {
+                format!(
+                    "This task uses a managed worktree on branch {branch} at {path}. It has no unapplied changes; committed work stays recoverable on branch {branch} after the worktree is removed."
+                )
+            } else if dirty {
+                format!(
+                    "This task uses a managed worktree on branch {branch} at {path}. Its changes are already reflected in the source checkout, so removing the worktree will not discard source changes."
+                )
+            } else {
+                format!(
+                    "This task uses a managed worktree on branch {branch} at {path}. No unapplied changes will be discarded; the worktree is removed and its branch is kept."
+                )
+            };
+            let confirm_label = if discard {
+                "Delete session and discard changes"
+            } else {
+                "Delete session"
+            };
+            (discard, message, confirm_label)
         };
-        let confirm_label = if discard {
-            "Delete session and discard changes"
-        } else {
-            "Delete session"
-        };
+        let generation = self.connection_generation;
         let answer = window.prompt(
             PromptLevel::Warning,
             "Delete session?",
@@ -666,7 +730,10 @@ impl Desktop {
         cx.spawn_in(window, async move |this, cx| {
             if answer.await == Ok(1) {
                 let _ = this.update_in(cx, |v, _, cx| {
-                    if !v.busy && !v.agent_session_running(&id) {
+                    if v.connection_generation == generation
+                        && !v.busy
+                        && !v.agent_session_running(&id)
+                    {
                         v.start(Job::Work(A::DeleteAgent(id.clone(), discard)));
                         cx.notify();
                     }
@@ -1317,6 +1384,35 @@ impl Desktop {
                         .child(heading_role("You".into()));
                     if !content.is_empty() {
                         card_div = card_div.child(markdown(("agent-msg", mi), &content));
+                    }
+                    let msg_images = entries(&msg["payload"]["images"]);
+                    if !msg_images.is_empty() {
+                        let mut strip = row().gap_2().flex_wrap();
+                        for (ii, image_val) in msg_images.iter().enumerate() {
+                            let url = image_val
+                                .as_str()
+                                .or_else(|| image_val["url"].as_str())
+                                .or_else(|| image_val["image_url"]["url"].as_str())
+                                .unwrap_or_default();
+                            if let Some(decoded) = decode_agent_data_url(url) {
+                                strip = strip.child(
+                                    img(decoded)
+                                        .id(("agent-msg-img", mi * 16 + ii))
+                                        .max_w(px(220.))
+                                        .max_h(px(160.))
+                                        .rounded(px(radius::CONTROL))
+                                        .border_1()
+                                        .border_color(cx.theme().border),
+                                );
+                            } else {
+                                strip = strip.child(crate::ember::badge(
+                                    format!("Image {}", ii + 1),
+                                    crate::ember::Tone::Neutral,
+                                    cx,
+                                ));
+                            }
+                        }
+                        card_div = card_div.child(strip);
                     }
                     body = body.child(
                         row()
@@ -2836,6 +2932,13 @@ impl Desktop {
         if self.busy {
             return;
         }
+        if matches!(self.page, Page::Agent(_))
+            && entries(&self.panel["runs"]).iter().any(session::occupied_run)
+        {
+            self.notice = "Wait for the current run to finish before attaching images or audio.".into();
+            cx.notify();
+            return;
+        }
         use base64::Engine as _;
         let mut skipped = 0usize;
         let mut unsupported = 0usize;
@@ -2904,6 +3007,17 @@ impl Desktop {
     ) -> bool {
         if self.busy {
             return false;
+        }
+        if matches!(self.page, Page::Agent(_))
+            && entries(&self.panel["runs"]).iter().any(session::occupied_run)
+            && item
+                .entries()
+                .iter()
+                .any(|entry| matches!(entry, ClipboardEntry::Image(_) | ClipboardEntry::ExternalPaths(_)))
+        {
+            self.notice = "Wait for the current run to finish before attaching images.".into();
+            cx.notify();
+            return true;
         }
         use base64::Engine as _;
         let mut handled = false;

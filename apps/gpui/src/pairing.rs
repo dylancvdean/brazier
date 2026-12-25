@@ -721,20 +721,25 @@ pub async fn ping(profile: &Profile) -> HostHealth {
     }
 }
 
-/// Decode a single Brazier invitation QR code from a PNG image on disk.
+/// Decode a single Brazier invitation QR code from an image on disk.
 pub fn import_qr(path: &Path) -> Result<String> {
     use std::io::{Cursor, Read};
     let file = std::fs::File::open(path)?;
-    ensure!(file.metadata()?.is_file(), "Choose a PNG file");
+    ensure!(file.metadata()?.is_file(), "Choose an image file");
     let mut bytes = Vec::new();
     file.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 16 * 1024 * 1024, "Choose a PNG under 16 MB");
-    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
+    ensure!(
+        bytes.len() <= 16 * 1024 * 1024,
+        "Choose an image under 16 MB"
+    );
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .context("Read a QR image")?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(4096);
     limits.max_image_height = Some(4096);
     reader.limits(limits);
-    decode_qr(reader.decode().context("Read a PNG image")?.into_luma8())
+    decode_qr(reader.decode().context("Read a QR image")?.into_luma8())
 }
 
 pub(crate) fn decode_qr(image: image::GrayImage) -> Result<String> {
@@ -1104,7 +1109,13 @@ pub async fn invite(api: &Daemon, form: Invitation) -> Result<Value> {
         let ip = form.route.local_address()?;
         let mut access = access_status(api).await?;
         if access["listening"] != true {
-            api.access(true).await?;
+            let port = access["openai_server"]["port"]
+                .as_u64()
+                .or_else(|| access["port"].as_u64())
+                .and_then(|port| u16::try_from(port).ok())
+                .filter(|&port| port > 0)
+                .unwrap_or(7614);
+            api.set_network_port(true, port).await?;
             access = access_status(api).await?;
         }
         ensure!(

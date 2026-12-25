@@ -1176,6 +1176,7 @@ impl Desktop {
             let id = attachment.id;
             self.generation.references.mark_uploading(id);
             let api = api.clone();
+            let release_api = api.clone();
             let lease = attachment.lease.clone();
             let task = self
                 .runtime
@@ -1187,7 +1188,13 @@ impl Desktop {
                     .and_then(|inner| inner);
                 let _ = view.update(cx, |v, cx| {
                     if v.connection_generation != host_generation {
-                        v.release_leases(vec![lease]);
+                        v.runtime.spawn(async move {
+                            let _ = checked(release_api.request(
+                                Method::DELETE,
+                                &format!("/api/v1/blobs/drafts/{lease}"),
+                            ))
+                            .await;
+                        });
                         return;
                     }
                     match result {

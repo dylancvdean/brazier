@@ -114,6 +114,16 @@ pub(super) fn integration(
         .unwrap()
         .extend(patch.as_object().unwrap().clone());
     if section == Remote {
+        let base_url = text(&draft["base_url"]).trim().to_owned();
+        ensure!(
+            !base_url.is_empty()
+                && reqwest::Url::parse(&base_url)
+                    .is_ok_and(
+                        |url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+                    ),
+            "Enter a valid HTTP or HTTPS server URL."
+        );
+        draft["base_url"] = json!(base_url);
         let mut id = text(&draft["id"]).trim().to_ascii_lowercase();
         if id.is_empty() {
             let label = text(&draft["label"]);
@@ -233,6 +243,7 @@ impl Desktop {
         };
         let id = text(&server["id"]);
         let scope = self.preference_scope.clone();
+        let generation = self.connection_generation;
         let start = self.runtime.spawn({
             let (host, id) = (host.clone(), id.clone());
             async move {
@@ -250,6 +261,9 @@ impl Desktop {
         cx.spawn(async move |this, cx| {
             let page = start.await.map_err(anyhow::Error::from).and_then(|r| r);
             let opened = this.update(cx, |v, cx| {
+                if v.connection_generation != generation {
+                    return (false, v.runtime.clone());
+                }
                 match &page {
                     Ok(page) => {
                         cx.open_url(page);
@@ -276,7 +290,7 @@ impl Desktop {
             });
             let Ok(Some(row)) = waiting.await else { return };
             let _ = this.update(cx, |v, cx| {
-                if scope != v.preference_scope {
+                if scope != v.preference_scope || v.connection_generation != generation {
                     return;
                 }
                 if v.page == Page::Preferences(Mcp)
@@ -288,6 +302,51 @@ impl Desktop {
                 v.notice = format!("Signed in to {}.", text(&row["name"]));
                 if row["enabled"] == true {
                     v.probe_integration(true, row, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn sign_out_mcp(&mut self, server: Value, cx: &mut Context<Self>) {
+        let Some(host) = self.queue_client.as_ref().map(|q| q.api()) else {
+            return;
+        };
+        let id = text(&server["id"]);
+        let name = text(&server["name"]);
+        let scope = self.preference_scope.clone();
+        let generation = self.connection_generation;
+        let handle = self.runtime.spawn({
+            let id = id.clone();
+            async move {
+                let path = format!("{MCP_SERVERS}/{}/sign-in", workspace::segment(&id)?);
+                checked(host.request(Method::DELETE, &path)).await?;
+                let rows = host.list(MCP_SERVERS).await?;
+                anyhow::Ok(rows)
+            }
+        });
+        self.notice = format!("Signing out of {name}…");
+        cx.spawn(async move |this, cx| {
+            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |v, cx| {
+                if scope != v.preference_scope || v.connection_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(rows) => {
+                        if v.page == Page::Preferences(Mcp) {
+                            v.panel["data"] = json!(rows);
+                        }
+                        v.manage
+                            .integration_status
+                            .remove(&(scope, true, id.clone()));
+                        v.notice = format!("Signed out of {name}.");
+                    }
+                    Err(error) => {
+                        v.notice = format!("Could not sign out of {name}: {error:#}");
+                    }
                 }
                 cx.notify();
             });
@@ -729,11 +788,13 @@ impl Desktop {
                         .queue_client
                         .as_ref()
                         .is_some_and(|client| client.api().is_local());
+                    let signed_in = server["signed_in"] == true;
+                    let sign_out_server = server.clone();
                     let server = server.clone();
                     line.child(
                         control(
                             ("sign-in-server", i),
-                            if server["signed_in"] == true { "Sign In Again…" } else { "Sign In…" },
+                            if signed_in { "Sign In Again…" } else { "Sign In…" },
                             false,
                             cx,
                         )
@@ -745,6 +806,16 @@ impl Desktop {
                         })
                         .on_click(cx.listener(move |v, _, _, cx| v.sign_in_mcp(server.clone(), cx))),
                     )
+                    .when(signed_in, |line| {
+                        line.child(
+                            control(("sign-out-server", i), "Sign Out", false, cx)
+                                .disabled(self.busy)
+                                .tooltip("Revoke stored OAuth sign-in credentials for this server")
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.sign_out_mcp(sign_out_server.clone(), cx);
+                                })),
+                        )
+                    })
                 })
                 .when_some(toggle, |line, change| {
                     line.child(

@@ -125,6 +125,26 @@ pub fn access(data_dir: &Path, id: &str, url: &str) -> Access {
     }
 }
 
+/// Safe non-secret digest of an OAuth session so clients can detect when
+/// "Sign In Again" completes even though `signed_in` remained `true`.
+pub fn signed_in_revision(data_dir: &Path, id: &str, url: &str) -> Option<String> {
+    match credential(data_dir, id, url) {
+        Some(CredentialKind::OAuth(oauth)) => {
+            let mut hasher = Sha256::new();
+            hasher.update(oauth.access_token.as_bytes());
+            if let Some(expires_at) = oauth.expires_at {
+                hasher.update(expires_at.to_le_bytes());
+            }
+            if let Some(refresh) = &oauth.refresh_token {
+                hasher.update(refresh.as_bytes());
+            }
+            let digest = hasher.finalize();
+            Some(hex::encode(&digest[..8]))
+        }
+        _ => None,
+    }
+}
+
 /// Saves an access token for a server, or forgets every credential it has.
 pub async fn set_token(
     data_dir: &Path,

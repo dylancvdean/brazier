@@ -322,14 +322,7 @@ async fn step(
     undo: bool,
 ) -> ApiResult<Json<Value>> {
     require_inference(auth)?;
-    // Held throughout, so no run starts while files move.
-    let active = state.agent_runs.active.lock().await;
     let session = authorized_agent_session(state, auth, session_id).await?;
-    if active.contains_key(session_id) {
-        return Err(ApiError::conflict(
-            "Stop the current run before changing its files.",
-        ));
-    }
     let (from_stack, to_stack) = if undo {
         ("undo", "redo")
     } else {
@@ -356,10 +349,23 @@ async fn step(
             "This task now uses a different workspace, so those changes cannot be reached.",
         ));
     }
+    // Acquire the per-workspace lock before checking `active` so we never hold
+    // the global `active` map across blocking Git operations or workspace waits.
     let lock = state
         .agent_runs
         .workspace_lock(&folder.display().to_string());
     let _workspace = lock.lock_owned().await;
+    if state
+        .agent_runs
+        .active
+        .lock()
+        .await
+        .contains_key(session_id)
+    {
+        return Err(ApiError::conflict(
+            "Stop the current run before changing its files.",
+        ));
+    }
     let (from, to) = if undo {
         (after, before)
     } else {

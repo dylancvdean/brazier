@@ -551,7 +551,6 @@ impl Desktop {
                             save,
                             allow_private_http: c.allow_private_http,
                         };
-                        c.key.update(cx, |s, cx| s.set_value("", w, cx));
                         if v.has_unsaved_edits(cx) {
                             let guard_form = Connection {
                                 id: form.id.clone(),
@@ -566,6 +565,7 @@ impl Desktop {
                                 return;
                             }
                         }
+                        v.connections.key.update(cx, |s, cx| s.set_value("", w, cx));
                         v.start(Job::Connect(Some(form)));
                         cx.notify()
                     })),
@@ -1100,10 +1100,14 @@ impl Desktop {
             ));
         }
         if local && !custom && !listening {
+            let port = data["access"]["openai_server"]["port"]
+                .as_u64()
+                .or_else(|| data["access"]["port"].as_u64())
+                .filter(|&p| p > 0)
+                .unwrap_or(7614);
             body = body.child(caption(
-                concat!(
-                    "Creating an invitation opens HTTPS on all interfaces on port 7614. ",
-                    "Use a trusted network. Paired devices keep access until you remove them."
+                format!(
+                    "Creating an invitation opens HTTPS on all interfaces on port {port}. Use a trusted network. Paired devices keep access until you remove them."
                 ),
                 cx,
             ));

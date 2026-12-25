@@ -97,7 +97,8 @@ impl UpdatePreferences {
 /// must neither cancel a download nor route its result to the active workspace.
 pub struct Updater {
     runtime: tokio::runtime::Handle,
-    sender: mpsc::UnboundedSender<State>,
+    sender: mpsc::UnboundedSender<(u64, State)>,
+    generation: u64,
     state: State,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
     preferences: UpdatePreferences,
@@ -109,12 +110,19 @@ pub struct Updater {
 }
 
 impl Updater {
+    pub fn is_confirming_install(&self) -> bool {
+        self.confirm_install
+    }
+
     pub fn new(runtime: tokio::runtime::Handle, cx: &mut ViewContext<Desktop>) -> Self {
         let (sender, mut events) = mpsc::unbounded();
         cx.spawn(async move |this, cx| {
-            while let Some(state) = events.next().await {
+            while let Some((generation, state)) = events.next().await {
                 if this
                     .update(cx, |v, cx| {
+                        if generation != v.updater.generation {
+                            return;
+                        }
                         let auto_download = matches!(v.updater.state, State::Checking)
                             && matches!(&state, State::Available { .. })
                             && v.updater.preferences.auto_download;
@@ -123,10 +131,7 @@ impl Updater {
                         }
                         if matches!(
                             state,
-                            State::Current
-                                | State::Failed(_)
-                                | State::Available { .. }
-                                | State::Verified { .. }
+                            State::Current | State::Available { .. } | State::Verified { .. }
                         ) {
                             let checked = crate::ember::now_unix_secs();
                             v.updater.preferences.last_checked = Some(checked);
@@ -165,6 +170,7 @@ impl Updater {
         let mut updater = Self {
             runtime,
             sender,
+            generation: 0,
             state: State::Idle,
             cancel: None,
             preferences,
@@ -207,6 +213,7 @@ impl Updater {
         let Some(version) = self.state.version().map(Version::to_string) else {
             return;
         };
+        self.generation = self.generation.wrapping_add(1);
         self.preferences.skipped_version = Some(version);
         self.save_preferences();
         if let Some(cancel) = self.cancel.take() {
@@ -241,14 +248,33 @@ impl Updater {
     }
 
     pub fn check(&mut self) {
-        if matches!(
-            self.state,
-            State::Checking | State::Downloading { .. } | State::Verified { .. }
-        ) {
+        self.check_with(false);
+    }
+
+    /// Manual check clears any previously skipped version and re-checks even
+    /// if an earlier update was already downloaded.
+    pub fn check_manual(&mut self) {
+        if self.preferences.skipped_version.take().is_some() {
+            self.save_preferences();
+        }
+        self.dismissed_banner = None;
+        self.check_with(true);
+    }
+
+    fn check_with(&mut self, manual: bool) {
+        if matches!(self.state, State::Checking | State::Downloading { .. })
+            || (!manual && matches!(self.state, State::Verified { .. }))
+        {
             return;
         }
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
         self.state = State::Checking;
-        let skipped = self.preferences.skipped_version.clone();
+        let skipped = if manual {
+            None
+        } else {
+            self.preferences.skipped_version.clone()
+        };
         let sender = self.sender.clone();
         self.runtime.spawn(async move {
             let state = match check().await {
@@ -264,7 +290,7 @@ impl Updater {
                 Ok(None) => State::Current,
                 Err(e) => State::Failed(format!("{e:#}")),
             };
-            let _ = sender.unbounded_send(state);
+            let _ = sender.unbounded_send((generation, state));
         });
     }
 
@@ -272,6 +298,8 @@ impl Updater {
         let State::Available { version, notes } = &self.state else {
             return;
         };
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
         let version = version.clone();
         let notes = notes.clone();
         let sender = self.sender.clone();
@@ -285,13 +313,13 @@ impl Updater {
         };
         self.runtime.spawn(async move {
             let state = tokio::select! {
-                result = download(&version, &notes, &sender) => match result {
+                result = download(&version, &notes, generation, &sender) => match result {
                     Ok(path) => State::Verified { package: path, version, notes },
                     Err(e) => State::Failed(format!("{e:#}")),
                 },
                 _ = cancelled => State::Available { version, notes },
             };
-            let _ = sender.unbounded_send(state);
+            let _ = sender.unbounded_send((generation, state));
         });
     }
 
@@ -428,8 +456,15 @@ impl Updater {
                 ..
             } => {
                 let progress = match total {
-                    Some(total) => format!("{} of {} MB", bytes / 1_000_000, total / 1_000_000),
-                    None => format!("{} MB", bytes / 1_000_000),
+                    Some(total) if *total > 0 => {
+                        let pct = ((*bytes as f64 / *total as f64) * 100.0).clamp(0.0, 100.0);
+                        format!(
+                            "{} of {} ({pct:.0}%)",
+                            crate::domains::models::downloads::format_bytes(*bytes),
+                            crate::domains::models::downloads::format_bytes(*total),
+                        )
+                    }
+                    _ => crate::domains::models::downloads::format_bytes(*bytes),
                 };
                 let frac = match total {
                     Some(total) if *total > 0 => {
@@ -530,7 +565,7 @@ impl Updater {
             )
             .disabled(checking)
             .on_click(cx.listener(|v, _, _, cx| {
-                v.updater.check();
+                v.updater.check_manual();
                 cx.notify();
             })),
         );
@@ -584,7 +619,12 @@ impl Updater {
             row = row.child(
                 control("banner-install-update", "Install…", true, cx).on_click(cx.listener(
                     |v, _, window, cx| {
-                        v.updater.request_install(window, cx);
+                        if let Some(reason) = v.update_install_blocker(cx) {
+                            v.status = reason.into();
+                            cx.notify();
+                        } else {
+                            v.updater.request_install(window, cx);
+                        }
                     },
                 )),
             );
@@ -687,6 +727,22 @@ fn release_notes(cx: &ViewContext<Desktop>, notes: &str) -> Div {
 }
 
 impl Desktop {
+    pub(crate) fn update_install_blocker(&self, cx: &gpui_kit::App) -> Option<&'static str> {
+        if self.busy || self.streaming || self.watching {
+            return Some("Wait for the current response or task to finish before restarting.");
+        }
+        if self.download_in_flight > 0 {
+            return Some("Wait for active downloads to finish before restarting.");
+        }
+        if self.has_unsaved_edits(cx) {
+            return Some("Save or discard your unsaved edits before restarting.");
+        }
+        if self.options.private && self.incognito_has_content(cx) {
+            return Some("Close or finish your incognito chat before restarting.");
+        }
+        None
+    }
+
     pub(crate) fn confirm_update_install(
         &mut self,
         window: &mut Window,
@@ -694,8 +750,8 @@ impl Desktop {
     ) {
         self.updater.confirm_install = false;
         self.updater.confirm_focus.close(window, cx);
-        if self.busy {
-            self.status = "Wait for the current task to finish before restarting.".into();
+        if let Some(reason) = self.update_install_blocker(cx) {
+            self.status = reason.into();
             cx.notify();
             return;
         }
@@ -841,7 +897,8 @@ struct Package {
 async fn download(
     version: &Version,
     notes: &str,
-    sender: &mpsc::UnboundedSender<State>,
+    generation: u64,
+    sender: &mpsc::UnboundedSender<(u64, State)>,
 ) -> Result<Package> {
     ensure!(
         version
@@ -899,12 +956,15 @@ async fn download(
         hash.update(&bytes);
         writer.write_all(&bytes).await?;
         if total >= mark {
-            let _ = sender.unbounded_send(State::Downloading {
-                bytes: total,
-                total: size,
-                version: version.clone(),
-                notes: notes.to_owned(),
-            });
+            let _ = sender.unbounded_send((
+                generation,
+                State::Downloading {
+                    bytes: total,
+                    total: size,
+                    version: version.clone(),
+                    notes: notes.to_owned(),
+                },
+            ));
             mark = total + 1_000_000;
         }
     }

@@ -45,7 +45,7 @@ pub(super) struct ActiveRun {
 }
 
 impl AgentRuns {
-    fn workspace_lock(&self, path: &str) -> Arc<Mutex<()>> {
+    pub(super) fn workspace_lock(&self, path: &str) -> Arc<Mutex<()>> {
         let key = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
         let mut locks = self.workspace_locks.lock().expect("workspace locks");
         locks.retain(|_, lock| lock.strong_count() > 0);
@@ -937,11 +937,24 @@ impl Runner<'_> {
         let mut tokens = queued_model_stream(self.state, &self.auth.user_id, request, true)
             .await
             .map_err(|error| anyhow::anyhow!(error.message))?;
+        let mut splitter = agent_harness::stream::Splitter::default();
         let mut prose = String::new();
         while let Some(event) = tokens.recv().await {
             match event? {
-                StreamEvent::Content(delta) => prose.push_str(&delta),
-                StreamEvent::End => return Ok(prose),
+                StreamEvent::Content(delta) => {
+                    for (channel, chunk) in splitter.push(&delta) {
+                        if channel == "text" {
+                            prose.push_str(&chunk);
+                        }
+                    }
+                }
+                StreamEvent::Reasoning(_) => splitter.backend_reasoning(),
+                StreamEvent::End => {
+                    if let (Some(("text", chunk)), _) = splitter.finish() {
+                        prose.push_str(&chunk);
+                    }
+                    return Ok(prose);
+                }
                 _ => {}
             }
         }
@@ -1865,36 +1878,47 @@ impl Runner<'_> {
                     continue;
                 }
                 if !exhausted && let Some(command) = self.check_command().await? {
-                    if unchecked && failed_checks < MAX_FAILED_CHECKS {
-                        unchecked = false;
-                        let call = Call {
-                            id: format!("check-{}", uuid::Uuid::new_v4()),
-                            name: "bash".into(),
-                            arguments: json!({"command": command}),
-                            invalid: None,
-                        };
-                        let (output, failed) =
-                            match self.start_tool(&call, &prepared_tools, None).await? {
-                                Ok(started) => self.finish_tool(&call, started).await?,
-                                Err(result) => result,
-                            };
-                        if failed {
-                            failed_checks += 1;
-                            self.commit("assistant", assistant, RunUpdate::Checkpoint)
-                                .await?;
-                            let output = tail(&output, 4000);
-                            self.commit("system", json!({"role":"system","text":format!(
-                                "This workspace's check runs when you finish. `{command}` did not pass:\n{output}\n\nFix what your changes broke. If it is not caused by them, say so and finish."
-                            )}), RunUpdate::Checkpoint).await?;
-                            continue;
+                    let bash_enabled = prepared_tools.iter().any(|tool| tool["name"] == "bash");
+                    if !bash_enabled {
+                        if unchecked {
+                            unchecked = false;
+                            assistant["text"] = json!(format!(
+                                "{}\n\nSkipped workspace check `{command}` because the `bash` tool is disabled in this session.",
+                                assistant["text"].as_str().unwrap_or_default()
+                            ));
                         }
-                        failed_checks = 0;
-                    }
-                    if failed_checks > 0 {
-                        assistant["text"] = json!(format!(
-                            "{}\n\nThe workspace check `{command}` did not pass when it last ran.",
-                            assistant["text"].as_str().unwrap_or_default()
-                        ));
+                    } else {
+                        if unchecked && failed_checks < MAX_FAILED_CHECKS {
+                            unchecked = false;
+                            let call = Call {
+                                id: format!("check-{}", uuid::Uuid::new_v4()),
+                                name: "bash".into(),
+                                arguments: json!({"command": command}),
+                                invalid: None,
+                            };
+                            let (output, failed) =
+                                match self.start_tool(&call, &prepared_tools, None).await? {
+                                    Ok(started) => self.finish_tool(&call, started).await?,
+                                    Err(result) => result,
+                                };
+                            if failed {
+                                failed_checks += 1;
+                                self.commit("assistant", assistant, RunUpdate::Checkpoint)
+                                    .await?;
+                                let output = tail(&output, 4000);
+                                self.commit("system", json!({"role":"system","text":format!(
+                                    "This workspace's check runs when you finish. `{command}` did not pass:\n{output}\n\nFix what your changes broke. If it is not caused by them, say so and finish."
+                                )}), RunUpdate::Checkpoint).await?;
+                                continue;
+                            }
+                            failed_checks = 0;
+                        }
+                        if failed_checks > 0 {
+                            assistant["text"] = json!(format!(
+                                "{}\n\nThe workspace check `{command}` did not pass when it last ran.",
+                                assistant["text"].as_str().unwrap_or_default()
+                            ));
+                        }
                     }
                 }
                 if let Some(objective) = objective
@@ -1903,15 +1927,15 @@ impl Runner<'_> {
                     let answer = assistant["text"].as_str().unwrap_or_default();
                     let input = goal::review_input(objective, &transcript, answer);
                     let verdict = self
-                        .model_text(goal::REVIEW, &input, 32)
+                        .model_text(goal::REVIEW, &input, 256)
                         .await
                         .unwrap_or_default();
-                    match verdict.trim() {
-                        "VERIFIED" => {
+                    match normalize_goal_verdict(&verdict) {
+                        Some("VERIFIED") => {
                             assistant["activeGoal"] = Value::Null;
                             assistant["goalStatus"] = json!("verified");
                         }
-                        "CONTINUE" if last_goal_check != Some(rounds) => {
+                        Some("CONTINUE") if last_goal_check != Some(rounds) => {
                             last_goal_check = Some(rounds);
                             self.commit("system", json!({"role":"system","text":"Goal verification found unfinished work. Continue with a concrete action or report the specific blocker."}), RunUpdate::Checkpoint).await?;
                             continue;
@@ -2195,9 +2219,17 @@ impl Runner<'_> {
                          Do not retry or rephrase this action; adapt or explain the blocker.",
                         reason.trim_end_matches('.')
                     ),
-                    _ if decided.status == ApprovalStatus::Denied => {
-                        "The user denied this action.".to_owned()
-                    }
+                    _ if decided.status == ApprovalStatus::Denied => match decided
+                        .note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|note| !note.is_empty())
+                    {
+                        Some(note) => {
+                            format!("The user denied this action. Note from user: {note}")
+                        }
+                        None => "The user denied this action.".to_owned(),
+                    },
                     _ => "The approval is no longer available.".to_owned(),
                 };
                 return self.tool_failure(fields, error, true).await;
@@ -2320,5 +2352,46 @@ impl Runner<'_> {
         fields["sandbox"] = json!(response.sandbox);
         fields["environment"] = json!(response.environment);
         Ok(response)
+    }
+}
+
+fn normalize_goal_verdict(raw: &str) -> Option<&'static str> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let inspect = |token: &str| {
+        let upper = token
+            .trim_matches(|ch: char| !ch.is_ascii_alphanumeric())
+            .to_ascii_uppercase();
+        match upper.as_str() {
+            "VERIFIED" => Some("VERIFIED"),
+            "CONTINUE" => Some("CONTINUE"),
+            _ => None,
+        }
+    };
+    if let Some(verdict) = inspect(cleaned) {
+        return Some(verdict);
+    }
+    cleaned.lines().rev().find_map(|line| {
+        let trimmed = line.trim();
+        inspect(trimmed).or_else(|| trimmed.split_whitespace().next().and_then(inspect))
+    })
+}
+
+#[cfg(test)]
+mod goal_verdict_tests {
+    use super::normalize_goal_verdict;
+
+    #[test]
+    fn normalizes_goal_verdict_with_punctuation_and_casing() {
+        assert_eq!(normalize_goal_verdict("VERIFIED"), Some("VERIFIED"));
+        assert_eq!(normalize_goal_verdict("  verified.\n"), Some("VERIFIED"));
+        assert_eq!(normalize_goal_verdict("**CONTINUE**"), Some("CONTINUE"));
+        assert_eq!(
+            normalize_goal_verdict("Analysis complete.\nVERIFIED"),
+            Some("VERIFIED")
+        );
+        assert_eq!(normalize_goal_verdict("BLOCKED"), None);
     }
 }

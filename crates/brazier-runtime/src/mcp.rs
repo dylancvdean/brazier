@@ -197,6 +197,10 @@ pub fn catalog(data_dir: &Path) -> Value {
     };
     json!({
         "data": servers.iter().map(|server| {
+            let signed_in_revision = server
+                .url
+                .as_deref()
+                .and_then(|url| mcp_remote::signed_in_revision(data_dir, &server.id, url));
             json!({
                 "id": server.id,
                 "name": server.name,
@@ -205,6 +209,7 @@ pub fn catalog(data_dir: &Path) -> Value {
                 "url": server.url,
                 "has_api_key": access(server) == mcp_remote::Access::Token,
                 "signed_in": access(server) == mcp_remote::Access::SignedIn,
+                "signed_in_revision": signed_in_revision,
                 "enabled": server.enabled,
                 "tools": server.tools.iter().map(|tool| {
                     json!({

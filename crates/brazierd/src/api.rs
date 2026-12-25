@@ -631,6 +631,12 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
         )
         .route("/api/v1/computer/parse-fara", post(parse_fara_output))
         .route("/api/v1/computer/setup", get(computer_setup))
+        .route("/api/v1/computer/devices", get(list_computer_devices))
+        .route("/api/v1/computer/devices/boot", post(boot_computer_device))
+        .route(
+            "/api/v1/computer/devices/shutdown",
+            post(shutdown_computer_device),
+        )
         .route("/api/v1/hardware", get(hardware))
         .route(
             "/api/v1/toolchain",
@@ -736,6 +742,10 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
         .route(
             "/api/v1/agent/sessions/{id}/prompt",
             get(agent_system_prompt),
+        )
+        .route(
+            "/api/v1/agent/sessions/{id}/computer",
+            get(list_agent_computer_sessions),
         )
         .merge(agent_runs::routes())
         .merge(automations::routes())
@@ -5189,13 +5199,18 @@ async fn computer_setup(
         .application_preference(COMPUTER_PREFERENCE_KEY)
         .await
         .map_err(ApiError::internal)?;
+    let isolated_missing = crate::computer_isolated::missing_requirement();
+    let (android, ios_simulator) = tokio::join!(
+        crate::computer_android::discover(),
+        crate::computer_ios::discover(),
+    );
     Ok(Json(json!({
         "recipes": recipes["recipes"],
         "recommended": recommended,
         "hardware": recommendation_hardware(&hardware),
         "tier_gb": tier.map(|tier| tier.min_gb),
         "installed_models": installed_models,
-        "targets": ["browser", "desktop"],
+        "targets": ["browser", "desktop", "android", "ios_simulator", "isolated"],
         "permission_modes": ["ask", "browser-only", "skip-permissions", "allow-all"],
         "adapters": [
             { "id": "auto", "label": "Auto", "dialects": ["fara-xml", "openai-tools", "ui-tars", "prompted-json"] },
@@ -5211,6 +5226,12 @@ async fn computer_setup(
             "requirement": "Browser sessions need Google Chrome or Chromium. Neither was found on this computer.",
             "env": "BRAZIER_CHROMIUM_PATH",
         },
+        "isolated": {
+            "available": isolated_missing.is_none(),
+            "requirement": isolated_missing,
+        },
+        "android": android,
+        "ios_simulator": ios_simulator,
         "local_control": require_local_control(
             &state,
             &auth,
@@ -5223,6 +5244,105 @@ async fn computer_setup(
             "max_screenshots_kept": computer_screenshots_kept(stored_preference.as_ref()),
         },
     })))
+}
+
+async fn list_computer_devices() -> Json<Value> {
+    let isolated_missing = crate::computer_isolated::missing_requirement();
+    let (android, ios_simulator) = tokio::join!(
+        crate::computer_android::discover(),
+        crate::computer_ios::discover(),
+    );
+    Json(json!({
+        "browser": {
+            "available": crate::computer_browser::chromium_available(),
+            "executable": crate::computer_browser::chromium_executable(),
+            "requirement": "Browser sessions need Google Chrome or Chromium.",
+        },
+        "isolated": {
+            "available": isolated_missing.is_none(),
+            "requirement": isolated_missing,
+        },
+        "android": android,
+        "ios_simulator": ios_simulator,
+    }))
+}
+
+fn default_boot_headless() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct BootComputerDevice {
+    target: String,
+    id: String,
+    #[serde(default = "default_boot_headless")]
+    headless: bool,
+}
+
+async fn boot_computer_device(Json(body): Json<BootComputerDevice>) -> ApiResult<Json<Value>> {
+    match body.target.trim() {
+        "android" => {
+            let device = crate::computer_android::boot_avd(&body.id, body.headless)
+                .await
+                .map_err(ApiError::bad_request)?;
+            Ok(Json(json!({ "target": "android", "device": device })))
+        }
+        "ios_simulator" => {
+            let device = crate::computer_ios::boot_simulator(&body.id)
+                .await
+                .map_err(ApiError::bad_request)?;
+            Ok(Json(json!({ "target": "ios_simulator", "device": device })))
+        }
+        other => Err(ApiError::bad_request(format!(
+            "Unsupported device target `{other}`. Use `android` or `ios_simulator`."
+        ))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ShutdownComputerDevice {
+    target: String,
+    id: String,
+}
+
+async fn shutdown_computer_device(
+    Json(body): Json<ShutdownComputerDevice>,
+) -> ApiResult<Json<Value>> {
+    match body.target.trim() {
+        "android" => {
+            crate::computer_android::shutdown_emulator(&body.id)
+                .await
+                .map_err(ApiError::bad_request)?;
+            Ok(Json(json!({
+                "target": "android",
+                "id": body.id,
+                "stopped": true,
+            })))
+        }
+        "ios_simulator" => {
+            crate::computer_ios::shutdown_simulator(&body.id)
+                .await
+                .map_err(ApiError::bad_request)?;
+            Ok(Json(json!({
+                "target": "ios_simulator",
+                "id": body.id,
+                "stopped": true,
+            })))
+        }
+        other => Err(ApiError::bad_request(format!(
+            "Unsupported device target `{other}`. Use `android` or `ios_simulator`."
+        ))),
+    }
+}
+
+async fn list_agent_computer_sessions(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    authorized_agent_session(&state, &auth, &id).await?;
+    let sessions = crate::agent_computer::sessions_for_agent(&state.computer_broker, &id).await;
+    Ok(Json(json!({ "sessions": sessions })))
 }
 
 async fn computer_preference(State(state): State<AppState>) -> ApiResult<Json<Value>> {
@@ -5479,17 +5599,24 @@ async fn request_computer_os_permissions(
     Ok(Json(json!(status)))
 }
 
-/// A computer session belongs to the user whose device started it.
+/// A computer session belongs to the user whose device started it, or to the
+/// owner of the agent session that opened it via the `computer_use` tool.
 async fn require_computer_session_owner(
     state: &AppState,
     auth: &AuthContext,
     session: &crate::computer_types::ComputerSession,
 ) -> ApiResult<()> {
     if owns_principal(state, auth, &session.owner_client_id).await {
-        Ok(())
-    } else {
-        Err(ApiError::not_found("computer session does not exist"))
+        return Ok(());
     }
+    if let Some(agent_id) = session.owner_client_id.strip_prefix("agent-session:")
+        && authorized_agent_session(state, auth, agent_id)
+            .await
+            .is_ok()
+    {
+        return Ok(());
+    }
+    Err(ApiError::not_found("computer session does not exist"))
 }
 
 async fn authorized_computer_session(
@@ -5524,6 +5651,8 @@ struct CreateComputerSession {
     title: Option<String>,
     #[serde(default)]
     target: Option<String>,
+    #[serde(default)]
+    device_id: Option<String>,
     model_id: Option<String>,
     permission_mode: Option<String>,
     viewport: Option<crate::computer_types::ComputerViewport>,
@@ -5637,16 +5766,18 @@ async fn create_computer_session(
     headers: HeaderMap,
     Json(body): Json<CreateComputerSession>,
 ) -> ApiResult<Json<Value>> {
-    if cfg!(windows) {
-        return Err(ApiError::bad_request(
-            "Computer Use is unavailable on Windows in this beta; Agent mode remains sandboxed and supported.",
-        ));
-    }
     let target = match body.target.as_deref().unwrap_or("browser") {
         "desktop" => crate::computer_types::ComputerTarget::Desktop,
         "isolated" => crate::computer_types::ComputerTarget::Isolated,
+        "android" => crate::computer_types::ComputerTarget::Android,
+        "ios_simulator" => crate::computer_types::ComputerTarget::IosSimulator,
         _ => crate::computer_types::ComputerTarget::Browser,
     };
+    if cfg!(windows) && target != crate::computer_types::ComputerTarget::Android {
+        return Err(ApiError::bad_request(
+            "Computer Use is unavailable on Windows in this beta (Android ADB devices are supported; Agent mode remains sandboxed and supported).",
+        ));
+    }
     if target == crate::computer_types::ComputerTarget::Isolated {
         // It runs commands on this computer, so only its own app may start one.
         require_local_control(&state, &auth, &headers, client_is_loopback(&client))?;
@@ -5675,13 +5806,14 @@ async fn create_computer_session(
     )?;
     let session = state
         .computer_broker
-        .create_session_owned(
+        .create_session_for_device(
             body.title,
             target,
             body.model_id,
             permission_mode,
             body.viewport,
             auth.decision_actor_id(),
+            body.device_id,
         )
         .await
         .map_err(ApiError::bad_request)?;
@@ -6002,10 +6134,14 @@ async fn computer_stream(
         .subscribe_screencast(&id)
         .await
         .map_err(ApiError::bad_request)?;
+    let initial_frame = state.computer_broker.cached_screencast_frame(&id).await;
     // A stream outlives the request that opened it, so a paired device's
     // access is checked again while it runs.
     let mut recheck = tokio::time::interval(Duration::from_secs(2));
     let events = stream! {
+        if let Some(data) = initial_frame {
+            yield Ok::<Event, Infallible>(Event::default().data(data));
+        }
         loop {
             tokio::select! {
                 frame = frames.recv() => match frame {
@@ -14278,13 +14414,7 @@ async fn delete_agent_session(
     Path(id): Path<String>,
     Query(query): Query<DeleteAgentSessionQuery>,
 ) -> ApiResult<Json<Value>> {
-    let active = state.agent_runs.active.lock().await;
     let session = authorized_agent_session(&state, &auth, &id).await?;
-    if active.contains_key(&id) {
-        return Err(ApiError::conflict(
-            "Cancel the active run before deleting its session.",
-        ));
-    }
     // Subagents share their parent's worktree metadata for workspace visibility;
     // the parent owns the worktree lifecycle, never the child.
     let owned_worktree = if is_subagent_session(session.runtime_metadata.as_ref()) {
@@ -14292,6 +14422,22 @@ async fn delete_agent_session(
     } else {
         crate::agent_worktree::worktree_from_metadata(session.runtime_metadata.as_ref())
     };
+    let _workspace_guard = if let Some(info) = owned_worktree.as_ref() {
+        Some(
+            state
+                .agent_runs
+                .workspace_lock(&info.source_path)
+                .lock_owned()
+                .await,
+        )
+    } else {
+        None
+    };
+    if state.agent_runs.active.lock().await.contains_key(&id) {
+        return Err(ApiError::conflict(
+            "Cancel the active run before deleting its session.",
+        ));
+    }
     // Refuse discardable worktrees before tearing down the agent, so a missing
     // discard flag cannot kill the run and then leave the session behind.
     if let Some(info) = owned_worktree.as_ref() {
@@ -14370,6 +14516,16 @@ async fn apply_agent_worktree(
     }
     let info = crate::agent_worktree::worktree_from_metadata(session.runtime_metadata.as_ref())
         .ok_or_else(|| ApiError::bad_request("this task does not use a managed worktree"))?;
+    let _workspace_guard = state
+        .agent_runs
+        .workspace_lock(&info.source_path)
+        .lock_owned()
+        .await;
+    if state.agent_runs.active.lock().await.contains_key(&id) {
+        return Err(ApiError::bad_request(
+            "stop the agent before applying its worktree changes",
+        ));
+    }
     let applied = crate::agent_worktree::apply_to_source(&info)
         .await
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
@@ -23843,6 +23999,194 @@ done
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn computer_devices_and_agent_computer_session_ownership() {
+        let dir = tempdir().unwrap();
+        let mut state = test_state(dir.path()).await;
+        state.api_keys = vec!["owner-key".into()];
+
+        let alice = state.db.create_user("Alice", true).await.unwrap();
+        state
+            .db
+            .set_remote_computer_use(&alice.id, true)
+            .await
+            .unwrap();
+        let alice_pair = state
+            .db
+            .create_pairing_request_for(
+                &alice.id,
+                "Alice Laptop",
+                &[
+                    crate::client_auth::ClientScope::Inference,
+                    crate::client_auth::ClientScope::Management,
+                    crate::client_auth::ClientScope::Agent,
+                ],
+                600,
+            )
+            .await
+            .unwrap();
+        let alice_key = state
+            .db
+            .claim_pairing_request(&alice_pair.request.id, &alice_pair.code)
+            .await
+            .unwrap()
+            .api_key;
+
+        let bob = state.db.create_user("Bob", true).await.unwrap();
+        state
+            .db
+            .set_remote_computer_use(&bob.id, true)
+            .await
+            .unwrap();
+        let bob_pair = state
+            .db
+            .create_pairing_request_for(
+                &bob.id,
+                "Bob Laptop",
+                &[
+                    crate::client_auth::ClientScope::Inference,
+                    crate::client_auth::ClientScope::Management,
+                    crate::client_auth::ClientScope::Agent,
+                ],
+                600,
+            )
+            .await
+            .unwrap();
+        let bob_key = state
+            .db
+            .claim_pairing_request(&bob_pair.request.id, &bob_pair.code)
+            .await
+            .unwrap()
+            .api_key;
+
+        let broker = state.computer_broker.clone();
+        let app = router(state);
+
+        // Create an agent session owned by Alice via the real API and attach a
+        // computer session owned by that agent.
+        let (status, agent_body) = request_with_api_key(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "title": "Mobile QA",
+                "model": "test-model",
+                "workspace_path": null
+            }),
+            &alice_key,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{agent_body}");
+        let agent_id = agent_body["id"].as_str().unwrap().to_owned();
+        let agent_owner = crate::agent_computer::session_owner(&agent_id);
+        let computer_session = broker
+            .create_session_owned(
+                Some("Agent · Mobile".into()),
+                crate::computer_types::ComputerTarget::Desktop,
+                Some("test-model".into()),
+                crate::computer_types::ComputerPermissionMode::Ask,
+                None,
+                &agent_owner,
+            )
+            .await
+            .unwrap();
+
+        // /api/v1/computer/devices returns structured capabilities for all targets.
+        let (status, devices) = request_with_api_key(
+            &app,
+            "GET",
+            "/api/v1/computer/devices",
+            Value::Null,
+            "owner-key",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{devices}");
+        assert!(devices["browser"]["available"].is_boolean());
+        assert!(devices["isolated"]["available"].is_boolean());
+        assert!(devices["android"]["available"].is_boolean());
+        assert!(devices["android"]["devices"].is_array());
+        assert!(devices["android"]["avds"].is_array());
+        assert!(devices["ios_simulator"]["available"].is_boolean());
+        assert!(devices["ios_simulator"]["devices"].is_array());
+
+        // /api/v1/computer/setup exposes mobile and isolated targets.
+        let (status, setup) = request_with_api_key(
+            &app,
+            "GET",
+            "/api/v1/computer/setup",
+            Value::Null,
+            "owner-key",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{setup}");
+        let targets = setup["targets"].as_array().unwrap();
+        for expected in ["browser", "desktop", "android", "ios_simulator", "isolated"] {
+            assert!(targets.iter().any(|t| t == expected), "missing {expected}");
+        }
+
+        // Boot/shutdown reject unknown target cleanly.
+        let (status, _) = request_with_api_key(
+            &app,
+            "POST",
+            "/api/v1/computer/devices/boot",
+            json!({"target": "unknown", "id": "x"}),
+            "owner-key",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = request_with_api_key(
+            &app,
+            "POST",
+            "/api/v1/computer/devices/shutdown",
+            json!({"target": "unknown", "id": "x"}),
+            "owner-key",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Alice can list her agent's computer sessions and read the computer session.
+        let (status, listed) = request_with_api_key(
+            &app,
+            "GET",
+            &format!("/api/v1/agent/sessions/{agent_id}/computer"),
+            Value::Null,
+            &alice_key,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        assert_eq!(listed["sessions"][0]["id"], computer_session.id);
+        let (status, detail) = request_with_api_key(
+            &app,
+            "GET",
+            &format!("/api/v1/computer/sessions/{}", computer_session.id),
+            Value::Null,
+            &alice_key,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["id"], computer_session.id);
+
+        // Bob cannot observe Alice's agent computer sessions or the underlying computer session.
+        let (status, _) = request_with_api_key(
+            &app,
+            "GET",
+            &format!("/api/v1/agent/sessions/{agent_id}/computer"),
+            Value::Null,
+            &bob_key,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = request_with_api_key(
+            &app,
+            "GET",
+            &format!("/api/v1/computer/sessions/{}", computer_session.id),
+            Value::Null,
+            &bob_key,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     mod user_isolation {

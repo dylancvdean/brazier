@@ -189,11 +189,16 @@ impl Job {
                     JobKind::Media
                 }
                 A::Desktop(..)
+                | A::ResumeDesktop(..)
                 | A::StartBrowser(..)
+                | A::StartComputerTarget { .. }
                 | A::BrowserTask(..)
                 | A::Suggest(..)
                 | A::RefreshPreview(..)
                 | A::Submit(..)
+                | A::DirectInput(..)
+                | A::SaveComputerMemory(..)
+                | A::ClearComputerMemories(..)
                 | A::Review(..)
                 | A::StopComputer(_)
                 | A::DeleteComputer(_)
@@ -363,6 +368,11 @@ pub enum Event {
     ),
     ChatComputerResolved(String),
     ChatComputerActive(String, bool),
+    ChatComputerSession(String, String, String),
+    LiveDevices(u64, Result<Value>),
+    LiveSessionAttached(u64, Result<Value>),
+    LiveActionDone(u64, String, Result<Value>),
+    LiveDeviceOp(u64, Result<String>),
     Stats(Value),
     AgentCreated(String),
     AgentList(Vec<Value>),
@@ -406,6 +416,10 @@ pub struct QueueClient {
 impl QueueClient {
     pub fn api(&self) -> std::sync::Arc<Daemon> {
         self.api.clone()
+    }
+
+    pub fn runtime(&self) -> &tokio::runtime::Handle {
+        &self.runtime
     }
 
     /// Hand a queued message to the live run. A failure needs no handling: the
@@ -818,20 +832,34 @@ pub fn follow_computer_stream(
                 Ok(s) => format!("/api/v1/computer/sessions/{s}/stream"),
                 Err(_) => return,
             };
-            let mut failures = 0;
+            let mut failures: u32 = 0;
             loop {
                 let response = checked(
                     api.request(Method::GET, &path)
                         .header("accept", "text/event-stream"),
                 )
                 .await;
-                let Ok(mut response) = response else {
-                    failures += 1;
-                    if failures > 2 {
-                        return;
+                let mut response = match response {
+                    Ok(response) => response,
+                    Err(error) => {
+                        let lower = format!("{error:#}").to_ascii_lowercase();
+                        if lower.contains("does not exist")
+                            || lower.contains("unknown computer session")
+                            || lower.contains("session stopped")
+                            || lower.contains("remote computer use is off")
+                            || lower.contains("unauthorized")
+                            || lower.contains("forbidden")
+                        {
+                            return;
+                        }
+                        failures = failures.saturating_add(1);
+                        if failures > 12 {
+                            return;
+                        }
+                        let delay = (1u64 << failures.min(3)).min(5);
+                        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                        continue;
                     }
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    continue;
                 };
                 failures = 0;
                 let mut buffer = StreamLines::default();
@@ -1614,6 +1642,13 @@ impl ComputerTurn {
             self.sessions.insert(target.to_owned(), session);
         }
         let id = self.sessions[target].as_str();
+        if target != "desktop" {
+            let _ = events.unbounded_send(Event::ChatComputerSession(
+                chat.to_owned(),
+                target.to_owned(),
+                id.to_owned(),
+            ));
+        }
         let base = format!("{COMPUTER}/{id}");
         let pending = InterruptedApproval {
             target: target.into(),

@@ -39,6 +39,15 @@ pub fn decide(request: &ComputerPolicyRequest<'_>) -> ComputerPolicyDecision {
             "Desktop computer use is disabled in browser-only mode.",
         );
     }
+    if matches!(
+        request.target,
+        ComputerTarget::Android | ComputerTarget::IosSimulator
+    ) && request.mode == ComputerPermissionMode::BrowserOnly
+    {
+        return ComputerPolicyDecision::Refuse(
+            "Mobile device computer use is disabled in browser-only mode.",
+        );
+    }
     if request.target == ComputerTarget::Desktop {
         if request.mode == ComputerPermissionMode::BrowserOnly {
             return ComputerPolicyDecision::Refuse(
@@ -198,5 +207,53 @@ mod tests {
             }),
             ComputerPolicyDecision::Allow
         );
+    }
+
+    #[test]
+    fn mobile_targets_respect_browser_only_and_allow_scroll_in_skip_permissions() {
+        for target in [ComputerTarget::Android, ComputerTarget::IosSimulator] {
+            let tap = ComputerAction::LeftClick { x: 200.0, y: 400.0 };
+            assert!(matches!(
+                decide(&ComputerPolicyRequest {
+                    target,
+                    mode: ComputerPermissionMode::BrowserOnly,
+                    action: &tap,
+                    desktop_permitted: false,
+                }),
+                ComputerPolicyDecision::Refuse(_)
+            ));
+            assert_eq!(
+                decide(&ComputerPolicyRequest {
+                    target,
+                    mode: ComputerPermissionMode::Ask,
+                    action: &tap,
+                    desktop_permitted: false,
+                }),
+                ComputerPolicyDecision::Ask
+            );
+            assert_eq!(
+                decide(&ComputerPolicyRequest {
+                    target,
+                    mode: ComputerPermissionMode::SkipPermissions,
+                    action: &ComputerAction::Scroll {
+                        x: 500.0,
+                        y: 500.0,
+                        delta_x: 0.0,
+                        delta_y: 400.0,
+                    },
+                    desktop_permitted: false,
+                }),
+                ComputerPolicyDecision::Allow
+            );
+            assert_eq!(
+                decide(&ComputerPolicyRequest {
+                    target,
+                    mode: ComputerPermissionMode::AllowAll,
+                    action: &tap,
+                    desktop_permitted: false,
+                }),
+                ComputerPolicyDecision::Allow
+            );
+        }
     }
 }

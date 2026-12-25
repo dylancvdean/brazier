@@ -33,6 +33,12 @@ enum ZotStreamEvent {
     Delta {
         content: String,
     },
+    Tool {
+        #[serde(default, alias = "name")]
+        tool: String,
+        #[serde(default)]
+        status: String,
+    },
     Error {
         message: String,
     },
@@ -41,9 +47,15 @@ enum ZotStreamEvent {
     Other,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ZotStreamChunk {
+    Delta(String),
+    Tool { tool: String, status: String },
+}
+
 async fn read_zot_stream(
     mut response: reqwest::Response,
-    deltas: futures::channel::mpsc::UnboundedSender<String>,
+    deltas: futures::channel::mpsc::UnboundedSender<ZotStreamChunk>,
 ) -> anyhow::Result<()> {
     let mut pending = Vec::new();
     while let Some(bytes) = response.chunk().await? {
@@ -52,7 +64,12 @@ async fn read_zot_stream(
             if part.ends_with(b"\n") {
                 if let Some(data) = std::str::from_utf8(&pending)?.strip_prefix("data:") {
                     match serde_json::from_str(data.trim())? {
-                        ZotStreamEvent::Delta { content } => deltas.unbounded_send(content)?,
+                        ZotStreamEvent::Delta { content } => {
+                            deltas.unbounded_send(ZotStreamChunk::Delta(content))?;
+                        }
+                        ZotStreamEvent::Tool { tool, status } => {
+                            deltas.unbounded_send(ZotStreamChunk::Tool { tool, status })?;
+                        }
                         ZotStreamEvent::Error { message } => anyhow::bail!("{message}"),
                         ZotStreamEvent::Done => return Ok(()),
                         ZotStreamEvent::Other => {}
@@ -69,6 +86,7 @@ async fn read_zot_stream(
 struct ZotTurn {
     prompt: String,
     reply: String,
+    active_tool: Option<String>,
 }
 
 #[cfg(test)]
@@ -109,7 +127,7 @@ mod stream_tests {
             });
             let (tx, mut rx) = futures::channel::mpsc::unbounded();
             let result = read_zot_stream(reqwest::get(url).await?, tx).await;
-            assert_eq!(rx.try_recv()?, "Hello");
+            assert_eq!(rx.try_recv()?, super::ZotStreamChunk::Delta("Hello".into()));
             assert_eq!(
                 result.err().map(|err| err.to_string()).as_deref(),
                 expected_error
@@ -137,6 +155,7 @@ mod stream_tests {
                     ZotTurn {
                         prompt: "A prompt".into(),
                         reply: "A reply".into(),
+                        active_tool: None,
                     },
                 );
                 v.select_zot("b".into(), w, cx);
@@ -656,17 +675,16 @@ impl Desktop {
     }
 
     pub fn stop_zot_stream(&mut self, cx: &mut Context<Self>) {
-        self.zots.stream_generation = self.zots.stream_generation.wrapping_add(1);
-        for (_, (_, abort)) in self.zots.stream_aborts.drain() {
+        let Some(selected) = self.zots.selected_id.clone() else {
+            return;
+        };
+        if let Some((_, abort)) = self.zots.stream_aborts.remove(&selected) {
             abort.abort();
         }
-        let had_turn = !self.zots.turns.is_empty();
-        self.zots.turns.clear();
+        let had_turn = self.zots.turns.remove(&selected).is_some();
         if had_turn {
             self.zots.error = None;
-            if let Some(id) = self.zots.selected_id.clone() {
-                self.zot_load_detail(&id, cx);
-            }
+            self.zot_load_detail(&selected, cx);
         }
         cx.notify();
     }
@@ -713,13 +731,15 @@ impl Desktop {
             ZotTurn {
                 prompt: content.clone(),
                 reply: String::new(),
+                active_tool: None,
             },
         );
         self.zots.error = None;
         self.zots.scroll.scroll_to_bottom();
 
-        let (tx, mut rx) = futures::channel::mpsc::unbounded::<String>();
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<ZotStreamChunk>();
         let aid = agent_id.clone();
+        let overview_client = client.clone();
         let handle = self.runtime.spawn(async move {
             let resp = checked(
                 client
@@ -731,14 +751,18 @@ impl Desktop {
                     .json(&json!({"content": content})),
             )
             .await?;
-            read_zot_stream(resp, tx).await
+            read_zot_stream(resp, tx).await?;
+            let overview = crate::domains::agents::requests::zot_overview(&overview_client)
+                .await
+                .ok();
+            anyhow::Ok(overview)
         });
         self.zots
             .stream_aborts
             .insert(agent_id.clone(), (stream, handle.abort_handle()));
 
         cx.spawn(async move |this, cx| {
-            while let Some(delta) = rx.next().await {
+            while let Some(chunk) = rx.next().await {
                 if this
                     .update(cx, |v, cx| {
                         let current_stream = v
@@ -750,7 +774,22 @@ impl Desktop {
                             let selected = v.zots.selected_id.as_deref() == Some(&agent_id);
                             let follow = selected && v.zot_is_near_bottom();
                             if let Some(turn) = v.zots.turns.get_mut(&agent_id) {
-                                turn.reply.push_str(&delta);
+                                match chunk {
+                                    ZotStreamChunk::Delta(delta) => {
+                                        turn.active_tool = None;
+                                        turn.reply.push_str(&delta);
+                                    }
+                                    ZotStreamChunk::Tool { tool, status } => {
+                                        if matches!(
+                                            status.as_str(),
+                                            "completed" | "failed" | "done"
+                                        ) {
+                                            turn.active_tool = None;
+                                        } else if !tool.trim().is_empty() {
+                                            turn.active_tool = Some(tool);
+                                        }
+                                    }
+                                }
                             }
                             if selected {
                                 if follow {
@@ -777,11 +816,19 @@ impl Desktop {
                 }
                 v.zots.stream_aborts.remove(&agent_id);
                 v.zots.turns.remove(&agent_id);
-                if v.zots.selected_id.as_deref() != Some(&agent_id) {
-                    return;
+                match result {
+                    Ok(Some(overview)) if v.page == Page::Zots => {
+                        v.panel = overview;
+                    }
+                    Ok(None) | Ok(Some(_)) => {}
+                    Err(e) if v.zots.selected_id.as_deref() == Some(&agent_id) => {
+                        v.zots.error = Some(format!("{e:#}"));
+                    }
+                    Err(_) => {}
                 }
-                if let Err(e) = result {
-                    v.zots.error = Some(format!("{e:#}"));
+                if v.zots.selected_id.as_deref() != Some(&agent_id) {
+                    cx.notify();
+                    return;
                 }
                 v.zot_load_detail(&agent_id, cx);
                 cx.notify();
@@ -1264,16 +1311,20 @@ impl Desktop {
                                 .py(px(2.)),
                         )
                     })
-                    .child(
+                    .child({
+                        let rename_val = name.clone();
                         icon_button("zot-rename-header", Glyph::Pencil, "Rename Zot")
                             .ghost()
                             .tooltip("Rename Zot in Settings")
-                            .on_click(cx.listener(|v, _, window, cx| {
+                            .on_click(cx.listener(move |v, _, window, cx| {
                                 v.zots.tab = ZotTab::Settings;
+                                v.zots.edit_name.update(cx, |field, cx| {
+                                    field.set_value(rename_val.clone(), window, cx);
+                                });
                                 v.zots.edit_name.read(cx).focus_handle(cx).focus(window, cx);
                                 cx.notify();
-                            })),
-                    ),
+                            }))
+                    }),
             )
             .child(tab_bar);
 
@@ -1703,7 +1754,15 @@ impl Desktop {
                                             .text_size(px(13.))
                                             .child(name.to_owned()),
                                     )
-                                    .child(caption("Replying…", cx)),
+                                    .child(caption(
+                                        turn.active_tool
+                                            .as_deref()
+                                            .map(|tool| {
+                                                format!("Using {}…", tool.replace('_', " "))
+                                            })
+                                            .unwrap_or_else(|| "Replying…".to_owned()),
+                                        cx,
+                                    )),
                             )
                             .when(!turn.reply.is_empty(), |d| {
                                 d.child(markdown("zot-stream", &turn.reply))
@@ -1833,10 +1892,14 @@ impl Desktop {
                         .child(
                             control(("zot-response-send", index), "Send & resume", true, cx)
                                 .disabled(self.zots.loading)
-                                .on_click(cx.listener(move |view, _, _, cx| {
+                                .on_click(cx.listener(move |view, _, window, cx| {
                                     let note =
                                         view.zots.steer_input.read(cx).value().trim().to_owned();
-                                    if !note.is_empty() {
+                                    if !note.is_empty() && !view.zots.loading {
+                                        view.zots.steer_goal = None;
+                                        view.zots
+                                            .steer_input
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
                                         view.zot_mutate(
                                             Method::POST,
                                             steer_path.clone(),
@@ -2100,18 +2163,46 @@ impl Desktop {
                                     cx.notify();
                                 })),
                             )
-                            .child(
-                                control(("goal-del", i), "Delete", false, cx).danger().on_click(
-                                    cx.listener(move |v, _, _, cx| {
-                                        v.zot_mutate(
-                                            Method::DELETE,
-                                            format!("/api/v1/automations/goals/{del_id}"),
-                                            Value::Null,
-                                            cx,
-                                        );
-                                    }),
-                                ),
-                            ),
+                            .child({
+                                let confirm_key = format!("delete-goal:{del_id}");
+                                let confirming =
+                                    self.zots.confirm_action.as_deref() == Some(confirm_key.as_str());
+                                if confirming {
+                                    row()
+                                        .gap_1()
+                                        .child(
+                                            control(("goal-del-confirm", i), "Confirm delete", true, cx)
+                                                .danger()
+                                                .disabled(self.zots.loading)
+                                                .on_click(cx.listener(move |v, _, _, cx| {
+                                                    v.zots.confirm_action = None;
+                                                    v.zot_mutate(
+                                                        Method::DELETE,
+                                                        format!("/api/v1/automations/goals/{del_id}"),
+                                                        Value::Null,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .child(
+                                            control(("goal-del-cancel", i), "Cancel", false, cx)
+                                                .on_click(cx.listener(|v, _, _, cx| {
+                                                    v.zots.confirm_action = None;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                } else {
+                                    row().child(
+                                        control(("goal-del", i), "Delete", false, cx)
+                                            .danger()
+                                            .disabled(self.zots.loading)
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                v.zots.confirm_action = Some(confirm_key.clone());
+                                                cx.notify();
+                                            })),
+                                    )
+                                }
+                            }),
                     )
                     .when(steering, |d| {
                         d.child(
@@ -2409,41 +2500,34 @@ impl Desktop {
                                     control("zot-save-settings", "Save Settings", true, cx)
                                         .disabled(
                                             self.zots.loading
-                                                || (agent["is_primary"] == true
-                                                    && self
-                                                        .zots
-                                                        .edit_name
-                                                        .read(cx)
-                                                        .value()
-                                                        .trim()
-                                                        .is_empty()),
+                                                || self
+                                                    .zots
+                                                    .edit_name
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .is_empty(),
                                         )
-                                        .tooltip(if agent["is_primary"] == true
-                                            && self.zots.edit_name.read(cx).value().trim().is_empty()
+                                        .tooltip(if self
+                                            .zots
+                                            .edit_name
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .is_empty()
                                         {
-                                            "Primary Zot needs a name"
+                                            "Enter a name for this Zot"
                                         } else {
                                             "Save name, role, and instructions"
                                         })
                                         .on_click(cx.listener(move |v, _, _, cx| {
-                                            let mut name =
+                                            let name =
                                                 v.zots.edit_name.read(cx).value().trim().to_owned();
                                             if name.is_empty() {
-                                                if v.panel["agents"]
-                                                    .as_array()
-                                                    .is_some_and(|agents| {
-                                                        agents.iter().any(|a| {
-                                                            a["id"] == save_id.as_str()
-                                                                && a["is_primary"] == true
-                                                        })
-                                                    })
-                                                {
-                                                    v.zots.error =
-                                                        Some("Enter a name for the primary Zot.".into());
-                                                    cx.notify();
-                                                    return;
-                                                }
-                                                name = "Zot".into();
+                                                v.zots.error =
+                                                    Some("Enter a name for this Zot.".into());
+                                                cx.notify();
+                                                return;
                                             }
                                             let role =
                                                 v.zots.edit_role.read(cx).value().trim().to_owned();
@@ -2466,7 +2550,7 @@ impl Desktop {
                                             );
                                         })),
                                 )
-                                .when(status != "completed", |r| {
+                                .when(status != "retired", |r| {
                                     r.child(
                                         control(
                                             "zot-pause-toggle",

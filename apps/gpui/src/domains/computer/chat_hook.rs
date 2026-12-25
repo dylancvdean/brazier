@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::{fs, io::ErrorKind, path::{Path, PathBuf}};
 
 /// Everything a chat can control, in the order it is shown.
-pub(crate) const TARGETS: [&str; 3] = ["browser", "desktop", "isolated"];
+pub(crate) const TARGETS: [&str; 5] = ["browser", "desktop", "isolated", "android", "ios_simulator"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ChatComputerConfig {
@@ -154,6 +154,8 @@ fn computer_target(target: &str) -> ComputerTarget {
     match target {
         "browser" => ComputerTarget::Browser,
         "isolated" => ComputerTarget::Isolated,
+        "android" => ComputerTarget::Android,
+        "ios_simulator" => ComputerTarget::IosSimulator,
         _ => ComputerTarget::Desktop,
     }
 }
@@ -168,11 +170,15 @@ pub(crate) fn tool_for_target(target: &str) -> Value {
     let function = &mut tool["function"];
     let place = match target {
         "isolated" => "isolated desktop",
+        "android" => "Android device or emulator",
+        "ios_simulator" => "Xcode iOS Simulator",
         _ => target,
     };
     let start = match target {
         // Nothing is open on it at first.
         "isolated" => "This desktop is yours alone and starts empty. Open apps with \"launch_app\".",
+        "android" => "Start with \"screenshot\" to see the Android screen, or launch an app with \"launch_app\".",
+        "ios_simulator" => "Start with \"screenshot\" to see the iOS Simulator screen, or launch an app with \"launch_app\".",
         _ => "Start with \"screenshot\".",
     };
     function["description"] = json!(format!(
@@ -213,10 +219,10 @@ pub(crate) fn tool_for_targets(targets: &[&str]) -> Value {
     properties["action"]["enum"] = json!(actions);
     let mut limits = String::new();
     if targets.contains(&"browser") {
-        limits.push_str(" \"visit_url\", \"web_search\" and \"history_back\" work only in \"browser\".");
+        limits.push_str(" \"web_search\" works only in \"browser\".");
     }
-    if targets.contains(&"isolated") {
-        limits.push_str(" \"launch_app\" works only on \"isolated\".");
+    if targets.iter().any(|t| matches!(*t, "isolated" | "android" | "ios_simulator")) {
+        limits.push_str(" \"launch_app\" works on \"isolated\", \"android\", and \"ios_simulator\".");
     }
     properties["target"] = json!({
         "type": "string",
@@ -228,6 +234,8 @@ pub(crate) fn tool_for_targets(targets: &[&str]) -> Value {
         .map(|target| match *target {
             "browser" => "\"browser\" is a web browser of your own: use it for anything on the web.",
             "isolated" => "\"isolated\" is a desktop of your own that starts empty: open apps there with \"launch_app\".",
+            "android" => "\"android\" is a connected Android device or emulator: tap, swipe, type, press Home/Back/Recents, or open apps with \"launch_app\".",
+            "ios_simulator" => "\"ios_simulator\" is a booted macOS Xcode iOS Simulator: tap, swipe, type, or open apps with \"launch_app\".",
             _ => "\"desktop\" is the user's own screen: use it when the task is about their open apps or windows.",
         })
         .collect::<Vec<_>>()

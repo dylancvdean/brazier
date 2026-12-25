@@ -224,7 +224,9 @@ where
 {
     let channels = conf.channels() as usize;
     let rate = conf.sample_rate().0;
-    let mut phase = 0;
+    let mut phase = 0u32;
+    let mut prev = 0.0f32;
+    let mut has_prev = false;
     let mut frame = [0.; FRAME];
     let mut n = 0;
     Ok(dev.build_input_stream(
@@ -233,13 +235,19 @@ where
             for chunk in samples.chunks_exact(channels) {
                 let mono =
                     chunk.iter().map(|v| v.to_sample::<f32>()).sum::<f32>() / channels as f32;
+                if !has_prev {
+                    prev = mono;
+                    has_prev = true;
+                }
                 phase += RATE;
                 while phase >= rate {
                     phase -= rate;
+                    let frac = (phase as f32 / RATE as f32).clamp(0.0, 1.0);
+                    let interp = mono + (prev - mono) * frac;
                     frame[n] = if mute.load(Ordering::Relaxed) {
                         0.
                     } else {
-                        mono
+                        interp
                     };
                     n += 1;
                     if n == FRAME {
@@ -247,6 +255,7 @@ where
                         n = 0;
                     }
                 }
+                prev = mono;
             }
         },
         |err| eprintln!("Microphone: {err}"),
@@ -262,8 +271,9 @@ fn playback<T: SizedSample + FromSample<f32>>(
 ) -> Result<Stream> {
     let channels = conf.channels() as usize;
     let rate = conf.sample_rate().0;
-    let mut phase = 0;
+    let mut phase = 0u32;
     let mut current = Vec::new().into_iter();
+    let mut prev_sample = 0f32;
     let mut sample = 0f32;
     Ok(dev.build_output_stream(
         &conf.into(),
@@ -271,6 +281,8 @@ fn playback<T: SizedSample + FromSample<f32>>(
             if state.interrupt.swap(false, Ordering::Relaxed) {
                 current = Vec::new().into_iter();
                 while rx.try_recv().is_ok() {}
+                prev_sample = 0.0;
+                sample = 0.0;
                 state.set_level(0.0);
             }
             let silenced = state.silenced();
@@ -280,6 +292,7 @@ fn playback<T: SizedSample + FromSample<f32>>(
                 phase += RATE;
                 while phase >= rate {
                     phase -= rate;
+                    prev_sample = sample;
                     sample = current
                         .next()
                         .or_else(|| {
@@ -288,7 +301,9 @@ fn playback<T: SizedSample + FromSample<f32>>(
                         })
                         .unwrap_or_default();
                 }
-                let out_sample = if silenced { 0.0 } else { sample };
+                let frac = (phase as f32 / rate as f32).clamp(0.0, 1.0);
+                let interp = prev_sample + (sample - prev_sample) * frac;
+                let out_sample = if silenced { 0.0 } else { interp };
                 sum_sq += out_sample * out_sample;
                 count += 1;
                 frame.fill(T::from_sample(out_sample));

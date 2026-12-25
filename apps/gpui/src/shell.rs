@@ -144,12 +144,15 @@ pub(super) enum Entry {
     Incognito,
     Privacy,
     Sidebar,
+    LiveSidebar,
     Search,
     Refresh,
     Palette,
     ChooseModel,
     Downloads,
     Manage,
+    OpenSettings,
+    CopyApiCurl,
     CheckUpdates,
     Background,
     Quit,
@@ -178,6 +181,7 @@ const SHORTCUTS: &[(&str, bool, Entry)] = &[
     ("i", true, Entry::Privacy),
     ("f", false, Entry::Search),
     ("b", false, Entry::Sidebar),
+    ("l", true, Entry::LiveSidebar),
     ("k", false, Entry::Palette),
     ("m", true, Entry::ChooseModel),
     ("r", false, Entry::Refresh),
@@ -279,6 +283,7 @@ fn menu_definitions(modes: &Value, capabilities: MenuCapabilities) -> Vec<Menu> 
     let mut workspace = vec![
         MenuItem::action("Find Conversations", Entry::Search),
         MenuItem::action("Toggle Sidebar", Entry::Sidebar),
+        MenuItem::action("Toggle Live Device & Browser Sidebar", Entry::LiveSidebar),
         MenuItem::action("Choose Model…", Entry::ChooseModel),
         MenuItem::action("Toggle Incognito", Entry::Privacy),
         MenuItem::action("Command Palette…", Entry::Palette),
@@ -306,7 +311,7 @@ fn menu_definitions(modes: &Value, capabilities: MenuCapabilities) -> Vec<Menu> 
         MenuItem::action("Check for Updates…", Entry::CheckUpdates),
         MenuItem::action("Welcome to Brazier…", Entry::Welcome),
         MenuItem::separator(),
-        MenuItem::action("Settings…", Entry::Manage),
+        MenuItem::action("Settings…", Entry::OpenSettings),
         MenuItem::action("Inference Settings…", Entry::OpenInference),
         MenuItem::separator(),
         MenuItem::os_submenu("Services", SystemMenuType::Services),
@@ -321,7 +326,7 @@ fn menu_definitions(modes: &Value, capabilities: MenuCapabilities) -> Vec<Menu> 
         MenuItem::action("Check for Updates…", Entry::CheckUpdates),
         MenuItem::action("Welcome to Brazier…", Entry::Welcome),
         MenuItem::separator(),
-        MenuItem::action("Settings…", Entry::Manage),
+        MenuItem::action("Settings…", Entry::OpenSettings),
         MenuItem::action("Inference Settings…", Entry::OpenInference),
         MenuItem::separator(),
         MenuItem::action("Quit Brazier", Entry::Quit),
@@ -570,6 +575,22 @@ fn move_highlight(index: usize, count: usize, up: bool, wrap: bool) -> usize {
         (true, i) => i.saturating_sub(1),
         (false, i) => (i + 1).min(last),
     }
+}
+
+fn palette_scroll_index(entries: &[PaletteEntry], selected: usize, grouped: bool) -> usize {
+    if !grouped || entries.is_empty() {
+        return selected;
+    }
+    let target = selected.min(entries.len().saturating_sub(1));
+    let mut headers = 0usize;
+    let mut last_group: Option<PaletteGroup> = None;
+    for entry in entries.iter().take(target + 1) {
+        if last_group != Some(entry.group) {
+            last_group = Some(entry.group);
+            headers += 1;
+        }
+    }
+    target + headers
 }
 
 fn model_override_count(profile: &Value) -> usize {
@@ -1203,7 +1224,14 @@ impl Desktop {
             };
         self.picker_scroll.set_offset(Point::default());
         if self.selected_index != 0 {
-            self.picker_scroll.scroll_to_item(self.selected_index);
+            let entries = self.palette_entries(cx);
+            let grouped = self.picker == Some(Picker::Commands)
+                && self.filter.read(cx).value().trim().is_empty();
+            self.picker_scroll.scroll_to_item(palette_scroll_index(
+                &entries,
+                self.selected_index,
+                grouped,
+            ));
         }
     }
 
@@ -1258,11 +1286,13 @@ impl Desktop {
         }
         if matches!(page, Page::Models | Page::Downloads) && !self.options.private {
             self.page = page;
+            self.sync_computer_stream_quiet();
             self.start(Job::Refresh);
         } else if page == Page::Chat {
             self.page = page;
             self.status.clear();
             self.notice.clear();
+            self.sync_computer_stream_quiet();
         } else {
             self.start(Job::Work(Command::Visit(page)));
         }
@@ -1384,7 +1414,8 @@ impl Desktop {
         }
         self.delete_confirm.disarm();
         self.picker = Some(picker);
-        if picker == Picker::Models && self.page == Page::Chat {
+        self.last_palette_pointer = None;
+        if matches!(picker, Picker::Models | Picker::Commands) && self.page == Page::Chat {
             self.refresh_model_picker_profiles(cx);
         }
         self.filter.update(cx, |s, cx| {
@@ -1415,13 +1446,14 @@ impl Desktop {
             if self.inference.as_ref().is_some_and(|state| state.saving) {
                 return;
             }
-            if self
-                .inference
-                .take()
-                .is_some_and(|state| state.from_model_picker)
+            if let Some(return_picker) = self.inference.take().and_then(|state| state.return_picker)
             {
-                self.picker = Some(Picker::Models);
-                self.filter.read(cx).focus_handle(cx).focus(window, cx);
+                self.picker = Some(return_picker);
+                if return_picker == Picker::Models {
+                    self.filter.read(cx).focus_handle(cx).focus(window, cx);
+                } else {
+                    self.overlay_focus.focus(window, cx);
+                }
                 cx.notify();
                 return;
             }
@@ -1431,6 +1463,9 @@ impl Desktop {
                 return;
             }
             self.restore_connections();
+        }
+        if self.picker == Some(Picker::Welcome) {
+            self.welcome.dismissed_for_session = true;
         }
         self.picker = None;
         self.close_agent_tools();
@@ -1445,6 +1480,9 @@ impl Desktop {
     }
 
     pub(super) fn execute(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_modal() {
+            return;
+        }
         if self.picker == Some(Picker::Connections) && self.busy {
             return;
         }
@@ -1469,6 +1507,7 @@ impl Desktop {
                     | Entry::Incognito
                     | Entry::Privacy
                     | Entry::Manage
+                    | Entry::OpenSettings
                     | Entry::Visit(_)
                     | Entry::Refresh
                     | Entry::Search
@@ -1483,7 +1522,8 @@ impl Desktop {
                     | Entry::Welcome
                     | Entry::OpenInference
             )
-            && !matches!(entry,Entry::Visit(page) if *page==self.page)
+            && !matches!(entry, Entry::Visit(page) if *page == self.page)
+            && !matches!(entry, Entry::OpenSettings if !MODES.contains(&self.page.section()))
             && self.settings.dirty(section, cx)
         {
             self.confirm_focus.open(true, window, cx);
@@ -1497,8 +1537,27 @@ impl Desktop {
             Entry::Stop => {
                 if self.streaming || self.watching {
                     self.stop_response();
+                } else if let Page::Agent(id) = self.page.clone()
+                    && (self.agent_running_live(&id)
+                        || panels::entries(&self.panel["runs"])
+                            .iter()
+                            .any(session::active_run))
+                {
+                    self.stop_agent_session(id, cx);
+                } else if self.voice_live {
+                    self.status = "Stopping voice…".into();
+                    self.cancel_voice_control();
+                } else if self.dictating {
+                    self.cancel_dictate_control();
+                    self.dictating = false;
+                    self.dictation_finish_requested = false;
+                } else if self.page == Page::Control && self.foreground_controls.is_some() {
+                    self.status = "Stopping desktop control…".into();
+                    self.cancel_desktop_control();
+                } else if self.generation.running {
+                    self.start(Job::Work(Command::CancelGenerate));
                 } else {
-                    self.status = "Nothing is currently streaming.".into();
+                    self.status = "Nothing is currently running.".into();
                 }
             }
             Entry::Sidebar => {
@@ -1510,8 +1569,14 @@ impl Desktop {
                     self.persist_sidebar_preferences();
                 }
             }
+            Entry::LiveSidebar => {
+                if !self.supports_live_sidebar() {
+                    self.navigate(Page::Chat);
+                }
+                self.toggle_live_sidebar(window, cx);
+            }
             Entry::Downloads => self.toggle_downloads(cx),
-            Entry::CheckUpdates if cfg!(sparkle) => self.updater.check(),
+            Entry::CheckUpdates if cfg!(sparkle) => self.updater.check_manual(),
             Entry::About => self.navigate(Page::Support),
             Entry::Minimize => window.minimize_window(),
             Entry::Zoom => window.toggle_fullscreen(),
@@ -1520,7 +1585,7 @@ impl Desktop {
             _ if self.busy => return,
             Entry::Palette => self.show_picker(Picker::Commands, window, cx),
             Entry::CheckUpdates => {
-                self.updater.check();
+                self.updater.check_manual();
                 self.navigate(Page::Customization);
             }
             Entry::ChooseModel => {
@@ -1545,6 +1610,34 @@ impl Desktop {
                 }
             }
             Entry::Manage => self.toggle_manage(cx),
+            Entry::OpenSettings => {
+                if MODES.contains(&self.page.section()) {
+                    if self.manage_page == Page::Host {
+                        self.refresh_hosts(cx);
+                    }
+                    self.navigate(self.manage_page.clone());
+                }
+            }
+            Entry::CopyApiCurl => {
+                let base_url = self
+                    .hosts
+                    .current
+                    .as_ref()
+                    .map(|profile| profile.origin.as_str())
+                    .filter(|url| !url.trim().is_empty())
+                    .map(|url| format!("{}/v1", url.trim_end_matches('/')))
+                    .unwrap_or_else(|| "http://127.0.0.1:7614/v1".to_owned());
+                let model = self
+                    .models
+                    .iter()
+                    .find(|model| model["id"] == self.model)
+                    .or_else(|| self.models.iter().find(|model| chat_model(model)))
+                    .map(|model| text(&model["id"]))
+                    .unwrap_or_default();
+                let snippet = settings::server::curl_snippet(&base_url, &model, true);
+                self.copy_to_clipboard("palette-api-curl".to_owned(), snippet, cx);
+                self.notice = "Copied API curl snippet to clipboard.".into();
+            }
             Entry::UnloadModel => {
                 if self.residency["model_id"]
                     .as_str()
@@ -1575,7 +1668,17 @@ impl Desktop {
                     self.trigger_dream_now(cx);
                 }
             }
-            Entry::New => self.new_chat(false, window, cx),
+            Entry::New => match &self.page {
+                Page::Agents | Page::Agent(_) => self.navigate(Page::Agents),
+                Page::Computer | Page::Steps(_) | Page::Control => self.navigate(Page::Computer),
+                Page::Generate => {
+                    self.fields.generate.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                        input.focus(window, cx);
+                    });
+                }
+                _ => self.new_chat(false, window, cx),
+            },
             Entry::Incognito => self.new_chat(true, window, cx),
             Entry::Privacy => self.new_chat(!self.options.private, window, cx),
             Entry::Search => {
@@ -1606,6 +1709,11 @@ impl Desktop {
             }
             Entry::Chat(id) => self.start(Job::Open(id.clone())),
             Entry::Model(id) => {
+                if !self.can_manage() && self.residency["model_id"] != id.as_str() {
+                    self.status = "This device cannot switch the loaded model on this host.".into();
+                    cx.notify();
+                    return;
+                }
                 if !picking_model {
                     self.navigate(Page::Chat);
                 }
@@ -1640,12 +1748,15 @@ impl Desktop {
             Entry::Incognito => "incognito",
             Entry::Privacy => "privacy",
             Entry::Sidebar => "sidebar",
+            Entry::LiveSidebar => "live-sidebar",
             Entry::Search => "search",
             Entry::Refresh => "refresh",
             Entry::Palette => "palette",
             Entry::ChooseModel => "choose-model",
             Entry::Downloads => "downloads",
             Entry::Manage => "manage",
+            Entry::OpenSettings => "open-settings",
+            Entry::CopyApiCurl => "copy-api-curl",
             Entry::CheckUpdates => "check-updates",
             Entry::Background => "background",
             Entry::Quit => "quit",
@@ -1803,6 +1914,25 @@ impl Desktop {
                 None,
             );
             add(
+                "Toggle Live Device & Browser Sidebar",
+                "Show or hide live Browser, Android, iOS Simulator, or Isolated Desktop",
+                &[
+                    "live",
+                    "sidebar",
+                    "browser",
+                    "android",
+                    "ios",
+                    "simulator",
+                    "emulator",
+                    "device",
+                    "computer",
+                ],
+                Entry::LiveSidebar,
+                PaletteGroup::Actions,
+                self.computer.live.open,
+                None,
+            );
+            add(
                 "Manage",
                 "Open or close Manage",
                 &["manage", "settings", "preferences"],
@@ -1870,6 +2000,15 @@ impl Desktop {
                 "Consolidate memories in the background",
                 &["memory", "dream", "dreaming", "background", "consolidate"],
                 Entry::RunDream,
+                PaletteGroup::Actions,
+                false,
+                None,
+            );
+            add(
+                "Copy API curl snippet",
+                "Copy an OpenAI-compatible curl example",
+                &["curl", "api", "openai", "snippet", "copy", "http", "server"],
+                Entry::CopyApiCurl,
                 PaletteGroup::Actions,
                 false,
                 None,
@@ -2044,36 +2183,61 @@ impl Desktop {
                 Some((order, candidate, score))
             })
             .collect();
-        if !commands && query.trim().is_empty() {
+        let empty_query = query.trim().is_empty();
+        if !commands && empty_query {
             scored.sort_by_key(|(order, _, _)| *order);
         } else {
             scored.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
         }
-        let conversation_limit = if query.trim().is_empty() { 8 } else { 20 };
-        let mut conversations = 0usize;
         let mut entries: Vec<PaletteEntry> = vec![];
-        for (_, candidate, score) in scored {
-            if candidate.group == PaletteGroup::Conversations {
-                if conversations >= conversation_limit {
+        if commands && empty_query {
+            // Balance every group within the 40-item budget so Manage & Settings
+            // remain discoverable when browsing with an empty query.
+            let mut counts = [0usize; 5];
+            let limits = [14usize, 8, 6, 6, 6];
+            for (_, candidate, _) in scored {
+                let idx = candidate.group.order() as usize;
+                if idx < limits.len() && counts[idx] >= limits[idx] {
                     continue;
                 }
-                conversations += 1;
+                if idx < counts.len() {
+                    counts[idx] += 1;
+                }
+                entries.push(PaletteEntry {
+                    label: candidate.label,
+                    detail: candidate.detail,
+                    entry: candidate.entry,
+                    group: candidate.group,
+                    active: candidate.active,
+                    id_text: candidate.id_text,
+                });
+                if entries.len() >= 40 {
+                    break;
+                }
             }
-            let _ = score;
-            entries.push(PaletteEntry {
-                label: candidate.label,
-                detail: candidate.detail,
-                entry: candidate.entry,
-                group: candidate.group,
-                active: candidate.active,
-                id_text: candidate.id_text,
-            });
-            if entries.len() >= 40 {
-                break;
-            }
-        }
-        if commands {
             entries.sort_by_key(|entry| entry.group.order());
+        } else {
+            let conversation_limit = if empty_query { 8 } else { 20 };
+            let mut conversations = 0usize;
+            for (_, candidate, _) in scored {
+                if candidate.group == PaletteGroup::Conversations {
+                    if conversations >= conversation_limit {
+                        continue;
+                    }
+                    conversations += 1;
+                }
+                entries.push(PaletteEntry {
+                    label: candidate.label,
+                    detail: candidate.detail,
+                    entry: candidate.entry,
+                    group: candidate.group,
+                    active: candidate.active,
+                    id_text: candidate.id_text,
+                });
+                if entries.len() >= 40 {
+                    break;
+                }
+            }
         }
         entries
     }
@@ -2130,12 +2294,25 @@ impl Desktop {
             cx.notify();
             return;
         }
+        if key.key == "escape" && self.pending_confirm.is_some() {
+            self.close_confirm(window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if key.key == "escape" && self.settings.pending.is_some() {
             self.confirm_focus.close(window, cx);
             self.settings.pending = None;
             window.prevent_default();
             cx.stop_propagation();
             cx.notify();
+            return;
+        }
+        if key.key == "escape" && self.chat_media.has_fullscreen() {
+            self.close_chat_image(window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
             return;
         }
         self.delete_confirm.expire(std::time::Instant::now());
@@ -2193,7 +2370,14 @@ impl Desktop {
                 cx.stop_propagation();
                 return;
             }
-            if key.key == "enter" && !key.modifiers.shift && !key.modifiers.alt {
+            let rename_editor = self.rename_chat.read(cx);
+            if key.key == "enter"
+                && !event.is_held
+                && !key.modifiers.shift
+                && !key.modifiers.alt
+                && rename_editor.focus_handle(cx).is_focused(window)
+                && !rename_editor.is_composing()
+            {
                 self.commit_inline_rename(window, cx);
                 window.prevent_default();
                 cx.stop_propagation();
@@ -2213,7 +2397,37 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
+        if self.picker.is_none() && self.sidebar_overlay_open && key.key == "escape" {
+            self.sidebar_overlay_open = false;
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.picker.is_none()
+            && self.page == Page::Chat
+            && self.edit_parent.is_some()
+            && key.key == "escape"
+        {
+            self.cancel_edit_message(window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if self.picker.is_some() {
+            let primary_mod = !key.modifiers.alt
+                && (if cfg!(target_os = "macos") {
+                    key.modifiers.platform
+                } else {
+                    key.modifiers.control
+                });
+            if primary_mod && shortcut(&key.key, key.modifiers.shift).is_some() {
+                // Swallow workspace shortcuts so key bindings cannot navigate
+                // behind an open picker or modal dialog while preserving Edit keys.
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
             if matches!(self.picker, Some(Picker::Models | Picker::Commands))
                 && self.filter.read(cx).is_composing()
             {
@@ -2260,17 +2474,13 @@ impl Desktop {
                                 self.status =
                                     "Model settings are unavailable in incognito chats.".into();
                             } else {
-                                let from_models = self.picker == Some(Picker::Models);
-                                let commands = self.picker == Some(Picker::Commands);
+                                let return_picker = (self.picker == Some(Picker::Models)
+                                    && self.page == Page::Chat)
+                                    .then_some(Picker::Models);
                                 if self.picker.is_some() {
                                     self.dismiss_picker(window, cx);
                                 }
-                                self.open_model_inference(
-                                    id.clone(),
-                                    from_models && self.page == Page::Chat && !commands,
-                                    window,
-                                    cx,
-                                );
+                                self.open_model_inference(id.clone(), return_picker, window, cx);
                             }
                         } else {
                             self.execute(&item.entry, window, cx);
@@ -2278,13 +2488,16 @@ impl Desktop {
                     }
                 }
                 "up" | "down" => {
-                    self.selected_index = move_highlight(
+                    let entries = self.palette_entries(cx);
+                    self.selected_index =
+                        move_highlight(self.selected_index, entries.len(), key.key == "up", true);
+                    let grouped = self.picker == Some(Picker::Commands)
+                        && self.filter.read(cx).value().trim().is_empty();
+                    self.picker_scroll.scroll_to_item(palette_scroll_index(
+                        &entries,
                         self.selected_index,
-                        self.palette_entries(cx).len(),
-                        key.key == "up",
-                        true,
-                    );
-                    self.picker_scroll.scroll_to_item(self.selected_index);
+                        grouped,
+                    ));
                     cx.notify();
                 }
                 _ => return,
@@ -2358,12 +2571,22 @@ impl Desktop {
                 key.modifiers.control
             })
         {
-            if key.key == "enter" && !key.modifiers.shift && self.page == Page::Chat {
+            if key.key == "enter"
+                && !key.modifiers.shift
+                && self.page == Page::Chat
+                && self.draft.read(cx).focus_handle(cx).is_focused(window)
+            {
                 self.send(window, cx);
             } else if key.key == "enter"
                 && !key.modifiers.shift
                 && !key.modifiers.alt
                 && self.page == Page::Generate
+                && self
+                    .fields
+                    .generate
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
             {
                 self.submit_generation(cx);
             } else if let Some(entry) = shortcut(&key.key, key.modifiers.shift) {
@@ -2493,7 +2716,7 @@ impl Desktop {
                 if self
                     .inference
                     .as_ref()
-                    .is_some_and(|state| state.from_model_picker)
+                    .is_some_and(|state| state.return_picker.is_some())
                 {
                     "Model settings"
                 } else {
@@ -2613,6 +2836,7 @@ impl Desktop {
                 list = list.child(caption(format!("No results for “{query}”"), cx));
             }
         }
+        let show_group_headers = commands && query.is_empty();
         let mut last_group: Option<PaletteGroup> = None;
         for (i, item) in entries.into_iter().enumerate() {
             let PaletteEntry {
@@ -2624,7 +2848,7 @@ impl Desktop {
                 id_text,
                 ..
             } = item;
-            if commands && last_group != Some(group) {
+            if show_group_headers && last_group != Some(group) {
                 last_group = Some(group);
                 list = list.child(
                     crate::ember::section_label(group.label(), cx)
@@ -2818,7 +3042,11 @@ impl Desktop {
             let row_item = row()
                 .id(row_id)
                 .flex_shrink_0()
-                .on_mouse_move(cx.listener(move |v, _, _, cx| {
+                .on_mouse_move(cx.listener(move |v, event: &MouseMoveEvent, _, cx| {
+                    if v.last_palette_pointer == Some(event.position) {
+                        return;
+                    }
+                    v.last_palette_pointer = Some(event.position);
                     if v.selected_index != i {
                         v.selected_index = i;
                         cx.notify();
@@ -2876,9 +3104,9 @@ impl Desktop {
                         .on_click(cx.listener(move |v, _, w, cx| {
                             if commands && v.picker == Some(Picker::Commands) {
                                 v.dismiss_picker(w, cx);
-                                v.open_model_inference(id.clone(), false, w, cx);
+                                v.open_model_inference(id.clone(), None, w, cx);
                             } else {
-                                v.open_model_inference(id.clone(), true, w, cx);
+                                v.open_model_inference(id.clone(), Some(Picker::Models), w, cx);
                             }
                         })),
                     )
@@ -2920,7 +3148,7 @@ impl Desktop {
                                                     }
                                                     v.open_model_inference(
                                                         configure_id.clone(),
-                                                        !menu_commands,
+                                                        (!menu_commands).then_some(Picker::Models),
                                                         window,
                                                         cx,
                                                     );
@@ -3086,13 +3314,23 @@ impl Desktop {
     }
 
     pub(crate) fn menu_capabilities(&self) -> MenuCapabilities {
+        let agent_running = matches!(&self.page, Page::Agent(id) if self.agent_running_live(id)
+            || panels::entries(&self.panel["runs"])
+                .iter()
+                .any(session::active_run));
         MenuCapabilities {
             can_unload: self.residency["model_id"]
                 .as_str()
                 .is_some_and(|id| !id.is_empty()),
             can_export: !self.chat.is_empty() && !self.options.private,
             can_run_dream: !self.options.private && self.queue_client.is_some(),
-            can_stop: self.streaming || self.watching,
+            can_stop: self.streaming
+                || self.watching
+                || agent_running
+                || self.voice_live
+                || self.dictating
+                || self.generation.running
+                || (self.page == Page::Control && self.foreground_controls.is_some()),
         }
     }
 
@@ -3132,10 +3370,10 @@ impl Desktop {
                 "agent" => "Workspace tasks that edit files and run commands.",
                 "generate" => "Create images and videos with local models.",
                 "voice" => "Talk with a realtime voice model.",
-                "computer" => "Supervised browser and desktop tasks.",
+                "computer" => "Supervised browser, device, and desktop tasks.",
                 _ => "",
             };
-            let unavailable = key == "computer" && cfg!(windows);
+            let unavailable = false;
             let toggle = crate::ember::toggle(key)
                 .accessibility_label(page.label())
                 .disabled(self.busy || unavailable || (on && count == 1))
@@ -3373,6 +3611,9 @@ impl Desktop {
             .then(|| self.background_indicators(compact, cx))
             .flatten();
         let actions = group(cx)
+            .when(self.supports_live_sidebar(), |g| {
+                g.child(self.live_sidebar_toolbar_button(cx))
+            })
             .child(
                 crate::ember::button("downloads")
                     .custom(crate::ember::ghost_variant(
@@ -3492,6 +3733,7 @@ impl Desktop {
                             ("New Chat", Entry::New),
                             ("New Incognito Chat", Entry::Incognito),
                             ("Toggle Sidebar", Entry::Sidebar),
+                            ("Toggle Live Device & Browser Sidebar", Entry::LiveSidebar),
                             ("Command Palette…", Entry::Palette),
                             ("Manage", Entry::Manage),
                             ("Downloads…", Entry::Downloads),
@@ -3544,7 +3786,7 @@ impl Desktop {
             .matches
             .as_ref()
             .filter(|(q, _)| !query.is_empty() && *q == query);
-        let searching = !query.is_empty() && (self.searching || content_results.is_none());
+        let searching = !query.is_empty() && self.searching;
         let mut entries: Vec<(Value, Option<String>)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for chat in &self.chats {
@@ -3731,22 +3973,22 @@ impl Desktop {
             if armed && !self.busy {
                 row_item = row_item
                     .child(
-                        control(("chat-del-confirm", i), "Delete?", true, cx)
-                            .track_focus(&self.delete_confirm_focus)
-                            .on_click(cx.listener(move |v, _, _, cx| {
+                        control(("chat-del-confirm", i), "Delete?", true, cx).on_click(
+                            cx.listener(move |v, _, _, cx| {
                                 if v.delete_confirm.take(&del_id) {
                                     v.start(Job::Work(Command::Remove(del_id.clone())));
                                 }
                                 cx.notify();
-                            })),
+                            }),
+                        ),
                     )
                     .child(
-                        control(("chat-del-cancel", i), "Cancel", false, cx).on_click(cx.listener(
-                            |v, _, _, cx| {
+                        control(("chat-del-cancel", i), "Cancel", false, cx)
+                            .track_focus(&self.delete_confirm_focus)
+                            .on_click(cx.listener(|v, _, _, cx| {
                                 v.delete_confirm.disarm();
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     );
             } else if !self.busy && !renaming {
                 let actions = row()

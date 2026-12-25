@@ -472,28 +472,58 @@ pub(crate) async fn create(
     target: &str,
     mode: ComputerPermissionMode,
 ) -> Result<String> {
-    ensure!(!model.is_empty(), "Choose a vision model first");
-    let request = json!({
-        "title":crate::foundation::short_title(&goal, 64),
-        "model_id":model,"target":target
+    create_with_device(api, goal, model, target, mode, None).await
+}
+
+pub(crate) async fn create_with_device(
+    api: &Daemon,
+    goal: String,
+    model: String,
+    target: &str,
+    mode: ComputerPermissionMode,
+    device_id: Option<&str>,
+) -> Result<String> {
+    let is_manual_live = goal.trim().is_empty();
+    if !is_manual_live {
+        ensure!(!model.is_empty(), "Choose a vision model first");
+    }
+    let mut request = json!({
+        "title": if is_manual_live {
+            match target {
+                "android" => "Android Live".to_owned(),
+                "ios_simulator" => "iOS Simulator Live".to_owned(),
+                "isolated" => "Isolated Desktop Live".to_owned(),
+                _ => "Browser Live".to_owned(),
+            }
+        } else {
+            crate::foundation::short_title(&goal, 64)
+        },
+        "target": target,
     });
-    let session = checked(permission_request(
-        api,
-        Method::POST,
-        COMPUTER,
-        mode,
-        request,
-    )?)
-    .await?
-    .json::<Value>()
-    .await?;
+    if !model.trim().is_empty() {
+        request["model_id"] = json!(model);
+    }
+    if let Some(dev) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
+        request["device_id"] = json!(dev);
+    }
+    let req_builder = if target == "isolated" && !mode_is_elevated(mode) {
+        let mut body = request;
+        body["permission_mode"] = json!(mode);
+        api.local_control_request(Method::POST, COMPUTER)?
+            .json(&body)
+    } else {
+        permission_request(api, Method::POST, COMPUTER, mode, request)?
+    };
+    let session = checked(req_builder).await?.json::<Value>().await?;
     let id = text(&session["id"]);
-    post(
-        api,
-        &format!("{COMPUTER}/{}/steps", segment(&id)?),
-        json!({"role":"user","content":goal}),
-    )
-    .await?;
+    if !is_manual_live {
+        post(
+            api,
+            &format!("{COMPUTER}/{}/steps", segment(&id)?),
+            json!({"role":"user","content":goal}),
+        )
+        .await?;
+    }
     Ok(id)
 }
 
@@ -545,7 +575,7 @@ fn restore_approval(data: &mut Value, session: &Value, id: &str) -> Result<()> {
     if pending.is_null() {
         return Ok(());
     }
-    require_browser(session)?;
+    let target = require_browser(session)?;
     ensure!(
         pending["session_id"] == id
             && pending["approved"].is_null()
@@ -553,7 +583,7 @@ fn restore_approval(data: &mut Value, session: &Value, id: &str) -> Result<()> {
         "Unexpected browser approval"
     );
     let approval_id = segment(pending["id"].as_str().context("Missing approval")?)?;
-    let action = parse(&pending["action"].to_string())?;
+    let action = parse_for_target(&pending["action"].to_string(), target)?;
     ensure!(
         json!(action) == pending["action"],
         "Unexpected browser action fields"
@@ -572,10 +602,20 @@ fn restore_approval(data: &mut Value, session: &Value, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn require_browser(session: &Value) -> Result<()> {
-    ensure!(session["target"] == "browser", "Requires a browser session");
+pub(crate) fn session_target(session: &Value) -> Result<ComputerTarget> {
+    match session["target"].as_str() {
+        Some("browser") => Ok(ComputerTarget::Browser),
+        Some("android") => Ok(ComputerTarget::Android),
+        Some("ios_simulator") => Ok(ComputerTarget::IosSimulator),
+        Some("isolated") => Ok(ComputerTarget::Isolated),
+        _ => anyhow::bail!("Requires a browser, mobile, or isolated session"),
+    }
+}
+
+fn require_browser(session: &Value) -> Result<ComputerTarget> {
+    let target = session_target(session)?;
     permission_mode(&session["permission_mode"])?;
-    Ok(())
+    Ok(target)
 }
 
 const SUPPORTED_ACTIONS: &str = "screenshot, left_click, right_click, double_click, triple_click, mouse_move, left_click_drag, type, keypress, scroll, wait, visit_url, web_search, history_back, memorize, ask_user, terminate";
@@ -1189,11 +1229,17 @@ fn supported_tool_actions(target: ComputerTarget) -> Vec<&'static str> {
         "left_click_drag",
         "scroll",
     ];
-    if target == ComputerTarget::Browser {
-        actions.extend(["visit_url", "web_search", "history_back"]);
-    }
-    if target == ComputerTarget::Isolated {
-        actions.push("launch_app");
+    match target {
+        ComputerTarget::Browser => {
+            actions.extend(["visit_url", "web_search", "history_back"]);
+        }
+        ComputerTarget::Android | ComputerTarget::IosSimulator => {
+            actions.extend(["visit_url", "history_back", "launch_app"]);
+        }
+        ComputerTarget::Isolated => {
+            actions.push("launch_app");
+        }
+        ComputerTarget::Desktop => {}
     }
     actions.extend([
         "pause_and_memorize_fact",
@@ -1219,6 +1265,16 @@ pub(crate) fn build_computer_use_tool(
         }
         ComputerTarget::Browser => {
             format!("Perform one action in the isolated browser using {detail}.")
+        }
+        ComputerTarget::Android => {
+            format!(
+                "Perform one touch or navigation action on the Android device or emulator using {detail}."
+            )
+        }
+        ComputerTarget::IosSimulator => {
+            format!(
+                "Perform one touch or navigation action on the Xcode iOS Simulator using {detail}."
+            )
         }
     };
     let mut tool = json!({
@@ -1254,11 +1310,11 @@ pub(crate) fn build_computer_use_tool(
                     "keys": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Key or shortcut chord when action is \"key\", e.g. [\"Enter\"] or [\"Ctrl\", \"L\"]."
+                        "description": "Key or shortcut chord when action is \"key\", e.g. [\"Enter\"], [\"Ctrl\", \"L\"], or mobile keys [\"Home\"], [\"Back\"], [\"Recents\"]."
                     },
                     "delta_x": {"type": "number", "description": "Horizontal scroll amount in pixels when action is \"scroll\" (positive scrolls right)."},
                     "delta_y": {"type": "number", "description": "Vertical scroll amount in pixels when action is \"scroll\" (positive scrolls down, negative scrolls up; default 400)."},
-                    "url": {"type": "string", "description": "Full https:// URL to open when action is \"visit_url\" (browser target only)."},
+                    "url": {"type": "string", "description": "Full https:// URL to open when action is \"visit_url\"."},
                     "query": {"type": "string", "description": "Search query when action is \"web_search\" (browser target only)."},
                     "fact": {"type": "string", "description": "Important fact from the screen to retain when action is \"pause_and_memorize_fact\"."},
                     "question": {"type": "string", "description": "Clarifying or confirmation question for the user when action is \"ask_user_question\"."},
@@ -1268,10 +1324,22 @@ pub(crate) fn build_computer_use_tool(
             }
         }
     });
-    if target == ComputerTarget::Isolated {
+    if matches!(
+        target,
+        ComputerTarget::Isolated | ComputerTarget::Android | ComputerTarget::IosSimulator
+    ) {
+        let desc = match target {
+            ComputerTarget::Android => {
+                "Android app package name (e.g. \"com.android.settings\") to launch when action is \"launch_app\"."
+            }
+            ComputerTarget::IosSimulator => {
+                "iOS app bundle identifier (e.g. \"com.apple.Preferences\") to launch when action is \"launch_app\"."
+            }
+            _ => "One shell command line that starts an app when action is \"launch_app\".",
+        };
         tool["function"]["parameters"]["properties"]["command"] = json!({
             "type": "string",
-            "description": "One shell command line that starts an app when action is \"launch_app\"."
+            "description": desc
         });
     }
     tool
@@ -2209,14 +2277,19 @@ pub(crate) fn extract_thought(reply: &str) -> Option<String> {
     None
 }
 
-pub(crate) fn parse(reply: &str) -> Result<ComputerAction> {
+pub(crate) fn parse_for_target(reply: &str, target: ComputerTarget) -> Result<ComputerAction> {
     let value = extract_action_json(reply)?;
     let action = action_from_value(&value)?;
     ensure!(
-        action.allowed_on(brazier_protocol::computer_types::ComputerTarget::Browser),
-        "Unsupported browser step"
+        action.allowed_on(target),
+        "Unsupported {} step",
+        target.as_str()
     );
     Ok(action)
+}
+
+pub(crate) fn parse(reply: &str) -> Result<ComputerAction> {
+    parse_for_target(reply, ComputerTarget::Browser)
 }
 
 /// A screenshot the model planned from earlier in this session, with the
@@ -2251,10 +2324,13 @@ fn action_done(step: &Value) -> bool {
     step["action"].is_object() && step["result"]["status"] != "needs_approval"
 }
 
-/// Make room for one more screenshot.
-fn trim_frames(past: &mut Vec<PastFrame>) {
-    if past.len() + 1 > FARA_MOST_SCREENSHOTS {
-        let extra = past.len() + 1 - FARA_SCREENSHOTS;
+/// Make room for one more screenshot, honoring the user's configured
+/// `max_screenshots_kept` preference (defaulting to Fara's 3).
+fn trim_frames(past: &mut Vec<PastFrame>, max_kept: usize) {
+    let kept = max_kept.clamp(1, 20);
+    let burst = (kept + 5).max(FARA_MOST_SCREENSHOTS);
+    if past.len() + 1 > burst {
+        let extra = past.len() + 1 - kept;
         past.drain(..extra);
     }
 }
@@ -2420,10 +2496,16 @@ pub(crate) async fn suggest(
     let mut data = history(api, &id).await?;
     ensure!(data["pending"].is_null(), "Review the pending step first");
     let session = data["session"].clone();
-    require_browser(&session)?;
+    let target = require_browser(&session)?;
     let model = session["model_id"]
         .as_str()
-        .context("Missing browser model")?;
+        .context("Missing vision model")?;
+    let max_kept = get(api, "/api/v1/preferences/computer")
+        .await
+        .ok()
+        .and_then(|pref| pref["max_screenshots_kept"].as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(FARA_SCREENSHOTS);
     let steps = data["steps"].as_array().context("No steps")?.clone();
     let goal = steps
         .iter()
@@ -2437,11 +2519,11 @@ pub(crate) async fn suggest(
                 .find(|s| s["role"] == "user")
                 .map(|s| text(&s["content"]))
         })
-        .context("No browser task")?;
+        .context("No task entered yet")?;
     let frame = preview_frame(api, &id).await?;
     let encoded = frame["screenshot_base64"]
         .as_str()
-        .context("No browser preview available")?;
+        .context("No live preview available")?;
     let mime = text(&frame["mime_type"]);
     let memories = data["memories"]
         .as_array()
@@ -2464,7 +2546,7 @@ pub(crate) async fn suggest(
         let actions = steps.iter().filter(|step| action_done(step)).count();
         // A step that was planned but never ran is planned again.
         recent.1.retain(|past| past.actions < actions);
-        trim_frames(&mut recent.1);
+        trim_frames(&mut recent.1, max_kept);
         let (conversation, said) = fara_conversation(
             &steps,
             &memories,
@@ -2485,7 +2567,7 @@ pub(crate) async fn suggest(
         api,
         model,
         adapter,
-        ComputerTarget::Browser,
+        target,
         &task,
         &mime,
         encoded,
@@ -2938,8 +3020,17 @@ fn fara_tool(target: ComputerTarget) -> Value {
         "scroll",
         "hscroll",
     ];
-    if target == ComputerTarget::Browser {
-        actions.extend(["visit_url", "history_back", "web_search"]);
+    match target {
+        ComputerTarget::Browser => {
+            actions.extend(["visit_url", "history_back", "web_search"]);
+        }
+        ComputerTarget::Android | ComputerTarget::IosSimulator => {
+            actions.extend(["visit_url", "history_back", "launch_app"]);
+        }
+        ComputerTarget::Isolated => {
+            actions.push("launch_app");
+        }
+        ComputerTarget::Desktop => {}
     }
     actions.extend([
         "pause_and_memorize_fact",
@@ -2986,10 +3077,12 @@ fn system_prompt(
         let prompt = FARA_PROMPT.replace("{TOOLS}", &fara_tool(target).to_string());
         return format!("{}\n\n{untrusted}", prompt.trim_end());
     }
-    let place = if target == ComputerTarget::Desktop {
-        "the visible desktop"
-    } else {
-        "an isolated web browser"
+    let place = match target {
+        ComputerTarget::Desktop => "the visible desktop",
+        ComputerTarget::Isolated => "an isolated desktop",
+        ComputerTarget::Android => "an Android device or emulator",
+        ComputerTarget::IosSimulator => "an Xcode iOS Simulator",
+        ComputerTarget::Browser => "an isolated web browser",
     };
     let guidance = format_guidance(spec.dialect, target);
     let coordinates = coordinate_detail(spec.coordinate_space, viewport);
@@ -3025,10 +3118,17 @@ fn format_guidance(dialect: Dialect, target: ComputerTarget) -> String {
             r#"Return exactly one action inside <tool_call>{"name": "computer_use", "arguments": {"action": "left_click", "coordinate": [500, 320]}}</tool_call>, using only the actions and fields in the tool signature."#.to_owned()
         }
         Dialect::PromptedJson => {
-            let browser = if target == ComputerTarget::Browser {
-                "\n{\"type\": \"visit_url\", \"url\": \"https://example.com\"}\n{\"type\": \"web_search\", \"query\": \"...\"}\n{\"type\": \"history_back\"}"
-            } else {
-                ""
+            let extra = match target {
+                ComputerTarget::Browser => {
+                    "\n{\"type\": \"visit_url\", \"url\": \"https://example.com\"}\n{\"type\": \"web_search\", \"query\": \"...\"}\n{\"type\": \"history_back\"}"
+                }
+                ComputerTarget::Android | ComputerTarget::IosSimulator => {
+                    "\n{\"type\": \"visit_url\", \"url\": \"https://example.com\"}\n{\"type\": \"history_back\"}\n{\"type\": \"launch_app\", \"command\": \"com.example.app\"}"
+                }
+                ComputerTarget::Isolated => {
+                    "\n{\"type\": \"launch_app\", \"command\": \"firefox\"}"
+                }
+                ComputerTarget::Desktop => "",
             };
             format!(
                 "Reply with exactly one JSON object for the next action and nothing after it. The actions are:\n\
@@ -3036,7 +3136,7 @@ fn format_guidance(dialect: Dialect, target: ComputerTarget) -> String {
                  {{\"type\": \"left_click_drag\", \"start_x\": 100, \"start_y\": 200, \"end_x\": 300, \"end_y\": 200}}\n\
                  {{\"type\": \"type\", \"text\": \"...\"}}\n\
                  {{\"type\": \"keypress\", \"keys\": [\"Enter\"]}}\n\
-                 {{\"type\": \"scroll\", \"x\": 500, \"y\": 500, \"delta_y\": 400}} (positive scrolls down){browser}\n\
+                 {{\"type\": \"scroll\", \"x\": 500, \"y\": 500, \"delta_y\": 400}} (positive scrolls down){extra}\n\
                  {{\"type\": \"wait\", \"milliseconds\": 1000}}\n\
                  {{\"type\": \"memorize\", \"fact\": \"...\"}}\n\
                  {{\"type\": \"ask_user\", \"question\": \"...\"}}\n\
@@ -3192,8 +3292,8 @@ pub(crate) async fn submit(
 ) -> Result<()> {
     let mut data = history(api, &id).await?;
     ensure!(data["pending"].is_null(), "Review the pending step first");
-    require_browser(&data["session"])?;
-    let action = parse(&proposal.to_string())?;
+    let target = require_browser(&data["session"])?;
+    let action = parse_for_target(&proposal.to_string(), target)?;
     let request = json!({"session_id":id,"action":action});
     let result = checked(
         api.request(Method::POST, "/api/v1/computer/exec")
@@ -3218,6 +3318,45 @@ pub(crate) async fn submit(
         }
     }
     events.unbounded_send(Event::Panel(Page::Steps(id), data, String::new()))?;
+    Ok(())
+}
+
+/// Direct user interaction inside a live viewport (clicking, dragging, scrolling,
+/// typing, or pressing navigation buttons). Uses `user_initiated: true` and a
+/// fast settle delay so the viewport responds immediately without prompting for
+/// model approval or consuming model step budget.
+pub(crate) async fn direct_input(
+    api: &Daemon,
+    id: String,
+    action_value: Value,
+    update_steps_panel: bool,
+    events: &UnboundedSender<Event>,
+) -> Result<()> {
+    let session = get(api, &format!("{COMPUTER}/{}", segment(&id)?)).await?;
+    let target = require_browser(&session)?;
+    let action = parse_for_target(&action_value.to_string(), target)?;
+    let request = json!({
+        "session_id": id,
+        "action": action,
+        "user_initiated": true,
+        "settle_delay_ms": 80,
+    });
+    let result = checked(
+        api.request(Method::POST, "/api/v1/computer/exec")
+            .json(&request),
+    )
+    .await?
+    .json::<Value>()
+    .await?;
+    if update_steps_panel {
+        let data = history(api, &id).await?;
+        if let Ok(image) = decode_preview(&result) {
+            return publish_decoded_preview(id, data, result, image, events);
+        }
+        events.unbounded_send(Event::Panel(Page::Steps(id), data, String::new()))?;
+    } else if let Ok(image) = decode_preview(&result) {
+        let _ = events.unbounded_send(Event::Preview(id, std::sync::Arc::new(image)));
+    }
     Ok(())
 }
 
@@ -3366,7 +3505,7 @@ mod tests {
         let mut before: Vec<Value> = Vec::new();
         let mut reread = 0;
         for actions in 0..20 {
-            trim_frames(&mut past);
+            trim_frames(&mut past, FARA_SCREENSHOTS);
             let (turns, said) = fara_conversation(
                 &steps,
                 &[],

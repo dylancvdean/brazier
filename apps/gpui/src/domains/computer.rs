@@ -1,6 +1,7 @@
 pub(crate) mod chat_hook;
 pub(crate) mod input_guard;
 pub(super) mod requests;
+pub(crate) mod sidebar;
 
 use crate::panels::{entries, form};
 use crate::workspace::{
@@ -14,11 +15,13 @@ use std::{cell::Cell, rc::Rc, time::{Duration, Instant}};
 
 pub(crate) struct Controls {
     pub(crate) model: String,
-    desktop: bool,
+    target: String,
+    device_id: Option<String>,
     mode: Mode,
     confirmation: Option<(String, Page, Mode)>,
     pub(crate) adapter: Adapter,
     address: Entity<InputState>,
+    pub(crate) memory_input: Entity<InputState>,
     viewport_focus: FocusHandle,
     pending_desktop: Option<String>,
     pub(crate) fullscreen: Option<(String, bool)>,
@@ -28,10 +31,12 @@ pub(crate) struct Controls {
     pub(crate) auto_session: Option<String>,
     pub(crate) auto_armed: bool,
     last_scroll: Option<(String, Instant)>,
+    drag_start: Option<(String, f64, f64)>,
     delete_confirm: Option<String>,
     delete_focus: crate::ember::ConfirmFocus,
     pub(crate) show_thoughts: std::collections::HashSet<String>,
     pub(crate) live_thought: Option<(String, String)>,
+    pub(crate) live: sidebar::LiveSidebar,
 }
 
 impl Controls {
@@ -45,7 +50,8 @@ impl Controls {
         };
         Self {
             model: String::new(),
-            desktop: false,
+            target: "browser".into(),
+            device_id: None,
             mode: Mode::Ask,
             confirmation: None,
             adapter: Adapter::Auto,
@@ -56,13 +62,16 @@ impl Controls {
             auto_session: None,
             auto_armed: false,
             last_scroll: None,
+            drag_start: None,
             delete_confirm: None,
             delete_focus: crate::ember::ConfirmFocus::new(cx),
             show_thoughts: Default::default(),
             live_thought: None,
             address: cx.new(|cx| InputState::new(window, cx).placeholder("https://")),
+            memory_input: cx.new(|cx| InputState::new(window, cx).placeholder("Add a fact for the model to remember…")),
             viewport_focus: cx.focus_handle(),
             pending_desktop: None,
+            live: sidebar::LiveSidebar::new(window, cx),
         }
     }
 
@@ -121,6 +130,7 @@ impl Controls {
         self.confirmation = None;
         self.pending_desktop = None;
         self.auto_approved.clear();
+        self.live.reset_for_host();
     }
 
     pub(crate) fn set_agent_without_asking(
@@ -223,12 +233,22 @@ fn target_label(target: &Value) -> (&'static str, Glyph) {
     match target.as_str() {
         Some("desktop") => ("This Computer", Glyph::Monitor),
         Some("isolated") => ("Isolated Desktop", Glyph::Monitor),
+        Some("android") => ("Android", Glyph::Monitor),
+        Some("ios_simulator") => ("iOS Simulator", Glyph::Monitor),
         _ => ("Browser", Glyph::Globe),
     }
 }
 
-/// Action steps executed in the current browser task/run. A new user task
-/// (including a follow-up "Set new task") starts a fresh budget.
+fn is_interactive_target(target: &Value) -> bool {
+    matches!(
+        target.as_str(),
+        Some("browser" | "android" | "ios_simulator" | "isolated")
+    )
+}
+
+/// Action steps executed in the current browser/device task/run. A new user task
+/// (including a follow-up "Set new task") starts a fresh budget. Direct manual
+/// clicks/typing (`role == "user_input"`) never consume the model's step budget.
 pub(crate) fn browser_task_steps_used(steps: &[Value]) -> usize {
     let start = steps
         .iter()
@@ -237,7 +257,11 @@ pub(crate) fn browser_task_steps_used(steps: &[Value]) -> usize {
         .unwrap_or(0);
     steps[start..]
         .iter()
-        .filter(|step| step["action"].is_object() && step["result"]["status"] != "needs_approval")
+        .filter(|step| {
+            step["action"].is_object()
+                && step["role"] != "user_input"
+                && step["result"]["status"] != "needs_approval"
+        })
         .count()
 }
 
@@ -525,7 +549,7 @@ impl Desktop {
             self.computer.auto_armed = false;
             return;
         };
-        if self.panel["session"]["target"] != "browser" {
+        if !is_interactive_target(&self.panel["session"]["target"]) {
             self.computer.auto_session = None;
             self.computer.auto_armed = false;
             return;
@@ -537,6 +561,11 @@ impl Desktop {
             return;
         }
         let steps = entries(&self.panel["steps"]);
+        if stopped_note(steps).is_some() {
+            self.computer.auto_session = None;
+            self.computer.auto_armed = false;
+            return;
+        }
         let last = steps.last();
         if self.computer.auto_session.as_deref() != Some(id.as_str()) {
             if last.is_some_and(|step| step["role"] == "user")
@@ -642,7 +671,7 @@ impl Desktop {
         } else {
             self.computer.mode = mode;
             if mode == Mode::BrowserOnly {
-                self.computer.desktop = false;
+                self.computer.target = "browser".into();
             }
         }
     }
@@ -894,7 +923,7 @@ impl Desktop {
                                     cx.notify();
                                     return;
                                 }
-                                v.computer.desktop = true;
+                                v.computer.target = "desktop".into();
                                 v.start(Job::Work(A::Desktop(
                                     goal,
                                     v.computer_model().to_owned(),
@@ -1157,25 +1186,94 @@ impl Desktop {
         } else {
             self.computer.mode
         };
-        let desktop = local && self.computer.desktop && mode != Mode::BrowserOnly;
+        let selected_target = if mode == Mode::BrowserOnly
+            || (self.computer.target == "desktop" && !local)
+        {
+            "browser"
+        } else {
+            self.computer.target.as_str()
+        };
+        let desktop = selected_target == "desktop";
         let desktop_blocked = desktop && local && !desktop_permissions_ready(permissions);
         let setup = &data["setup"];
         let browser_available = setup["browser"]["available"].as_bool();
+        let android_setup = &setup["android"];
+        let android_devices = entries(&android_setup["devices"]);
+        let android_online: Vec<&Value> = android_devices
+            .iter()
+            .filter(|d| d["online"] == true)
+            .collect();
+        let android_avds = entries(&android_setup["avds"]);
+        let ios_setup = &setup["ios_simulator"];
+        let ios_devices = entries(&ios_setup["devices"]);
+        let ios_booted: Vec<&Value> = ios_devices
+            .iter()
+            .filter(|d| d["booted"] == true)
+            .collect();
+        let isolated_available = setup["isolated"]["available"].as_bool();
         let recommended = &setup["recommended"];
         let mut target = toolbar();
-        for (is_desktop, label) in [(false, "Browser"), (true, "This Computer")] {
+        let target_choices: Vec<(&'static str, &'static str, bool)> = vec![
+            ("browser", "Browser", false),
+            ("android", "Android", mode == Mode::BrowserOnly),
+            ("ios_simulator", "iOS Simulator", mode == Mode::BrowserOnly),
+            (
+                "isolated",
+                "Isolated Desktop",
+                !local_control || !cfg!(target_os = "linux") || mode == Mode::BrowserOnly,
+            ),
+            ("desktop", "This Computer", !local || mode == Mode::BrowserOnly),
+        ];
+        for (target_id, label, disabled) in target_choices {
+            if target_id == "isolated" && !cfg!(target_os = "linux") {
+                continue;
+            }
             target = target.child(
-                choice_button(label, label, desktop == is_desktop, cx)
-                    .disabled(is_desktop && (!local || mode == Mode::BrowserOnly))
+                choice_button(label, label, selected_target == target_id, cx)
+                    .disabled(disabled)
                     .on_click(cx.listener(move |v, _, _, cx| {
-                        v.computer.desktop = is_desktop;
-                        if !is_desktop {
+                        v.computer.target = target_id.to_owned();
+                        v.computer.device_id = None;
+                        if target_id != "desktop" {
                             v.computer.pending_desktop = None;
                         }
                         cx.notify();
                     })),
             );
         }
+        let target_ready = match selected_target {
+            "desktop" => !desktop_blocked,
+            "browser" => browser_available != Some(false),
+            "android" => android_setup["available"] != false && !android_online.is_empty(),
+            "ios_simulator" => ios_setup["available"] != false && !ios_booted.is_empty(),
+            "isolated" => isolated_available == Some(true) && local_control,
+            _ => true,
+        };
+        let active_device_id: Option<String> = match selected_target {
+            "android" => self
+                .computer
+                .device_id
+                .clone()
+                .filter(|id| android_online.iter().any(|d| d["serial"] == id.as_str()))
+                .or_else(|| {
+                    android_online
+                        .first()
+                        .and_then(|d| d["serial"].as_str())
+                        .map(str::to_owned)
+                }),
+            "ios_simulator" => self
+                .computer
+                .device_id
+                .clone()
+                .filter(|id| ios_booted.iter().any(|d| d["udid"] == id.as_str()))
+                .or_else(|| {
+                    ios_booted
+                        .first()
+                        .and_then(|d| d["udid"].as_str())
+                        .map(str::to_owned)
+                }),
+            _ => None,
+        };
         let mut body = body
             .child(toolbar().justify_between()
                 .child(panel_title(Glyph::Monitor, "Computer Use", cx))
@@ -1244,7 +1342,7 @@ impl Desktop {
                 .when(self.needs_computer_model(), |d| {
                     d.child(self.computer_model_setup(recommended, cx))
                 })
-                .when(browser_available == Some(false) && !desktop, |d| {
+                .when(browser_available == Some(false) && selected_target == "browser", |d| {
                     d.child(
                         crate::ember::notice_kind(
                             setup["browser"]["requirement"]
@@ -1275,11 +1373,182 @@ impl Desktop {
                             }))),
                     )
                 })
+                .when(selected_target == "android", |d| {
+                    let mut section = column().gap(px(space::XS));
+                    if android_setup["available"] == false {
+                        section = section.child(
+                            crate::ember::notice_kind(
+                                android_setup["requirement"]
+                                    .as_str()
+                                    .unwrap_or("Install Android Platform Tools (`adb`) to control Android devices or emulators."),
+                                crate::ember::NoticeKind::Warning,
+                                cx,
+                            )
+                            .mx_0(),
+                        );
+                    } else {
+                        if !android_online.is_empty() {
+                            let mut row_devs = toolbar();
+                            for (i, dev) in android_online.iter().enumerate() {
+                                let serial = text(&dev["serial"]);
+                                let model = text(&dev["model"]).replace('_', " ");
+                                let label = if model.is_empty() {
+                                    serial.clone()
+                                } else {
+                                    format!("{model} ({serial})")
+                                };
+                                let chosen = active_device_id.as_deref() == Some(serial.as_str());
+                                let pick = serial.clone();
+                                row_devs = row_devs.child(
+                                    choice_button(("computer-android-dev", i), label, chosen, cx)
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            v.computer.device_id = Some(pick.clone());
+                                            cx.notify();
+                                        })),
+                                );
+                            }
+                            section = section
+                                .child(caption("Android device", cx))
+                                .child(row_devs);
+                        } else {
+                            section = section.child(
+                                crate::ember::notice_kind(
+                                    "No online Android device or emulator detected. Connect a device with USB debugging or boot an AVD below.",
+                                    crate::ember::NoticeKind::Info,
+                                    cx,
+                                )
+                                .mx_0(),
+                            );
+                        }
+                        if !android_avds.is_empty() {
+                            let mut avds_bar = toolbar();
+                            for (i, avd) in android_avds.iter().enumerate() {
+                                let name = text(avd);
+                                let booting = self.computer.live.booting.as_deref() == Some(name.as_str());
+                                let boot_name = name.clone();
+                                avds_bar = avds_bar.child(
+                                    control(
+                                        ("computer-boot-avd", i),
+                                        if booting {
+                                            format!("Booting {name}…")
+                                        } else {
+                                            format!("Boot AVD · {name}")
+                                        },
+                                        false,
+                                        cx,
+                                    )
+                                    .disabled(self.computer.live.booting.is_some())
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.boot_live_device("android", boot_name.clone(), cx);
+                                    })),
+                                );
+                            }
+                            section = section.child(avds_bar);
+                        }
+                    }
+                    d.child(section)
+                })
+                .when(selected_target == "ios_simulator", |d| {
+                    let mut section = column().gap(px(space::XS));
+                    if ios_setup["available"] == false {
+                        section = section.child(
+                            crate::ember::notice_kind(
+                                ios_setup["requirement"]
+                                    .as_str()
+                                    .unwrap_or("Xcode iOS Simulators require a macOS host (or connect to a remote Mac host)."),
+                                crate::ember::NoticeKind::Info,
+                                cx,
+                            )
+                            .mx_0(),
+                        );
+                    } else {
+                        if let Some(hint_text) = ios_setup["input_hint"].as_str().filter(|s| !s.is_empty()) {
+                            section = section.child(hint(hint_text.to_owned(), cx));
+                        }
+                        if !ios_booted.is_empty() {
+                            let mut row_sims = toolbar();
+                            for (i, sim) in ios_booted.iter().enumerate() {
+                                let udid = text(&sim["udid"]);
+                                let name = text(&sim["name"]);
+                                let runtime = text(&sim["runtime"]);
+                                let label = if runtime.is_empty() {
+                                    name
+                                } else {
+                                    format!("{name} ({runtime})")
+                                };
+                                let chosen = active_device_id.as_deref() == Some(udid.as_str());
+                                let pick = udid.clone();
+                                row_sims = row_sims.child(
+                                    choice_button(("computer-ios-sim", i), label, chosen, cx)
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            v.computer.device_id = Some(pick.clone());
+                                            cx.notify();
+                                        })),
+                                );
+                            }
+                            section = section
+                                .child(caption("Booted iOS Simulator", cx))
+                                .child(row_sims);
+                        } else {
+                            section = section.child(
+                                crate::ember::notice_kind(
+                                    "No booted iOS Simulator found. Boot one below or from Xcode.",
+                                    crate::ember::NoticeKind::Info,
+                                    cx,
+                                )
+                                .mx_0(),
+                            );
+                        }
+                        let shutdown_sims: Vec<&Value> = ios_devices
+                            .iter()
+                            .filter(|d| d["booted"] != true)
+                            .take(6)
+                            .collect();
+                        if !shutdown_sims.is_empty() {
+                            let mut boot_bar = toolbar();
+                            for (i, sim) in shutdown_sims.iter().enumerate() {
+                                let udid = text(&sim["udid"]);
+                                let name = text(&sim["name"]);
+                                let booting = self.computer.live.booting.as_deref() == Some(udid.as_str());
+                                let boot_udid = udid.clone();
+                                boot_bar = boot_bar.child(
+                                    control(
+                                        ("computer-boot-ios", i),
+                                        if booting {
+                                            format!("Booting {name}…")
+                                        } else {
+                                            format!("Boot {name}")
+                                        },
+                                        false,
+                                        cx,
+                                    )
+                                    .disabled(self.computer.live.booting.is_some())
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.boot_live_device("ios_simulator", boot_udid.clone(), cx);
+                                    })),
+                                );
+                            }
+                            section = section.child(boot_bar);
+                        }
+                    }
+                    d.child(section)
+                })
+                .when(selected_target == "isolated" && isolated_available == Some(false), |d| {
+                    d.child(
+                        crate::ember::notice_kind(
+                            setup["isolated"]["requirement"]
+                                .as_str()
+                                .unwrap_or("Isolated Desktop is unavailable on this computer."),
+                            crate::ember::NoticeKind::Warning,
+                            cx,
+                        )
+                        .mx_0(),
+                    )
+                })
                 .when(
                     self.staged_permission().is_none()
                         && !self.computer_model().is_empty()
-                        && (desktop || browser_available != Some(false))
-                        && !desktop_blocked,
+                        && target_ready,
                     |d| {
                         if desktop {
                             if let Some(goal) = self.computer.pending_desktop.clone() {
@@ -1287,12 +1556,27 @@ impl Desktop {
                             } else {
                                 d.child(self.desktop_task_form(cx))
                             }
-                        } else {
+                        } else if selected_target == "browser" {
                             d.child(form(
                                 &self.fields.browser,
                                 "Start session",
                                 move |v, goal, _| {
                                     A::StartBrowser(goal, v.computer_model().to_owned(), mode)
+                                },
+                                cx,
+                            ))
+                        } else {
+                            let chosen_target = selected_target.to_owned();
+                            let chosen_device = active_device_id.clone();
+                            d.child(form(
+                                &self.fields.browser,
+                                "Start session",
+                                move |v, goal, _| A::StartComputerTarget {
+                                    goal,
+                                    model: v.computer_model().to_owned(),
+                                    target: chosen_target.clone(),
+                                    mode,
+                                    device_id: chosen_device.clone(),
                                 },
                                 cx,
                             ))
@@ -1556,13 +1840,16 @@ impl Desktop {
                             .child(pill(target, false, cx))
                             .child(pill(model_name(&text(&session["model_id"])), false, cx))
                             .child(pill(self.host_name().to_owned(), false, cx))
-                            .when(session["target"] == "browser", |r| {
+                            .when(is_interactive_target(&session["target"]), |r| {
                                 let used = browser_task_steps_used(steps);
                                 r.child(pill(
                                     format!("{used} of {} steps", browser::MAX_BROWSER_STEPS),
                                     false,
                                     cx,
                                 ))
+                            })
+                            .when_some(session["device_name"].as_str().filter(|s| !s.is_empty()), |r, dev| {
+                                r.child(pill(dev.to_owned(), false, cx))
                             })
                             .when(session["target"] == "desktop", |r| {
                                 r.child(pill(
@@ -1617,7 +1904,7 @@ impl Desktop {
                     )),
             );
         }
-        if session["target"] == "browser"
+        if is_interactive_target(&session["target"])
             && data["pending"].is_null()
             && let Some(note) = stopped_note(steps)
         {
@@ -1644,19 +1931,6 @@ impl Desktop {
                             )),
                     ),
             );
-        }
-        if session["target"] == "isolated" {
-            body = body.child(caption(
-                "This desktop belongs to a chat. Control and stop it there.",
-                cx,
-            ));
-            if let Some((_, image)) = self.preview.as_ref().filter(|(key, _)| key == id) {
-                body = body.child(
-                    card(cx, radius::GROUP)
-                        .overflow_hidden()
-                        .child(image_preview(image.clone())),
-                );
-            }
         }
         let desktop_session = session["target"] == "desktop";
         if desktop_session {
@@ -1760,7 +2034,8 @@ impl Desktop {
             }
             body = body.child(resume);
         }
-        let running = session["target"] == "browser"
+        let interactive_session = is_interactive_target(&session["target"]);
+        let running = interactive_session
             && self.computer.auto_session.as_deref() == Some(id);
         let live = self
             .computer
@@ -1892,7 +2167,7 @@ impl Desktop {
                         .child(caption(question, cx)),
                 );
             }
-            if session["target"] == "browser" && mode.is_some() {
+            if interactive_session && mode.is_some() {
                 // Once there is an answer, the next task goes right under it.
                 let finished = finished_answer(steps).is_some() || stopped_note(steps).is_some();
                 if !split && !finished {
@@ -1924,14 +2199,35 @@ impl Desktop {
                             move |_, goal, _| A::BrowserTask(session_id.clone(), goal),
                             cx,
                         ))
-                        .when(finished_answer(steps).is_none(), |d| {
-                            d.child(toolbar().child(task(
-                                "suggest",
-                                "Suggest next step",
-                                A::Suggest(id.to_owned(), self.computer.adapter),
-                                cx,
-                            )))
-                        })
+                        .child(
+                            toolbar()
+                                .when(finished_answer(steps).is_none(), |t| {
+                                    t.child(task(
+                                        "suggest",
+                                        "Suggest next step",
+                                        A::Suggest(id.to_owned(), self.computer.adapter),
+                                        cx,
+                                    ))
+                                })
+                                .child(
+                                    crate::ember::toggle("steps-computer-auto")
+                                        .label("Run automatically")
+                                        .checked(self.computer.auto_loop)
+                                        .on_change(cx.listener(|v, on, _, cx| {
+                                            v.computer.auto_loop = *on;
+                                            if !*on {
+                                                v.computer.auto_session = None;
+                                                v.computer.auto_armed = false;
+                                            } else {
+                                                v.computer.auto_armed = true;
+                                                if !v.busy {
+                                                    v.advance_computer_auto(cx);
+                                                }
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
                         .child(self.adapter_selector(cx)),
                 ));
                 if !split && finished {
@@ -1941,15 +2237,32 @@ impl Desktop {
                 body = body.child(thinking);
             }
         }
-        if !memories.is_empty() {
-            let mut card = section_card(cx)
-                .child(section_title("Notes"))
+        {
+            let mem_session = id.to_owned();
+            let mut mem_card = section_card(cx)
+                .child(
+                    toolbar()
+                        .justify_between()
+                        .child(section_title("Notes"))
+                        .when(!memories.is_empty(), |t| {
+                            t.child(
+                                task(
+                                    "clear-computer-memories",
+                                    "Clear notes",
+                                    A::ClearComputerMemories(id.to_owned()),
+                                    cx,
+                                )
+                                .ghost()
+                                .disabled(self.busy),
+                            )
+                        }),
+                )
                 .child(caption(
-                    "Facts the model saved for itself while working on this task.",
+                    "Facts saved for this session across steps.",
                     cx,
                 ));
             for (i, memory) in memories.iter().enumerate() {
-                card = card.child(
+                mem_card = mem_card.child(
                     row()
                         .items_start()
                         .gap_2()
@@ -1968,7 +2281,13 @@ impl Desktop {
                         ),
                 );
             }
-            body = body.child(card);
+            mem_card = mem_card.child(form(
+                &self.computer.memory_input,
+                "Save note",
+                move |_, fact, _| A::SaveComputerMemory(mem_session.clone(), fact),
+                cx,
+            ));
+            body = body.child(mem_card);
         }
         if let Some(mode) = mode {
             body = body.child(section_card(cx)
@@ -2107,12 +2426,19 @@ impl Desktop {
 
     fn browser_viewport(&self, id: &str, split: bool, cx: &Context<Self>) -> Div {
         let pending = !self.panel["pending"].is_null();
+        let session_target = self.panel["session"]["target"]
+            .as_str()
+            .unwrap_or("browser")
+            .to_owned();
+        let is_browser = session_target == "browser";
+        let (viewport_title, viewport_icon) = target_label(&self.panel["session"]["target"]);
         let refresh = A::RefreshPreview(id.to_owned(), self.browser_proposal());
         let current = self.panel["url"]
             .as_str()
             .or_else(|| self.panel["session"]["url"].as_str())
             .unwrap_or("");
         let nav_id = id.to_owned();
+        let nav_target = session_target.clone();
         let fullscreen_id = id.to_owned();
         let mut viewport = card(cx, radius::CARD)
             .flex()
@@ -2122,7 +2448,7 @@ impl Desktop {
             .child(
                 toolbar()
                     .justify_between()
-                    .child(section_title("Browser"))
+                    .child(section_title(viewport_title))
                     .child(control("computer-fullscreen", if split { "Exit fullscreen" } else { "Fullscreen" }, split, cx)
                         .on_click(cx.listener(move |v, _, w, cx| {
                             if v.computer.fullscreen.is_some() {
@@ -2149,14 +2475,23 @@ impl Desktop {
                     ),
             )
             .when(!pending, |d| {
+                let button_label = match session_target.as_str() {
+                    "browser" => "Navigate",
+                    "isolated" => "Launch",
+                    _ => "Open app / URL",
+                };
                 d.child(form(
                     &self.computer.address,
-                    "Navigate",
-                    move |_, url, _| navigate(&nav_id, &url),
+                    button_label,
+                    move |_, value, _| {
+                        let action = sidebar::build_address_action(&nav_target, &value)
+                            .unwrap_or_else(|| json!({"type":"visit_url","url":value}));
+                        A::DirectInput(nav_id.clone(), action)
+                    },
                     cx,
                 ))
             })
-            .when(!current.is_empty() && current != "about:blank", |d| {
+            .when(is_browser && !current.is_empty() && current != "about:blank", |d| {
                 d.child(
                     toolbar()
                         .gap_2()
@@ -2181,10 +2516,11 @@ impl Desktop {
                         )),
                 )
             });
+        let hide_blank = is_browser && current == "about:blank";
         if let Some((_, image)) = self
             .preview
             .as_ref()
-            .filter(|(key, _)| key == id && current != "about:blank")
+            .filter(|(key, _)| key == id && !hide_blank)
         {
             let viewport_size = if self.panel["viewport"].is_object() {
                 &self.panel["viewport"]
@@ -2195,12 +2531,14 @@ impl Desktop {
             let image_height = viewport_size["height"].as_f64().unwrap_or(0.) as f32;
             let bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
             let prepaint_bounds = bounds.clone();
-            let left_id = id.to_owned();
+            let down_id = id.to_owned();
+            let up_id = id.to_owned();
             let right_id = id.to_owned();
             let scroll_id = id.to_owned();
             let key_id = id.to_owned();
             let focus = self.computer.viewport_focus.clone();
-            let click_focus = focus.clone();
+            let down_focus = focus.clone();
+            let up_focus = focus.clone();
             let right_focus = focus.clone();
             let scroll_focus = focus.clone();
             let key_focus = focus.clone();
@@ -2210,6 +2548,7 @@ impl Desktop {
                 browser::map_viewport_click(point.x.as_f32(), point.y.as_f32(),
                     bounds.size.width.as_f32(), bounds.size.height.as_f32(), image_width, image_height)
             };
+            let up_coords = coords.clone();
             let right_coords = coords.clone();
             let scroll_coords = coords.clone();
             let interactive =
@@ -2226,74 +2565,102 @@ impl Desktop {
                     .child(if split {
                         contained_image(image.clone()).into_any_element()
                     } else {
-                        div()
-                            .relative()
-                            .w_full()
-                            .aspect_ratio(viewport_ratio(viewport_size))
-                            .child(contained_image(image.clone()))
-                            .into_any_element()
+                        let ratio = viewport_ratio(viewport_size);
+                        let mut frame = div().relative().w_full();
+                        if ratio < 0.8 {
+                            frame = frame.h(px(540.));
+                        } else {
+                            frame = frame.aspect_ratio(ratio);
+                        }
+                        frame.child(contained_image(image.clone())).into_any_element()
                     })
                     .id("browser-preview")
                     .when(interactive, |d| {
-                        d.cursor_pointer().on_click(cx.listener(
-                            move |v, event: &ClickEvent, w, cx| {
-                                if matches!(event, ClickEvent::Keyboard(_)) {
+                        d.cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |v, event: &MouseDownEvent, w, cx| {
+                                    if let Some((x, y)) = coords(event.position) {
+                                        down_focus.focus(w, cx);
+                                        v.computer.drag_start = Some((down_id.clone(), x, y));
+                                    }
+                                }),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(move |v, event: &MouseUpEvent, w, cx| {
+                                    let start = v.computer.drag_start.take();
+                                    if let Some((ex, ey)) = up_coords(event.position) {
+                                        up_focus.focus(w, cx);
+                                        let action = match start {
+                                            Some((sid, sx, sy))
+                                                if sid == up_id && (ex - sx).hypot(ey - sy) >= 12.0 =>
+                                            {
+                                                json!({
+                                                    "type": "left_click_drag",
+                                                    "start_x": sx,
+                                                    "start_y": sy,
+                                                    "end_x": ex,
+                                                    "end_y": ey,
+                                                })
+                                            }
+                                            _ => json!({"type":"left_click","x":ex,"y":ey}),
+                                        };
+                                        v.start(Job::Work(A::DirectInput(up_id.clone(), action)));
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .on_mouse_up(MouseButton::Right, cx.listener(move |v, event: &MouseUpEvent, w, cx| {
+                                if let Some((x, y)) = right_coords(event.position) {
+                                    right_focus.focus(w, cx);
+                                    w.prevent_default();
+                                    cx.stop_propagation();
+                                    v.start(Job::Work(A::DirectInput(
+                                        right_id.clone(),
+                                        json!({"type":"right_click","x":x,"y":y}),
+                                    )));
+                                    cx.notify();
+                                }
+                            }))
+                            .on_scroll(cx.listener(move |v, event: &ScrollEvent, w, cx| {
+                                if let Some((x, y)) = scroll_coords(event.position) {
+                                    scroll_focus.focus(w, cx);
+                                    cx.stop_propagation();
+                                    let now = Instant::now();
+                                    if v.computer.last_scroll.as_ref().is_some_and(|(id, last)| id == &scroll_id && now.duration_since(*last) < Duration::from_millis(150)) {
+                                        return;
+                                    }
+                                    v.computer.last_scroll = Some((scroll_id.clone(), now));
+                                    let delta = event.delta.pixel_delta(px(40.));
+                                    v.start(Job::Work(A::DirectInput(
+                                        scroll_id.clone(),
+                                        json!({"type":"scroll","x":x,"y":y,
+                                            "delta_x":-delta.x.as_f32(),"delta_y":-delta.y.as_f32()}),
+                                    )));
+                                    cx.notify();
+                                }
+                            }))
+                            .on_key_down(cx.listener(move |v, event: &KeyDownEvent, w, cx| {
+                                let keystroke = &event.keystroke;
+                                if keystroke.key.eq_ignore_ascii_case("escape")
+                                    && v.computer.fullscreen.is_some()
+                                {
                                     return;
                                 }
-                                if let Some((x, y)) = coords(event.position()) {
-                                        click_focus.focus(w, cx);
-                                        v.start(Job::Work(A::Submit(
-                                            left_id.clone(),
-                                            json!({"type":"left_click","x":x,"y":y}),
-                                        )));
-                                        cx.notify();
-                                }
-                            },
-                        ))
-                        .on_mouse_up(MouseButton::Right, cx.listener(move |v, event: &MouseUpEvent, w, cx| {
-                            if let Some((x, y)) = right_coords(event.position) {
-                                right_focus.focus(w, cx);
+                                let Some(action) = browser::viewport_key_action(
+                                    &keystroke.key,
+                                    keystroke.key_char.as_deref(),
+                                    keystroke.modifiers,
+                                ) else {
+                                    return;
+                                };
+                                key_focus.focus(w, cx);
                                 w.prevent_default();
                                 cx.stop_propagation();
-                                v.start(Job::Work(A::Submit(right_id.clone(), json!({"type":"right_click","x":x,"y":y}))));
+                                v.start(Job::Work(A::DirectInput(key_id.clone(), action)));
                                 cx.notify();
-                            }
-                        }))
-                        .on_scroll(cx.listener(move |v, event: &ScrollEvent, w, cx| {
-                            if let Some((x, y)) = scroll_coords(event.position) {
-                                scroll_focus.focus(w, cx);
-                                cx.stop_propagation();
-                                let now = Instant::now();
-                                if v.computer.last_scroll.as_ref().is_some_and(|(id, last)| id == &scroll_id && now.duration_since(*last) < Duration::from_millis(150)) {
-                                    return;
-                                }
-                                v.computer.last_scroll = Some((scroll_id.clone(), now));
-                                let delta = event.delta.pixel_delta(px(40.));
-                                v.start(Job::Work(A::Submit(scroll_id.clone(), json!({"type":"scroll","x":x,"y":y,
-                                    "delta_x":-delta.x.as_f32(),"delta_y":-delta.y.as_f32()}))));
-                                cx.notify();
-                            }
-                        }))
-                        .on_key_down(cx.listener(move |v, event: &KeyDownEvent, w, cx| {
-                            let keystroke = &event.keystroke;
-                            if keystroke.key.eq_ignore_ascii_case("escape")
-                                && v.computer.fullscreen.is_some()
-                            {
-                                return;
-                            }
-                            let Some(action) = browser::viewport_key_action(
-                                &keystroke.key,
-                                keystroke.key_char.as_deref(),
-                                keystroke.modifiers,
-                            ) else {
-                                return;
-                            };
-                            key_focus.focus(w, cx);
-                            w.prevent_default();
-                            cx.stop_propagation();
-                            v.start(Job::Work(A::Submit(key_id.clone(), action)));
-                            cx.notify();
-                        }))
+                            }))
                     }),
             );
         } else {
@@ -2306,20 +2673,22 @@ impl Desktop {
                     .gap(px(space::SM))
                     .rounded(px(radius::GROUP))
                     .bg(cx.theme().muted)
-                    .child(Icon::new(Glyph::Globe).text_color(cx.theme().primary))
+                    .child(Icon::new(viewport_icon).text_color(cx.theme().primary))
                     .child(section_title(format!(
-                        "Separate browser on {}",
+                        "{viewport_title} on {}",
                         self.host_name()
                     )))
                     .child(caption(
-                        if self.panel["setup"]["browser"]["available"] == false {
+                        if is_browser && self.panel["setup"]["browser"]["available"] == false {
                             "Install Chromium or Google Chrome, then capture a preview or navigate to an HTTPS address."
-                        } else {
+                        } else if is_browser {
                             "Enter an address, or capture a preview of the current page."
+                        } else {
+                            "Capture a preview to view and interact with the live screen."
                         },
                         cx,
                     ))
-                    .when(self.panel["setup"]["browser"]["available"] == false, |d| {
+                    .when(is_browser && self.panel["setup"]["browser"]["available"] == false, |d| {
                         d.child(task(
                             "viewport-browser-setup",
                             "Open Computer Use setup",
@@ -2331,10 +2700,13 @@ impl Desktop {
         }
         if !pending
             && !self.desktop_busy()
-            && current != "about:blank"
+            && !hide_blank
             && self.preview.as_ref().is_some_and(|(key, _)| key == id)
         {
-            viewport = viewport.child(hint("Click or type to drive the browser", cx));
+            viewport = viewport.child(hint(
+                format!("Click, drag, scroll, or type to drive {viewport_title}"),
+                cx,
+            ));
         }
         if !pending && self.desktop_busy() {
             viewport = viewport.child(
@@ -2348,35 +2720,105 @@ impl Desktop {
             let previous = previous_url(&self.panel["steps"], current);
             let reload = is_https(current);
             let scroll = |delta_y| {
-                A::Submit(
+                A::DirectInput(
                     id.to_owned(),
                     json!({"type":"scroll","x":500.0,"y":500.0,"delta_x":0.0,"delta_y":delta_y}),
                 )
             };
-            viewport = viewport.child(
-                toolbar()
-                    .child(
-                        task(
-                            "browser-back",
-                            "Back",
-                            navigate(id, previous.unwrap_or_default()),
-                            cx,
+            let mut bar = toolbar();
+            match session_target.as_str() {
+                "browser" => {
+                    bar = bar
+                        .child(
+                            task(
+                                "browser-back",
+                                "Back",
+                                A::DirectInput(id.to_owned(), json!({"type":"history_back"})),
+                                cx,
+                            )
+                            .disabled(previous.is_none() && !reload),
                         )
-                        .disabled(previous.is_none()),
-                    )
-                    .child(
-                        task("browser-reload", "Reload", navigate(id, current), cx)
+                        .child(
+                            task(
+                                "browser-reload",
+                                "Reload",
+                                A::DirectInput(
+                                    id.to_owned(),
+                                    json!({"type":"visit_url","url":current}),
+                                ),
+                                cx,
+                            )
                             .disabled(!reload),
-                    )
-                    .child(task("scroll-up", "Scroll Up", scroll(-480.), cx))
-                    .child(task("scroll-down", "Scroll Down", scroll(480.), cx))
-                    .child(task("capture-preview", "Capture preview", refresh, cx)),
-            );
+                        )
+                        .child(task("scroll-up", "Scroll Up", scroll(-480.), cx))
+                        .child(task("scroll-down", "Scroll Down", scroll(480.), cx));
+                }
+                "android" => {
+                    bar = bar
+                        .child(task(
+                            "android-back",
+                            "Back",
+                            A::DirectInput(
+                                id.to_owned(),
+                                json!({"type":"keypress","keys":["Back"]}),
+                            ),
+                            cx,
+                        ))
+                        .child(task(
+                            "android-home",
+                            "Home",
+                            A::DirectInput(
+                                id.to_owned(),
+                                json!({"type":"keypress","keys":["Home"]}),
+                            ),
+                            cx,
+                        ))
+                        .child(task(
+                            "android-recents",
+                            "Recents",
+                            A::DirectInput(
+                                id.to_owned(),
+                                json!({"type":"keypress","keys":["Recents"]}),
+                            ),
+                            cx,
+                        ));
+                }
+                "ios_simulator" => {
+                    bar = bar
+                        .child(task(
+                            "ios-home",
+                            "Home",
+                            A::DirectInput(
+                                id.to_owned(),
+                                json!({"type":"keypress","keys":["Home"]}),
+                            ),
+                            cx,
+                        ))
+                        .child(task(
+                            "ios-back",
+                            "Back",
+                            A::DirectInput(id.to_owned(), json!({"type":"history_back"})),
+                            cx,
+                        ));
+                }
+                _ => {
+                    bar = bar
+                        .child(task("scroll-up", "Scroll Up", scroll(-480.), cx))
+                        .child(task("scroll-down", "Scroll Down", scroll(480.), cx));
+                }
+            }
+            viewport = viewport.child(bar.child(task(
+                "capture-preview",
+                "Capture preview",
+                refresh,
+                cx,
+            )));
         }
         viewport
     }
 }
 
+#[allow(dead_code)]
 fn navigate(id: &str, url: &str) -> A {
     A::Submit(id.to_owned(), json!({"type":"visit_url","url":url}))
 }
@@ -2684,6 +3126,14 @@ mod tests {
             "role":"tool","action":{"type":"left_click"},"result":{"status":"needs_approval"}
         }));
         assert_eq!(browser_task_steps_used(&steps), 24, "asking is not a step of its own");
+        steps.push(json!({
+            "role":"user_input","action":{"type":"left_click","x":10,"y":20},"result":{"status":"ok"}
+        }));
+        assert_eq!(
+            browser_task_steps_used(&steps),
+            24,
+            "direct manual viewport input does not consume model step budget"
+        );
         steps.push(json!({"role":"user","content":"Now check the footer"}));
         assert_eq!(browser_task_steps_used(&steps), 0);
         steps.push(json!({"role":"tool","action":{"type":"scroll"},"result":{"status":"ok"}}));

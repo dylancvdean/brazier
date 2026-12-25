@@ -1943,12 +1943,19 @@ impl Desktop {
         };
 
         let capture = self.voice.metrics.capture_vad.clone();
+        let format_ms = |value: f64| {
+            if value.is_finite() {
+                format!("{value:.1} ms")
+            } else {
+                "—".to_owned()
+            }
+        };
         let mut capture_line = format!(
-            "Speech detection: {} · {} windows · inference p95 {:.1} ms · queue lag p95 {:.1} ms",
+            "Speech detection: {} · {} windows · inference p95 {} · queue lag p95 {}",
             capture,
             self.voice.metrics.vad_processed_windows,
-            self.voice.metrics.vad_window_p95_ms,
-            self.voice.metrics.vad_queue_lag_p95_ms,
+            format_ms(self.voice.metrics.vad_window_p95_ms),
+            format_ms(self.voice.metrics.vad_queue_lag_p95_ms),
         );
         if capture != "silero-v5" {
             capture_line.push_str(" · Silero VAD required for qualification");

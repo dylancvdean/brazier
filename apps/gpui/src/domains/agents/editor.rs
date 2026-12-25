@@ -79,7 +79,8 @@ pub(super) fn session_title_patch(
 }
 
 pub(super) fn permission_request(api: &Daemon, method: Method, path: &str, mut body: Value) -> Result<reqwest::RequestBuilder> {
-    if body["permission_mode"] == "skip-permissions" {
+    let host_auto = body["permission_settings"]["auto_approve_host_actions"] == true;
+    if body["permission_mode"] == "skip-permissions" || host_auto {
         body["confirm_elevated_permissions"] = json!(true);
         return Ok(api.local_control_request(method, path)?.json(&body));
     }
@@ -315,6 +316,14 @@ impl Desktop {
                 Ok(checked(session_patch(&id, patch, &api)?).await?.json::<Value>().await?)
             },
             |view, session, _, _| {
+                if let Some(id) = session["id"].as_str()
+                    && let Some(existing) = view
+                        .agent_sessions
+                        .iter_mut()
+                        .find(|entry| entry["id"] == id)
+                {
+                    *existing = session.clone();
+                }
                 view.panel["session"] = session;
                 view.agent_editor.content = None;
             },
@@ -636,6 +645,35 @@ impl Desktop {
                 ));
             } else {
                 permissions = permissions.child(self.permission_selector(mode, cx));
+                if mode == "skip-permissions" && self.can_skip_agent_permissions() {
+                    let host_auto =
+                        session["permission_settings"]["auto_approve_host_actions"] == true;
+                    let host_session = id.to_owned();
+                    let current_settings = session["permission_settings"].clone();
+                    permissions = permissions.child(
+                        crate::ember::toggle("agent-auto-approve-host")
+                            .label("Auto-approve host actions")
+                            .checked(host_auto)
+                            .disabled(busy)
+                            .tooltip(
+                                "Allow Skip permissions to auto-approve unsandboxed host actions in this session.",
+                            )
+                            .on_change(cx.listener(move |v, on: &bool, window, cx| {
+                                let mut next = if current_settings.is_object() {
+                                    current_settings.clone()
+                                } else {
+                                    json!({})
+                                };
+                                next["auto_approve_host_actions"] = json!(*on);
+                                v.patch_agent_session(
+                                    host_session.clone(),
+                                    json!({"permission_settings": next}),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    );
+                }
             }
         }
         permissions = permissions
@@ -674,6 +712,9 @@ impl Desktop {
         let grant_tooltip = grant_values
             .iter()
             .map(|grant| {
+                if let Some(raw) = grant.as_str() {
+                    return raw.to_owned();
+                }
                 let mut parts = Vec::new();
                 for key in ["tool", "scope", "path", "reason", "summary", "environment"] {
                     if let Some(value) = grant[key].as_str().filter(|value| !value.is_empty()) {

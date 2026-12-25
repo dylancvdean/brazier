@@ -36,6 +36,7 @@ pub struct Welcome {
     pub background_reason: String,
     pub first_responsibility: Entity<InputState>,
     pub background_loads: u64,
+    pub dismissed_for_session: bool,
 }
 
 const FEATURES: &[(&str, &str, &str)] = &[
@@ -112,6 +113,7 @@ impl Welcome {
             background_reason: String::new(),
             first_responsibility,
             background_loads: 0,
+            dismissed_for_session: false,
         }
     }
 
@@ -184,6 +186,7 @@ impl Desktop {
         self.welcome.background_runtime = Value::Null;
         self.welcome.background_allowed = true;
         self.welcome.background_reason.clear();
+        self.welcome.dismissed_for_session = false;
         self.welcome
             .token_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -202,12 +205,23 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.finish_welcome_then(show_downloads, None, window, cx);
+    }
+
+    pub fn finish_welcome_then(
+        &mut self,
+        show_downloads: bool,
+        then_visit: Option<Page>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.welcome.loading {
             return;
         }
         if self.welcome.computer_use
             && let Some(client) = self.queue_client.as_ref().map(|q| q.api())
         {
+            let host = client.generation;
             self.welcome.loading = true;
             self.welcome.error = None;
             let handle = self.runtime.spawn(async move {
@@ -227,13 +241,16 @@ impl Desktop {
             cx.spawn_in(window, async move |this, cx| {
                 let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
                 let _ = this.update_in(cx, |v, window, cx| {
+                    if v.connection_generation != host {
+                        return;
+                    }
                     v.welcome.loading = false;
                     match result {
                         Ok(modes) => {
                             if modes.is_object() {
                                 v.set_modes(modes, cx);
                             }
-                            v.save_welcome_to_host(show_downloads, window, cx);
+                            v.save_welcome_to_host(show_downloads, then_visit, window, cx);
                         }
                         Err(error) => {
                             v.welcome.error =
@@ -247,7 +264,7 @@ impl Desktop {
             cx.notify();
             return;
         }
-        self.save_welcome_to_host(show_downloads, window, cx);
+        self.save_welcome_to_host(show_downloads, then_visit, window, cx);
     }
 
     /// Persist onboarding completion and background-task consent on the host,
@@ -255,14 +272,20 @@ impl Desktop {
     fn save_welcome_to_host(
         &mut self,
         show_downloads: bool,
+        then_visit: Option<Page>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
-            self.complete_welcome_local(show_downloads, window, cx);
+            self.complete_welcome_local(show_downloads, then_visit, window, cx);
             return;
         };
         let host = client.generation;
+        let overview = self.welcome.background_overview.clone();
+        // Only write automation & dreaming preferences if we actually loaded
+        // the host's current overview; otherwise clicking Skip Setup quickly
+        // on a configured host would overwrite existing settings to off.
+        let update_background = overview.is_object();
         let persistent = self.welcome.persistent_agent && self.welcome.background_allowed;
         let dreaming = self.welcome.dreaming;
         let dreaming_mode = if dreaming {
@@ -277,7 +300,6 @@ impl Desktop {
             .value()
             .trim()
             .to_owned();
-        let overview = self.welcome.background_overview.clone();
         let existing_enabled = overview["settings"]["enabled"] == true;
         let timezone = text(&overview["settings"]["timezone"]);
         let offset = overview["settings"]["utc_offset_minutes"].as_i64();
@@ -299,50 +321,52 @@ impl Desktop {
                     .json(&json!({"completed": true})),
             )
             .await?;
-            let enabled = existing_enabled || persistent || dreaming;
-            let mut settings = json!({
-                "enabled": enabled,
-                "persistent_agent_enabled": persistent,
-                "onboarding_completed": true,
-            });
-            if !timezone_name.is_empty() {
-                settings["timezone"] = json!(timezone_name);
-                settings["utc_offset_minutes"] = json!(offset_minutes);
-            }
-            checked(
-                client
-                    .request(Method::PUT, "/api/v1/automations/settings")
-                    .json(&settings),
-            )
-            .await?;
-            checked(
-                client
-                    .request(Method::PUT, "/api/v1/memories/settings")
-                    .json(&json!({"dreaming": dreaming_mode})),
-            )
-            .await?;
-            if persistent && !first.is_empty() {
-                let overview =
-                    crate::workspace::get(&client, "/api/v1/automations/overview").await?;
-                if let Some(agent) = overview["agents"].as_array().and_then(|agents| {
-                    agents
-                        .iter()
-                        .find(|agent| agent["is_primary"] == true && agent["status"] != "retired")
-                }) {
-                    let id = text(&agent["id"]);
-                    let safe = crate::workspace::segment(&id)?;
-                    let path = format!("/api/v1/automations/agents/{safe}/goals");
-                    crate::workspace::post(
-                        &client,
-                        &path,
-                        json!({
-                            "title": first,
-                            "instructions": "",
-                            "success_criteria": "",
-                            "cadence_minutes": 720
-                        }),
-                    )
-                    .await?;
+            if update_background {
+                let enabled = existing_enabled || persistent || dreaming;
+                let mut settings = json!({
+                    "enabled": enabled,
+                    "persistent_agent_enabled": persistent,
+                    "onboarding_completed": true,
+                });
+                if !timezone_name.is_empty() {
+                    settings["timezone"] = json!(timezone_name);
+                    settings["utc_offset_minutes"] = json!(offset_minutes);
+                }
+                checked(
+                    client
+                        .request(Method::PUT, "/api/v1/automations/settings")
+                        .json(&settings),
+                )
+                .await?;
+                checked(
+                    client
+                        .request(Method::PUT, "/api/v1/memories/settings")
+                        .json(&json!({"dreaming": dreaming_mode})),
+                )
+                .await?;
+                if persistent && !first.is_empty() {
+                    let overview =
+                        crate::workspace::get(&client, "/api/v1/automations/overview").await?;
+                    if let Some(agent) = overview["agents"].as_array().and_then(|agents| {
+                        agents.iter().find(|agent| {
+                            agent["is_primary"] == true && agent["status"] != "retired"
+                        })
+                    }) {
+                        let id = text(&agent["id"]);
+                        let safe = crate::workspace::segment(&id)?;
+                        let path = format!("/api/v1/automations/agents/{safe}/goals");
+                        crate::workspace::post(
+                            &client,
+                            &path,
+                            json!({
+                                "title": first,
+                                "instructions": "",
+                                "success_criteria": "",
+                                "cadence_minutes": 720
+                            }),
+                        )
+                        .await?;
+                    }
                 }
             }
             anyhow::Ok(())
@@ -355,7 +379,7 @@ impl Desktop {
                 }
                 v.welcome.loading = false;
                 match result {
-                    Ok(()) => v.complete_welcome_local(show_downloads, window, cx),
+                    Ok(()) => v.complete_welcome_local(show_downloads, then_visit, window, cx),
                     Err(error) => {
                         v.welcome.error =
                             Some(format!("Could not save onboarding on the host · {error:#}"));
@@ -371,6 +395,7 @@ impl Desktop {
     fn complete_welcome_local(
         &mut self,
         show_downloads: bool,
+        then_visit: Option<Page>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -382,7 +407,11 @@ impl Desktop {
         if cfg!(test) || settings::appearance::save(&settings).is_ok() {
             self.appearance = settings;
         }
-        if show_downloads {
+        self.welcome.dismissed_for_session = true;
+        if let Some(page) = then_visit {
+            self.dismiss_picker(window, cx);
+            self.start(Job::Work(Command::Visit(page)));
+        } else if show_downloads {
             self.open_downloads(cx);
         } else {
             self.dismiss_picker(window, cx);
@@ -475,11 +504,9 @@ impl Desktop {
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
+        let host = client.generation;
         self.welcome.loading = true;
         self.welcome.error = None;
-        self.welcome
-            .token_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
         let handle = self.runtime.spawn(async move {
             checked(
                 client
@@ -493,12 +520,18 @@ impl Desktop {
                 .await?;
             anyhow::Ok(status)
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
-            let _ = this.update(cx, |v, cx| {
+            let _ = this.update_in(cx, |v, window, cx| {
+                if v.connection_generation != host {
+                    return;
+                }
                 v.welcome.loading = false;
                 match result {
                     Ok(status) => {
+                        v.welcome
+                            .token_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
                         v.welcome.token_source =
                             status["source"].as_str().unwrap_or("stored").to_owned();
                         v.welcome.recommendations = Value::Null;
@@ -515,6 +548,7 @@ impl Desktop {
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
+        let host = client.generation;
         let query = self.welcome.needs_query();
         let body = self.welcome.needs_body();
         self.welcome.loading = true;
@@ -540,6 +574,9 @@ impl Desktop {
         cx.spawn(async move |this, cx| {
             let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
+                if v.connection_generation != host {
+                    return;
+                }
                 v.welcome.loading = false;
                 match result {
                     Ok(data) => {
@@ -570,7 +607,7 @@ impl Desktop {
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
-        self.welcome.loading = true;
+        let host = client.generation;
         self.welcome.error = None;
         self.welcome.queued.clear();
         let handle = self.runtime.spawn(async move {
@@ -583,7 +620,9 @@ impl Desktop {
         cx.spawn(async move |this, cx| {
             let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
-                v.welcome.loading = false;
+                if v.connection_generation != host {
+                    return;
+                }
                 match result {
                     Ok(data) => v.welcome.recommendations = data,
                     Err(e) => v.welcome.error = Some(format!("{e:#}")),
@@ -739,8 +778,7 @@ impl Desktop {
                         control("welcome-open-runtimes", "Open Runtimes", false, cx)
                             .disabled(w.loading)
                             .on_click(cx.listener(|v, _, window, cx| {
-                                v.finish_welcome(false, window, cx);
-                                v.start(Job::Work(Command::Visit(Page::Runtimes)));
+                                v.finish_welcome_then(false, Some(Page::Runtimes), window, cx);
                             })),
                     )
                     .child(
