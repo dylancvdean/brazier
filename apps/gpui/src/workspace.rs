@@ -187,6 +187,8 @@ pub enum Action {
     Install(String),
     ConfirmModel(Option<String>),
     Load(String),
+    /// Load with the slots Agent mode needs. True once interrupting is agreed.
+    LoadAgent(String, bool),
     /// Stop loading this model. The host keeps loading it otherwise.
     CancelLoad(String),
     Unload,

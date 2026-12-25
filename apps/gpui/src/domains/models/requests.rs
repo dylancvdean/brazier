@@ -648,7 +648,7 @@ pub(crate) async fn execute(
     notice: &mut String,
 ) -> Result<Option<Page>> {
     use Action::*;
-    let confirmed = matches!(action, ConfirmModel(_));
+    let confirmed = matches!(action, ConfirmModel(_) | LoadAgent(_, true));
     let page = match action {
         ModelManage(edit) => match edit {
             Edit::Pirate(op, query) => {
@@ -889,8 +889,13 @@ pub(crate) async fn execute(
             .await?;
             Page::Downloads
         }
-        Load(id) | ConfirmModel(Some(id)) => {
-            let mut body = load_model(api, &id, confirmed, events).await?;
+        action @ (Load(_) | LoadAgent(..) | ConfirmModel(Some(_))) => {
+            let (id, mode) = match action {
+                LoadAgent(id, _) => (id, "agent"),
+                Load(id) | ConfirmModel(Some(id)) => (id, "chat"),
+                _ => unreachable!(),
+            };
+            let mut body = load_model(api, &id, mode, confirmed, events).await?;
             let mut residency = body["residency"].take();
             residency["model_id"] = body["model_id"].take();
             events.unbounded_send(Event::ModelResidency(residency))?;
@@ -964,6 +969,7 @@ const LOAD_SILENCE: std::time::Duration = std::time::Duration::from_secs(45);
 async fn load_model(
     api: &Daemon,
     id: &str,
+    mode: &str,
     confirmed: bool,
     events: &UnboundedSender<Event>,
 ) -> Result<Value> {
@@ -971,7 +977,7 @@ async fn load_model(
     let response = checked(
         api.request(Method::POST, "/api/v1/models/prepare?stream=true")
             .header("x-brazier-confirm-interrupt", confirmed.to_string())
-            .json(&json!({"model_id":id,"mode":"chat"})),
+            .json(&json!({"model_id":id,"mode":mode})),
     )
     .await?;
     let mut stream = response.bytes_stream();

@@ -3665,7 +3665,13 @@ impl Desktop {
             Job::Work(Command::Unload | Command::ConfirmModel(None)) => Some(Command::Unload),
             _ => None,
         };
+        let agent_page = matches!(self.page, Page::Agent(_));
         let job = match job {
+            // Subagents need their slots reserved when the model loads.
+            Job::Work(Command::Load(id)) if agent_page => Job::Work(Command::LoadAgent(id, false)),
+            Job::Work(Command::ConfirmModel(Some(id))) if agent_page => {
+                Job::Work(Command::LoadAgent(id, true))
+            }
             Job::Work(
                 action @ (Command::Desktop(..)
                 | Command::ResumeDesktop(..)

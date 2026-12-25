@@ -186,7 +186,7 @@ fn profile_field_help(key: &str) -> Option<String> {
             "Omit earlier thinking from multi-turn context to save tokens."
         }
         "parallel_subagents" => {
-            "On by default in Agent mode: reserves a generation slot per subagent plus one for continuous batching. Uses more KV memory; turn off to share one slot."
+            "On by default. Agent mode reserves a generation slot per subagent plus one, which uses more KV memory; chat loads with one slot. The first switch from chat to Agent reloads the model. Turn off to always share one slot."
         }
         "mtp" => {
             "Auto-detected for MTP GGUFs. Works alongside parallel subagents and image projectors."

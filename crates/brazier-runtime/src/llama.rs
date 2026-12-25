@@ -1811,6 +1811,8 @@ pub struct LlamaServer {
     // Native prompt persistence applies to the entire process, never a single slot.
     pub(crate) cache_root: Option<PathBuf>,
     pub disk_cache_enabled: bool,
+    /// Whether this server can save and restore a slot's state.
+    pub(crate) handoff_enabled: bool,
 }
 
 /// What llama-server is actually started with, once the model's overrides have
@@ -2424,11 +2426,44 @@ pub(crate) fn prompt_cache_root(data_dir: &Path, user: &str) -> PathBuf {
         .join(hex::encode(Sha256::digest(user.as_bytes())))
 }
 
-async fn enable_disk_cache(
-    binary: &Path,
-    root: &Path,
-    command: &mut Command,
-) -> anyhow::Result<bool> {
+/// Carries a conversation's KV state from a one-slot server to the larger one
+/// replacing it, so returning to that conversation does not re-read it.
+#[derive(Clone, Copy)]
+pub(crate) struct Handoff<'a> {
+    /// Private folder the state is written to between the two servers.
+    pub dir: &'a Path,
+    /// This server receives the state, rather than possibly giving it later.
+    pub receive: bool,
+}
+
+const HANDOFF_FILE: &str = "handoff.bin";
+
+pub(crate) fn handoff_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("prompt-cache").join("handoff")
+}
+
+/// Conversation text must not outlive the switch it was written for.
+pub(crate) fn clear_handoff(dir: &Path) {
+    if let Err(error) = std::fs::remove_file(dir.join(HANDOFF_FILE))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(%error, "remove saved conversation state");
+    }
+}
+
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Whether this build has every one of these options.
+async fn supports_flags(binary: &Path, wanted: &[&str]) -> anyhow::Result<bool> {
     // Managed and user-selected builds can have different server options.
     let mut help = Command::from(brazier_protocol::desktop::background_command(binary));
     if let Some(dir) = binary.parent() {
@@ -2447,15 +2482,57 @@ async fn enable_disk_cache(
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    if !output.status.success()
-        || ![
-            "--cache-disk",
-            "--cache-disk-max-size",
-            "--cache-disk-min-tokens",
-        ]
-        .iter()
-        .all(|flag| flags.split_whitespace().any(|word| word == *flag))
-    {
+    Ok(output.status.success()
+        && wanted.iter().all(|flag| {
+            flags
+                .split_whitespace()
+                .any(|word| word.trim_end_matches(',') == *flag)
+        }))
+}
+
+/// Returns whether the handoff options were added.
+async fn enable_handoff(
+    binary: &Path,
+    handoff: Handoff<'_>,
+    context_size: u32,
+    command: &mut Command,
+) -> anyhow::Result<bool> {
+    let flags = [
+        "--slot-save-path",
+        "--kv-unified",
+        "--kv-unified-per-slot",
+        "--no-cache-idle-slots",
+    ];
+    if !supports_flags(binary, &flags).await? {
+        return Ok(false);
+    }
+    create_private_dir(handoff.dir)?;
+    // The trailing separator matters: llama.cpp appends the file name as is.
+    command.arg("--slot-save-path").arg(handoff.dir.join(""));
+    if handoff.receive {
+        // llama.cpp only restores state between servers with the same number of
+        // KV streams. One slot has one stream, and so does a unified cache. It
+        // is still sized for every slot, each held to its own share.
+        command
+            .arg("--kv-unified")
+            .arg("--kv-unified-per-slot")
+            .arg(context_size.to_string())
+            .arg("--no-cache-idle-slots");
+    }
+    Ok(true)
+}
+
+async fn enable_disk_cache(
+    binary: &Path,
+    root: &Path,
+    command: &mut Command,
+) -> anyhow::Result<bool> {
+    let flags = [
+        "--cache-disk",
+        "--cache-disk-max-size",
+        "--cache-disk-min-tokens",
+    ];
+    if !supports_flags(binary, &flags).await? {
         return Ok(false);
     }
     // llama.cpp checks model, adapters, projection, draft, RoPE and KV
@@ -2464,14 +2541,7 @@ async fn enable_disk_cache(
     let metadata = std::fs::metadata(binary)?;
     let version = format!("{binary:?}-{}-{:?}", metadata.len(), metadata.modified()?);
     let dir = root.join(hex::encode(Sha256::digest(version.as_bytes())));
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(&dir)?;
+    create_private_dir(&dir)?;
     command.arg("--cache-disk").arg(dir).args([
         "--cache-disk-max-size",
         "4096",
@@ -2505,9 +2575,13 @@ impl LlamaServer {
         profile: Option<&TextProfile>,
         loras: Vec<(PathBuf, f32)>,
     ) -> anyhow::Result<Self> {
-        Self::start_scoped(binary, model_path, settings, harmony, profile, loras, None).await
+        Self::start_scoped(
+            binary, model_path, settings, harmony, profile, loras, None, None,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn start_scoped(
         binary: &Path,
         model_path: &Path,
@@ -2516,6 +2590,7 @@ impl LlamaServer {
         profile: Option<&TextProfile>,
         loras: Vec<(PathBuf, f32)>,
         cache_root: Option<&Path>,
+        handoff: Option<Handoff<'_>>,
     ) -> anyhow::Result<Self> {
         let known = placement::lacks_flash_attention(model_path);
         let planned = Self::planned_layers(model_path, settings, profile);
@@ -2527,6 +2602,7 @@ impl LlamaServer {
             profile,
             loras.clone(),
             cache_root,
+            handoff,
             false,
         )
         .await;
@@ -2536,7 +2612,8 @@ impl LlamaServer {
                     "flash attention is unavailable for this model; loading it with an f16 value cache"
                 );
                 Self::launch(
-                    binary, model_path, settings, harmony, profile, loras, cache_root, true,
+                    binary, model_path, settings, harmony, profile, loras, cache_root, handoff,
+                    true,
                 )
                 .await
             }
@@ -2554,7 +2631,8 @@ impl LlamaServer {
                     server.stop().await?;
                 }
                 Self::launch(
-                    binary, model_path, settings, harmony, profile, loras, cache_root, false,
+                    binary, model_path, settings, harmony, profile, loras, cache_root, handoff,
+                    false,
                 )
                 .await
             }
@@ -2589,6 +2667,7 @@ impl LlamaServer {
         profile: Option<&TextProfile>,
         loras: Vec<(PathBuf, f32)>,
         cache_root: Option<&Path>,
+        handoff: Option<Handoff<'_>>,
         plain_value_cache: bool,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
@@ -2673,6 +2752,13 @@ impl LlamaServer {
                 Err(error) => tracing::warn!(%error, "disk prompt cache unavailable"),
             }
             tracing::info!(disk_cache_enabled, "llama.cpp prompt cache");
+        }
+        let mut handoff_enabled = false;
+        if let Some(handoff) = handoff {
+            match enable_handoff(binary, handoff, plan.context_size, &mut command).await {
+                Ok(enabled) => handoff_enabled = enabled,
+                Err(error) => tracing::warn!(%error, "conversation handoff unavailable"),
+            }
         }
         let load_started = std::time::Instant::now();
         // Level 4 exposes the fitter's effective layer/KV placement. Keep this
@@ -2841,6 +2927,7 @@ impl LlamaServer {
             memory_report,
             cache_root: cache_root.map(Path::to_owned),
             disk_cache_enabled,
+            handoff_enabled,
             placement_plan: plan.placement,
             launch_key,
         })
@@ -2851,6 +2938,57 @@ impl LlamaServer {
             Ok(None) => true,
             Ok(Some(_)) | Err(_) => false,
         }
+    }
+
+    /// Save the only slot's conversation for the server replacing this one.
+    /// Returns whether there is anything to restore.
+    pub(crate) async fn save_handoff(&self, client: &reqwest::Client, dir: &Path) -> bool {
+        // The state is at most the KV cache plus checkpoints of a similar size.
+        let needed = self
+            .memory_report
+            .gpu_kv_bytes
+            .saturating_add(self.memory_report.cpu_kv_bytes)
+            .saturating_mul(2)
+            .saturating_add(4 << 30);
+        if fs2::available_space(dir).is_ok_and(|free| free < needed) {
+            tracing::info!("not enough disk space to carry the conversation over");
+            return false;
+        }
+        match self.slot_action(client, "save").await {
+            Ok(saved) => saved["n_saved"].as_u64().unwrap_or_default() > 0,
+            Err(error) => {
+                tracing::warn!(%error, "could not save the conversation before reloading");
+                false
+            }
+        }
+    }
+
+    pub(crate) async fn restore_handoff(&self, client: &reqwest::Client) {
+        match self.slot_action(client, "restore").await {
+            Ok(restored) => tracing::info!(
+                tokens = restored["n_restored"].as_u64(),
+                "conversation carried over to the new server"
+            ),
+            // The conversation is only read again.
+            Err(error) => tracing::warn!(%error, "could not carry the conversation over"),
+        }
+    }
+
+    async fn slot_action(
+        &self,
+        client: &reqwest::Client,
+        action: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let response = client
+            .post(format!("{}/slots/0?action={action}", self.base_url))
+            .json(&serde_json::json!({ "filename": HANDOFF_FILE }))
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await?;
+        let status = response.status();
+        let body = response.text().await?;
+        anyhow::ensure!(status.is_success(), "{status}: {body}");
+        Ok(serde_json::from_str(&body)?)
     }
 
     pub async fn stop(&mut self) -> anyhow::Result<()> {

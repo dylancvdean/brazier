@@ -669,6 +669,15 @@ pub fn llama_parallel_slots(profile: Option<&TextProfile>) -> u32 {
     1 + max
 }
 
+/// The profile that starts llama-server with exactly `slots` generation slots.
+pub(crate) fn with_parallel_slots(profile: Option<&TextProfile>, slots: u32) -> TextProfile {
+    TextProfile {
+        parallel_subagents: Some(slots > 1),
+        max_subagents: Some(slots.saturating_sub(1).max(1)),
+        ..profile.cloned().unwrap_or_default()
+    }
+}
+
 /// Adaptive MTP draft token lookahead based on the number of concurrent agent
 /// slots. Single-stream generation benefits from deeper lookahead, while
 /// multi-agent continuous batching already increases compute utilization and

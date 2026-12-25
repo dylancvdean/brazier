@@ -2333,7 +2333,7 @@ async fn agent_model_picker_targets_the_idle_session_without_changing_chat(
         assert_eq!(view.read(cx).selected_index, 1);
         w.click(("entry", 0usize), cx);
         assert!(
-            matches!(requests.try_recv(), Ok(Job::Work(Command::Load(id))) if id == "agent-new")
+            matches!(requests.try_recv(), Ok(Job::Work(Command::LoadAgent(id, false))) if id == "agent-new")
         );
         view.update(cx, |v, cx| {
             finish_model_load(v, "agent-new", w, cx);

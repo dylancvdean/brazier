@@ -363,6 +363,42 @@ impl LlamaStreams {
     }
 }
 
+/// How many llama.cpp slots a request needs. Each reserves a whole context, so
+/// only Agent mode asks for the ones its subagents generate on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotUse {
+    /// One conversation. More slots are kept if they are already loaded.
+    Chat,
+    /// The parent agent and its subagents together.
+    Agent,
+    /// An API client that did not say: never worth a reload.
+    Unspecified,
+}
+
+impl SlotUse {
+    fn from_mode(mode: Option<&str>) -> Self {
+        match mode {
+            Some("chat") => Self::Chat,
+            Some("agent") => Self::Agent,
+            _ => Self::Unspecified,
+        }
+    }
+
+    /// The slots to run with, given what this model already has loaded. Never
+    /// shrinks a server, so returning to chat does not reload it.
+    fn slots(
+        self,
+        profile: Option<&crate::model_settings::TextProfile>,
+        loaded: Option<u32>,
+    ) -> u32 {
+        let full = crate::model_settings::llama_parallel_slots(profile);
+        let least = if self == Self::Agent { full } else { 1 };
+        loaded
+            .filter(|slots| (least..=full).contains(slots))
+            .unwrap_or(if self == Self::Chat { 1 } else { full })
+    }
+}
+
 /// Runtime that lists on-disk GGUF models and serves them through llama-server.
 pub struct Runtime {
     data_dir: PathBuf,
@@ -1705,6 +1741,8 @@ impl Runtime {
                     plan.reload_llama_profile.as_ref(),
                     plan.reload_llama_model_id.as_deref(),
                     plan.reload_cache_root.as_deref(),
+                    // The remembered profile holds the slot count it had.
+                    SlotUse::Agent,
                 )
                 .await
         {
@@ -2303,9 +2341,23 @@ impl Runtime {
         profile: Option<&crate::model_settings::TextProfile>,
         model_id: Option<&str>,
         cache_root: Option<&std::path::Path>,
+        slot_use: SlotUse,
     ) -> anyhow::Result<()> {
         let _op_guard = self.llama_op.lock().await;
         let settings = self.settings.lock().await.clone();
+        let loaded = {
+            let guard = self.llama.lock().await;
+            guard
+                .server
+                .as_ref()
+                .filter(|server| server.model_path == model_path)
+                .map(|server| server.parallel_slots)
+        };
+        let slots = slot_use.slots(profile, loaded);
+        let can_grow = crate::model_settings::llama_parallel_slots(profile) > 1;
+        let single = crate::model_settings::with_parallel_slots(profile, 1);
+        let pinned = crate::model_settings::with_parallel_slots(profile, slots);
+        let profile = Some(&pinned);
         let harmony = self.is_harmony(model_id, model_path);
         let loras = self.llama_loras(profile);
         let wanted_key = self.llama_launch_key(&settings, profile, model_id, model_path);
@@ -2346,14 +2398,68 @@ impl Runtime {
             (binary, old_server, guard.generation)
         };
 
+        // The state is conversation content on disk, however briefly.
+        let handoff_dir = settings
+            .persist_prompt_cache
+            .then(|| llama::handoff_dir(&self.data_dir));
+        if let Some(dir) = &handoff_dir {
+            llama::clear_handoff(dir);
+        }
+        let mut carried = false;
         if let Some(mut server) = old_server {
+            if let Some(dir) = &handoff_dir
+                && server.handoff_enabled
+                && server.parallel_slots == 1
+                && slots > 1
+                && server.binary == binary
+                && server.model_path == model_path
+                && server.projector_path == llama::projector_for_profile(profile, model_path)
+                && server.accepts_cache_scope(cache_root)
+                && server.launch_key
+                    == self.llama_launch_key(&settings, Some(&single), model_id, model_path)
+                && server.is_running()
+            {
+                carried = server.save_handoff(&self.http, dir).await;
+            }
             let _ = server.stop().await;
         }
 
-        let mut server = LlamaServer::start_scoped(
-            &binary, model_path, &settings, harmony, profile, loras, cache_root,
+        let handoff = handoff_dir
+            .as_deref()
+            .filter(|_| carried || (slots == 1 && can_grow))
+            .map(|dir| llama::Handoff {
+                dir,
+                receive: carried,
+            });
+        let mut started = LlamaServer::start_scoped(
+            &binary,
+            model_path,
+            &settings,
+            harmony,
+            profile,
+            loras.clone(),
+            cache_root,
+            handoff,
         )
-        .await?;
+        .await;
+        if carried {
+            match &started {
+                Ok(server) if server.handoff_enabled => server.restore_handoff(&self.http).await,
+                Ok(_) => {}
+                Err(error) => {
+                    // Losing the conversation's cache beats losing the model.
+                    tracing::warn!(%error, "reload with a carried conversation failed; loading without it");
+                    started = LlamaServer::start_scoped(
+                        &binary, model_path, &settings, harmony, profile, loras, cache_root, None,
+                    )
+                    .await;
+                }
+            }
+            if let Some(dir) = &handoff_dir {
+                llama::clear_handoff(dir);
+            }
+        }
+        let mut server = started?;
         let mut guard = self.llama.lock().await;
         if guard.generation != start_gen {
             drop(guard);
@@ -2741,6 +2847,7 @@ impl Runtime {
                         effective_profile.as_ref(),
                         Some(&model_id),
                         cache_root.as_deref(),
+                        SlotUse::from_mode(request.brazier_mode.as_deref()),
                     )
                     .await
                 {
@@ -2834,6 +2941,13 @@ impl Runtime {
         }
         if let Some(merged) = tool_registry::merge_definitions(&self.data_dir, &request, harmony) {
             request.tools = Some(merged);
+        }
+        // The server may have been replaced by a smaller one since the lease.
+        if matches!(backend, ActiveBackend::Llama { .. })
+            && let Some(slot) = request.llama_slot
+            && let Some(server) = self.llama.lock().await.server.as_ref()
+        {
+            request.llama_slot = Some(slot.min(server.parallel_slots.saturating_sub(1)));
         }
         Ok(Prepared {
             backend,
@@ -3084,6 +3198,7 @@ impl Runtime {
         backend: &ActiveBackend,
         model_id: &str,
         profile: Option<&crate::model_settings::TextProfile>,
+        slot_use: SlotUse,
         load_tx: &LoadNotifier,
     ) -> anyhow::Result<Endpoint> {
         let alive =
@@ -3140,6 +3255,7 @@ impl Runtime {
                         profile,
                         Some(model_id),
                         cache_root.as_deref(),
+                        slot_use,
                     )
                     .await?;
                 }
@@ -3182,8 +3298,18 @@ impl Runtime {
         let count = if MlxKind::from_model_id(&request.model).is_some() {
             1
         } else if runtimes::engine_for_model_id(&request.model) == Some(runtimes::ENGINE) {
-            crate::model_settings::llama_parallel_slots(
+            let loaded = {
+                let mut guard = self.llama.lock().await;
+                let same = guard.last_model_id.as_deref() == Some(request.model.as_str());
+                guard
+                    .server
+                    .as_mut()
+                    .filter(|_| same)
+                    .and_then(|server| server.is_running().then_some(server.parallel_slots))
+            };
+            SlotUse::from_mode(request.brazier_mode.as_deref()).slots(
                 crate::model_settings::load(&self.data_dir).text(&request.model),
+                loaded,
             )
         } else {
             return None;
@@ -3314,7 +3440,7 @@ impl Runtime {
             builtin_tools: None,
             builtin_tool_names: None,
             llama_slot: None,
-            brazier_mode: agent_mode.then(|| "agent".to_owned()),
+            brazier_mode: Some(if agent_mode { "agent" } else { "chat" }.to_owned()),
             brazier_memory: None,
             skip_profile_system_prompt: false,
             stream_options: None,
@@ -3337,7 +3463,7 @@ impl Runtime {
 
     /// Whether preparing this model would stop or replace the engine now
     /// serving. Answers `true` when unsure, and never waits for a load.
-    pub async fn prepare_would_reload(&self, model_id: &str) -> bool {
+    pub async fn prepare_would_reload(&self, model_id: &str, agent_mode: bool) -> bool {
         let extra = self.extra_library_paths().await;
         let (path, model_id) = match self.resolve_model(model_id, &extra) {
             Ok((ActiveBackend::Remote { .. }, _)) => return false,
@@ -3348,10 +3474,16 @@ impl Runtime {
             .text(&model_id)
             .cloned();
         let settings = self.settings.lock().await.clone();
-        let wanted = self.llama_launch_key(&settings, profile.as_ref(), Some(&model_id), &path);
         let Ok(mut guard) = self.llama.try_lock() else {
             return true;
         };
+        let slot_use = SlotUse::from_mode(Some(if agent_mode { "agent" } else { "chat" }));
+        let loaded = guard.server.as_ref().map(|server| server.parallel_slots);
+        let pinned = crate::model_settings::with_parallel_slots(
+            profile.as_ref(),
+            slot_use.slots(profile.as_ref(), loaded),
+        );
+        let wanted = self.llama_launch_key(&settings, Some(&pinned), Some(&model_id), &path);
         !guard.server.as_mut().is_some_and(|server| {
             server.model_path == path && server.launch_key == wanted && server.is_running()
         })
@@ -3581,7 +3713,13 @@ impl Engine for Runtime {
         for round in 0.. {
             if round > 0 {
                 endpoint = self
-                    .ensure_round_endpoint(&backend, &request.model, profile.as_ref(), &None)
+                    .ensure_round_endpoint(
+                        &backend,
+                        &request.model,
+                        profile.as_ref(),
+                        SlotUse::from_mode(request.brazier_mode.as_deref()),
+                        &None,
+                    )
                     .await?;
             }
             let last_round = is_last_round(settings.max_tool_rounds, spent_rounds, round);
@@ -4072,7 +4210,13 @@ async fn stream_tool_rounds(
     for round in 0.. {
         if round > 0 {
             endpoint = runtime
-                .ensure_round_endpoint(backend, &request.model, profile.as_ref(), &load_tx)
+                .ensure_round_endpoint(
+                    backend,
+                    &request.model,
+                    profile.as_ref(),
+                    SlotUse::from_mode(request.brazier_mode.as_deref()),
+                    &load_tx,
+                )
                 .await?;
         }
         let last_round = is_last_round(settings.max_tool_rounds, spent_rounds, round);
@@ -4459,6 +4603,101 @@ mod tests {
         assert!(uses_apple_unified_memory("macos", 1));
         assert!(!uses_apple_unified_memory("macos", 0));
         assert!(!uses_apple_unified_memory("linux", -1));
+    }
+
+    #[test]
+    fn only_agent_mode_reserves_subagent_slots() {
+        let profile = crate::model_settings::TextProfile {
+            max_subagents: Some(4),
+            ..Default::default()
+        };
+        let full = Some(&profile);
+        assert_eq!(SlotUse::Chat.slots(full, None), 1);
+        assert_eq!(SlotUse::Agent.slots(full, None), 5);
+        assert_eq!(SlotUse::Unspecified.slots(full, None), 5);
+        // Growing reloads; nothing shrinks a loaded server.
+        assert_eq!(SlotUse::Agent.slots(full, Some(1)), 5);
+        assert_eq!(SlotUse::Chat.slots(full, Some(5)), 5);
+        assert_eq!(SlotUse::Unspecified.slots(full, Some(1)), 1);
+        // Unless the model was since set to use fewer.
+        assert_eq!(SlotUse::Chat.slots(full, Some(9)), 1);
+        let shared = crate::model_settings::TextProfile {
+            parallel_subagents: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(SlotUse::Agent.slots(Some(&shared), None), 1);
+        for slots in [1, 2, 5] {
+            let pinned = crate::model_settings::with_parallel_slots(full, slots);
+            assert_eq!(
+                crate::model_settings::llama_parallel_slots(Some(&pinned)),
+                slots
+            );
+        }
+    }
+
+    /// Chat, then Agent, then chat again, against a server that records how it
+    /// was started and which slot requests it received.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn switching_to_agent_reloads_once_and_carries_the_conversation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let log = dir.path().join("calls.log");
+        let binary = dir.path().join("llama-server");
+        std::fs::write(
+            &binary,
+            format!(
+                r#"#!/usr/bin/env python3
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+args = sys.argv[1:]
+if "--help" in args:
+    print("--slot-save-path PATH\n-kvu, --kv-unified, --no-kv-unified\n--kv-unified-per-slot N\n--cache-idle-slots, --no-cache-idle-slots")
+    sys.exit()
+def log(line):
+    with open({log:?}, "a") as out:
+        out.write(line + "\n")
+log("start " + args[args.index("--parallel") + 1] + (" unified" if "--kv-unified" in args else ""))
+class Handler(BaseHTTPRequestHandler):
+    def reply(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{{"status":"ok","n_saved":7,"n_restored":7}}')
+    do_GET = reply
+    def do_POST(self):
+        log(self.path)
+        self.rfile.read(int(self.headers["content-length"]))
+        self.reply()
+    def log_message(self, *_):
+        pass
+HTTPServer(("127.0.0.1", int(args[args.index("--port") + 1])), Handler).serve_forever()
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let model = dir.path().join("model.gguf");
+        std::fs::write(&model, b"gguf").unwrap();
+        let runtime = Runtime::new(dir.path().to_path_buf(), reqwest::Client::new());
+        runtime.llama.lock().await.binary = Some(binary);
+
+        for slot_use in [
+            SlotUse::Chat,
+            SlotUse::Unspecified,
+            SlotUse::Agent,
+            SlotUse::Chat,
+        ] {
+            runtime
+                .ensure_server_for_model_with_profile(&model, None, Some("m"), None, slot_use)
+                .await
+                .unwrap();
+        }
+        runtime.shutdown().await;
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "start 1\n/slots/0?action=save\nstart 3 unified\n/slots/0?action=restore\n"
+        );
     }
 
     #[tokio::test]

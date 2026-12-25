@@ -178,7 +178,7 @@ impl Job {
                 | A::Configure(_)
                 | A::Profile(..) => JobKind::Exclusive,
                 A::Visit(_) => JobKind::Navigate,
-                A::Load(_) | A::Unload | A::ConfirmModel(_) => JobKind::Model,
+                A::Load(_) | A::LoadAgent(..) | A::Unload | A::ConfirmModel(_) => JobKind::Model,
                 A::Download(..) | A::Transfer(..) | A::CancelBuild(_) => JobKind::Download,
                 A::ModelManage(crate::domains::models::requests::Edit::HubDownload(..))
                 | A::ModelManage(crate::domains::models::requests::Edit::ClearFinished) => {

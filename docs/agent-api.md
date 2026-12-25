@@ -257,7 +257,9 @@ The concurrency ceiling is `max_subagents` (default 2, range 1–128).
 With a single llama.cpp slot, same-model agents take turns generating while
 tools and approval waits overlap. Enable Parallel subagents in the model’s
 Agent settings for simultaneous generation. This reserves extra KV memory
-and disables built-in MTP in Agent mode. Memory warnings can limit batching.
+when the model loads for Agent mode. Chat loads one slot, and the first agent
+request after it reloads the model with the full set; returning to chat keeps
+that set. Parallel generation also shortens MTP drafts. Memory warnings can limit batching.
 Every slot on one local llama.cpp server has the same context capacity.
 Each child has its own transcript and compaction budget. Compatible streams
 can share a server on distinct slots. A different local GGUF model waits for

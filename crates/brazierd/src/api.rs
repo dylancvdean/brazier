@@ -8503,7 +8503,7 @@ async fn check_model_change(
     state: &AppState,
     auth: &AuthContext,
     headers: &HeaderMap,
-    next: Option<&str>,
+    next: Option<(&str, bool)>,
 ) -> ApiResult<()> {
     if headers
         .get("x-brazier-confirm-interrupt")
@@ -8516,9 +8516,12 @@ async fn check_model_change(
     if !interrupts {
         return Ok(());
     }
-    if let Some(model_id) = next
+    if let Some((model_id, agent_mode)) = next
         && !state.model_loads.active()
-        && !state.runtime.prepare_would_reload(model_id).await
+        && !state
+            .runtime
+            .prepare_would_reload(model_id, agent_mode)
+            .await
     {
         return Ok(());
     }
@@ -8656,7 +8659,13 @@ async fn prepare_model(
     Json(request): Json<PrepareModelRequest>,
 ) -> ApiResult<Response> {
     let agent_mode = request.mode.as_deref() == Some("agent");
-    check_model_change(&state, &auth, &headers, Some(&request.model_id)).await?;
+    check_model_change(
+        &state,
+        &auth,
+        &headers,
+        Some((&request.model_id, agent_mode)),
+    )
+    .await?;
     if !query.stream {
         let mut rx = prepare_in_turn(&state, &auth, &request.model_id, agent_mode).await?;
         while let Some(item) = rx.recv().await {
@@ -16122,7 +16131,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("x-brazier-confirm-interrupt", "true".parse().unwrap());
         let ask = async |headers: &HeaderMap| {
-            check_model_change(&state, &auth, headers, Some("next"))
+            check_model_change(&state, &auth, headers, Some(("next", false)))
                 .await
                 .is_ok()
         };
