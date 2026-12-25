@@ -920,9 +920,10 @@ fn remove_profile(profile_dir: &std::path::Path) {
     });
 }
 
-/// A cold start on a busy machine takes far longer than a warm one. A browser
-/// that quits is noticed at once, so only one that hangs takes this long.
-const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// A cold start on a busy machine takes far longer than a warm one: the first
+/// ever launch may also build the font cache. A browser that quits is noticed
+/// at once, so only one that hangs takes this long.
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a running browser may take to answer.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
