@@ -88,7 +88,7 @@ fn tray(tx: Sender) -> anyhow::Result<TrayIcon> {
         let _ = tx.unbounded_send(request);
     })));
     #[cfg(windows)]
-    tray_icon::TrayIconEvent::set_event_handler(Some(std::sync::Arc::new(move |event| {
+    tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
         if matches!(
             event,
             tray_icon::TrayIconEvent::Click {
@@ -102,7 +102,7 @@ fn tray(tx: Sender) -> anyhow::Result<TrayIcon> {
         ) {
             let _ = click_tx.unbounded_send(Request::Show);
         }
-    })));
+    }));
     Ok(tray)
 }
 
@@ -313,6 +313,16 @@ fn set_visible(window: &Window, visible: bool) -> bool {
     };
     // SAFETY: the handle is borrowed from a live GPUI window on its UI thread.
     unsafe { ShowWindowAsync(raw.hwnd.get() as _, if visible { SW_SHOW } else { SW_HIDE }) != 0 }
+}
+
+#[cfg(test)]
+#[test]
+fn tray_request_sender_is_send_and_sync() {
+    fn assert_handler<F: Fn() + Send + Sync + 'static>(_: F) {}
+    let (tx, _rx) = mpsc::unbounded();
+    assert_handler(move || {
+        let _ = tx.unbounded_send(Request::Show);
+    });
 }
 
 #[cfg(all(test, not(target_os = "macos")))]
