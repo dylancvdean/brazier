@@ -614,8 +614,9 @@ async fn run_device_op(
                 None if allow_ios && !allow_android => "ios_simulator",
                 None => {
                     return Ok(Outcome {
-                        output: "Error: `boot_device` requires `target` (`android` or `ios_simulator`)."
-                            .to_owned(),
+                        output:
+                            "Error: `boot_device` requires `target` (`android` or `ios_simulator`)."
+                                .to_owned(),
                         is_error: true,
                         images: Vec::new(),
                     });
@@ -652,9 +653,14 @@ async fn run_device_op(
                     )
                 }
             };
-            let session_id =
-                find_or_open(broker, &owner, model, computer_target, Some(resolved_id.clone()))
-                    .await?;
+            let session_id = find_or_open(
+                broker,
+                &owner,
+                model,
+                computer_target,
+                Some(resolved_id.clone()),
+            )
+            .await?;
             let mut images = Vec::new();
             let mut output = format!("{summary_line} device_id: {resolved_id}.");
             if let Ok(shot) = broker.live_screenshot(&session_id).await
@@ -754,7 +760,15 @@ pub async fn run_with_targets(
     };
     if let Some(op) = device_op(arguments)? {
         let explicit_target = arguments.get("target").and_then(Value::as_str);
-        return run_device_op(broker, agent_session_id, model, op, explicit_target, &allowed).await;
+        return run_device_op(
+            broker,
+            agent_session_id,
+            model,
+            op,
+            explicit_target,
+            &allowed,
+        )
+        .await;
     }
     let default_target = if allowed.iter().any(|t| t == "browser") {
         "browser"
@@ -949,7 +963,9 @@ mod tests {
             "Computer use in iOS Simulator on this computer: list available devices and simulators"
         );
         assert_eq!(
-            summary(&json!({ "action": "boot_device", "target": "android", "device_id": "Pixel_8" })),
+            summary(
+                &json!({ "action": "boot_device", "target": "android", "device_id": "Pixel_8" })
+            ),
             "Computer use in Android on this computer: boot “Pixel_8”"
         );
     }

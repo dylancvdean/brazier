@@ -262,7 +262,9 @@ pub fn prompt_snippet(name: &str) -> Option<&'static str> {
         "web_search" => "Search the web",
         "web_fetch" => "Fetch a URL as text",
         "lsp_diagnostics" => "Get language-server diagnostics for a file",
-        "computer_use" => "See and control a web browser, Android emulator/device, iOS Simulator, or isolated desktop (including listing and booting simulators)",
+        "computer_use" => {
+            "See and control a web browser, Android emulator/device, iOS Simulator, or isolated desktop (including listing and booting simulators)"
+        }
         _ => return None,
     })
 }

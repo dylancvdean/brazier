@@ -1516,8 +1516,7 @@ impl Desktop {
                 domains::computer::sidebar::LiveSidebar::clamp_width(px(width as f32));
         }
         if let Some(side) = view.appearance["live_sidebar_side"].as_str() {
-            view.computer.live.side =
-                domains::computer::sidebar::LiveSidebarSide::parse(side);
+            view.computer.live.side = domains::computer::sidebar::LiveSidebarSide::parse(side);
         }
         cx.observe_window_bounds(window, |view, window, cx| {
             if cfg!(test) {

@@ -14450,7 +14450,8 @@ async fn patch_agent_session(
             .runtime_metadata
             .take()
             .or_else(|| existing.runtime_metadata.clone());
-        update.runtime_metadata = Some(crate::agent_computer::metadata_with_targets(base, &targets));
+        update.runtime_metadata =
+            Some(crate::agent_computer::metadata_with_targets(base, &targets));
     }
     if let Some(enabled) = update.enabled_tools.as_deref() {
         validate_agent_tools_for_runtime(
@@ -23190,12 +23191,9 @@ mod tests {
             .iter()
             .map(|s| (*s).to_owned())
             .collect();
-        let heavy_trusted =
-            default_enabled_tools("heavy", &default_power, true, dir.path());
-        let heavy_untrusted =
-            default_enabled_tools("heavy", &default_power, false, dir.path());
-        let light_trusted =
-            default_enabled_tools("light", &default_power, true, dir.path());
+        let heavy_trusted = default_enabled_tools("heavy", &default_power, true, dir.path());
+        let heavy_untrusted = default_enabled_tools("heavy", &default_power, false, dir.path());
+        let light_trusted = default_enabled_tools("light", &default_power, true, dir.path());
         if cfg!(unix) {
             assert!(heavy_trusted.iter().any(|t| t == "computer_use"));
         }

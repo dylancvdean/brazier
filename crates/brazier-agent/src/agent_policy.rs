@@ -139,8 +139,9 @@ fn decide_computer_use(request: &PolicyRequest<'_>) -> PolicyDecision {
     let profile = SandboxProfile::Workspace;
     if request.permission_mode == AgentPermissionMode::SandboxOnly {
         return PolicyDecision::Deny {
-            reason: "Sandbox-only mode refuses computer use: computer use runs outside the sandbox."
-                .to_owned(),
+            reason:
+                "Sandbox-only mode refuses computer use: computer use runs outside the sandbox."
+                    .to_owned(),
         };
     }
     if request
