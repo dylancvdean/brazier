@@ -1339,6 +1339,21 @@ impl Desktop {
         }
     }
 
+    pub(crate) fn persist_live_sidebar_preferences(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        let mut prefs = self.appearance.clone();
+        if !prefs.is_object() {
+            prefs = serde_json::json!({});
+        }
+        prefs["live_sidebar_width"] = serde_json::json!(self.computer.live.width.as_f32());
+        prefs["live_sidebar_side"] = serde_json::json!(self.computer.live.side.as_str());
+        if settings::appearance::save(&prefs).is_ok() {
+            self.appearance = prefs;
+        }
+    }
+
     fn arm_delete_confirm(&mut self, chat: String, window: &mut Window, cx: &mut Context<Self>) {
         self.delete_confirm.arm(chat);
         self.delete_confirm_focus.focus(window, cx);

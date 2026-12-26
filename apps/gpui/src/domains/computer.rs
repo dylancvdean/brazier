@@ -26,6 +26,7 @@ pub(crate) struct Controls {
     pending_desktop: Option<String>,
     pub(crate) fullscreen: Option<(String, bool)>,
     pub(crate) agent_without_asking: bool,
+    pub(crate) agent_config: chat_hook::AgentComputerConfig,
     pub(crate) auto_approved: std::collections::HashSet<String>,
     pub(crate) auto_loop: bool,
     pub(crate) auto_session: Option<String>,
@@ -41,13 +42,13 @@ pub(crate) struct Controls {
 
 impl Controls {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
-        let agent_without_asking = if cfg!(test) {
-            false
+        let agent_config = if cfg!(test) {
+            chat_hook::AgentComputerConfig::default()
         } else {
             chat_hook::AgentComputerConfig::load(&brazier_protocol::desktop::default_data_dir())
-                .map(|config| config.without_asking)
-                .unwrap_or(false)
+                .unwrap_or_default()
         };
+        let agent_without_asking = agent_config.without_asking;
         Self {
             model: String::new(),
             target: "browser".into(),
@@ -57,6 +58,7 @@ impl Controls {
             adapter: Adapter::Auto,
             fullscreen: None,
             agent_without_asking,
+            agent_config,
             auto_approved: Default::default(),
             auto_loop: true,
             auto_session: None,
@@ -137,11 +139,20 @@ impl Controls {
         &mut self,
         on: bool,
     ) -> anyhow::Result<()> {
-        let config = chat_hook::AgentComputerConfig { without_asking: on };
+        let mut config = self.agent_config.clone();
+        config.without_asking = on;
+        self.set_agent_config(config)
+    }
+
+    pub(crate) fn set_agent_config(
+        &mut self,
+        config: chat_hook::AgentComputerConfig,
+    ) -> anyhow::Result<()> {
         if !cfg!(test) {
             config.save(&brazier_protocol::desktop::default_data_dir())?;
         }
-        self.agent_without_asking = on;
+        self.agent_without_asking = config.without_asking;
+        self.agent_config = config;
         Ok(())
     }
 }

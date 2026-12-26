@@ -50,10 +50,14 @@ struct Scope {
 /// The tool list of the open task, or of the task being set up.
 #[derive(Default)]
 pub(crate) struct AgentTools {
+    pub(crate) heavy: bool,
     pub(crate) catalog: Vec<Value>,
     pub(crate) selected: Vec<String>,
     /// What the task has now, to go back to when a change is refused.
     pub(crate) saved: Vec<String>,
+    /// Enabled Computer Use subcategories (`browser`, `android`, `ios_simulator`, `isolated`).
+    pub(crate) computer_targets: Vec<String>,
+    pub(crate) saved_computer_targets: Vec<String>,
     pub(crate) error: Option<String>,
 }
 
@@ -361,6 +365,25 @@ impl Desktop {
         } else {
             self.panel["session"]["enabled_tools"].as_array().map(|items| items.iter().map(text).collect())
         };
+        let agent_config = self.computer.agent_config.clone();
+        let initial_targets: Vec<String> = if new {
+            self.fields
+                .agent_settings
+                .computer_use_targets
+                .clone()
+                .unwrap_or_else(|| agent_config.ordered_targets())
+        } else {
+            self.panel["session"]["runtime_metadata"]["computer_use_targets"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|items| !items.is_empty())
+                .unwrap_or_else(|| agent_config.ordered_targets())
+        };
         self.agent_editor.content = None;
         self.agent_editor.tools = None;
         if self.picker.is_none() {
@@ -371,30 +394,62 @@ impl Desktop {
         self.agent_request(window, cx, move |api| async move {
                 Ok(async {
                     let catalog = api.list("/api/v1/agent/tools").await?;
-                    let selection = if heavy && selection.is_none() {
-                        let pref = crate::workspace::get(&api, crate::workspace::preferences::AGENT).await?;
+                    let selection = if selection.is_none() {
+                        let pref = crate::workspace::get(&api, crate::workspace::preferences::AGENT)
+                            .await
+                            .unwrap_or(Value::Null);
                         let host_tools = entries(&pref["power_tools"]);
-                        Some(catalog.iter().filter(|tool| tool["opt_in"] != true &&
-                            (tool["power_tool"] != true || host_tools.contains(&tool["name"])))
-                            .map(|tool| text(&tool["name"])).collect())
+                        let sandbox_trusted = pref["sandbox_trusted"] == true;
+                        let cu_enabled = agent_config.enabled_for(
+                            heavy,
+                            sandbox_trusted && host_tools.iter().any(|t| t == "computer_use"),
+                        );
+                        let (visible, mut defaults) = tool_selection(catalog.clone(), None, heavy);
+                        if heavy {
+                            defaults = visible
+                                .iter()
+                                .filter(|tool| {
+                                    let name = text(&tool["name"]);
+                                    if name == "computer_use" {
+                                        cu_enabled
+                                    } else {
+                                        tool["opt_in"] != true
+                                            && (tool["power_tool"] != true
+                                                || host_tools.contains(&tool["name"]))
+                                    }
+                                })
+                                .map(|tool| text(&tool["name"]))
+                                .collect();
+                        } else if cu_enabled
+                            && visible.iter().any(|tool| tool["name"] == "computer_use")
+                            && !defaults.iter().any(|name| name == "computer_use")
+                        {
+                            defaults.push("computer_use".to_owned());
+                        }
+                        Some(defaults)
                     } else {
                         selection
                     };
-                    anyhow::Ok(tool_selection(catalog, selection, heavy))
+                    let (catalog, selected) = tool_selection(catalog, selection, heavy);
+                    anyhow::Ok((catalog, selected, initial_targets))
                 }.await)
             },
-            |view, result, _, _| {
+            move |view, result, _, _| {
                 if view.picker != Some(crate::shell::Picker::AgentTools) {
                     return;
                 }
                 view.agent_editor.tools = Some(match result {
-                    Ok((catalog, selected)) => AgentTools {
+                    Ok((catalog, selected, computer_targets)) => AgentTools {
+                        heavy,
                         catalog,
                         saved: selected.clone(),
                         selected,
+                        saved_computer_targets: computer_targets.clone(),
+                        computer_targets,
                         error: None,
                     },
                     Err(error) => AgentTools {
+                        heavy,
                         error: Some(format!("The tools could not be loaded: {error:#}")),
                         ..Default::default()
                     },
@@ -440,14 +495,19 @@ impl Desktop {
         let pending = self.agent_editor.pending;
         let locked = self.agent_tools_locked();
         let Some(tools) = &mut self.agent_editor.tools else { return };
-        if tools.selected == tools.saved {
+        let tools_changed = tools.selected != tools.saved;
+        let targets_changed = tools.computer_targets != tools.saved_computer_targets;
+        if !tools_changed && !targets_changed {
             return;
         }
         let selected = tools.selected.clone();
+        let targets = tools.computer_targets.clone();
         let id = match &self.page {
             Page::Agents => {
                 tools.saved = selected.clone();
+                tools.saved_computer_targets = targets.clone();
                 self.fields.agent_settings.enabled_tools = Some(selected);
+                self.fields.agent_settings.computer_use_targets = Some(targets);
                 return;
             }
             Page::Agent(id) => id.clone(),
@@ -458,9 +518,13 @@ impl Desktop {
         }
         if locked {
             tools.selected = tools.saved.clone();
+            tools.computer_targets = tools.saved_computer_targets.clone();
             return;
         }
-        let patch = json!({"enabled_tools": &selected});
+        let patch = json!({
+            "enabled_tools": &selected,
+            "computer_use_targets": &targets,
+        });
         self.agent_request(
             window,
             cx,
@@ -475,6 +539,7 @@ impl Desktop {
                         view.panel["session"] = session;
                         if let Some(tools) = &mut view.agent_editor.tools {
                             tools.saved = selected;
+                            tools.saved_computer_targets = targets;
                         }
                         view.save_agent_tools(window, cx);
                     }
@@ -483,6 +548,7 @@ impl Desktop {
                         if view.picker == Some(crate::shell::Picker::AgentTools) {
                             if let Some(tools) = &mut view.agent_editor.tools {
                                 tools.selected = tools.saved.clone();
+                                tools.computer_targets = tools.saved_computer_targets.clone();
                                 tools.error = Some(error);
                             }
                         } else {
@@ -493,6 +559,36 @@ impl Desktop {
                 view.close_agent_tools();
             },
         );
+    }
+
+    pub(crate) fn toggle_agent_computer_target(
+        &mut self,
+        target: &'static str,
+        on: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_tools_locked() {
+            return;
+        }
+        let heavy = self
+            .agent_editor
+            .tools
+            .as_ref()
+            .map(|t| t.heavy)
+            .unwrap_or(self.fields.agent_settings.heavy);
+        let (next_cfg, still_enabled) = self.computer.agent_config.with_target(heavy, target, on);
+        let ordered = next_cfg.ordered_targets();
+        let _ = self.computer.set_agent_config(next_cfg);
+        if let Some(tools) = &mut self.agent_editor.tools {
+            tools.computer_targets = ordered;
+            if !still_enabled {
+                tools.selected.retain(|name| name != "computer_use");
+            }
+            tools.error = None;
+            self.save_agent_tools(window, cx);
+            cx.notify();
+        }
     }
 
     pub(crate) fn agent_tools_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
@@ -562,9 +658,11 @@ impl Desktop {
             body = body.child(tool_group_label(title, cx));
             for (index, tool) in rows {
                 let name = text(&tool["name"]);
+                let is_computer = name == "computer_use";
                 let enabled = tools.selected.contains(&name);
                 let blind = tool["needs_vision"] == true && !vision;
                 let description = if blind { NEEDS_VISION.to_owned() } else { tool_summary(tool) };
+                let heavy = tools.heavy;
                 let toggle = crate::ember::toggle(("agent-tool-toggle", index))
                     .label(tool_label(tool))
                     .checked(enabled)
@@ -577,6 +675,10 @@ impl Desktop {
                     })
                     .on_change(cx.listener(move |view, on: &bool, window, cx| {
                         let on = *on;
+                        if is_computer {
+                            let next_cfg = view.computer.agent_config.with_enabled(heavy, on);
+                            let _ = view.computer.set_agent_config(next_cfg);
+                        }
                         view.change_agent_tools(|selected| {
                             selected.retain(|tool| *tool != name);
                             if on {
@@ -590,6 +692,54 @@ impl Desktop {
                     description,
                     cx,
                 ));
+                if is_computer && enabled {
+                    let local_linux = cfg!(target_os = "linux")
+                        && self.queue_client.as_ref().is_some_and(|c| c.local_control);
+                    let active_targets = tools.computer_targets.clone();
+                    let sub_toggles = [
+                        ("browser", "Browser"),
+                        ("android", "Android"),
+                        ("ios_simulator", "iOS Simulator"),
+                    ]
+                    .into_iter()
+                    .chain(local_linux.then_some(("isolated", "Isolated Desktop")))
+                    .map(|(target, label)| {
+                        crate::ember::toggle(format!("agent-computer-{target}"))
+                            .label(label)
+                            .checked(active_targets.iter().any(|t| t == target))
+                            .disabled(locked)
+                            .on_change(cx.listener(move |view, on: &bool, window, cx| {
+                                view.toggle_agent_computer_target(target, *on, window, cx);
+                            }))
+                    });
+                    body = body.child(
+                        column()
+                            .pl_4()
+                            .pt_1()
+                            .gap(px(space::XS))
+                            .child(row().gap(px(space::MD)).flex_wrap().children(sub_toggles))
+                            .child(
+                                crate::ember::toggle("agent-computer-without-asking")
+                                    .label("Allow without asking")
+                                    .checked(self.computer.agent_without_asking)
+                                    .disabled(locked)
+                                    .on_change(cx.listener(|view, on: &bool, _, cx| {
+                                        if let Err(error) =
+                                            view.computer.set_agent_without_asking(*on)
+                                        {
+                                            view.notice = format!(
+                                                "Could not save computer use preference · {error:#}"
+                                            );
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(hint(
+                                "Simulators are subcategories of Computer Use and are remembered for future tasks.",
+                                cx,
+                            )),
+                    );
+                }
             }
         }
         body

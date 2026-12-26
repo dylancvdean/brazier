@@ -10,6 +10,12 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 use std::{fs, io::ErrorKind, path::{Path, PathBuf}};
 
+/// Targets an agent's `computer_use` tool can control, in display order.
+pub(crate) const AGENT_TARGETS: [&str; 4] = ["browser", "android", "ios_simulator", "isolated"];
+
+/// Default subcategories enabled for agent Computer Use.
+pub(crate) const DEFAULT_AGENT_TARGETS: [&str; 3] = ["browser", "android", "ios_simulator"];
+
 /// Everything a chat can control, in the order it is shown.
 pub(crate) const TARGETS: [&str; 5] = ["browser", "desktop", "isolated", "android", "ios_simulator"];
 
@@ -97,27 +103,112 @@ impl ChatComputerConfig {
 
     pub(crate) fn save(&self, data_dir: &Path) -> Result<()> {
         fs::create_dir_all(data_dir).context("Create Brazier data directory")?;
-        fs::write(
-            data_dir.join("chat-computer.json"),
-            serde_json::to_vec_pretty(&json!({
+        let path = data_dir.join("chat-computer.json");
+        let mut file = tempfile::NamedTempFile::new_in(data_dir)?;
+        serde_json::to_writer_pretty(
+            file.as_file_mut(),
+            &json!({
                 "enabled": self.enabled,
                 "targets": self.targets,
                 "without_asking": self.without_asking,
                 "isolated_desktop": self.isolated_desktop,
-            }))?,
-        )
-        .context("Save Chat Computer Use settings")
+            }),
+        )?;
+        file.as_file().sync_all()?;
+        file.persist(&path).context("Save Chat Computer Use settings")?;
+        Ok(())
     }
 }
 
-/// Local preference mirroring Electron's "Allow without asking" switch for the
-/// agent's `computer_use` tool. Off by default; kept on this computer only.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Persisted local preferences for the agent's `computer_use` tool:
+/// whether Computer Use is enabled in Heavy/Light mode (remembered across
+/// tasks instead of reset every time), which subcategories (Browser, Android,
+/// iOS Simulator, Isolated Desktop) are enabled, and whether actions run
+/// without asking.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AgentComputerConfig {
     pub without_asking: bool,
+    /// Explicit user override for Heavy mode. `None` defaults ON when the host sandbox is trusted.
+    pub heavy_enabled: Option<bool>,
+    /// Explicit user override for Light mode. `None` defaults OFF.
+    pub light_enabled: Option<bool>,
+    /// Enabled subcategories from [`AGENT_TARGETS`]; never empty.
+    pub targets: BTreeSet<String>,
+}
+
+impl Default for AgentComputerConfig {
+    fn default() -> Self {
+        Self {
+            without_asking: false,
+            heavy_enabled: None,
+            light_enabled: None,
+            targets: DEFAULT_AGENT_TARGETS.into_iter().map(str::to_owned).collect(),
+        }
+    }
 }
 
 impl AgentComputerConfig {
+    pub(crate) fn enabled_for(&self, heavy: bool, sandbox_trusted: bool) -> bool {
+        if heavy {
+            self.heavy_enabled.unwrap_or(sandbox_trusted)
+        } else {
+            self.light_enabled.unwrap_or(false)
+        }
+    }
+
+    pub(crate) fn explicit_enabled(&self, heavy: bool) -> Option<bool> {
+        if heavy {
+            self.heavy_enabled
+        } else {
+            self.light_enabled
+        }
+    }
+
+    pub(crate) fn with_enabled(&self, heavy: bool, on: bool) -> Self {
+        let mut next = self.clone();
+        if heavy {
+            next.heavy_enabled = Some(on);
+        } else {
+            next.light_enabled = Some(on);
+        }
+        next
+    }
+
+    /// Turn one subcategory on or off. Turning off the last enabled target
+    /// turns Computer Use off for `heavy` mode while keeping that target for
+    /// when Computer Use is turned back on.
+    pub(crate) fn with_target(&self, heavy: bool, target: &str, on: bool) -> (Self, bool) {
+        let mut next = self.clone();
+        if !AGENT_TARGETS.contains(&target) {
+            return (next, true);
+        }
+        if on {
+            next.targets.insert(target.to_owned());
+            (next, true)
+        } else if next.targets.len() > 1 {
+            next.targets.remove(target);
+            (next, true)
+        } else if next.targets.contains(target) {
+            next = next.with_enabled(heavy, false);
+            (next, false)
+        } else {
+            (next, true)
+        }
+    }
+
+    pub(crate) fn ordered_targets(&self) -> Vec<String> {
+        let ordered: Vec<String> = AGENT_TARGETS
+            .iter()
+            .filter(|target| self.targets.contains(**target))
+            .map(|target| (*target).to_owned())
+            .collect();
+        if ordered.is_empty() {
+            DEFAULT_AGENT_TARGETS.into_iter().map(str::to_owned).collect()
+        } else {
+            ordered
+        }
+    }
+
     pub(crate) fn load(data_dir: &Path) -> Result<Self> {
         let path = data_dir.join("agent-computer.json");
         match fs::read(&path) {
@@ -127,12 +218,28 @@ impl AgentComputerConfig {
                 let fields = value
                     .as_object()
                     .context("Expected Agent Computer Use settings object")?;
-                Ok(Self {
-                    without_asking: fields
-                        .get("without_asking")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                })
+                let mut config = Self::default();
+                if let Some(value) = fields.get("without_asking").and_then(Value::as_bool) {
+                    config.without_asking = value;
+                }
+                if let Some(value) = fields.get("heavy_enabled").and_then(Value::as_bool) {
+                    config.heavy_enabled = Some(value);
+                }
+                if let Some(value) = fields.get("light_enabled").and_then(Value::as_bool) {
+                    config.light_enabled = Some(value);
+                }
+                if let Some(items) = fields.get("targets").and_then(Value::as_array) {
+                    let targets: BTreeSet<String> = items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|target| AGENT_TARGETS.contains(target))
+                        .map(str::to_owned)
+                        .collect();
+                    if !targets.is_empty() {
+                        config.targets = targets;
+                    }
+                }
+                Ok(config)
             }
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error).context("Read Agent Computer Use settings"),
@@ -143,7 +250,15 @@ impl AgentComputerConfig {
         fs::create_dir_all(data_dir).context("Create Brazier data directory")?;
         let path = data_dir.join("agent-computer.json");
         let mut file = tempfile::NamedTempFile::new_in(data_dir)?;
-        serde_json::to_writer(file.as_file_mut(), &json!({"without_asking": self.without_asking}))?;
+        serde_json::to_writer_pretty(
+            file.as_file_mut(),
+            &json!({
+                "without_asking": self.without_asking,
+                "heavy_enabled": self.heavy_enabled,
+                "light_enabled": self.light_enabled,
+                "targets": self.ordered_targets(),
+            }),
+        )?;
         file.as_file().sync_all()?;
         file.persist(&path).context("Save Agent Computer Use settings")?;
         Ok(())
@@ -698,5 +813,47 @@ mod tests {
         );
         let wrong = json!({"function":{"name":"other","arguments":"{}"}});
         assert!(parse_action(&wrong, "browser").is_err());
+    }
+
+    #[test]
+    fn agent_computer_config_remembers_modes_and_subcategories() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let default = AgentComputerConfig::load(dir.path())?;
+        assert!(default.enabled_for(true, true));
+        assert!(!default.enabled_for(true, false));
+        assert!(!default.enabled_for(false, true));
+        assert_eq!(
+            default.ordered_targets(),
+            vec!["browser", "android", "ios_simulator"]
+        );
+
+        let updated = default
+            .with_enabled(true, false)
+            .with_enabled(false, true);
+        let (mut updated, still_on) = updated.with_target(true, "browser", false);
+        assert!(still_on);
+        updated.without_asking = true;
+        updated.save(dir.path())?;
+
+        let loaded = AgentComputerConfig::load(dir.path())?;
+        assert_eq!(loaded, updated);
+        assert!(!loaded.enabled_for(true, true));
+        assert!(loaded.enabled_for(false, false));
+        assert_eq!(loaded.ordered_targets(), vec!["android", "ios_simulator"]);
+
+        // Legacy file with only `without_asking` still loads cleanly.
+        fs::write(
+            dir.path().join("agent-computer.json"),
+            r#"{"without_asking":true}"#,
+        )?;
+        let legacy = AgentComputerConfig::load(dir.path())?;
+        assert!(legacy.without_asking);
+        assert_eq!(legacy.heavy_enabled, None);
+        assert_eq!(legacy.light_enabled, None);
+        assert_eq!(
+            legacy.ordered_targets(),
+            vec!["browser", "android", "ios_simulator"]
+        );
+        Ok(())
     }
 }

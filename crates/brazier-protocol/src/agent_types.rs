@@ -403,6 +403,9 @@ pub struct CreateAgentSession {
     /// must confirm elevation the same way.
     #[serde(default)]
     pub confirm_elevated_permissions: bool,
+    /// Enabled Computer Use subcategories (e.g. `browser`, `android`, `ios_simulator`, `isolated`).
+    #[serde(default)]
+    pub computer_use_targets: Option<Vec<String>>,
 }
 
 /// Stock agent modes the daemon advertises.
@@ -455,6 +458,9 @@ pub struct UpdateAgentSession {
     /// Required when elevating to skip-permissions or host auto-approval.
     #[serde(default)]
     pub confirm_elevated_permissions: Option<bool>,
+    /// Enabled Computer Use subcategories (e.g. `browser`, `android`, `ios_simulator`, `isolated`).
+    #[serde(default)]
+    pub computer_use_targets: Option<Vec<String>>,
 }
 
 /// One persisted transcript entry. The payload is the runtime-neutral message

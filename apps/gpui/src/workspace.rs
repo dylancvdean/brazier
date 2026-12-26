@@ -93,6 +93,8 @@ pub struct AgentSettings {
     pub permission_mode: &'static str,
     pub worktree: Option<bool>,
     pub enabled_tools: Option<Vec<String>>,
+    pub computer_use_enabled: Option<bool>,
+    pub computer_use_targets: Option<Vec<String>>,
 }
 
 impl Default for AgentSettings {
@@ -102,6 +104,8 @@ impl Default for AgentSettings {
             permission_mode: "ask",
             worktree: None,
             enabled_tools: None,
+            computer_use_enabled: None,
+            computer_use_targets: None,
         }
     }
 }

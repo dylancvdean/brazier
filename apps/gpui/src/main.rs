@@ -1511,6 +1511,14 @@ impl Desktop {
             _command_keys: command_keys,
             scroll: ScrollHandle::new(),
         };
+        if let Some(width) = view.appearance["live_sidebar_width"].as_f64() {
+            view.computer.live.width =
+                domains::computer::sidebar::LiveSidebar::clamp_width(px(width as f32));
+        }
+        if let Some(side) = view.appearance["live_sidebar_side"].as_str() {
+            view.computer.live.side =
+                domains::computer::sidebar::LiveSidebarSide::parse(side);
+        }
         cx.observe_window_bounds(window, |view, window, cx| {
             if cfg!(test) {
                 return;
@@ -2112,6 +2120,7 @@ impl Desktop {
         self.chat_tools.clear();
         self.live_segments.clear();
         self.chat_computer_proposal = None;
+        self.computer.live.dismissed_auto = false;
         self.stats.clear();
         self.watching = false;
         self.preview = None;
@@ -5005,11 +5014,14 @@ impl Desktop {
             Event::LiveSessionAttached(host, result) => {
                 self.apply_live_session_attached(host, result, window, cx);
             }
+            Event::LiveAgentSessions(host, sessions) => {
+                self.apply_live_agent_sessions(host, sessions, cx);
+            }
             Event::LiveActionDone(host, session_id, result) => {
-                self.apply_live_action_done(host, session_id, result, cx);
+                self.apply_live_action_done(host, session_id, result, window, cx);
             }
             Event::LiveDeviceOp(host, result) => {
-                self.apply_live_device_op(host, result, cx);
+                self.apply_live_device_op(host, result, window, cx);
             }
             Event::Stats(v) => {
                 self.chat_prefill = None;
@@ -5069,7 +5081,11 @@ impl Desktop {
                 }
                 self.last_agent_session = Some(id.clone());
                 self.fields.agent_settings.enabled_tools = None;
+                self.fields.agent_settings.computer_use_enabled = None;
+                self.fields.agent_settings.computer_use_targets = None;
                 self.fields.agent_settings.worktree = None;
+                self.computer.live.dismissed_auto = false;
+                self.computer.live.agent_sessions.clear();
                 self.page = Page::Agent(id);
                 self.panel =
                     serde_json::json!({"data":[],"runs":[],"approvals":{},"tool_executions":[]});
@@ -6041,6 +6057,7 @@ impl Desktop {
                 }
                 if let Some(id) = agent_page {
                     self.auto_approve_agent_computer(cx);
+                    self.computer.live.dismissed_auto = false;
                     if self.computer.live.open {
                         self.check_agent_live_computer(&id, false, cx);
                     }

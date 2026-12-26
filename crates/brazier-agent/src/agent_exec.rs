@@ -669,11 +669,15 @@ async fn computer_use(
     let Some(computer) = context.computer else {
         anyhow::bail!("computer use is not available here");
     };
-    let outcome = crate::agent_computer::run(
+    let allowed = crate::agent_computer::allowed_targets_from_metadata(
+        context.session.runtime_metadata.as_ref(),
+    );
+    let outcome = crate::agent_computer::run_with_targets(
         computer,
         &context.session.id,
         &context.session.model,
         arguments,
+        &allowed,
     )
     .await?;
     Ok(ToolOutcome {
@@ -4241,6 +4245,7 @@ mod tests {
                         mode,
                         AgentPermissionMode::SkipPermissions
                     ),
+                    computer_use_targets: None,
                 })
                 .await
                 .expect("session");

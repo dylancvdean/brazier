@@ -92,23 +92,26 @@ pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<De
     match view.page {
         Page::Chat => {
             if view.computer.live.open {
-                let remaining = view.workspace_width(window) - view.computer.live.width;
-                if remaining < px(ember::breakpoint::MIN_WORKSPACE) {
-                    return pane.child(view.render_live_sidebar(window, cx).w_full());
-                }
-                pane.child(
-                    row()
-                        .size_full()
-                        .min_h_0()
-                        .child(
-                            column()
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .child(view.conversation(window, cx)),
-                        )
-                        .child(view.render_live_sidebar(window, cx)),
-                )
+                let workspace_w = view.workspace_width(window);
+                let Some(live_w) = view.computer.live.effective_width(workspace_w) else {
+                    return pane.child(view.render_live_sidebar(window, None, cx));
+                };
+                let chat_pane = column()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(view.conversation(window, cx));
+                let sidebar = view.render_live_sidebar(window, Some(live_w), cx);
+                let container = row().size_full().min_h_0();
+                let container = match view.computer.live.side {
+                    crate::domains::computer::sidebar::LiveSidebarSide::Left => {
+                        container.child(sidebar).child(chat_pane)
+                    }
+                    crate::domains::computer::sidebar::LiveSidebarSide::Right => {
+                        container.child(chat_pane).child(sidebar)
+                    }
+                };
+                pane.child(container)
             } else {
                 pane.child(view.conversation(window, cx))
             }
@@ -2649,7 +2652,7 @@ impl Desktop {
                         cx.notify();
                     })))
                 .child(hint(if available {
-                    "Let the model use its own browser, this computer or both. You review its actions in Chat."
+                    "Let the model use a browser, simulators, or this computer. Off by default in Chat and remembered once changed."
                 } else {
                     NEEDS_VISION
                 }, cx))

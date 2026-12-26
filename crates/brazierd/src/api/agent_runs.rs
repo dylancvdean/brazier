@@ -1576,15 +1576,42 @@ impl Runner<'_> {
                 || settings
                     .max_tool_rounds
                     .is_some_and(|limit| rounds >= limit);
+            let computer_targets: Vec<String> = prompt["computer_use_targets"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
             let definitions: Vec<_> = if exhausted {
                 Vec::new()
             } else {
-                prepared_tools.iter().map(|tool| json!({
-                    "type": "function",
-                    "function": {
-                        "name": tool["name"], "description": tool["description"], "parameters": tool["input_schema"],
-                    }
-                })).collect()
+                prepared_tools
+                    .iter()
+                    .map(|tool| {
+                        if tool["name"] == crate::agent_computer::TOOL_NAME {
+                            json!({
+                                "type": "function",
+                                "function": {
+                                    "name": tool["name"],
+                                    "description": crate::agent_computer::description_for_targets(&computer_targets),
+                                    "parameters": crate::agent_computer::schema_for_targets(&computer_targets),
+                                }
+                            })
+                        } else {
+                            json!({
+                                "type": "function",
+                                "function": {
+                                    "name": tool["name"],
+                                    "description": tool["description"],
+                                    "parameters": tool["input_schema"],
+                                }
+                            })
+                        }
+                    })
+                    .collect()
             };
             let mut system_prompt_value = if let Some(child) = &self.delegation {
                 let base = prompt["system_prompt"].as_str().unwrap_or_default();

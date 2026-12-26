@@ -751,6 +751,7 @@ impl Runner<'_> {
                             enabled_tools: Some(tools.to_vec()),
                             confine_to_worktree: false,
                             confirm_elevated_permissions: false,
+                            computer_use_targets: None,
                         },
                         auth.decision_actor_id(),
                         &auth.user_id,

@@ -147,32 +147,41 @@ pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<De
         Page::Agents => {
             let main = view.workspace_scroll(|scroll| scroll.child(view.new_agent(cx)));
             if view.computer.live.open {
-                let remaining = view.workspace_width(window) - view.computer.live.width;
-                if remaining < px(ember::breakpoint::MIN_WORKSPACE) {
-                    return pane.child(view.render_live_sidebar(window, cx).w_full());
-                }
-                pane.child(
-                    row()
-                        .size_full()
-                        .min_h_0()
-                        .child(column().flex_1().min_w_0().h_full().child(main))
-                        .child(view.render_live_sidebar(window, cx)),
-                )
+                let workspace_w = view.workspace_width(window);
+                let Some(live_w) = view.computer.live.effective_width(workspace_w) else {
+                    return pane.child(view.render_live_sidebar(window, None, cx));
+                };
+                let main_col = column().flex_1().min_w_0().h_full().child(main);
+                let sidebar = view.render_live_sidebar(window, Some(live_w), cx);
+                let container = row().size_full().min_h_0();
+                let container = match view.computer.live.side {
+                    crate::domains::computer::sidebar::LiveSidebarSide::Left => {
+                        container.child(sidebar).child(main_col)
+                    }
+                    crate::domains::computer::sidebar::LiveSidebarSide::Right => {
+                        container.child(main_col).child(sidebar)
+                    }
+                };
+                pane.child(container)
             } else {
                 pane.child(main)
             }
         }
         Page::Zots => pane.child(view.workspace_scroll(|scroll| scroll.child(view.zots_workspace(window, cx)))),
         Page::Agent(id) => {
-            let mut width = view.workspace_width(window);
+            let workspace_w = view.workspace_width(window);
+            let mut width = workspace_w;
             let show_live = view.computer.live.open;
             let mut show_team = view.agent_team_open;
-            if show_live {
-                width -= view.computer.live.width;
-                if width < px(ember::breakpoint::MIN_WORKSPACE) {
-                    return pane.child(view.render_live_sidebar(window, cx).w_full());
-                }
-            }
+            let live_w = if show_live {
+                let Some(clamped) = view.computer.live.effective_width(workspace_w) else {
+                    return pane.child(view.render_live_sidebar(window, None, cx));
+                };
+                width -= clamped;
+                Some(clamped)
+            } else {
+                None
+            };
             if show_team {
                 if show_live && width - px(TEAM_WIDTH) < px(ember::breakpoint::MIN_WORKSPACE) {
                     show_team = false;
@@ -207,13 +216,21 @@ pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<De
                         ),
                 )
                 .child(view.agent_composer(cx));
+            let dock_left = show_live
+                && view.computer.live.side
+                    == crate::domains::computer::sidebar::LiveSidebarSide::Left;
             pane.child(
                 row()
                     .size_full()
                     .min_h_0()
+                    .when(dock_left, |r| {
+                        r.child(view.render_live_sidebar(window, live_w, cx))
+                    })
                     .child(chat)
                     .when(show_team, |r| r.child(view.agent_team(cx)))
-                    .when(show_live, |r| r.child(view.render_live_sidebar(window, cx))),
+                    .when(show_live && !dock_left, |r| {
+                        r.child(view.render_live_sidebar(window, live_w, cx))
+                    }),
             )
         }
         _ => unreachable!(),
@@ -3346,11 +3363,19 @@ impl Desktop {
         self.agent_images.clear();
         self.agent_audio.clear();
         self.status.clear();
+        let mut settings = self.fields.agent_settings.clone();
+        settings.computer_use_enabled = self
+            .computer
+            .agent_config
+            .explicit_enabled(settings.heavy);
+        if settings.computer_use_targets.is_none() {
+            settings.computer_use_targets = Some(self.computer.agent_config.ordered_targets());
+        }
         self.start(Job::Work(A::CreateAgent(
             self.model.clone(),
             task,
             self.fields.folder.read(cx).value().trim().to_owned(),
-            self.fields.agent_settings.clone(),
+            settings,
             images,
         )));
         cx.notify()

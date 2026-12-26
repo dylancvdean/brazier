@@ -242,13 +242,39 @@ pub(crate) async fn execute(
             } else {
                 crate::foundation::short_title(&prompt, 64)
             };
-            let body = json!({"title":title,"workspace_path":(!folder.is_empty()).then_some(folder),"model":model,"runtime_id":if settings.heavy{"heavy"}else{"light"},"permission_mode":settings.permission_mode,"confine_to_worktree":worktree,"enabled_tools":settings.enabled_tools});
+            let mut body = json!({"title":title,"workspace_path":(!folder.is_empty()).then_some(folder),"model":model,"runtime_id":if settings.heavy{"heavy"}else{"light"},"permission_mode":settings.permission_mode,"confine_to_worktree":worktree,"enabled_tools":settings.enabled_tools});
+            if let Some(targets) = &settings.computer_use_targets {
+                body["computer_use_targets"] = json!(targets);
+            }
             let created = checked(super::editor::permission_request(api, Method::POST, AGENTS, body)?)
                 .await?
                 .json::<Value>()
                 .await?;
             let id = text(&created["id"]);
             ensure!(!worktree || created["runtime_metadata"]["worktree"].is_object(), "Worktree isolation could not be verified; no run was started.");
+            // Apply remembered per-mode computer_use preference when no explicit
+            // full tool list was sent.
+            if settings.enabled_tools.is_none()
+                && let Some(want_cu) = settings.computer_use_enabled
+                && let Some(mut tools) = created["enabled_tools"]
+                    .as_array()
+                    .map(|items| items.iter().map(text).collect::<Vec<_>>())
+            {
+                let has_cu = tools.iter().any(|t| t == "computer_use");
+                if want_cu != has_cu {
+                    if want_cu {
+                        tools.push("computer_use".to_owned());
+                    } else {
+                        tools.retain(|t| t != "computer_use");
+                    }
+                    let _ = checked(super::editor::session_patch(
+                        &id,
+                        json!({"enabled_tools": tools}),
+                        api,
+                    )?)
+                    .await;
+                }
+            }
             if let Some(path) = git_path.as_deref() {
                 let _ = remember_worktree_preference(&preferences, path, worktree);
             }

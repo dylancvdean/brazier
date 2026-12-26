@@ -1520,10 +1520,13 @@ impl Desktop {
             Computer => {
                 let chat = &self.chat_computer;
                 let desktop_available = self.chat_desktop_available();
+                let agent_cfg = &self.computer.agent_config;
                 let agent_on = self.computer.agent_without_asking;
+                let local_linux = cfg!(target_os = "linux")
+                    && self.queue_client.as_ref().is_some_and(|c| c.local_control);
                 let availability = setting_row(
                     "Use a computer in chat",
-                    Some("Chat models can look at and control what you turn on below."),
+                    Some("Chat models can look at and control what you turn on below. Off by default in Chat and remembered once changed."),
                         crate::ember::toggle("computer-chat-enabled")
                             .accessibility_label("Use a computer in chat")
                             .checked(chat.enabled)
@@ -1551,6 +1554,8 @@ impl Desktop {
                         },
                         desktop_available,
                     ),
+                    ("android", "Android", "Chat can view and control connected Android devices or AVD emulators.", true),
+                    ("ios_simulator", "iOS Simulator", "Chat can view and control booted macOS Xcode iOS Simulators.", true),
                     ("isolated", "Isolated Desktop", "Chat can use the desktop set up below.", true),
                 ]
                 .into_iter()
@@ -1594,12 +1599,40 @@ impl Desktop {
                         cx,
                     )
                 });
+                let agent_targets = [
+                    ("browser", "Browser", "Agent Computer Use can drive a dedicated browser."),
+                    ("android", "Android", "Agent Computer Use can list, boot, and drive Android emulators or ADB devices."),
+                    ("ios_simulator", "iOS Simulator", "Agent Computer Use can list, boot, and drive macOS Xcode iOS Simulators."),
+                    ("isolated", "Isolated Desktop", "Agent Computer Use can launch and drive apps in an isolated Linux desktop."),
+                ]
+                .into_iter()
+                .filter(|(target, ..)| *target != "isolated" || local_linux)
+                .map(|(target, label, detail)| {
+                    setting_row(
+                        label,
+                        Some(detail),
+                        crate::ember::toggle(format!("computer-agent-target-{target}"))
+                            .accessibility_label(format!("Agent Computer Use {label}"))
+                            .checked(agent_cfg.targets.contains(target))
+                            .disabled(self.busy)
+                            .on_change(cx.listener(move |v, on, _, cx| {
+                                let heavy = v.fields.agent_settings.heavy;
+                                let (next, _) = v.computer.agent_config.with_target(heavy, target, *on);
+                                if let Err(error) = v.computer.set_agent_config(next) {
+                                    v.status = format!("Could not save computer use preference · {error:#}");
+                                }
+                                cx.notify();
+                            })),
+                        cx,
+                    )
+                })
+                .collect::<Vec<_>>();
                 body = body
                     .child(self.computer_setup_card(cx))
                     .child(self.computer_permissions_card(cx));
                 body.child(
                     settings_card(cx)
-                        .child(card_heading("Chat and agent computer use"))
+                        .child(card_heading("Chat computer use"))
                         .child(availability)
                         .children(targets)
                         .children(isolated)
@@ -1620,7 +1653,16 @@ impl Desktop {
                                     cx.notify();
                                 })),
                             cx,
+                        )),
+                )
+                .child(
+                    settings_card(cx)
+                        .child(card_heading("Agent computer use"))
+                        .child(caption(
+                            "On by default in Heavy mode when the OS sandbox is trusted, off by default in Light mode. Your choices are remembered across tasks.",
+                            cx,
                         ))
+                        .children(agent_targets)
                         .child(setting_row(
                             "Agents act without asking",
                             Some("Agents can click and type without your approval while Brazier is open."),

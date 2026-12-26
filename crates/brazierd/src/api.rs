@@ -4791,6 +4791,24 @@ struct UpdateAgentPreference {
     /// Absent keeps the stored text, so an older client does not erase it.
     command_rules: Option<String>,
     hooks: Option<String>,
+    #[serde(default)]
+    computer_use_targets: Option<Vec<String>>,
+}
+
+fn sandbox_is_trusted(state: &AppState) -> bool {
+    let caps = state.agent_broker.capabilities();
+    caps.isolated && caps.sandboxed_execution
+}
+
+async fn load_computer_use_targets_preference(state: &AppState) -> ApiResult<Vec<String>> {
+    let stored = state
+        .db
+        .application_preference(AGENT_PREFERENCE_KEY)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(crate::agent_computer::allowed_targets_from_metadata(
+        stored.as_ref(),
+    ))
 }
 
 async fn load_default_agent_runtime_id(state: &AppState) -> ApiResult<String> {
@@ -4813,6 +4831,7 @@ async fn load_enabled_power_tools(state: &AppState) -> ApiResult<Vec<String>> {
     let default = || {
         crate::agent_tools::DEFAULT_POWER_TOOLS
             .iter()
+            .filter(|name| cfg!(unix) || **name != crate::agent_computer::TOOL_NAME)
             .map(|name| (*name).to_owned())
             .collect()
     };
@@ -4828,11 +4847,13 @@ async fn load_enabled_power_tools(state: &AppState) -> ApiResult<Vec<String>> {
         .collect();
     // Every power tool used to be on by default, and saving any agent setting
     // stored that list. Without a version it says nothing about the user.
-    let old_default = stored
+    let version = stored
         .as_ref()
-        .is_some_and(|value| value["power_tools_version"].is_null())
+        .and_then(|value| value["power_tools_version"].as_u64());
+    let old_default = version.is_none()
         && crate::agent_tools::POWER_TOOLS
             .iter()
+            .filter(|name| **name != crate::agent_computer::TOOL_NAME)
             .all(|name| names.iter().any(|saved| saved == name));
     Ok(if old_default { default() } else { names })
 }
@@ -4868,11 +4889,14 @@ async fn agent_preference(State(state): State<AppState>) -> ApiResult<Json<Value
         .map(present_agent_runtime_id)
         .unwrap_or_else(|| crate::agent_types::DEFAULT_AGENT_RUNTIME_ID.to_owned());
     let power_tools = load_enabled_power_tools(&state).await?;
+    let computer_use_targets = load_computer_use_targets_preference(&state).await?;
     Ok(Json(json!({
         "default_runtime_id": default_runtime_id,
         "default_agent_prompt": agent_prompt_default(stored.as_ref()),
         "factory_agent_prompt": crate::agent_tools::DEFAULT_SYSTEM_PROMPT_TEMPLATE,
         "power_tools": power_tools,
+        "computer_use_targets": computer_use_targets,
+        "sandbox_trusted": sandbox_is_trusted(&state),
         "command_rules": stored.as_ref().and_then(|value| value["command_rules"].as_str()).unwrap_or_default(),
         "hooks": stored.as_ref().and_then(|value| value["hooks"].as_str()).unwrap_or_default(),
     })))
@@ -4944,6 +4968,20 @@ async fn update_agent_preference(
     let custom = (!prompt.trim().is_empty()
         && prompt != crate::agent_tools::DEFAULT_SYSTEM_PROMPT_TEMPLATE)
         .then_some(prompt);
+    let computer_use_targets = match preference.computer_use_targets {
+        Some(targets) => {
+            let cleaned = crate::agent_computer::sanitize_targets(&targets);
+            if cleaned.is_empty() {
+                crate::agent_computer::DEFAULT_TARGETS
+                    .iter()
+                    .map(|t| (*t).to_owned())
+                    .collect()
+            } else {
+                cleaned
+            }
+        }
+        None => crate::agent_computer::allowed_targets_from_metadata(Some(&stored)),
+    };
     state
         .db
         .set_application_preference(
@@ -4951,7 +4989,8 @@ async fn update_agent_preference(
             &json!({
                 "default_runtime_id": runtime_id,
                 "power_tools": power_tools,
-                "power_tools_version": 2,
+                "power_tools_version": 3,
+                "computer_use_targets": computer_use_targets,
                 "default_agent_prompt": custom,
                 "command_rules": command_rules,
                 "hooks": hooks,
@@ -4959,9 +4998,11 @@ async fn update_agent_preference(
         )
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(
-        json!({ "default_runtime_id": runtime_id, "power_tools": power_tools }),
-    ))
+    Ok(Json(json!({
+        "default_runtime_id": runtime_id,
+        "power_tools": power_tools,
+        "computer_use_targets": computer_use_targets,
+    })))
 }
 
 fn agent_runtime_catalog() -> Vec<Value> {
@@ -13958,32 +13999,43 @@ fn is_light_mode_tool(name: &str) -> bool {
 }
 
 /// The tool names a session gets by default for a given mode. `light` is the
-/// standard core (pi's tools, `request_permission`, `ask_user` and `spawn_subagent`).
-/// `heavy` is a superset: the same core, every other Brazier tool, and the
-/// power tools the operator enabled.
+/// standard core (pi's tools, `request_permission`, `ask_user` and `spawn_subagent`),
+/// with `computer_use` off by default. `heavy` is a superset: the same core, every
+/// other Brazier tool, and the enabled power tools — including `computer_use` (with
+/// browser + simulators) on by default whenever the host sandbox is trusted.
 fn default_enabled_tools(
     runtime_id: &str,
     enabled_power_tools: &[String],
+    sandbox_trusted: bool,
     data_dir: &std::path::Path,
 ) -> Vec<String> {
-    let available: Vec<String> = agent_tool_names(data_dir)
-        .into_iter()
-        .filter(|name| !crate::agent_tools::OPT_IN_TOOLS.contains(&name.as_str()))
-        .collect();
+    let available: Vec<String> = agent_tool_names(data_dir);
     if runtime_id != crate::agent_types::AGENT_RUNTIME_HEAVY {
         return available
             .into_iter()
-            .filter(|name| is_light_mode_tool(name))
+            .filter(|name| {
+                !crate::agent_tools::OPT_IN_TOOLS.contains(&name.as_str())
+                    && is_light_mode_tool(name)
+            })
             .collect();
     }
     let power: std::collections::HashSet<String> =
         crate::agent_tools::power_tool_names().into_iter().collect();
     let mut tools: Vec<String> = available
-        .into_iter()
-        .filter(|name| !power.contains(name))
+        .iter()
+        .filter(|name| {
+            !power.contains(*name) && !crate::agent_tools::OPT_IN_TOOLS.contains(&name.as_str())
+        })
+        .cloned()
         .collect();
     for name in enabled_power_tools {
-        if power.contains(name) && !tools.contains(name) {
+        if name == crate::agent_computer::TOOL_NAME && !sandbox_trusted {
+            continue;
+        }
+        if power.contains(name)
+            && available.iter().any(|candidate| candidate == name)
+            && !tools.contains(name)
+        {
             tools.push(name.clone());
         }
     }
@@ -14121,9 +14173,13 @@ async fn create_agent_session(
         client_is_loopback(&client),
     )?;
     // The mode decides the default tool set: `light` gets the base tools,
-    // `heavy` adds the power tools the operator enabled in Manage → Agent.
+    // `heavy` adds the power tools the operator enabled in Manage → Agent
+    // (including `computer_use` when the host sandbox is trusted).
     // An explicit per-session list still wins, but must respect the mode.
     let enabled_power_tools = load_enabled_power_tools(&state).await?;
+    let sandbox_trusted = sandbox_is_trusted(&state)
+        && request.permission_mode != Some(crate::agent_types::AgentPermissionMode::SandboxOnly);
+    let requested_computer_targets = request.computer_use_targets.take();
     match request.enabled_tools.as_deref() {
         Some(enabled) => {
             validate_agent_tools_for_runtime(&runtime_id, enabled, &[], &state.data_dir)?
@@ -14132,14 +14188,42 @@ async fn create_agent_session(
             request.enabled_tools = Some(default_enabled_tools(
                 &runtime_id,
                 &enabled_power_tools,
+                sandbox_trusted,
                 &state.data_dir,
             ));
         }
     }
+    let default_computer_targets = load_computer_use_targets_preference(&state).await?;
+    let computer_targets = match requested_computer_targets {
+        Some(raw) => {
+            let cleaned = crate::agent_computer::sanitize_targets(&raw);
+            if cleaned.is_empty() {
+                default_computer_targets
+            } else {
+                cleaned
+            }
+        }
+        None => default_computer_targets,
+    };
     request.runtime_id = Some(runtime_id);
     let mut session = state
         .db
         .create_agent_session_owned(request, auth.decision_actor_id(), &auth.user_id)
+        .await
+        .map_err(ApiError::internal)?;
+    let metadata = crate::agent_computer::metadata_with_targets(
+        session.runtime_metadata.clone(),
+        &computer_targets,
+    );
+    session = state
+        .db
+        .update_agent_session(
+            &session.id,
+            crate::agent_types::UpdateAgentSession {
+                runtime_metadata: Some(metadata),
+                ..Default::default()
+            },
+        )
         .await
         .map_err(ApiError::internal)?;
     if confine {
@@ -14321,6 +14405,7 @@ async fn patch_agent_session(
     let confine = update.confine_to_worktree.take();
     let discard_unapplied = update.discard_unapplied.take().unwrap_or(false);
     let confirm_elevated = update.confirm_elevated_permissions.take().unwrap_or(false);
+    let computer_use_targets = update.computer_use_targets.take();
     let has_other_updates = update.title.is_some()
         || update.workspace_path.is_some()
         || update.model.is_some()
@@ -14329,7 +14414,8 @@ async fn patch_agent_session(
         || update.enabled_tools.is_some()
         || update.last_run_status.is_some()
         || update.compaction.is_some()
-        || update.runtime_metadata.is_some();
+        || update.runtime_metadata.is_some()
+        || computer_use_targets.is_some();
     if confine.is_some() && has_other_updates {
         return Err(ApiError::bad_request(
             "worktree confinement must be changed in a separate request",
@@ -14359,6 +14445,13 @@ async fn patch_agent_session(
         ));
     }
     let existing = authorized;
+    if let Some(targets) = computer_use_targets {
+        let base = update
+            .runtime_metadata
+            .take()
+            .or_else(|| existing.runtime_metadata.clone());
+        update.runtime_metadata = Some(crate::agent_computer::metadata_with_targets(base, &targets));
+    }
     if let Some(enabled) = update.enabled_tools.as_deref() {
         validate_agent_tools_for_runtime(
             &existing.runtime_id,
@@ -14714,7 +14807,14 @@ async fn agent_system_prompt(
                 }
                 _ => Vec::new(),
             };
-            default_enabled_tools(&session.runtime_id, &enabled_power_tools, &state.data_dir)
+            default_enabled_tools(
+                &session.runtime_id,
+                &enabled_power_tools,
+                sandbox_is_trusted(&state)
+                    && session.permission_mode
+                        != crate::agent_types::AgentPermissionMode::SandboxOnly,
+                &state.data_dir,
+            )
         }
     };
     let controls = crate::agent_tools::SUBAGENT_CONTROLS;
@@ -14750,9 +14850,12 @@ async fn agent_system_prompt(
         crate::agent_tools::add_global_context(&mut components, &state.data_dir);
     }
     let prompt = crate::agent_tools::render_system_prompt(&template, &components);
+    let computer_use_targets =
+        crate::agent_computer::allowed_targets_from_metadata(session.runtime_metadata.as_ref());
     Ok(Json(json!({
         "system_prompt": prompt,
         "tools": names,
+        "computer_use_targets": computer_use_targets,
         "customized": customized,
     })))
 }
@@ -22997,15 +23100,19 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(initial["default_runtime_id"], "light");
         // Nothing configured yet: Heavy mode starts with a small set.
-        let small = json!(crate::agent_tools::DEFAULT_POWER_TOOLS);
-        assert_eq!(initial["power_tools"], small);
+        let small: Vec<Value> = crate::agent_tools::DEFAULT_POWER_TOOLS
+            .iter()
+            .filter(|name| cfg!(unix) || **name != crate::agent_computer::TOOL_NAME)
+            .map(|name| json!(name))
+            .collect();
+        assert_eq!(initial["power_tools"], json!(small));
         // The old default, stored along with some other setting, is not a choice.
         let old = json!({"power_tools": crate::agent_tools::POWER_TOOLS});
         db.set_application_preference(AGENT_PREFERENCE_KEY, &old)
             .await
             .unwrap();
         let (_, saved) = get_request(&app, "/api/v1/preferences/agent").await;
-        assert_eq!(saved["power_tools"], small);
+        assert_eq!(saved["power_tools"], json!(small));
         // The same list is one when the user saves it now.
         let mut every = crate::agent_tools::power_tool_names();
         every.sort();
@@ -23068,6 +23175,114 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{session}");
+    }
+
+    #[tokio::test]
+    async fn computer_use_defaults_on_in_heavy_with_trusted_sandbox_and_remembers_subcategories() {
+        let dir = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let trusted = sandbox_is_trusted(&state);
+        let app = router(state);
+
+        // Pure helper verifies trusted vs untrusted sandbox gating directly.
+        let default_power: Vec<String> = crate::agent_tools::DEFAULT_POWER_TOOLS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let heavy_trusted =
+            default_enabled_tools("heavy", &default_power, true, dir.path());
+        let heavy_untrusted =
+            default_enabled_tools("heavy", &default_power, false, dir.path());
+        let light_trusted =
+            default_enabled_tools("light", &default_power, true, dir.path());
+        if cfg!(unix) {
+            assert!(heavy_trusted.iter().any(|t| t == "computer_use"));
+        }
+        assert!(!heavy_untrusted.iter().any(|t| t == "computer_use"));
+        assert!(!light_trusted.iter().any(|t| t == "computer_use"));
+
+        // Fresh Heavy session gets computer_use iff Unix + trusted sandbox.
+        let (_, heavy) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "workspace_path": workspace.path().display().to_string(),
+                "model": "gguf:test",
+                "runtime_id": "heavy"
+            }),
+        )
+        .await;
+        let heavy_tools = heavy["enabled_tools"].as_array().unwrap();
+        assert_eq!(
+            heavy_tools.iter().any(|t| t == "computer_use"),
+            cfg!(unix) && trusted
+        );
+        assert_eq!(
+            heavy["runtime_metadata"]["computer_use_targets"],
+            json!(["browser", "android", "ios_simulator"])
+        );
+
+        // Fresh Light session keeps computer_use off by default.
+        let (_, light) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "workspace_path": workspace.path().display().to_string(),
+                "model": "gguf:test",
+                "runtime_id": "light"
+            }),
+        )
+        .await;
+        let light_tools = light["enabled_tools"].as_array().unwrap();
+        assert!(!light_tools.iter().any(|t| t == "computer_use"));
+
+        // Patching subcategories updates session metadata cleanly.
+        let heavy_id = heavy["id"].as_str().unwrap();
+        let (status, patched) = json_request(
+            &app,
+            "PATCH",
+            &format!("/api/v1/agent/sessions/{heavy_id}"),
+            json!({ "computer_use_targets": ["android", "ios_simulator"] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{patched}");
+        assert_eq!(
+            patched["runtime_metadata"]["computer_use_targets"],
+            json!(["android", "ios_simulator"])
+        );
+
+        // Saved agent preference computer_use_targets flows into new sessions.
+        let (status, pref) = json_request(
+            &app,
+            "PUT",
+            "/api/v1/preferences/agent",
+            json!({
+                "default_runtime_id": "heavy",
+                "power_tools": ["computer_use", "web_search"],
+                "computer_use_targets": ["ios_simulator"]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{pref}");
+        assert_eq!(pref["computer_use_targets"], json!(["ios_simulator"]));
+        let (_, heavy2) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "workspace_path": workspace.path().display().to_string(),
+                "model": "gguf:test",
+                "runtime_id": "heavy"
+            }),
+        )
+        .await;
+        assert_eq!(
+            heavy2["runtime_metadata"]["computer_use_targets"],
+            json!(["ios_simulator"])
+        );
     }
 
     #[tokio::test]

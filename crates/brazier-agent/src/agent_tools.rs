@@ -27,8 +27,8 @@ pub fn definitions_with(flag: &PackFlag) -> Value {
         .into_iter()
         // Legacy names stay executable but are never offered to a model.
         .filter(|(name, ..)| flag.allows_tool(name) && !is_legacy_tool_name(name))
-        // The browser `computer_use` drives is not available on Windows.
-        .filter(|(name, ..)| cfg!(unix) || !OPT_IN_TOOLS.contains(name))
+        // Computer Use is not available on Windows.
+        .filter(|(name, ..)| cfg!(unix) || *name != crate::agent_computer::TOOL_NAME)
         .map(|(name, description, schema)| {
             let spec = tool_spec(name).expect("every definition has a policy spec");
             json!({
@@ -53,10 +53,16 @@ pub fn definitions_with(flag: &PackFlag) -> Value {
                 "power_tool": POWER_TOOLS.contains(&name) || EXTRA_TOOLS.contains(&name),
                 // The pi-shaped core.
                 "pi_tool": PI_TOOLS.contains(&name),
-                // Offered in Light mode. Everything else needs Heavy mode.
+                // Offered in Light mode (computer_use stays off by default in Light).
                 "light_tool": LIGHT_TOOLS.contains(&name),
-                // Never on by default; the user enables it per session.
+                // Off by default in Light; on by default in Heavy when the sandbox is trusted.
                 "opt_in": OPT_IN_TOOLS.contains(&name),
+                // Subcategories of Computer Use (browser, android, ios_simulator, isolated).
+                "subcategories": if name == crate::agent_computer::TOOL_NAME {
+                    json!(crate::agent_computer::TARGETS)
+                } else {
+                    Value::Null
+                },
                 // Returns screenshots, so only a model with image input can use it.
                 "needs_vision": name == crate::agent_computer::TOOL_NAME,
             })
@@ -256,7 +262,7 @@ pub fn prompt_snippet(name: &str) -> Option<&'static str> {
         "web_search" => "Search the web",
         "web_fetch" => "Fetch a URL as text",
         "lsp_diagnostics" => "Get language-server diagnostics for a file",
-        "computer_use" => "See and control a web browser, one action at a time",
+        "computer_use" => "See and control a web browser, Android emulator/device, iOS Simulator, or isolated desktop (including listing and booting simulators)",
         _ => return None,
     })
 }
@@ -1162,10 +1168,12 @@ fn brazier_definitions() -> Vec<RawDefinition> {
     ]
 }
 
-/// Tools a session has only after the user turns them on, in either mode.
+/// Tools that stay off by default in Light mode (Heavy enables `computer_use`
+/// by default whenever the host sandbox is trusted).
 pub const OPT_IN_TOOLS: &[&str] = &[crate::agent_computer::TOOL_NAME];
 
-/// Names of the optional "Heavy" mode tools. Light mode never exposes them.
+/// Names of the optional "Heavy" mode tools. Light mode never exposes them
+/// (except `computer_use`, which Light keeps opt-in).
 pub const POWER_TOOLS: &[&str] = &[
     "fs_read_many",
     "fs_tree",
@@ -1189,6 +1197,7 @@ pub const POWER_TOOLS: &[&str] = &[
     "web_search",
     "web_fetch",
     "lsp_diagnostics",
+    "computer_use",
 ];
 
 /// Heavy tools that stay in the sandbox and do what `bash` and `read` also do.
@@ -1210,6 +1219,7 @@ pub const DEFAULT_POWER_TOOLS: &[&str] = &[
     "web_search",
     "web_fetch",
     "lsp_diagnostics",
+    "computer_use",
 ];
 
 /// Names of every optional Heavy tool.

@@ -1191,6 +1191,7 @@ mod tests {
             enabled_tools: None,
             confine_to_worktree: false,
             confirm_elevated_permissions: false,
+            computer_use_targets: None,
         }
     }
 

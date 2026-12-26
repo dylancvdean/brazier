@@ -22,17 +22,51 @@ use std::{
 pub(crate) const LIVE_SIDEBAR_MIN: Pixels = px(320.);
 pub(crate) const LIVE_SIDEBAR_IDEAL: Pixels = px(420.);
 pub(crate) const LIVE_SIDEBAR_MAX: Pixels = px(680.);
+const LIVE_SIDEBAR_KEY_STEP: f32 = 20.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum LiveSidebarSide {
+    #[default]
+    Right,
+    Left,
+}
+
+impl LiveSidebarSide {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Right => "right",
+            Self::Left => "left",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "left" => Self::Left,
+            _ => Self::Right,
+        }
+    }
+
+    pub(crate) fn flipped(self) -> Self {
+        match self {
+            Self::Right => Self::Left,
+            Self::Left => Self::Right,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct LiveSidebarDrag;
 
 pub(crate) struct LiveSidebar {
     pub(crate) open: bool,
+    pub(crate) open_generation: u64,
     pub(crate) dismissed_auto: bool,
     pub(crate) width: Pixels,
+    pub(crate) side: LiveSidebarSide,
     pub(crate) target: String,
     pub(crate) session_id: Option<String>,
     pub(crate) session_meta: Value,
+    pub(crate) agent_sessions: Vec<Value>,
     pub(crate) device_id: Option<String>,
     pub(crate) devices: Value,
     pub(crate) loading: bool,
@@ -48,11 +82,14 @@ impl LiveSidebar {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
         Self {
             open: false,
+            open_generation: 0,
             dismissed_auto: false,
             width: LIVE_SIDEBAR_IDEAL,
+            side: LiveSidebarSide::Right,
             target: "browser".into(),
             session_id: None,
             session_meta: Value::Null,
+            agent_sessions: Vec::new(),
             device_id: None,
             devices: Value::Null,
             loading: false,
@@ -68,6 +105,7 @@ impl LiveSidebar {
     pub(crate) fn reset_for_host(&mut self) {
         self.session_id = None;
         self.session_meta = Value::Null;
+        self.agent_sessions.clear();
         self.device_id = None;
         self.devices = Value::Null;
         self.loading = false;
@@ -79,6 +117,31 @@ impl LiveSidebar {
 
     pub(crate) fn clamp_width(width: Pixels) -> Pixels {
         width.clamp(LIVE_SIDEBAR_MIN, LIVE_SIDEBAR_MAX)
+    }
+
+    /// Maximum side-by-side width that still preserves [`ember::breakpoint::MIN_WORKSPACE`]
+    /// for chat/agent content.
+    pub(crate) fn max_width_for_workspace(workspace_width: Pixels) -> Pixels {
+        (workspace_width - px(ember::breakpoint::MIN_WORKSPACE))
+            .min(LIVE_SIDEBAR_MAX)
+            .max(LIVE_SIDEBAR_MIN)
+    }
+
+    /// Rendered width when docked beside chat, or `None` when the window itself
+    /// is too narrow to fit both side by side even at [`LIVE_SIDEBAR_MIN`].
+    pub(crate) fn effective_width(&self, workspace_width: Pixels) -> Option<Pixels> {
+        let available = workspace_width - px(ember::breakpoint::MIN_WORKSPACE);
+        if available < LIVE_SIDEBAR_MIN {
+            return None;
+        }
+        Some(self.width.clamp(LIVE_SIDEBAR_MIN, available.min(LIVE_SIDEBAR_MAX)))
+    }
+
+    pub(crate) fn mark_opened(&mut self) {
+        if !self.open {
+            self.open = true;
+            self.open_generation = self.open_generation.wrapping_add(1);
+        }
     }
 
     pub(crate) fn is_active(&self) -> bool {
@@ -151,7 +214,7 @@ impl Desktop {
             cx.notify();
             return;
         }
-        self.computer.live.open = true;
+        self.computer.live.mark_opened();
         self.computer.live.dismissed_auto = false;
         self.computer.live.error = None;
         let placeholder = address_placeholder(&self.computer.live.target);
@@ -293,7 +356,7 @@ impl Desktop {
             return;
         };
         if auto_open && !self.computer.live.dismissed_auto {
-            self.computer.live.open = true;
+            self.computer.live.mark_opened();
         }
         let api = client.api();
         let events = self.events_tx.clone();
@@ -339,7 +402,7 @@ impl Desktop {
         let host = self.connection_generation;
         let agent_id = agent_session_id.to_owned();
         if auto_open && !self.computer.live.dismissed_auto {
-            self.computer.live.open = true;
+            self.computer.live.mark_opened();
         }
         client.runtime().spawn(async move {
             let Ok(seg) = segment(&agent_id) else {
@@ -349,11 +412,9 @@ impl Desktop {
             else {
                 return;
             };
-            let Some(latest) = resp["sessions"]
-                .as_array()
-                .and_then(|arr| arr.first())
-                .cloned()
-            else {
+            let list = resp["sessions"].as_array().cloned().unwrap_or_default();
+            let _ = events.unbounded_send(Event::LiveAgentSessions(host, list.clone()));
+            let Some(latest) = list.into_iter().next() else {
                 return;
             };
             if let Some(id) = latest["id"].as_str()
@@ -472,7 +533,7 @@ impl Desktop {
         self.computer.live.booting = Some(id.clone());
         self.computer.live.error = None;
         client.runtime().spawn(async move {
-            let outcome: anyhow::Result<String> = async {
+            let outcome: anyhow::Result<(String, Option<(String, String)>)> = async {
                 let resp: Value = checked(
                     api.request(Method::POST, "/api/v1/computer/devices/boot")
                         .json(&json!({
@@ -484,11 +545,19 @@ impl Desktop {
                 .await?
                 .json()
                 .await?;
-                let label = resp["device"]["serial"]
+                let resolved_id = resp["device"]["serial"]
                     .as_str()
-                    .or_else(|| resp["device"]["name"].as_str())
-                    .unwrap_or(&id_clone);
-                Ok(format!("Booted {label}"))
+                    .or_else(|| resp["device"]["udid"].as_str())
+                    .unwrap_or(&id_clone)
+                    .to_owned();
+                let label = resp["device"]["name"]
+                    .as_str()
+                    .or_else(|| resp["device"]["model"].as_str())
+                    .unwrap_or(&resolved_id);
+                Ok((
+                    format!("Booted {label}"),
+                    Some((target_owned, resolved_id)),
+                ))
             }
             .await;
             let _ = events.unbounded_send(Event::LiveDeviceOp(host, outcome));
@@ -522,7 +591,7 @@ impl Desktop {
             self.sync_computer_stream(cx);
         }
         runtime.spawn(async move {
-            let outcome: anyhow::Result<String> = async {
+            let outcome: anyhow::Result<(String, Option<(String, String)>)> = async {
                 checked(
                     api.request(Method::POST, "/api/v1/computer/devices/shutdown")
                         .json(&json!({
@@ -531,7 +600,7 @@ impl Desktop {
                         })),
                 )
                 .await?;
-                Ok(format!("Stopped {id_clone}"))
+                Ok((format!("Stopped {id_clone}"), None))
             }
             .await;
             let _ = events.unbounded_send(Event::LiveDeviceOp(host, outcome));
@@ -554,14 +623,14 @@ impl Desktop {
         let events = self.events_tx.clone();
         let host = self.connection_generation;
         runtime.spawn(async move {
-            let outcome: anyhow::Result<String> = async {
+            let outcome: anyhow::Result<(String, Option<(String, String)>)> = async {
                 let seg = segment(&session_id)?;
                 checked(
                     api.request(Method::POST, &format!("{COMPUTER}/{seg}/stop"))
                         .json(&json!({})),
                 )
                 .await?;
-                Ok("Stopped live session".to_owned())
+                Ok(("Stopped live session".to_owned(), None))
             }
             .await;
             let _ = events.unbounded_send(Event::LiveDeviceOp(host, outcome));
@@ -624,6 +693,17 @@ impl Desktop {
                     self.computer.live.device_id = Some(dev.to_owned());
                 }
                 self.computer.live.session_id = Some(id);
+                if let Some(url) = session["url"]
+                    .as_str()
+                    .filter(|u| !u.is_empty() && *u != "about:blank")
+                    && !self.computer.live.address.read(cx).focus_handle(cx).is_focused(window)
+                {
+                    let url = url.to_owned();
+                    self.computer
+                        .live
+                        .address
+                        .update(cx, |field, cx| field.set_value(url, window, cx));
+                }
                 self.computer.live.session_meta = session;
                 self.computer.live.error = None;
                 self.sync_computer_stream(cx);
@@ -635,11 +715,25 @@ impl Desktop {
         cx.notify();
     }
 
+    pub(crate) fn apply_live_agent_sessions(
+        &mut self,
+        host: u64,
+        sessions: Vec<Value>,
+        cx: &mut Context<Self>,
+    ) {
+        if host != self.connection_generation {
+            return;
+        }
+        self.computer.live.agent_sessions = sessions;
+        cx.notify();
+    }
+
     pub(crate) fn apply_live_action_done(
         &mut self,
         host: u64,
         session_id: String,
         result: anyhow::Result<Value>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if host != self.connection_generation {
@@ -654,6 +748,21 @@ impl Desktop {
                     && !url.is_empty()
                 {
                     self.computer.live.session_meta["url"] = json!(url);
+                    if url != "about:blank"
+                        && !self
+                            .computer
+                            .live
+                            .address
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window)
+                    {
+                        let url = url.to_owned();
+                        self.computer
+                            .live
+                            .address
+                            .update(cx, |field, cx| field.set_value(url, window, cx));
+                    }
                 }
                 if res["viewport"].is_object() {
                     self.computer.live.session_meta["viewport"] = res["viewport"].clone();
@@ -676,7 +785,8 @@ impl Desktop {
     pub(crate) fn apply_live_device_op(
         &mut self,
         host: u64,
-        result: anyhow::Result<String>,
+        result: anyhow::Result<(String, Option<(String, String)>)>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if host != self.connection_generation {
@@ -684,10 +794,22 @@ impl Desktop {
         }
         self.computer.live.booting = None;
         match result {
-            Ok(msg) => {
+            Ok((msg, booted)) => {
                 self.computer.live.error = None;
                 self.notice = msg;
                 self.refresh_live_devices(cx);
+                if let Some((target, device_id)) = booted {
+                    if self.computer.live.target != target {
+                        self.computer.live.target = target.clone();
+                        let placeholder = address_placeholder(&target);
+                        self.computer.live.address =
+                            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+                    }
+                    self.computer.live.device_id = Some(device_id);
+                    if self.computer.live.open && !self.computer.live.loading {
+                        self.start_live_session(cx);
+                    }
+                }
                 if self.page == Page::Computer && !self.busy {
                     self.start(crate::session::Job::Work(A::Visit(Page::Computer)));
                 }
@@ -699,7 +821,12 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(crate) fn render_live_sidebar(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
+    pub(crate) fn render_live_sidebar(
+        &self,
+        window: &Window,
+        docked_width: Option<Pixels>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let live = &self.computer.live;
         let target = live.target.as_str();
         let attached_id = live.session_id.clone();
@@ -785,6 +912,21 @@ impl Desktop {
                                     v.start(crate::session::Job::Work(A::Visit(Page::Steps(
                                         sid.clone(),
                                     ))));
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(docked_width.is_some(), |r| {
+                        let (dock_icon, dock_tip) = match live.side {
+                            LiveSidebarSide::Right => (Glyph::PanelLeftOpen, "Dock Live View on left"),
+                            LiveSidebarSide::Left => (Glyph::PanelRightOpen, "Dock Live View on right"),
+                        };
+                        r.child(
+                            icon_button("live-sidebar-dock", dock_icon, dock_tip)
+                                .ghost()
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.computer.live.side = v.computer.live.side.flipped();
+                                    v.persist_live_sidebar_preferences();
                                     cx.notify();
                                 })),
                         )
@@ -981,7 +1123,7 @@ impl Desktop {
                     ));
                 } else {
                     let mut chips = row().flex_wrap().gap(px(space::XS));
-                    for (i, sim) in ios_devices.iter().take(8).enumerate() {
+                    for (i, sim) in ios_devices.iter().enumerate() {
                         let udid = text(&sim["udid"]);
                         let name = text(&sim["name"]);
                         let runtime = text(&sim["runtime"]);
@@ -1460,16 +1602,90 @@ impl Desktop {
         };
 
         let _ = window;
-        let width = live.width;
-        let handle = resize_handle("live-sidebar-resize", Axis::Horizontal)
-            .inside(HandleEdge::Leading)
-            .on_drag(LiveSidebarDrag, |_, _, _, cx| cx.new(|_| EmptyView))
-            .on_click(cx.listener(|v, event: &ClickEvent, _, cx| {
-                if event.click_count() == 2 {
-                    v.computer.live.width = LIVE_SIDEBAR_IDEAL;
+        let side = live.side;
+        let full_width = docked_width.is_none();
+        let width = docked_width.unwrap_or(live.width);
+        let handle_edge = match side {
+            LiveSidebarSide::Right => HandleEdge::Leading,
+            LiveSidebarSide::Left => HandleEdge::Trailing,
+        };
+        let handle = (!full_width).then(|| {
+            resize_handle("live-sidebar-resize", Axis::Horizontal)
+                .inside(handle_edge)
+                .role(Role::Slider)
+                .aria_label("Resize Live Device & Browser Sidebar")
+                .aria_numeric_value(width.as_f32() as f64)
+                .on_key_down(cx.listener(move |v, event: &KeyDownEvent, w, cx| {
+                    let key = event.keystroke.key.as_str();
+                    let delta = match (key, v.computer.live.side) {
+                        ("left", LiveSidebarSide::Right) => LIVE_SIDEBAR_KEY_STEP,
+                        ("right", LiveSidebarSide::Right) => -LIVE_SIDEBAR_KEY_STEP,
+                        ("left", LiveSidebarSide::Left) => -LIVE_SIDEBAR_KEY_STEP,
+                        ("right", LiveSidebarSide::Left) => LIVE_SIDEBAR_KEY_STEP,
+                        ("home", _) => {
+                            v.computer.live.width = LIVE_SIDEBAR_IDEAL;
+                            v.persist_live_sidebar_preferences();
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        _ => return,
+                    };
+                    let max_w = LiveSidebar::max_width_for_workspace(v.workspace_width(w));
+                    v.computer.live.width = px((v.computer.live.width.as_f32() + delta)
+                        .clamp(LIVE_SIDEBAR_MIN.as_f32(), max_w.as_f32()));
+                    v.persist_live_sidebar_preferences();
+                    cx.stop_propagation();
                     cx.notify();
-                }
-            }));
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|v, _, _, _| v.persist_live_sidebar_preferences()),
+                )
+                .on_drag(LiveSidebarDrag, |_, _, _, cx| cx.new(|_| EmptyView))
+                .on_click(cx.listener(|v, event: &ClickEvent, _, cx| {
+                    if event.click_count() == 2 {
+                        v.computer.live.width = LIVE_SIDEBAR_IDEAL;
+                        v.persist_live_sidebar_preferences();
+                        cx.notify();
+                    }
+                }))
+        });
+
+        let agent_switcher = (live.agent_sessions.len() > 1).then(|| {
+            let mut pills = row()
+                .px(px(space::SM))
+                .py(px(space::XS))
+                .gap(px(space::XS))
+                .flex_wrap()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(caption("Agent sessions:", cx));
+            for (i, sess) in live.agent_sessions.iter().enumerate() {
+                let sid = text(&sess["id"]);
+                let active = attached_id.as_deref() == Some(sid.as_str());
+                let label = match sess["target"].as_str() {
+                    Some("android") => "Android",
+                    Some("ios_simulator") => "iOS Sim",
+                    Some("isolated") => "Isolated",
+                    _ => "Browser",
+                };
+                let dev = text(&sess["device_id"]);
+                let pill_label = if dev.is_empty() {
+                    label.to_owned()
+                } else {
+                    format!("{label} ({})", crate::foundation::short_title(&dev, 14))
+                };
+                pills = pills.child(
+                    choice_button(("live-agent-sess", i), pill_label, active, cx).on_click(
+                        cx.listener(move |v, _, _, cx| {
+                            v.attach_live_session_id(sid.clone(), false, cx);
+                        }),
+                    ),
+                );
+            }
+            pills
+        });
 
         let device_subtitle = live.session_meta["device_name"]
             .as_str()
@@ -1480,38 +1696,57 @@ impl Desktop {
             })
             .map(str::to_owned);
 
-        column()
+        let panel = column()
             .id("live-device-sidebar")
             .role(Role::Region)
             .aria_label("Live Device & Browser Sidebar")
             .relative()
-            .w(width)
+            .when(full_width, |c| c.w_full())
+            .when(!full_width, |c| c.w(width).flex_shrink_0())
             .h_full()
             .min_h_0()
-            .flex_shrink_0()
             .bg(cx.theme().sidebar)
-            .border_l_1()
-            .border_color(cx.theme().border)
-            .on_drag_move::<LiveSidebarDrag>(cx.listener(
-                move |v, event: &DragMoveEvent<LiveSidebarDrag>, window, cx| {
-                    let right = window.bounds().size.width;
-                    let desired = right - event.event.position.x;
-                    let clamped = LiveSidebar::clamp_width(desired);
-                    if v.computer.live.width != clamped {
-                        v.computer.live.width = clamped;
-                        cx.notify();
-                    }
-                },
-            ))
+            .when(!full_width && side == LiveSidebarSide::Right, |c| {
+                c.border_l_1().border_color(cx.theme().border)
+            })
+            .when(!full_width && side == LiveSidebarSide::Left, |c| {
+                c.border_r_1().border_color(cx.theme().border)
+            })
+            .when(!full_width, |c| {
+                c.on_drag_move::<LiveSidebarDrag>(cx.listener(
+                    move |v, event: &DragMoveEvent<LiveSidebarDrag>, window, cx| {
+                        let desired = match v.computer.live.side {
+                            LiveSidebarSide::Right => event.bounds.right() - event.event.position.x,
+                            LiveSidebarSide::Left => event.event.position.x - event.bounds.left(),
+                        };
+                        let max_w =
+                            LiveSidebar::max_width_for_workspace(v.workspace_width(window));
+                        let clamped = desired.clamp(LIVE_SIDEBAR_MIN, max_w);
+                        if v.computer.live.width != clamped {
+                            v.computer.live.width = clamped;
+                            cx.notify();
+                        }
+                    },
+                ))
+            })
             .child(header)
             .child(target_tabs)
+            .when_some(agent_switcher, |c, bar| c.child(bar))
             .child(
                 column()
                     .flex_1()
                     .min_h_0()
                     .p(px(space::SM))
                     .gap(px(space::SM))
-                    .when(has_device_strip, |c| c.child(device_strip))
+                    .when(has_device_strip, |c| {
+                        c.child(
+                            div()
+                                .id("live-device-strip-scroll")
+                                .max_h(px(124.))
+                                .overflow_y_scroll()
+                                .child(device_strip),
+                        )
+                    })
                     .when_some(live.error.clone(), |c, err| {
                         c.child(ember::notice_kind(err, ember::NoticeKind::Warning, cx).mx_0())
                     })
@@ -1533,7 +1768,24 @@ impl Desktop {
                         ))
                     }),
             )
-            .child(handle)
+            .when_some(handle, |c, h| c.child(h));
+
+        if cx.reduce_motion() || full_width {
+            panel.into_any_element()
+        } else {
+            let target_w = width.as_f32();
+            panel
+                .with_animation(
+                    ("live-sidebar-enter", live.open_generation),
+                    Animation::new(ember::motion::CHROME_ENTER),
+                    move |el, progress| {
+                        let ease = 1. - (1. - progress).powi(3);
+                        el.w(px(target_w * (0.45 + 0.55 * ease)))
+                            .opacity(0.25 + 0.75 * ease)
+                    },
+                )
+                .into_any_element()
+        }
     }
 
     pub(crate) fn live_sidebar_toolbar_button(&self, cx: &Context<Self>) -> AnyElement {
@@ -1571,7 +1823,9 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::{LIVE_SIDEBAR_MAX, LIVE_SIDEBAR_MIN, LiveSidebar, build_address_action};
+    use super::{
+        LIVE_SIDEBAR_MAX, LIVE_SIDEBAR_MIN, LiveSidebar, LiveSidebarSide, build_address_action,
+    };
     use gpui_kit::px;
     use serde_json::json;
 
@@ -1605,9 +1859,14 @@ mod tests {
     }
 
     #[test]
-    fn clamp_width_respects_bounds() {
+    fn clamp_width_and_dock_side_respect_workspace_bounds() {
         assert_eq!(LiveSidebar::clamp_width(px(100.)), LIVE_SIDEBAR_MIN);
         assert_eq!(LiveSidebar::clamp_width(px(500.)), px(500.));
         assert_eq!(LiveSidebar::clamp_width(px(999.)), LIVE_SIDEBAR_MAX);
+        // Workspace of 1000px leaves 440px beside MIN_WORKSPACE (560px).
+        assert_eq!(LiveSidebar::max_width_for_workspace(px(1000.)), px(440.));
+        assert_eq!(LiveSidebarSide::parse("left"), LiveSidebarSide::Left);
+        assert_eq!(LiveSidebarSide::parse("right"), LiveSidebarSide::Right);
+        assert_eq!(LiveSidebarSide::Right.flipped(), LiveSidebarSide::Left);
     }
 }
