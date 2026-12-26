@@ -106,7 +106,12 @@ async fn run_one(command: &str, workspace: &Path, input: &Value) -> Result<Strin
     } else {
         ("sh", "-c")
     };
-    let mut child = brazier_runtime::runtime_process::command(shell)
+    #[cfg(feature = "execution")]
+    let mut process = brazier_runtime::runtime_process::command(shell);
+    #[cfg(not(feature = "execution"))]
+    let mut process =
+        tokio::process::Command::from(brazier_protocol::desktop::background_command(shell));
+    let mut child = process
         .arg(flag)
         .arg(command)
         .current_dir(workspace)

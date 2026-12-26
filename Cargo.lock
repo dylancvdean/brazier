@@ -1321,6 +1321,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "brazier-protocol",
+ "futures",
  "hex",
  "serde",
  "serde_json",

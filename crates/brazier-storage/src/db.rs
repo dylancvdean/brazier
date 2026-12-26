@@ -1,10 +1,11 @@
 use std::{path::Path, time::Duration};
 
 use anyhow::Context;
+use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{
-    FromRow, SqlitePool,
+    FromRow, Row, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 use std::collections::HashMap;
@@ -1479,25 +1480,56 @@ impl Database {
             .await?);
         };
         let pattern = format!("%{}%", Self::escape_like(raw));
-        // Message text is stored as JSON, where quotes, backslashes and line
-        // breaks are escaped: match the query as it is written there.
-        let quoted = serde_json::to_string(raw)?;
-        let in_json = format!("%{}%", Self::escape_like(&quoted[1..quoted.len() - 1]));
-        Ok(sqlx::query_as::<_, Conversation>(&format!(
-            r#"SELECT DISTINCT {CONVERSATION_COLUMNS_QUALIFIED}
+        let needle = raw.to_lowercase();
+        // Keep candidates for a conversation together. A JSON key or encoded
+        // attachment can match LIKE without appearing in the displayed text.
+        let sql = format!(
+            r#"SELECT {CONVERSATION_COLUMNS_QUALIFIED}, m.content_json
                FROM conversations c
                LEFT JOIN messages m ON m.conversation_id = c.id
+                 AND m.content_json LIKE ?2 ESCAPE '\'
                WHERE c.user_id = ?3
-                 AND (c.title LIKE ?1 ESCAPE '\'
-                  OR m.content_json LIKE ?2 ESCAPE '\')
-               ORDER BY c.updated_at DESC
-               LIMIT 80"#
+                 AND (c.title LIKE ?1 ESCAPE '\' OR m.id IS NOT NULL)
+               ORDER BY c.updated_at DESC, c.id"#
+        );
+        let mut rows = sqlx::query(&sql)
+            .bind(pattern)
+            .bind(Self::message_search_pattern(raw)?)
+            .bind(user_id)
+            .fetch(&self.pool);
+        let mut found: Vec<Conversation> = Vec::new();
+        while let Some(row) = rows.try_next().await? {
+            let id: &str = row.try_get("id")?;
+            if found.last().is_some_and(|c| c.id == id) {
+                continue;
+            }
+            let title: &str = row.try_get("title")?;
+            if title.to_lowercase().contains(&needle)
+                || row
+                    .try_get::<Option<&str>, _>("content_json")?
+                    .is_some_and(|json| Self::matching_text(json, &needle).is_some())
+            {
+                found.push(Conversation::from_row(&row)?);
+                if found.len() == 80 {
+                    break;
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn message_search_pattern(raw: &str) -> anyhow::Result<String> {
+        let quoted = serde_json::to_string(raw)?;
+        Ok(format!(
+            "%{}%",
+            Self::escape_like(&quoted[1..quoted.len() - 1])
         ))
-        .bind(&pattern)
-        .bind(&in_json)
-        .bind(user_id)
-        .fetch_all(&self.pool)
-        .await?)
+    }
+
+    fn matching_text(json: &str, needle: &str) -> Option<String> {
+        let content = serde_json::from_str(json).ok()?;
+        let text = brazier_protocol::types::text_from_content(&content);
+        text.to_lowercase().contains(needle).then_some(text)
     }
 
     /// Matching message snippets for a content search, newest first.
@@ -1511,32 +1543,27 @@ impl Database {
         if raw.is_empty() {
             return Ok(Vec::new());
         }
-        let quoted = serde_json::to_string(raw)?;
-        let in_json = format!("%{}%", Self::escape_like(&quoted[1..quoted.len() - 1]));
         let max_matches = limit.clamp(1, 200) as usize;
-        let candidate_limit = (max_matches.saturating_mul(4)).clamp(max_matches, 800) as i64;
-        let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        // Limit verified matches, not raw JSON candidates.
+        let mut rows = sqlx::query_as::<_, (String, String, String, String, String)>(
             r#"SELECT m.conversation_id, m.id, m.role, m.content_json, m.created_at
                FROM messages m
                JOIN conversations c ON c.id = m.conversation_id
                WHERE c.user_id = ?1
                  AND m.content_json LIKE ?2 ESCAPE '\'
-               ORDER BY m.created_at DESC, m.rowid DESC
-               LIMIT ?3"#,
+               ORDER BY m.created_at DESC, m.rowid DESC"#,
         )
         .bind(user_id)
-        .bind(&in_json)
-        .bind(candidate_limit)
-        .fetch_all(&self.pool)
-        .await?;
+        .bind(Self::message_search_pattern(raw)?)
+        .fetch(&self.pool);
         let needle = raw.to_lowercase();
-        let mut matches = Vec::with_capacity(rows.len().min(max_matches));
-        for (conversation_id, message_id, role, content_json, created_at) in rows {
-            let content: Value = serde_json::from_str(&content_json).unwrap_or(Value::Null);
-            let text = brazier_protocol::types::text_from_content(&content);
-            if !text.to_lowercase().contains(&needle) {
+        let mut matches = Vec::with_capacity(max_matches);
+        while let Some((conversation_id, message_id, role, content_json, created_at)) =
+            rows.try_next().await?
+        {
+            let Some(text) = Self::matching_text(&content_json, &needle) else {
                 continue;
-            }
+            };
             let snippet = snippet_around(&text, &needle);
             matches.push(ConversationSearchMatch {
                 conversation_id,
@@ -1770,6 +1797,10 @@ impl Database {
             sqlx::query("UPDATE messages SET content_json = ? WHERE id = ?")
                 .bind(serde_json::to_string(content)?)
                 .bind(message_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE conversations SET updated_at = datetime('now') WHERE id = ?")
+                .bind(conversation_id)
                 .execute(&mut *tx)
                 .await?;
             sqlx::query("DELETE FROM message_attachments WHERE message_id = ?")
@@ -2842,6 +2873,11 @@ mod tests {
             )
             .await
             .unwrap();
+        sqlx::query("UPDATE conversations SET updated_at = '2000-01-01 00:00:00' WHERE id = ?")
+            .bind(&conversation.id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
         let updated = db
             .update_message(
                 &conversation.id,
@@ -2854,6 +2890,8 @@ mod tests {
             )
             .await
             .unwrap();
+        let edited = db.get_conversation(&conversation.id).await.unwrap();
+        assert_ne!(edited.updated_at, "2000-01-01 00:00:00");
         assert_eq!(updated.content, json!("The build passed."));
         assert_eq!(updated.status.as_deref(), Some("final"));
         assert_eq!(db.list_messages(&conversation.id).await.unwrap().len(), 1);
@@ -3250,6 +3288,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hidden_json_matches_do_not_consume_the_snippet_limit() {
+        let (_dir, db) = open().await;
+        let chat = db.create_conversation("Chat").await.unwrap();
+        let hit = db
+            .create_message(&chat.id, message(None, Role::User, json!("visible text")))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            db.create_message(
+                &chat.id,
+                message(None, Role::User, json!([{"type":"text", "text":"hello"}])),
+            )
+            .await
+            .unwrap();
+        }
+        let matches = db
+            .search_conversation_matches_of(crate::users::ADMIN_USER_ID, "text", 1)
+            .await
+            .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].message_id, hit.id);
+        assert_eq!(db.list_conversations(Some("text")).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn search_conversation_matches_ignores_multimodal_json_keys() {
         let (_dir, db) = open().await;
         let conversation = db.create_conversation("Media chat").await.unwrap();
@@ -3260,6 +3323,13 @@ mod tests {
         db.create_message(&conversation.id, message(None, Role::User, content))
             .await
             .unwrap();
+        assert!(
+            db.list_conversations(Some("image_url"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(db.list_conversations(Some("hello")).await.unwrap().len(), 1);
         let false_hits = db
             .search_conversation_matches_of(crate::users::ADMIN_USER_ID, "image_url", 20)
             .await

@@ -70,7 +70,7 @@ struct OAuthClient {
 type Credentials = BTreeMap<String, Credential>;
 
 /// Holds access tokens, so agents must never read it.
-pub const CREDENTIALS_FILE: &str = "mcp-credentials.json";
+pub use brazier_protocol::desktop::MCP_CREDENTIALS_FILE as CREDENTIALS_FILE;
 
 fn credentials_path(data_dir: &Path) -> PathBuf {
     data_dir.join(CREDENTIALS_FILE)

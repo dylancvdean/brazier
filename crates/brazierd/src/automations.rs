@@ -1021,11 +1021,12 @@ pub async fn run_dream_now(
         .unwrap_or(DEFAULT_DREAM_PROMPT)
         .to_owned();
 
+    // Updates made while loading the inputs belong to the next run.
+    let new_cursor = now_ms();
     let conversations = state.db.user(user_id).list_conversations(None).await?;
     let memories = state.db.user(user_id).list_memories().await?;
     let recent_activity = state.db.list_automation_activity(user_id, 10).await?;
 
-    let new_cursor = now_ms();
     if !force && count_conversations_since(&conversations, settings.dream_source_cursor_ms) == 0 {
         return state
             .db
@@ -2761,25 +2762,33 @@ pub fn format_local_day(epoch_ms: i64, utc_offset_minutes: i64) -> String {
 }
 
 fn short_day(ts: &str) -> &str {
-    let trimmed = ts.trim();
-    if trimmed.len() >= 10 && trimmed.as_bytes()[4] == b'-' && trimmed.as_bytes()[7] == b'-' {
-        &trimmed[..10]
-    } else {
-        "unknown"
-    }
+    ts.trim_start()
+        .get(..10)
+        .filter(|date| {
+            date.bytes().enumerate().all(|(i, b)| match i {
+                4 | 7 => b == b'-',
+                _ => b.is_ascii_digit(),
+            })
+        })
+        .unwrap_or("unknown")
 }
 
 fn count_conversations_since(
     conversations: &[brazier_protocol::types::Conversation],
     cursor_ms: i64,
 ) -> i64 {
-    if cursor_ms <= 0 {
-        return conversations.len() as i64;
-    }
-    let cursor_day = format_utc_day(cursor_ms);
+    // SQLite datetime('now') stores UTC timestamps at whole-second precision.
+    let seconds = cursor_ms.div_euclid(1000).rem_euclid(86_400);
+    let cursor = format!(
+        "{} {:02}:{:02}:{:02}",
+        format_utc_day(cursor_ms),
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    );
     conversations
         .iter()
-        .filter(|c| short_day(&c.updated_at) >= cursor_day.as_str())
+        .filter(|c| !c.incognito && (cursor_ms <= 0 || c.updated_at.as_str() > cursor.as_str()))
         .count() as i64
 }
 
@@ -2809,11 +2818,11 @@ pub fn render_dream_input(
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let conversation_lines = if conversations.is_empty() {
+    let mut conversations = conversations.iter().filter(|c| !c.incognito).peekable();
+    let conversation_lines = if conversations.peek().is_none() {
         "(none)".to_owned()
     } else {
         conversations
-            .iter()
             .take(15)
             .map(|c| {
                 let summary = c
@@ -3871,6 +3880,33 @@ mod tests {
         )
         .await;
         assert!(wrapped_ev.ok, "{wrapped_out}");
+    }
+
+    #[test]
+    fn dreaming_only_counts_new_public_conversations_and_omits_private_content() {
+        let cursor = 1_781_488_800_123;
+        let conversation = |time: &str, incognito: bool| {
+            serde_json::from_value(json!({
+                "id": time,
+                "title": if incognito { "private title" } else { "public title" },
+                "created_at": time,
+                "updated_at": time,
+                "incognito": incognito
+            }))
+            .unwrap()
+        };
+        let chats = [
+            conversation("2026-06-15 01:59:59", false),
+            conversation("2026-06-15 02:00:00", false),
+            conversation("2026-06-15 02:00:01", false),
+            conversation("2026-06-16 00:00:00", true),
+        ];
+        assert_eq!(count_conversations_since(&chats, 0), 3);
+        assert_eq!(count_conversations_since(&chats, cursor), 1);
+        let input = render_dream_input(&[], &chats, &[], cursor, 0);
+        assert!(input.contains("public title"));
+        assert!(!input.contains("private title"));
+        assert_eq!(short_day("2026-06-1é"), "unknown");
     }
 
     #[test]

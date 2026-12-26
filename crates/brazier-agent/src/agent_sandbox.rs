@@ -680,7 +680,7 @@ const SECRET_DATA_PATHS: &[&str] = &[
     "huggingface",
     "remote",
     "mcp-servers.json",
-    brazier_runtime::mcp_remote::CREDENTIALS_FILE,
+    brazier_protocol::desktop::MCP_CREDENTIALS_FILE,
 ];
 
 /// Paths agent file tools must never read or write: home credential stores and

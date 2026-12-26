@@ -15,6 +15,9 @@ pub fn background_command(program: impl AsRef<std::ffi::OsStr>) -> std::process:
     command
 }
 
+/// Token store shared by the MCP client and the agent sandbox denylist.
+pub const MCP_CREDENTIALS_FILE: &str = "mcp-credentials.json";
+
 pub fn default_data_dir() -> PathBuf {
     if let Some(path) = std::env::var_os("BRAZIER_DATA_DIR") {
         return PathBuf::from(path);
