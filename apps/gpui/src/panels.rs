@@ -96,10 +96,8 @@ impl Fields {
         });
         cx.subscribe(&agent, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
-        let folder = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Optional folder on the host")
-        });
+        let folder =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Optional folder on the host"));
         cx.subscribe(&folder, |view, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 view.fields.agent_settings.worktree = None;
@@ -126,7 +124,8 @@ impl Fields {
                 v.agent_history_scroll.reset(0);
             }
             cx.notify();
-        }).detach();
+        })
+        .detach();
         let agent_rename = cx.new(|cx| InputState::new(window, cx).placeholder("Session title"));
         cx.subscribe(&agent_rename, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
@@ -354,7 +353,12 @@ pub(crate) fn computer_session_matches(item: &Value, query: &str) -> bool {
 }
 
 enum AgentHistoryItem {
-    Folder { index: usize, path: Option<String>, label: String, collapsed: bool },
+    Folder {
+        index: usize,
+        path: Option<String>,
+        label: String,
+        collapsed: bool,
+    },
     Task(usize),
 }
 
@@ -384,7 +388,8 @@ impl Desktop {
         };
         let all_computer_sessions = entries(&self.panel["sessions"]);
         let items: Vec<&Value> = if computer_page {
-            all_computer_sessions.iter()
+            all_computer_sessions
+                .iter()
                 .filter(|item| computer_session_matches(item, &computer_query))
                 .collect()
         } else {
@@ -422,7 +427,15 @@ impl Desktop {
             );
             let query = self.fields.agent_search.read(cx).value();
             let search = query.trim();
-            return area.child(crate::ember::sidebar_label(if search.is_empty() { "Recent" } else { "Search results" }, cx))
+            return area
+                .child(crate::ember::sidebar_label(
+                    if search.is_empty() {
+                        "Recent"
+                    } else {
+                        "Search results"
+                    },
+                    cx,
+                ))
                 .child(self.agent_history_list(search, cx));
         } else if computer_page {
             area = area.child(
@@ -645,8 +658,14 @@ impl Desktop {
     }
 
     fn agent_history_list(&self, search: &str, cx: &Context<Self>) -> AnyElement {
-        let filtered = self.agent_sessions.iter().enumerate()
-            .filter(|(_, task)| task["runtime_metadata"]["kind"] != "subagent" && agent_session_matches(task, search))
+        let filtered = self
+            .agent_sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, task)| {
+                task["runtime_metadata"]["kind"] != "subagent"
+                    && agent_session_matches(task, search)
+            })
             .collect();
         let groups = agent_folder_groups(filtered);
         let list = column().id("Agent Sessions").flex_1().min_h_0().px(px(6.));
@@ -657,11 +676,17 @@ impl Desktop {
             } else {
                 ("No matches", "Search by title, folder, model or status.")
             };
-            return list.child(crate::ember::sidebar_empty(title, detail, cx)).into_any_element();
+            return list
+                .child(crate::ember::sidebar_empty(title, detail, cx))
+                .into_any_element();
         }
 
         // Search opens matching folders temporarily and leaves the user's normal layout intact.
-        let collapsed = if search.is_empty() { &self.agent_collapsed_folders } else { &self.agent_search_collapsed };
+        let collapsed = if search.is_empty() {
+            &self.agent_collapsed_folders
+        } else {
+            &self.agent_search_collapsed
+        };
         let mut counts = std::collections::HashMap::new();
         for (folder, _) in &groups {
             if let Some(path) = folder {
@@ -677,94 +702,119 @@ impl Desktop {
             };
             let closed = collapsed.contains(folder.unwrap_or_default());
             rows.push(AgentHistoryItem::Folder {
-                index, path: folder.map(str::to_owned), label: label.to_owned(), collapsed: closed
+                index,
+                path: folder.map(str::to_owned),
+                label: label.to_owned(),
+                collapsed: closed,
             });
             if !closed {
-                rows.extend(sessions.into_iter().map(|(source, _)| AgentHistoryItem::Task(source)));
+                rows.extend(
+                    sessions
+                        .into_iter()
+                        .map(|(source, _)| AgentHistoryItem::Task(source)),
+                );
             }
         }
         let old = self.agent_history_scroll.item_count();
         let common = old.min(rows.len());
         if old != rows.len() {
-            self.agent_history_scroll.splice(common..old, rows.len() - common);
+            self.agent_history_scroll
+                .splice(common..old, rows.len() - common);
         }
         let render = cx.processor(move |view, index: usize, _, cx| {
             let item = match &rows[index] {
-                AgentHistoryItem::Folder { index, path, label, collapsed } =>
-                    view.agent_folder_header(*index, path.as_deref(), label, *collapsed, cx),
-                AgentHistoryItem::Task(source) => view.agent_history_row(*source, &view.agent_sessions[*source], &cx.weak_entity(), cx),
+                AgentHistoryItem::Folder {
+                    index,
+                    path,
+                    label,
+                    collapsed,
+                } => view.agent_folder_header(*index, path.as_deref(), label, *collapsed, cx),
+                AgentHistoryItem::Task(source) => view.agent_history_row(
+                    *source,
+                    &view.agent_sessions[*source],
+                    &cx.weak_entity(),
+                    cx,
+                ),
             };
             div().w_full().pb(px(3.)).child(item).into_any_element()
         });
-        list.child(gpui_kit::list(self.agent_history_scroll.clone(), render).size_full()).into_any_element()
+        list.child(gpui_kit::list(self.agent_history_scroll.clone(), render).size_full())
+            .into_any_element()
     }
 
-    fn agent_folder_header(&self, index: usize, path: Option<&str>, label: &str, collapsed: bool, cx: &Context<Self>) -> Div {
-                let toggle_key = path.unwrap_or_default().to_owned();
-                let mut header = row().w_full().mt_1().items_center().gap_1().child(
-                    crate::ember::button(("agent-folder", index))
-                        .ghost()
-                        .small()
+    fn agent_folder_header(
+        &self,
+        index: usize,
+        path: Option<&str>,
+        label: &str,
+        collapsed: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let toggle_key = path.unwrap_or_default().to_owned();
+        let mut header = row().w_full().mt_1().items_center().gap_1().child(
+            crate::ember::button(("agent-folder", index))
+                .ghost()
+                .small()
+                .flex_1()
+                .min_w_0()
+                .cursor_pointer()
+                .aria_expanded(!collapsed)
+                .accessibility_label(format!(
+                    "{} {}",
+                    if collapsed { "Expand" } else { "Collapse" },
+                    label
+                ))
+                .child(
+                    Icon::new(if collapsed {
+                        Glyph::ChevronRight
+                    } else {
+                        Glyph::ChevronDown
+                    })
+                    .small()
+                    .text_color(cx.theme().muted_foreground),
+                )
+                .child(
+                    div()
                         .flex_1()
                         .min_w_0()
-                        .cursor_pointer()
-                        .aria_expanded(!collapsed)
-                        .accessibility_label(format!(
-                            "{} {}",
-                            if collapsed { "Expand" } else { "Collapse" },
-                            label
-                        ))
-                        .child(
-                            Icon::new(if collapsed {
-                                Glyph::ChevronRight
-                            } else {
-                                Glyph::ChevronDown
-                            })
-                            .small()
-                            .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_left()
-                                .text_size(px(type_scale::LABEL))
-                                .child(label.to_owned()),
-                        )
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            let folders = if v.fields.agent_search.read(cx).value().trim().is_empty() {
-                                &mut v.agent_collapsed_folders
-                            } else {
-                                &mut v.agent_search_collapsed
-                            };
-                            if !folders.remove(&toggle_key) {
-                                folders.insert(toggle_key.clone());
-                            }
-                            cx.notify();
-                        })),
-                );
-                if let Some(path) = path {
-                    let path = path.to_owned();
-                    header = header.child(
-                        icon_button(
-                            ("agent-folder-new", index),
-                            Glyph::Plus,
-                            format!("New task in {path}"),
-                        )
-                        .disabled(self.busy)
-                        .on_click(cx.listener(move |v, _, window, cx| {
-                            v.agent_rename_id = None;
-                            v.fields
-                                .folder
-                                .update(cx, |field, cx| field.set_value(path.clone(), window, cx));
-                            if v.page != Page::Agents {
-                                v.start(Job::Work(A::Visit(Page::Agents)));
-                            }
-                            cx.notify();
-                        })),
-                    );
-                }
+                        .truncate()
+                        .text_left()
+                        .text_size(px(type_scale::LABEL))
+                        .child(label.to_owned()),
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    let folders = if v.fields.agent_search.read(cx).value().trim().is_empty() {
+                        &mut v.agent_collapsed_folders
+                    } else {
+                        &mut v.agent_search_collapsed
+                    };
+                    if !folders.remove(&toggle_key) {
+                        folders.insert(toggle_key.clone());
+                    }
+                    cx.notify();
+                })),
+        );
+        if let Some(path) = path {
+            let path = path.to_owned();
+            header = header.child(
+                icon_button(
+                    ("agent-folder-new", index),
+                    Glyph::Plus,
+                    format!("New task in {path}"),
+                )
+                .disabled(self.busy)
+                .on_click(cx.listener(move |v, _, window, cx| {
+                    v.agent_rename_id = None;
+                    v.fields
+                        .folder
+                        .update(cx, |field, cx| field.set_value(path.clone(), window, cx));
+                    if v.page != Page::Agents {
+                        v.start(Job::Work(A::Visit(Page::Agents)));
+                    }
+                    cx.notify();
+                })),
+            );
+        }
         header
     }
 
@@ -858,8 +908,14 @@ impl Desktop {
         };
         let active = matches!(&self.page, Page::Agent(current) if current == &id);
         let running = self.agent_running_live(&id)
-            || (active && entries(&self.panel["runs"]).iter().any(session::occupied_run))
-            || matches!(item["last_run_status"].as_str(), Some("running" | "awaiting-approval"));
+            || (active
+                && entries(&self.panel["runs"])
+                    .iter()
+                    .any(session::occupied_run))
+            || matches!(
+                item["last_run_status"].as_str(),
+                Some("running" | "awaiting-approval")
+            );
         let icon = Glyph::Bot;
         let open_id = id.clone();
         let open_click = id.clone();
