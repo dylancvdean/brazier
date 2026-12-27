@@ -172,6 +172,31 @@ export function stillQueued(queue: readonly QueuedTask[], messages: readonly Age
   return queue.filter(({ id }) => !read.has(id));
 }
 
+/**
+ * A paired agent may keep running after switching tasks. Only a return to that
+ * same run can restore a live queue. Otherwise return unread instructions as
+ * editable text, dropping any that the host already committed while we were away.
+ */
+export function createTaskDrafts() {
+  type Draft = { text: string; queued: readonly QueuedTask[]; run?: string };
+  const drafts = new Map<string | null, Draft>();
+  return {
+    save(id: string | null, text: string, queued: readonly QueuedTask[], run?: string) {
+      if (text || queued.length) drafts.set(id, { text, queued, run });
+      else drafts.delete(id);
+    },
+    remove(id: string) { drafts.delete(id); },
+    take(id: string | null, messages: readonly AgentMessage[] = [], run?: string) {
+      const draft = drafts.get(id);
+      if (!draft) return { text: '', queued: [] };
+      drafts.delete(id);
+      const waiting = draft.queued.length ? stillQueued(draft.queued, messages) : [];
+      if (run && draft.run === run) return { text: draft.text, queued: waiting };
+      return { text: [...waiting.map(task => task.text), draft.text].filter(Boolean).join('\n\n'), queued: [] };
+    },
+  };
+}
+
 /** Stream completion and foreground resync must agree on queue ownership. */
 export function followupState(status: string, stopping: boolean, queued: number, error?: string | null) {
   const proceed = canSendFollowup(status, stopping);

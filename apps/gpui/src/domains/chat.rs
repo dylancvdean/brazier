@@ -186,7 +186,7 @@ impl Desktop {
         self.page == Page::Chat
             && self.model_error.is_some()
             && self.messages.is_empty()
-            && self.reply.is_empty()
+            && (!self.streaming_here() || self.reply.is_empty())
             && !self.busy
             && self.model_operation.is_none()
             && !self.options.private
@@ -423,31 +423,17 @@ impl Desktop {
     fn conversation(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let mut thread = column()
             .id("thread")
-            .track_scroll(&self.scroll)
             .overflow_y_scroll()
-            .on_scroll(cx.listener(|v, _, _, cx| {
-                let y = v.scroll.offset().y;
-                let near = v.is_near_bottom();
-                let was_near = v.was_near_bottom;
-                if near {
-                    v.follow_stream = true;
-                } else if y > v.last_scroll_y {
-                    // Unpin only on genuine upward scroll, not when streamed content expands.
-                    v.follow_stream = false;
-                }
-                v.last_scroll_y = y;
-                v.was_near_bottom = near;
-                if was_near != near {
-                    cx.notify();
-                }
-            }))
             .flex_1()
             .min_h_0()
             .items_center()
             .gap(px(space::LG + space::SM))
             .px(px(space::LG + space::SM))
             .py(px(space::LG));
-        if self.messages.is_empty() && !self.busy && self.reply.is_empty() && self.model_operation.is_none() {
+        let displayed = self.messages.displayed(self.leaf.as_deref());
+        let has_tail = self.streaming_here() || self.watching || !self.stats.is_empty()
+            || self.chat_computer_proposal.is_some();
+        if displayed.rows.is_empty() && !has_tail && !self.busy && self.model_operation.is_none() {
             let private = self.options.private;
             let chat_models = self
                 .models
@@ -605,24 +591,35 @@ impl Desktop {
                     .child(
                         div()
                             .text_color(cx.theme().secondary_foreground.opacity(0.8))
-                            .child("Install a model on this host, or connect to a host with models already installed."),
+                            .text_center()
+                            .child(if self.can_manage() {
+                                "Choose a model to download or connect to another host."
+                            } else {
+                                "Ask the host administrator to install a chat model, or connect to another host."
+                            }),
                     )
                     .child(
                         row().gap_2().flex_wrap().justify_center()
-                            .child(
-                                control("setup", "Set Up a Model…", true, cx)
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        v.start(Job::Work(Command::Visit(Page::Recommendations)));
-                                        cx.notify();
-                                    })),
+                            .when(self.can_manage(), |r| r
+                                .child(
+                                    control("setup", "Recommended Models", true, cx)
+                                        .on_click(cx.listener(|v, _, window, cx| {
+                                            v.execute(&shell::Entry::Visit(Page::Recommendations), window, cx);
+                                        })),
+                                )
+                                .child(
+                                    control("browse-models", "Browse Models", false, cx).on_click(
+                                        cx.listener(|v, _, window, cx| {
+                                            v.execute(&shell::Entry::Visit(Page::Discover), window, cx);
+                                        }),
+                                    ),
+                                )
                             )
                             .child(
-                                control("browse-models", "Browse Models", false, cx).on_click(
-                                    cx.listener(|v, _, _, cx| {
-                                        v.start(Job::Work(Command::Visit(Page::Models)));
-                                        cx.notify();
-                                    }),
-                                ),
+                                control("open-connections", "Connect to a Host…", !self.can_manage(), cx)
+                                    .on_click(cx.listener(|v, _, window, cx| {
+                                        v.execute(&shell::Entry::Connections, window, cx);
+                                    })),
                             ),
                     );
             } else if self.model.is_empty() {
@@ -725,8 +722,100 @@ impl Desktop {
             }
             thread = thread.child(empty);
         }
-        let rows = chat_extras::display_rows(branch(&self.messages, self.leaf.as_deref()));
-        for (i, display_row) in rows.into_iter().enumerate() {
+        // Only construct Markdown, media and action controls for visible rows.
+        // The live reply shares the same scrolling surface as saved messages.
+        let count = displayed.rows.len() + usize::from(has_tail);
+        let old = self.scroll.item_count();
+        if old != count {
+            let common = old.min(count);
+            self.scroll.splice(common..old, count - common);
+        }
+        let thread = if count == 0 {
+            thread.into_any_element()
+        } else {
+            list(self.scroll.clone(), cx.processor(move |view, i, _, cx| {
+                view.chat_list_item(i, &displayed, cx)
+            }))
+            .size_full()
+            .into_any_element()
+        };
+        column()
+            .id("chat-drop")
+            .relative()
+            .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
+                v.attach_paths(paths.paths().iter().cloned(), cx);
+            }))
+            .flex_1()
+            .min_h_0()
+            .child(
+                column()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(thread)
+                    .when(!self.scroll.is_following_tail() && !self.messages.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .bottom(px(space::SM))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    control("jump-bottom", "Go to bottom", false, cx)
+                                        .icon(Glyph::ArrowDown)
+                                        .rounded_full()
+                                        .px(px(space::MD))
+                                        .bg(cx.theme().popover)
+                                        .border_1()
+                                        .border_color(cx.theme().input)
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.scroll.set_follow_mode(FollowMode::Tail);
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    }),
+            )
+            .when_some(self.slash_popup(cx), |d, popup| d.child(popup))
+            .when_some(self.chat_loading_label(), |pane, label| {
+                pane.child(row().w_full().flex_shrink_0().justify_center().px_4().pb_2().child(
+                    row().id("model-preparation-banner").role(Role::Status)
+                        .w_full().max_w(px(780.)).gap(px(space::SM))
+                        .px(px(space::MD)).py(px(space::SM)).rounded(px(radius::GROUP))
+                        .bg(cx.theme().primary.opacity(0.08)).border_1()
+                        .border_color(cx.theme().primary.opacity(0.25))
+                        .child(crate::ember::spinner(cx))
+                        .child(div().flex_1().min_w_0().text_size(px(12.5)).child(label))
+                        .when(matches!(self.model_operation, Some(Command::Load(_))), |d| {
+                            d.child(
+                                control("cancel-model-load", "Cancel", false, cx)
+                                    .disabled(self.model_load.stopping && self.model_load.next.is_none())
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.cancel_model_load();
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                ))
+            })
+            .child(self.composer(window, cx))
+    }
+
+    fn chat_list_item(
+        &self,
+        i: usize,
+        displayed: &std::rc::Rc<chat_extras::DisplayedBranch>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let mut thread = column()
+            .w_full()
+            .items_center()
+            .gap(px(space::LG + space::SM))
+            .px(px(space::LG + space::SM))
+            .py(px((space::LG + space::SM) / 2.));
+        if let Some(display_row) = displayed.rows.get(i) {
             let chat_extras::DisplayRow {
                 message: m,
                 trace,
@@ -740,8 +829,9 @@ impl Desktop {
             let user = m["role"] == "user";
             let id = text(&m["id"]);
             let label = if user { "You" } else { "Brazier" };
-            let copy = body.clone();
-            let copy_key = format!("copy-message-{i}");
+            let copy = displayed.clone();
+            let branch_id = branch_id.clone();
+            let copy_key = format!("copy-message-{id}");
             let copied = self.copy_feedback_is_copied(&copy_key);
             let show = self.details.contains(&id);
             let details_id = id.clone();
@@ -770,7 +860,7 @@ impl Desktop {
                                     .truncate()
                                     .text_size(px(11.))
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(model_name(&model))
+                                    .child(model_name(model))
                                     .tooltip(move |window, cx| {
                                         gpui_kit::component::tooltip::Tooltip::new(tip.clone())
                                             .build(window, cx)
@@ -827,7 +917,7 @@ impl Desktop {
                     cx.theme().muted_foreground
                 })
                 .on_click(cx.listener(move |v, _, _, cx| {
-                    v.copy_to_clipboard(copy_key.clone(), copy.clone(), cx);
+                    v.copy_to_clipboard(copy_key.clone(), copy.rows[i].answer.clone(), cx);
                 })),
             );
             if !user && !self.busy && !self.watching && !self.streaming
@@ -859,7 +949,7 @@ impl Desktop {
             }
             if user && !self.busy && !self.watching && !self.streaming {
                 let turn = text(&m["id"]);
-                let (original, restored) = session::edit_content(&m["content"]);
+                let editable = displayed.clone();
                 let parent = m["parent_id"]
                     .as_str()
                     .filter(|id| !id.is_empty())
@@ -873,20 +963,19 @@ impl Desktop {
                             if v.streaming {
                                 return;
                             }
+                            let (original, restored) = session::edit_content(&editable.rows[i].message["content"]);
                             if v.edit_snapshot.is_none() {
                                 v.edit_snapshot = Some(EditSnapshot {
                                     tip: v.leaf.clone(),
-                                    draft: v.draft.read(cx).value().to_string(),
-                                    files: v.options.files.clone(),
-                                    images: v.options.clipboard_images.clone(),
-                                    restored: v.options.restored.clone(),
+                                    draft: v.current_draft_snapshot(cx),
                                 });
                             }
                             // Show only the context before the edited message.
                             // Empty string yields an empty branch when editing message #1.
                             v.leaf = Some(parent.clone().unwrap_or_default());
                             v.options.clear_attachments();
-                            v.options.restored = restored.clone();
+                            v.attached_file_sizes.clear();
+                            v.options.restored = restored;
                             v.edit_parent = Some(parent.clone());
                             v.draft.update(cx, |s, cx| {
                                 s.set_value(original.clone(), window, cx)
@@ -925,20 +1014,8 @@ impl Desktop {
                     .group_hover(format!("message-actions-{i}"), |style| style.opacity(1.))
                     .child(actions),
             );
-            let siblings: Vec<_> = self
-                .messages
-                .iter()
-                .filter(|other| {
-                    other["parent_id"] == m["parent_id"]
-                        && other["role"] == m["role"]
-                        && other["status"] != "superseded"
-                })
-                .collect();
-            if siblings.len() > 1
-                && let Some(idx) = siblings.iter().position(|other| other["id"] == m["id"])
-            {
-                let step = |id: &'static str, glyph, label, target: Option<usize>| {
-                    let next = target.and_then(|n| siblings.get(n)).map(|m| text(&m["id"]));
+            if let Some(siblings) = displayed.alternatives.get(&id) {
+                let step = |id: &'static str, glyph, label, next: Option<String>| {
                     icon_button((id, i), glyph, label)
                         .ghost()
                         .size(px(22.))
@@ -946,8 +1023,8 @@ impl Desktop {
                         .on_click(cx.listener(move |v, _, _, cx| {
                             if let Some(next) = &next {
                                 v.leaf = Some(session::descendant(&v.messages, next));
-                                if !v.is_near_bottom() {
-                                    v.scroll.scroll_to_item(i);
+                                if !v.scroll.is_following_tail() {
+                                    v.scroll.scroll_to_reveal_item(i);
                                 }
                                 cx.notify()
                             }
@@ -958,20 +1035,20 @@ impl Desktop {
                         "previous",
                         Glyph::ChevronLeft,
                         "Previous branch",
-                        idx.checked_sub(1),
+                        siblings.previous.clone(),
                     ))
                     .child(
                         div()
                             .px(px(4.))
                             .text_size(px(11.))
                             .text_color(cx.theme().muted_foreground)
-                            .child(format!("{}/{}", idx + 1, siblings.len())),
+                            .child(format!("{}/{}", siblings.position, siblings.count)),
                     )
                     .child(step(
                         "next",
                         Glyph::ChevronRight,
                         "Next branch",
-                        Some(idx + 1),
+                        siblings.next.clone(),
                     ));
             }
             let mut content = column()
@@ -1033,10 +1110,10 @@ impl Desktop {
                 }
             }
             if segments.is_empty() && !body.is_empty() {
-                content = content.child(markdown(("message", i), &body));
+                content = content.child(markdown(("message", i), body));
             }
-            if user && has_array_content {
-                content = content.child(self.chat_attachments_at(&m, i * 1000, cx));
+            if user && *has_array_content {
+                content = content.child(self.chat_attachments_at(m, i * 1000, cx));
             }
             thread = thread.child(
                 row()
@@ -1050,6 +1127,7 @@ impl Desktop {
                     .child(avatar(user, cx))
                     .child(content),
             );
+            return thread.into_any_element();
         }
         if self.streaming_here() {
             let expanded = self.details.contains("live-trace");
@@ -1287,69 +1365,7 @@ impl Desktop {
         if self.watching && !self.streaming_here() {
             thread = thread.child(crate::ember::spinner(cx));
         }
-        column()
-            .id("chat-drop")
-            .relative()
-            .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
-                v.attach_paths(paths.paths().iter().cloned(), cx);
-            }))
-            .flex_1()
-            .min_h_0()
-            .child(
-                column()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(thread)
-                    .when(!self.is_near_bottom() && !self.messages.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .bottom(px(space::SM))
-                                .left_0()
-                                .right_0()
-                                .flex()
-                                .justify_center()
-                                .child(
-                                    control("jump-bottom", "Go to bottom", false, cx)
-                                        .icon(Glyph::ArrowDown)
-                                        .rounded_full()
-                                        .px(px(space::MD))
-                                        .bg(cx.theme().popover)
-                                        .border_1()
-                                        .border_color(cx.theme().input)
-                                        .on_click(cx.listener(|v, _, _, cx| {
-                                            v.follow_stream = true;
-                                            v.scroll.scroll_to_bottom();
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                    }),
-            )
-            .when_some(self.slash_popup(cx), |d, popup| d.child(popup))
-            .when_some(self.chat_loading_label(), |pane, label| {
-                pane.child(row().w_full().flex_shrink_0().justify_center().px_4().pb_2().child(
-                    row().id("model-preparation-banner").role(Role::Status)
-                        .w_full().max_w(px(780.)).gap(px(space::SM))
-                        .px(px(space::MD)).py(px(space::SM)).rounded(px(radius::GROUP))
-                        .bg(cx.theme().primary.opacity(0.08)).border_1()
-                        .border_color(cx.theme().primary.opacity(0.25))
-                        .child(crate::ember::spinner(cx))
-                        .child(div().flex_1().min_w_0().text_size(px(12.5)).child(label))
-                        .when(matches!(self.model_operation, Some(Command::Load(_))), |d| {
-                            d.child(
-                                control("cancel-model-load", "Cancel", false, cx)
-                                    .disabled(self.model_load.stopping && self.model_load.next.is_none())
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        v.cancel_model_load();
-                                        cx.notify();
-                                    })),
-                            )
-                        })
-                ))
-            })
-            .child(self.composer(window, cx))
+        thread.into_any_element()
     }
 
     fn reply_spinner(&self, cx: &Context<Self>) -> Div {
@@ -1455,6 +1471,9 @@ impl Desktop {
         let composer = cx.weak_entity();
         let focused = self.draft.read(cx).focus_handle(cx).is_focused(window);
         let stopping = self.streaming_here() || self.watching;
+        let follow_up = self.can_submit_follow_up(cx);
+        let can_queue = follow_up && self.turn_coordinator_key.is_some();
+        let can_interrupt = follow_up && self.stream_ready;
         // Duplex sessions cannot import the current chat history.
         let offer_voice = cfg!(voice_enabled)
             && self.modes["voice"] == true
@@ -1470,8 +1489,8 @@ impl Desktop {
         let disabled = self.stopping || !stopping
             && (self.busy
                 || self.streaming
+                || self.opening_chat.is_some()
                 || self.model_operation.is_some()
-                || self.model.is_empty()
                 || (!attached && self.draft.read(cx).value().trim().is_empty()));
         use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
         let weak = cx.weak_entity();
@@ -1612,7 +1631,16 @@ impl Desktop {
                         cx.notify()
                     })),
             )
-            .when(self.can_interrupt_chat(cx), |bar| bar.child(
+            .when(can_queue, |bar| bar.child(
+                control("queue-chat", "Queue", false, cx)
+                    .tooltip("Send after this reply finishes (Enter)")
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.send(w, cx);
+                        v.draft.read(cx).focus_handle(cx).focus(w, cx);
+                        cx.notify();
+                    })),
+            ))
+            .when(can_interrupt, |bar| bar.child(
                 icon_button("interrupt-chat", Glyph::Zap, "Interrupt")
                     .tooltip("Stop the current reply and send this now (Ctrl/⌘+Enter)")
                     .primary()
@@ -1635,12 +1663,17 @@ impl Desktop {
                     } else {
                         Glyph::ArrowUp
                     },
-                    if self.stopping { "Stopping…" } else if stopping { "Stop" } else { "Send" },
+                    if self.stopping { "Stopping…" } else if stopping { "Stop" }
+                    else if self.model.is_empty() { "Choose a model to send" } else { "Send" },
                 )
                 .when(stopping, |b| b.danger())
                 .when(!stopping, |b| {
                     b.primary()
-                        .tooltip("Send (Return) · Shift+Return for a new line")
+                        .tooltip(if self.model.is_empty() {
+                            "Choose a model to send"
+                        } else {
+                            "Send (Enter) · Shift+Enter for a new line"
+                        })
                 })
                 .disabled(disabled)
                 .when(disabled, |b| {
@@ -1649,19 +1682,33 @@ impl Desktop {
                 })
                 .on_click(cx.listener(|v, _, w, cx| {
                     if v.watching || v.streaming {
-                        v.stop_response();
+                        v.stop_response(w, cx);
                     } else {
                         v.send(w, cx);
                     }
                     cx.notify()
                 }))
             });
-        let hint = if self.edit_parent.is_some() {
+        let hint = if can_queue && can_interrupt {
+            if cfg!(target_os = "macos") {
+                "Return queues a follow-up · ⌘Return interrupts and sends now"
+            } else {
+                "Enter queues a follow-up · Ctrl+Enter interrupts and sends now"
+            }
+        } else if can_queue {
+            "Press Enter to queue a follow-up"
+        } else if self.edit_parent.is_some() {
             "Editing a message · sending starts a new branch · Cancel to discard the edit"
         } else if self.leaf.is_some() {
             "Next message starts a new branch"
         } else if private {
-            "Incognito: this conversation is not saved to history; memory and export are off."
+            if self.model.starts_with("remote:") {
+                "Incognito · Messages still go to the selected remote server."
+            } else {
+                "Incognito · History, memory and export are off."
+            }
+        } else if self.model.starts_with("remote:") {
+            "Messages and attachments go to the selected remote server."
         } else {
             "Local models can be inaccurate. Verify important information."
         };
@@ -1757,23 +1804,32 @@ impl Desktop {
                 )
                 .when(retry, |r| {
                     r.child(
-                        control("retry-send", "Retry", true, cx).on_click(cx.listener(
-                            |v, _, window, cx| {
+                        control("retry-send", "Retry", true, cx)
+                            .tooltip(format!("Retry with {}", Self::composer_model_name(&self.model)))
+                            .disabled(self.busy || self.streaming || self.watching || self.stopping
+                                || self.model_operation.is_some() || self.model.is_empty()
+                                || self.edit_parent.is_some() || self.opening_chat.is_some())
+                            .on_click(cx.listener(|v, _, window, cx| {
                                 if v.failed_send.is_some() {
                                     v.retry_failed_send(window, cx);
-                                } else if let Some(regen) = v.failed_regenerate.take() {
+                                } else if let Some(crate::ChatJobPayload::Regenerate { chat, history, .. }) =
+                                    v.failed_regenerate.take()
+                                {
                                     v.send_error = None;
                                     v.regenerate_prev_leaf = Some(v.leaf.clone());
-                                    if let crate::ChatJobPayload::Regenerate { history, .. } = &regen
-                                        && let Some(tip) = history.last().and_then(|m| m["id"].as_str())
-                                    {
+                                    if let Some(tip) = history.last().and_then(|m| m["id"].as_str()) {
                                         v.leaf = Some(tip.to_owned());
                                     }
-                                    v.start(regen.into_job());
+                                    // Use the model now shown in the composer. The next
+                                    // draft's attachments belong only to that draft.
+                                    let mut options = v.chat_turn_options();
+                                    options.clear_attachments();
+                                    v.start(Job::Regenerate {
+                                        chat, history, model: v.model.clone(), options,
+                                    });
                                     cx.notify();
                                 }
-                            },
-                        )),
+                            })),
                     )
                 })
                 .child(crate::ember::copy_button(
@@ -1802,6 +1858,50 @@ impl Desktop {
             .px(px(space::LG + space::SM))
             .pt(px(space::SM))
             .flex_shrink_0()
+            .when(self.streaming && !self.streaming_this_chat(), |column| {
+                column.child(row()
+                    .id("background-reply")
+                    .role(Role::Status)
+                    .w_full()
+                    .max_w(px(780.))
+                    .gap_2()
+                    .pb_1()
+                    .child(crate::ember::spinner(cx))
+                    .child(caption(if self.stopping {
+                        "Stopping the reply in another chat…"
+                    } else {
+                        "Waiting for the reply in another chat."
+                    }, cx).flex_1())
+                    .when(self.streaming_saved_chat() && !self.stopping, |row| {
+                        row.child(control("view-active-chat", "View chat", false, cx)
+                            .disabled(self.busy || self.opening_chat.is_some())
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                if v.streaming_saved_chat() {
+                                    v.execute(&shell::Entry::Chat(v.streaming_chat.clone()), w, cx);
+                                }
+                            })))
+                    }))
+            })
+            .when_some(self.queued_follow_up(), |column, prompt| {
+                let prompt = if prompt.trim().is_empty() { "Attachment" } else { prompt };
+                column.child(crate::observed(row()
+                    .id("queued-follow-up")
+                    .w_full()
+                    .max_w(px(780.))
+                    .gap_2()
+                    .pb_1()
+                    .child(caption("Up next", cx))
+                    .child(div().flex_1().min_w_0().child(
+                        crate::ember::ellipsis("queued-prompt", prompt.to_owned(), cx)
+                    ))
+                    .child(control("unqueue-follow-up", "Undo", false, cx)
+                        .tooltip("Return the queued message to the composer")
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.unqueue_follow_up(w, cx);
+                            v.draft.read(cx).focus_handle(cx).focus(w, cx);
+                            cx.notify();
+                        })))))
+            })
             .when_some(editing, |column, banner| column.child(banner))
             .when_some(send_error, |column, banner| column.child(banner))
             .when_some(attachment_error, |column, banner| column.child(banner))
@@ -1864,13 +1964,28 @@ impl Desktop {
             )
     }
 
+    pub(crate) fn composer_model_name(model: &str) -> String {
+        if let Some(remote) = model.strip_prefix("remote:") {
+            format!("Remote · {remote}")
+        } else {
+            crate::domains::models::picker_name(model)
+        }
+    }
+
     pub(crate) fn model_button(&self, cx: &Context<Self>) -> Button {
         let loading = matches!(
             self.model_operation,
             Some(Command::Load(_))
         );
-        let model = self.loaded_picker_model();
-        let name = crate::domains::models::picker_name(model);
+        // Chat can start a selected model on demand. The destination must
+        // be visible even before anything is resident on the host.
+        let loaded = self.loaded_picker_model();
+        let model = match &self.page {
+            Page::Chat | Page::Agents if loaded.is_empty() => self.model.as_str(),
+            Page::Agent(_) if loaded.is_empty() => self.picker_model(),
+            _ => loaded,
+        };
+        let name = Self::composer_model_name(model);
         let empty = name.is_empty();
         let label = if loading {
             format!("Preparing {name}…")
@@ -1883,13 +1998,17 @@ impl Desktop {
             "Choose Model".to_owned()
         } else if loading {
             format!("Preparing {name}…\n{model}")
+        } else if model.starts_with("remote:") {
+            format!("Messages go to {name}")
+        } else if loaded.is_empty() {
+            format!("{name}\n{model} · Selected")
         } else {
             format!("{name}\n{model} · Loaded")
         };
         let disabled = self.busy || !self.can_manage()
             || self.streaming || matches!(self.model_operation, Some(Command::Unload))
             || matches!(self.page, Page::Agent(_)) && !self.can_change_agent_model();
-        let residency_dot = (!empty && !loading).then(|| {
+        let residency_dot = (!loaded.is_empty() && !loading).then(|| {
             div()
                 .size(px(size::STATUS_DOT))
                 .rounded_full()
@@ -2026,14 +2145,12 @@ impl Desktop {
 
     pub(crate) fn cancel_edit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.edit_parent = None;
+        if self.failed_send.is_none() && self.failed_regenerate.is_none() {
+            self.send_error = None;
+        }
         if let Some(snapshot) = self.edit_snapshot.take() {
             self.leaf = snapshot.tip;
-            self.options.files = snapshot.files;
-            self.options.clipboard_images = snapshot.images;
-            self.options.restored = snapshot.restored;
-            self.draft_nonempty = !snapshot.draft.trim().is_empty();
-            self.draft
-                .update(cx, |s, cx| s.set_value(snapshot.draft, window, cx));
+            self.apply_draft(snapshot.draft, window, cx);
         } else {
             self.options.clear_attachments();
             self.draft_nonempty = false;
@@ -2246,7 +2363,8 @@ impl Desktop {
             .disabled(!self.can_attach())
             .on_click(cx.listener(move |v, _, _, cx| {
                 if v.can_attach() && i < v.options.files.len() {
-                    v.options.files.remove(i);
+                    let path = v.options.files.remove(i);
+                    v.attached_file_sizes.remove(&path);
                     if !v.options.has_attachments() {
                         v.attachment_error = None;
                     }

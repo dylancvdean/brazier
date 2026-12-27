@@ -56,8 +56,9 @@ three binaries together. On macOS, `bash apps/gpui/bundle.sh` creates an
 ad hoc signed `apps/gpui/dist/Brazier Dev.app`. Pass `release` for an optimized build.
 
 GPUI shares the local desktop daemon, models and conversation database.
-Set `BRAZIER_DATA_DIR` to an empty directory for an isolated run. Filter chats
-by title, select a model, send with Return or Enter, or use Shift+Enter for a new line.
+Set `BRAZIER_DATA_DIR` to an empty directory for an isolated run. Search chat titles
+and messages with Cmd/Ctrl+F. Press Return or Enter to send or queue a follow-up.
+Use Shift+Enter for a new line.
 Click the current host in the sidebar to switch hosts or manage connections.
 Open Downloads with Cmd/Ctrl+J to follow the queue without leaving chat.
 

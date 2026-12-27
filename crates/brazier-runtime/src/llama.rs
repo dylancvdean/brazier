@@ -3156,7 +3156,7 @@ pub async fn chat_once(
     }
 }
 
-/// Open a streamed chat completion against a running llama-server.
+/// Open a streamed chat completion against a local or remote model server.
 ///
 /// Each received item is a decoded chunk; the channel closes at end-of-stream.
 pub async fn open_chat_stream(
@@ -3192,11 +3192,11 @@ pub async fn open_chat_stream(
             .await
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "llama-server stream timed out: the model did not start responding within {} minutes",
+                    "The model did not start responding within {} minutes. Try again.",
                     STREAM_INITIAL_TIMEOUT.as_secs() / 60
                 )
             })?
-            .context("llama-server stream request")?;
+            .context("Could not reach the model server. Check the connection and try again.")?;
         if response.status().is_success() {
             break response;
         }
@@ -3216,7 +3216,7 @@ pub async fn open_chat_stream(
             continue;
         }
         let text = String::from_utf8_lossy(&bytes);
-        anyhow::bail!("llama-server stream returned {status}: {text}");
+        anyhow::bail!("Model server returned {status}: {text}");
     };
 
     let (tx, rx) = tokio::sync::mpsc::channel(64);
@@ -3246,7 +3246,7 @@ pub async fn open_chat_stream(
                 Some(Some(Err(error))) => {
                     let _ = tx
                         .send(Err(anyhow::anyhow!(
-                            "llama-server stream read failed: {error}"
+                            "Lost the response from the model server: {error}"
                         )))
                         .await;
                     return;
@@ -3255,7 +3255,7 @@ pub async fn open_chat_stream(
                 None => {
                     let _ = tx
                         .send(Err(anyhow::anyhow!(
-                            "llama-server stream stalled with no output for {}s",
+                            "The model server stopped responding for {}s",
                             idle_limit.as_secs()
                         )))
                         .await;
@@ -3268,7 +3268,7 @@ pub async fn open_chat_stream(
             {
                 let _ = tx
                     .send(Err(anyhow::anyhow!(
-                        "llama-server stream exceeded its response limit"
+                        "The model server exceeded its response limit"
                     )))
                     .await;
                 return;

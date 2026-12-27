@@ -298,6 +298,99 @@ pub fn structured_display(path: Vec<Value>) -> Vec<(Value, TurnTrace)> {
     rows
 }
 
+/// Keep the displayed branch across token updates, keystrokes and scrolling.
+/// Mutating the underlying messages drops the cached rows, including any
+/// private text or media. Only one branch is retained at a time.
+#[derive(Default)]
+pub(crate) struct ChatHistory {
+    messages: Vec<Value>,
+    displayed: std::cell::RefCell<Option<std::rc::Rc<DisplayedBranch>>>,
+}
+
+pub(crate) struct DisplayedBranch {
+    leaf: Option<String>,
+    pub rows: Vec<DisplayRow>,
+    pub alternatives: std::collections::HashMap<String, BranchControls>,
+}
+
+impl DisplayedBranch {
+    pub fn row_index(&self, id: &str) -> Option<usize> {
+        self.rows.iter().position(|row| {
+            row.message["id"] == id
+                || row.branch_id == id
+                || row.segments.iter().any(|segment| match segment {
+                    TurnSegment::Text { message_id, .. }
+                    | TurnSegment::Reasoning { message_id }
+                    | TurnSegment::Media { message_id, .. } => message_id == id,
+                    TurnSegment::Tool { .. } => false,
+                })
+        })
+    }
+}
+
+pub(crate) struct BranchControls {
+    pub position: usize,
+    pub count: usize,
+    pub previous: Option<String>,
+    pub next: Option<String>,
+}
+
+impl std::ops::Deref for ChatHistory {
+    type Target = [Value];
+
+    fn deref(&self) -> &[Value] {
+        &self.messages
+    }
+}
+
+impl ChatHistory {
+    pub fn edit(&mut self) -> &mut Vec<Value> {
+        self.displayed.get_mut().take();
+        &mut self.messages
+    }
+
+    pub fn displayed(&self, leaf: Option<&str>) -> std::rc::Rc<DisplayedBranch> {
+        if let Some(branch) = self.displayed.borrow().as_ref()
+            && branch.leaf.as_deref() == leaf
+        {
+            return branch.clone();
+        }
+
+        // Index siblings once, including branches outside the selected path.
+        let mut siblings = std::collections::HashMap::new();
+        for message in &self.messages {
+            if message["status"] != "superseded"
+                && let Some(id) = message["id"].as_str()
+            {
+                let key = (message["parent_id"].as_str(), message["role"].as_str());
+                siblings.entry(key).or_insert_with(Vec::new).push(id);
+            }
+        }
+        let mut alternatives = std::collections::HashMap::new();
+        for ids in siblings.values().filter(|ids| ids.len() > 1) {
+            for (index, id) in ids.iter().enumerate() {
+                alternatives.insert(
+                    (*id).to_owned(),
+                    BranchControls {
+                        position: index + 1,
+                        count: ids.len(),
+                        previous: index.checked_sub(1).map(|i| ids[i].to_owned()),
+                        next: ids.get(index + 1).map(|id| (*id).to_owned()),
+                    },
+                );
+            }
+        }
+
+        let branch = std::rc::Rc::new(DisplayedBranch {
+            leaf: leaf.map(str::to_owned),
+            rows: display_rows(session::branch(&self.messages, leaf)),
+            alternatives,
+        });
+        self.displayed.replace(Some(branch.clone()));
+        branch
+    }
+}
+
 pub struct DisplayRow {
     pub message: Value,
     pub trace: TurnTrace,
@@ -952,15 +1045,6 @@ impl Desktop {
         cx.notify();
     }
 
-    pub fn is_near_bottom(&self) -> bool {
-        let max = self.scroll.max_offset().y;
-        if max <= px(0.) {
-            return true;
-        }
-        let offset = self.scroll.offset().y;
-        (max + offset) <= px(72.)
-    }
-
     pub fn try_run_slash_command(
         &mut self,
         prompt: &str,
@@ -1485,6 +1569,28 @@ mod tests {
         structured_display,
     };
     use serde_json::json;
+
+    #[test]
+    fn displayed_history_reuses_rows_until_the_branch_or_messages_change() {
+        let mut history = super::ChatHistory::default();
+        history.edit().extend([
+            json!({"role":"user", "id":"q", "content":"Question"}),
+            json!({"role":"assistant", "id":"a", "parent_id":"q", "content":"First"}),
+            json!({"role":"assistant", "id":"old", "parent_id":"q", "status":"superseded"}),
+            json!({"role":"assistant", "id":"b", "parent_id":"q", "content":"Second"}),
+        ]);
+        let latest = history.displayed(None);
+        assert!(std::rc::Rc::ptr_eq(&latest, &history.displayed(None)));
+        assert_eq!(latest.rows[1].answer, "Second");
+        assert_eq!(latest.alternatives["b"].previous.as_deref(), Some("a"));
+        assert_eq!(latest.alternatives["a"].next.as_deref(), Some("b"));
+        assert_eq!(latest.alternatives["b"].count, 2);
+        assert_eq!(history.displayed(Some("a")).rows[1].answer, "First");
+        history.edit()[1]["content"] = json!("Edited");
+        assert_eq!(history.displayed(Some("a")).rows[1].answer, "Edited");
+        history.edit().clear();
+        assert!(history.displayed(None).rows.is_empty());
+    }
 
     #[::core::prelude::v1::test]
     fn slash_commands_match_trailing_word() {

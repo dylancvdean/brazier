@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { encodePairingInvite, parsePairingInvite } from '../../../packages/pairing/src/invite.ts';
 import {
-  attachmentsOf, branchPoints, branchSiblings, chatBranch, chatContext, latestBranchTip, toolCallsOf, userContent, viewedBranch, claimInvite, consumeChatStream, daemonClient, DaemonError,
+  attachmentsOf, branchPoints, branchSiblings, indexBranchSiblings, chatBranch, chatContext, latestBranchTip, toolCallsOf, userContent, viewedBranch, claimInvite, consumeChatStream, daemonClient, DaemonError,
   hostUser, interruptsRunningWork, pairingOrigin, parseCredential, previewInvite, reasoningOf, regenerationPoint, UnreachableError,
 } from './api.ts';
 
@@ -210,6 +210,29 @@ test('knowledge packs use their own library, install and remove routes', async (
     ['POST', '/api/v1/knowledge/packs/install'],
     ['DELETE', '/api/v1/knowledge/packs/geonames'],
   ]);
+});
+
+test('changing the model type can cancel the search, file listing and trust read together', async () => {
+  const requests: Array<[string, AbortSignal | undefined]> = [];
+  const client = daemonClient(async (url, init) => {
+    requests.push([url.slice(origin.length), init.signal]);
+    return Response.json({ data: [] });
+  }, credential);
+  const controller = new AbortController();
+  const { signal } = controller;
+  const pending = Promise.all([
+    client.searchHub('a', 'whisper.cpp', signal),
+    client.hubFiles('org/repo', 'whisper.cpp', signal),
+    client.modelTrust('org/repo', signal),
+  ]);
+  controller.abort();
+  await pending;
+  assert.deepEqual(requests.map(([path]) => path), [
+    '/api/v1/huggingface/models?q=a&engine=whisper.cpp&limit=40',
+    '/api/v1/huggingface/models/org/repo/files?engine=whisper.cpp',
+    '/api/v1/huggingface/models/org/repo/trust',
+  ]);
+  assert.ok(requests.every(([, pending]) => pending?.aborted));
 });
 
 test('the host model library uses the routes the desktop app uses', async () => {
@@ -436,7 +459,7 @@ test('conversations are searched, renamed and deleted on the host', async () => 
   await client.deleteConversation('c 1');
   assert.deepEqual(calls, [
     'GET http://host:1/api/v1/conversations',
-    'GET http://host:1/api/v1/conversations?q=lisbon%20%26%20more',
+    'GET http://host:1/api/v1/conversations?q=lisbon%20%26%20more&include_matches=false',
     'PATCH http://host:1/api/v1/conversations/c%201 {"title":"Trip plans"}',
     'DELETE http://host:1/api/v1/conversations/c%201',
     'DELETE http://host:1/api/v1/conversations/c%201',
@@ -663,6 +686,18 @@ test('branches are listed in order and switching one shows it to its newest end'
   assert.deepEqual(chatBranch(tree).map(({ id }) => id), ['q1', 'a1b', 'q2b', 'call', 'result', 'a2b']);
 });
 
+test('indexed branch switches match the individual lookups, including hidden and root messages', () => {
+  const messages = [...tree, node('intro', 'assistant', null), node('user', 'user', null),
+    node('next', 'assistant', 'user'), node('queued', 'user', 'a1b', 'pending', 'queued')];
+  const siblings = indexBranchSiblings(messages);
+  for (const id of [...messages.map(message => message.id), 'missing']) {
+    assert.deepEqual(siblings(id), branchSiblings(messages, id));
+  }
+  assert.equal(siblings('a1'), siblings('a1b'));
+  assert.deepEqual(siblings('q1').map(({ id }) => id), ['q1', 'user']);
+  assert.deepEqual(siblings('q2').map(({ id }) => id), ['q2', 'q2b']);
+});
+
 test('a reply the host saved unfinished is shown where it was stopped', () => {
   const stopped = [node('q', 'user', null), node('call', 'assistant', 'q'), node('result', 'tool', 'call'),
     node('partial', 'assistant', 'result', 'half an ans', 'cancelled')];
@@ -791,6 +826,8 @@ test('Zots API methods hit the automations endpoints, stream SSE events, and bui
 
   const msgs = await client.zotMessages('zot-1', 50);
   assert.equal(msgs.length, 1);
+  const older = await client.zotMessagePage('zot-1', 50, 100);
+  assert.deepEqual(older.data, msgs);
   assert.deepEqual(await client.markZotMessagesRead('zot-1'), { marked_read: 2 });
 
   const events: string[] = [];
@@ -813,6 +850,7 @@ test('Zots API methods hit the automations endpoints, stream SSE events, and bui
   assert.deepEqual(calls.map(([method, path]) => [method, path]), [
     ['GET', '/api/v1/automations/overview'],
     ['GET', '/api/v1/automations/agents/zot-1/messages?limit=50'],
+    ['GET', '/api/v1/automations/agents/zot-1/messages?limit=50&offset=100'],
     ['POST', '/api/v1/automations/agents/zot-1/messages/read'],
     ['POST', '/api/v1/automations/agents/zot-1/messages/stream'],
     ['GET', '/api/v1/automations/agents/zot-1/turn?wait=20'],
@@ -822,9 +860,9 @@ test('Zots API methods hit the automations endpoints, stream SSE events, and bui
     ['PATCH', '/api/v1/automations/goals/g-1'],
     ['PUT', '/api/v1/automations/settings'],
   ]);
-  assert.deepEqual(calls[6]?.[2], { note: 'Focus on top 3' });
-  assert.deepEqual(calls[8]?.[2], { status: 'paused' });
-  assert.deepEqual(calls[9]?.[2], { notify_webhook_url: 'https://ntfy.sh/new' });
+  assert.deepEqual(calls.at(-4)?.[2], { note: 'Focus on top 3' });
+  assert.deepEqual(calls.at(-2)?.[2], { status: 'paused' });
+  assert.deepEqual(calls.at(-1)?.[2], { notify_webhook_url: 'https://ntfy.sh/new' });
 });
 
 test('remote model and in-progress chat are recovered from the host', async () => {
@@ -850,4 +888,15 @@ test('reasoning stays expandable once per user turn across many tool rounds', ()
   assert.deepEqual([...groups.keys()], ['0', 'answer']);
   assert.equal(groups.get('0'), steps.filter(row => row.reasoning).map(row => row.reasoning).join('\n\n'));
   assert.equal(groups.get('answer'), 'next');
+});
+
+test('only an explicit model refresh asks the host to rescan', async () => {
+  const urls: string[] = [];
+  const client = daemonClient(async (url) => {
+    urls.push(url);
+    return Response.json({ data: [{ id: 'remote:desk/demo' }, { id: 'whisper:base', operations: ['transcribe'] }] });
+  }, { origin: 'http://host:1', instanceId: 'i', apiKey: 'key' });
+  await client.models();
+  assert.deepEqual((await client.models(true)).map(({ id }) => id), ['remote:desk/demo']);
+  assert.deepEqual(urls, ['http://host:1/v1/models', 'http://host:1/v1/models?refresh=true']);
 });

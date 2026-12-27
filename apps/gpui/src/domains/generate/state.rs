@@ -178,14 +178,20 @@ impl State {
         self.tools = crate::workspace::video::detect_tools();
     }
 
-    pub(super) fn kind(&self) -> &'static str {
+    pub(crate) fn kind(&self) -> &'static str {
         if self.video { "video" } else { "image" }
     }
 
     pub(crate) fn effective_model<'a>(&'a self, panel: &'a Value) -> &'a str {
         if !self.model.is_empty() {
             &self.model
-        } else if panel["runtime"].is_object() {
+        } else {
+            self.host_default(panel)
+        }
+    }
+
+    pub(super) fn host_default<'a>(&self, panel: &'a Value) -> &'a str {
+        if panel["runtime"].is_object() {
             panel["runtime"][if self.video {
                 "default_video_gen_model"
             } else {
@@ -209,12 +215,16 @@ impl State {
         &self.model
     }
 
-    pub(crate) fn select_model(&mut self, model: String) {
-        if self.model != model {
-            self.model = model;
-            self.references = References::default();
-            self.revision += 1;
+    #[must_use]
+    pub(crate) fn select_model(&mut self, model: String) -> Vec<Attachment> {
+        if self.model == model {
+            return Vec::new();
         }
+        self.model = model;
+        self.last_request = None;
+        self.error = None;
+        self.revision += 1;
+        self.references.clear()
     }
 
     pub(crate) fn apply_bundle_defaults(
@@ -325,37 +335,24 @@ impl State {
             .to_owned()
     }
 
+    #[must_use]
     pub(crate) fn ensure_model(
         &mut self,
         panel: &Value,
         library: &[Value],
         window: &mut Window,
         cx: &mut Context<Desktop>,
-    ) {
-        let preferred = if self.model.is_empty() {
-            let model = panel["runtime"][if self.video {
-                "default_video_gen_model"
-            } else {
-                "default_image_gen_model"
-            }]
-            .as_str()
-            .unwrap_or_default();
-            model.to_owned()
-        } else {
-            self.model.clone()
-        };
-        let model = Self::resolve_model(self.video, &preferred, panel, library);
-        if self.model != model {
-            self.model = model;
-            self.references = References::default();
-            self.revision += 1;
-        }
+    ) -> Vec<Attachment> {
+        let model = Self::resolve_model(self.video, self.effective_model(panel), panel, library);
+        let removed = self.select_model(model);
         self.apply_bundle_defaults(panel, window, cx);
+        removed
     }
 
     pub(crate) fn switch_modality(&mut self, video: bool) -> Vec<Attachment> {
         self.video = video;
         self.model.clear();
+        self.last_request = None;
         self.revision += 1;
         self.error = None;
         self.field_errors.clear();
@@ -398,7 +395,6 @@ impl State {
         self.field_errors.get(name).map(String::as_str)
     }
 
-    #[cfg(test)]
     pub(crate) fn is_video_mode(&self) -> bool {
         self.video
     }
@@ -443,6 +439,9 @@ impl State {
                     .any(|m| m["id"] == model && supports_media(m, self.kind())),
             "Select a compatible model that is installed for this media type"
         );
+        if let Some(reason) = self.references.upload_blocker() {
+            anyhow::bail!(reason);
+        }
         ensure!(
             self.references.allowed(self.slots(panel)),
             "Remove references not supported by this model"

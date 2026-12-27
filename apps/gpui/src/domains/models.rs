@@ -15,9 +15,16 @@ use crate::workspace::Action as A;
 use crate::*;
 use serde_json::json;
 
-pub(super) fn render(view: &Desktop, pane: Div, _window: &Window, cx: &Context<Desktop>) -> Div {
+pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<Desktop>) -> Div {
+    let short = window.viewport_size().height < px(660.);
     match &view.page {
         Page::Models | Page::Downloads => pane.child(view.models(cx)),
+        Page::Discover
+            if view.manage.discover_source == manage_extras::DiscoverSource::HuggingFace
+                && view.catalog_engine() != "stable-diffusion.cpp" =>
+        {
+            pane.child(view.hub_catalog(short, cx))
+        }
         _ => pane.child(view.workspace_panel(cx, |body| match &view.page {
             Page::Recommendations => view.recommendations_panel(body, cx),
             Page::Build => view.build_panel(body, cx),
@@ -29,7 +36,7 @@ pub(super) fn render(view: &Desktop, pane: Div, _window: &Window, cx: &Context<D
             Page::Archives(source) => view.archives_panel(body, source, cx),
             Page::Knowledge => view.knowledge_panel(body, cx),
             Page::Runtimes => view.runtimes_panel(body, cx),
-            Page::Discover | Page::Files(_) => view.discover_panel(body, cx),
+            Page::Discover | Page::Files(_) => view.discover_panel(body, 0, short, cx),
             _ => unreachable!(),
         })),
     }
@@ -191,9 +198,8 @@ impl Desktop {
                         icon_button("refresh", Glyph::RefreshCw, "Refresh")
                             .disabled(self.busy)
                             .on_click(cx.listener(
-                                |v, _, _, cx| {
-                                    v.start(Job::Refresh);
-                                    cx.notify()
+                                |v, _, window, cx| {
+                                    v.execute(&shell::Entry::Refresh, window, cx);
                                 },
                             )),
                     ),
@@ -781,9 +787,18 @@ impl Desktop {
                 }
             }
         } else if model_id.starts_with("sdcpp-image:") || model_id.starts_with("sdcpp-video:") {
+            if self.generation_locked() {
+                self.notice = "Wait for the current generation to finish before changing models.".into();
+                cx.notify();
+                return;
+            }
             let is_video = model_id.starts_with("sdcpp-video:");
-            self.generation.switch_modality(is_video);
-            self.generation.select_model(model_id);
+            if self.generation.is_video_mode() != is_video {
+                let removed = self.generation.switch_modality(is_video);
+                self.release_attachments(removed);
+            }
+            let removed = self.generation.select_model(model_id);
+            self.release_attachments(removed);
             if self.page == Page::Generate {
                 self.start(Job::Work(Command::Visit(Page::Generate)));
             } else {
@@ -1467,7 +1482,7 @@ impl Desktop {
         let data = &self.panel;
         body = body
             .child(hint(
-                "Models picked for this computer. Once downloaded, a model appears in Model Library; if its engine is missing, install it from Runtimes.",
+                "Models picked for this host. Find downloaded models in Model Library and install missing engines in Runtimes.",
                 cx,
             ));
         let hw = &data["hardware"];
@@ -1557,6 +1572,16 @@ impl Desktop {
         // the card for changing it.
         if any_gated && self.manage.hf_token_source == "none" {
             body = body.child(self.hf_token_card(cx));
+            if !self.manage.access_requests.is_empty() || self.manage.access_error.is_some() {
+                body = body.child(self.hf_access_requests_card(cx));
+            }
+        }
+        let first = self.manage.setup_category;
+        let mut voice = if cfg!(voice_enabled) { self.voice_setup_card(cx) } else { None };
+        if first == Some("voice")
+            && let Some(card) = voice.take()
+        {
+            body = body.child(heading("Voice")).child(card);
         }
         if let Some(reason) = data["reason"].as_str().filter(|reason| !reason.is_empty()) {
             body = body.child(crate::ember::notice_kind(
@@ -1568,18 +1593,23 @@ impl Desktop {
         }
         let setups = entries(&data["setups"]);
         let installed = &data["state"]["installed"];
-        for (category_index, (key, title)) in [
+        let mut categories = [
             ("text", "Chat"),
             ("agent", "Agent"),
             ("computer_use", "Computer use"),
             ("image", "Images"),
             ("video", "Video"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ];
+        categories.sort_by_key(|(key, _)| Some(*key) != first);
+        for (category_index, (key, title)) in categories.into_iter().enumerate() {
             let entry = &data["categories"][key];
             if !entry.is_object() {
+                if first == Some(key) {
+                    body = body.child(hint(
+                        format!("No recommendation for {} on this host. Other options are listed below.", title.to_lowercase()),
+                        cx,
+                    ));
+                }
                 continue;
             }
             let installed_entry = installed[key]["recommendation_id"] == entry["id"]
@@ -1964,9 +1994,7 @@ impl Desktop {
                 body = body.child(card_div);
             }
         }
-        if cfg!(voice_enabled)
-            && let Some(card) = self.voice_setup_card(cx)
-        {
+        if let Some(card) = voice {
             body = body.child(heading("Voice")).child(card);
         }
         body
@@ -2974,9 +3002,82 @@ impl Desktop {
         details
     }
 
-    fn discover_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+    fn catalog_engine(&self) -> &'static str {
+        if discover_engine_supported_for(self.manage.discover_engine, &self.manage.hardware) {
+            self.manage.discover_engine
+        } else {
+            "llama.cpp"
+        }
+    }
+
+    fn hub_catalog(&self, short: bool, cx: &Context<Self>) -> Stateful<Div> {
+        let engine = self.catalog_engine();
+        let hits = entries(&self.manage.discover_results["data"]);
+        let mut rows = if self.manage.discover_for_engine == engine {
+            (0..hits.len())
+                .filter(|&i| !self.manage.hub_public || hits[i]["gated"] != true)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        if self.manage.hub_popular {
+            rows.sort_by_key(|&i| {
+                std::cmp::Reverse(hits[i]["downloads"].as_u64().unwrap_or_default())
+            });
+        }
+        // Keep search and access controls in the same scrolling surface as
+        // model cards. A focused input must survive scrolling off screen.
+        let scroll = &self.manage.discover_scroll;
+        if scroll.item_count() != rows.len() + 1 {
+            scroll.reset_with_uniform_height(rows.len() + 1, px(106.));
+            scroll.splice_focusable(0..1, [Some(self.manage.discover_header_focus.clone())]);
+        }
+        let render = cx.processor(move |view, index: usize, _, cx| {
+            let row = column().w_full().items_center();
+            if index == 0 {
+                let header = view
+                    .workspace_panel_contents(cx, |body| {
+                        view.discover_panel(body, rows.len(), short, cx)
+                    })
+                    .when(short, |panel| panel.pt_3().gap_2());
+                return row
+                    .track_focus(&view.manage.discover_header_focus)
+                    .child(header.pb_3())
+                    .into_any_element();
+            }
+            let i = index - 1;
+            let Some(model) = rows
+                .get(i)
+                .and_then(|&source| entries(&view.manage.discover_results["data"]).get(source))
+            else {
+                return row.into_any_element();
+            };
+            let card = view.hub_catalog_item(i, model, engine, cx);
+            row.child(column().w_full().max_w(px(868.)).px_6().pb_2().child(card))
+                .into_any_element()
+        });
+        column()
+            .id(self.page.label())
+            .min_h_0()
+            .flex_1()
+            .w_full()
+            .child(
+                gpui_kit::list(scroll.clone(), render)
+                    .min_h_0()
+                    .flex_1()
+                    .w_full(),
+            )
+    }
+
+    fn discover_panel(
+        &self,
+        mut body: Stateful<Div>,
+        count: usize,
+        short: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let source = self.manage.discover_source;
-        body = body.child(
+        body = body.when(short, |body| body.gap_2()).child(
             group(cx)
                 .child(
                     segment(
@@ -3014,14 +3115,7 @@ impl Desktop {
         if let Page::Files(repo) = &self.page {
             return self.hub_files_panel(body, repo, cx);
         }
-        let engine = if discover_engine_supported_for(
-            self.manage.discover_engine,
-            &self.manage.hardware,
-        ) {
-            self.manage.discover_engine
-        } else {
-            "llama.cpp"
-        };
+        let engine = self.catalog_engine();
         let mut eng_row = row().gap_1().flex_wrap();
         for (ei, &(eng_id, eng_label)) in manage_extras::DISCOVER_ENGINES.iter().enumerate() {
             if !discover_engine_supported_for(eng_id, &self.manage.hardware) {
@@ -3042,20 +3136,28 @@ impl Desktop {
             "mlx-lm" => "MLX text models for Apple Silicon.",
             "mlx-vlm" => "MLX vision-language models for Apple Silicon.",
             "streaming-asr" => "Streaming speech recognition models.",
-            "stable-diffusion.cpp" => "Curated image and video model bundles for stable-diffusion.cpp.",
+            "stable-diffusion.cpp" => {
+                "Curated image and video model bundles for stable-diffusion.cpp."
+            }
             "vllm-omni" => "vLLM-Omni multimodal and realtime voice models.",
             "fish-mlx" => "Fish Audio MLX realtime voice models.",
             _ => "",
         };
-        let searching = self.manage.discover_loading || self.manage.discover_suggested_loading;
+        let searching = self.manage.discover_loading;
         let mut card_div = section_card(cx)
-            .child(heading(if is_sdcpp {
-                "Stable Diffusion models"
-            } else {
-                "Search Hugging Face"
-            }))
+            .when(short, |c| c.py_3().gap_2())
+            .when(!short, |c| {
+                c.child(heading(if is_sdcpp {
+                    "Stable Diffusion models"
+                } else {
+                    "Search Hugging Face"
+                }))
+            })
             .child(eng_row)
-            .when(!engine_help.is_empty(), |c| c.child(hint(engine_help, cx)));
+            .when(
+                !engine_help.is_empty() && (!short || engine != "llama.cpp"),
+                |c| c.child(hint(engine_help, cx)),
+            );
         if !is_sdcpp {
             let query = self.fields.search.read(cx).value().trim().to_owned();
             card_div = card_div
@@ -3072,7 +3174,9 @@ impl Desktop {
                                 w.prevent_default();
                                 cx.stop_propagation();
                                 let q = v.fields.search.read(cx).value().trim().to_owned();
-                                v.discover_load(q, true, cx);
+                                if !q.is_empty() && !event.is_held {
+                                    v.discover_load(q, cx);
+                                }
                             }
                         }))
                         .child(
@@ -3089,14 +3193,17 @@ impl Desktop {
                                 .disabled(self.busy || query.is_empty())
                                 .on_click(cx.listener(|v, _, _, cx| {
                                     let q = v.fields.search.read(cx).value().trim().to_owned();
-                                    v.discover_load(q, true, cx);
+                                    v.discover_load(q, cx);
                                 })),
                         )
                         .child(
                             control("trending-hub", "Browse Trending", false, cx)
                                 .disabled(self.busy)
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.discover_load(String::new(), false, cx);
+                                .on_click(cx.listener(move |v, _, window, cx| {
+                                    v.fields
+                                        .search
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                    v.discover_load(String::new(), cx);
                                 })),
                         )
                         .child(
@@ -3131,18 +3238,10 @@ impl Desktop {
                         }),
                 );
         }
-        // A saved token rarely needs attention, so it does not hold up the results.
-        let token_saved = self.manage.hf_token_source != "none";
-        let token_after = |body: Stateful<Div>| {
-            body.when(token_saved, |body| body.child(self.hf_token_card(cx)))
-        };
-        body = body
-            .child(card_div)
-            .when(!token_saved, |body| body.child(self.hf_token_card(cx)))
-            .when(
-                !self.manage.access_requests.is_empty() || self.manage.access_error.is_some(),
-                |body| body.child(self.hf_access_requests_card(cx)),
-            );
+        body = body.child(card_div).child(self.hf_token_card(cx)).when(
+            !self.manage.access_requests.is_empty() || self.manage.access_error.is_some(),
+            |body| body.child(self.hf_access_requests_card(cx)),
+        );
         if engine == "llama.cpp"
             && let Some(state) = self.manage.runtime_installs.get("llama.cpp:selected")
             && (state.running || state.error.is_some())
@@ -3180,35 +3279,22 @@ impl Desktop {
                     crate::ember::NoticeKind::Error,
                     cx,
                 )
-                .child(
-                    control("retry-discover", "Retry", false, cx).on_click(cx.listener(
-                        move |v, _, _, cx| {
-                            let value = v.fields.search.read(cx).value().trim().to_owned();
-                            v.discover_load(value.clone(), !value.is_empty(), cx);
-                        },
-                    )),
-                ),
+                .child(control("retry-discover", "Retry", false, cx).on_click(
+                    cx.listener(move |v, _, _, cx| {
+                        v.discover_load(v.manage.discover_query.clone(), cx);
+                    }),
+                )),
             );
         }
         if is_sdcpp {
-            return token_after(body.child(self.sdcpp_panel(cx)));
+            return body.child(self.sdcpp_panel(cx));
         }
         let has_results = self.manage.discover_for_engine == engine
             && self.manage.discover_results["data"].is_array();
-        let mut rows = if has_results {
-            entries(&self.manage.discover_results["data"])
-                .iter()
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        rows.retain(|item| !self.manage.hub_public || item["gated"] != true);
-        if self.manage.hub_popular {
-            rows.sort_by_key(|item| {
-                std::cmp::Reverse(item["downloads"].as_u64().unwrap_or_default())
-            });
+        if !has_results && self.manage.discover_error.is_some() {
+            return body;
         }
-        if !has_results || (searching && rows.is_empty()) {
+        if !has_results || (searching && count == 0) {
             body = body.child(if searching {
                 ember::loading("Loading models…", cx)
             } else {
@@ -3219,10 +3305,10 @@ impl Desktop {
                     cx,
                 )
             });
-            return token_after(body);
+            return body;
         }
-        if rows.is_empty() {
-            return token_after(body.child(if self.manage.discover_has_searched {
+        if count == 0 {
+            return body.child(if !self.manage.discover_query.is_empty() {
                 let query = self.manage.discover_query.clone();
                 ember::empty_state(
                     Glyph::Search,
@@ -3239,213 +3325,228 @@ impl Desktop {
                     "Nothing is trending for this engine right now. Try a search or another engine.",
                     cx,
                 )
-            }));
+            });
         }
-        body = body.child(caption(
-            if self.manage.discover_has_searched {
-                format!(
-                    "{} result(s) for “{}”",
-                    rows.len(),
-                    self.manage.discover_query
-                )
+        body.child(caption(
+            if !self.manage.discover_query.is_empty() {
+                let noun = if count == 1 { "result" } else { "results" };
+                format!("{count} {noun} for “{}”", self.manage.discover_query)
             } else {
-                format!("Suggested · popular & recent · {}", rows.len())
+                format!("Suggested · popular & recent · {count}")
             },
             cx,
-        ));
-        let mut result_list = column().gap_2();
-        for (i, model) in rows.into_iter().enumerate() {
-            let repo = text(&model["id"]);
-            let expanded = self.manage.hub_expanded.as_deref() == Some(repo.as_str());
-            let loading_files = self.manage.hub_files_loading.as_deref() == Some(repo.as_str());
-            let file_engine = matches!(engine, "llama.cpp" | "whisper.cpp");
-            let toggle_repo = repo.clone();
-            let toggle_engine = engine.to_owned();
-            let action_label = if loading_files {
-                "Loading…".to_owned()
-            } else if expanded {
-                if file_engine {
-                    "Hide versions"
-                } else {
-                    "Hide details"
-                }
-                .to_owned()
-            } else if file_engine {
-                "Choose version".to_owned()
+        ))
+    }
+
+    // If an expansion would be below the fold, keep the selected model
+    // together with its details. Row zero contains the search controls.
+    fn reveal_hub_details(&self, index: usize) {
+        let scroll = &self.manage.discover_scroll;
+        let item_ix = index + 1;
+        if let Some(row) = scroll.bounds_for_item(item_ix)
+            && row.bottom() + px(220.) > scroll.viewport_bounds().bottom()
+        {
+            scroll.scroll_to(ListOffset {
+                item_ix,
+                offset_in_item: px(0.),
+            });
+        }
+    }
+
+    fn hub_catalog_item(
+        &self,
+        i: usize,
+        model: &Value,
+        engine: &'static str,
+        cx: &Context<Self>,
+    ) -> Div {
+        let repo = text(&model["id"]);
+        let expanded = self.manage.hub_expanded.as_deref() == Some(repo.as_str());
+        let loading_files = self.manage.hub_files_loading.as_deref() == Some(repo.as_str());
+        let file_engine = matches!(engine, "llama.cpp" | "whisper.cpp");
+        let toggle_repo = repo.clone();
+        let toggle_engine = engine.to_owned();
+        let action_label = if loading_files {
+            "Loading…".to_owned()
+        } else if expanded {
+            if file_engine {
+                "Hide versions"
             } else {
-                "Download".to_owned()
-            };
-            let short_name = names::model_title(&repo);
-            let publisher = repo.split_once('/').map_or(repo.as_str(), |(owner, _)| owner);
-            let description_open = self.manage.description_open.as_deref() == Some(repo.as_str());
-            let desc_repo = repo.clone();
-            let fit = hub_fit(model);
-            let gated = model["gated"] == true;
-            let title_row = row()
-                .gap_2()
-                .flex_wrap()
-                .min_w_0()
-                .child(
-                    crate::ember::button(("hub-name", i))
-                        .ghost()
-                        .cursor_pointer()
-                        .px_1()
-                        .min_w_0()
-                        .accessibility_label(format!("Show model description for {repo}"))
-                        .tooltip(format!("{repo} · Show model description"))
-                        .child(
-                            crate::ember::ellipsis(("hub-name-text", i), short_name, cx)
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::MEDIUM),
-                        )
-                        .when(description_open, |b| b.child(Icon::new(Glyph::ChevronDown).small()))
-                        .when(!description_open, |b| {
-                            b.child(Icon::new(Glyph::ChevronRight).small())
-                        })
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.toggle_hub_description(desc_repo.clone(), cx);
-                        })),
-                )
-                .when(fit != HubFit::Unknown, |r| r.child(hub_fit_badge(fit, cx)))
-                .when_some(model["estimated_memory_bytes"].as_u64(), |r, bytes| {
-                    let basis = if entries(&model["tags"]).iter().any(|tag| tag == "gguf") {
-                        "Q4 weights"
-                    } else {
-                        "weights"
-                    };
-                    r.child(caption(
-                        format!("~{} {basis}", downloads::format_bytes(bytes)),
-                        cx,
-                    ))
-                })
-                .when(fit == HubFit::Unknown && file_engine, |r| {
-                    r.child(caption("Choose a version to check fit", cx))
-                })
-                .when(model["preferred_quantizer"] == true, |r| {
-                    r.child(ember::badge(
-                        "Unsloth preferred",
-                        ember::Tone::Accent,
-                        cx,
-                    ))
-                })
-                .when(gated, |r| {
-                    let status = model["access"]["status"]
+                "Hide details"
+            }
+            .to_owned()
+        } else if file_engine {
+            "Choose version".to_owned()
+        } else {
+            "Download".to_owned()
+        };
+        let short_name = names::model_title(&repo);
+        let publisher = repo
+            .split_once('/')
+            .map_or(repo.as_str(), |(owner, _)| owner);
+        let description_open = self.manage.description_open.as_deref() == Some(repo.as_str());
+        let desc_repo = repo.clone();
+        let fit = hub_fit(model);
+        let gated = model["gated"] == true;
+        let title_row = row()
+            .gap_2()
+            .flex_wrap()
+            .min_w_0()
+            .child(
+                crate::ember::button(("hub-name", i))
+                    .ghost()
+                    .cursor_pointer()
+                    .px_1()
+                    .min_w_0()
+                    .accessibility_label(format!("Show model description for {repo}"))
+                    .tooltip(format!("{repo} · Show model description"))
+                    .child(
+                        crate::ember::ellipsis(("hub-name-text", i), short_name, cx)
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM),
+                    )
+                    .when(description_open, |b| {
+                        b.child(Icon::new(Glyph::ChevronDown).small())
+                    })
+                    .when(!description_open, |b| {
+                        b.child(Icon::new(Glyph::ChevronRight).small())
+                    })
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if !description_open {
+                            v.reveal_hub_details(i);
+                        }
+                        v.toggle_hub_description(desc_repo.clone(), cx);
+                    })),
+            )
+            .when(fit != HubFit::Unknown, |r| r.child(hub_fit_badge(fit, cx)))
+            .when_some(model["estimated_memory_bytes"].as_u64(), |r, bytes| {
+                let basis = if entries(&model["tags"]).iter().any(|tag| tag == "gguf") {
+                    "Q4 weights"
+                } else {
+                    "weights"
+                };
+                r.child(caption(
+                    format!("~{} {basis}", downloads::format_bytes(bytes)),
+                    cx,
+                ))
+            })
+            .when(fit == HubFit::Unknown && file_engine, |r| {
+                r.child(caption("Choose a version to check fit", cx))
+            })
+            .when(model["preferred_quantizer"] == true, |r| {
+                r.child(ember::badge("Unsloth preferred", ember::Tone::Accent, cx))
+            })
+            .when(gated, |r| {
+                let status = if self.manage.access_loaded {
+                    self.manage
+                        .access_requests
+                        .iter()
+                        .find(|request| request["repo_id"] == repo)
+                        .and_then(|request| request["status"].as_str())
+                } else {
+                    model["access"]["status"]
                         .as_str()
                         .or_else(|| model["gated_status"].as_str())
-                        .unwrap_or("not_requested");
-                    match status {
-                        "granted" => r.child(ember::badge(
-                            "Access granted",
-                            ember::Tone::Success,
-                            cx,
-                        )),
-                        "pending" => r.child(ember::badge(
-                            "Waiting for access",
-                            ember::Tone::Info,
-                            cx,
-                        )),
-                        "expired" => r.child(ember::badge(
-                            "Access expired",
-                            ember::Tone::Danger,
-                            cx,
-                        )),
-                        _ => r.child(ember::badge("Gated", ember::Tone::Warning, cx)),
-                    }
-                })
-                .child(hub_capability_icons(&model["capabilities"], cx));
-            let mut model_card = card(cx, 10.)
-                .p_3()
-                .flex()
-                .flex_col()
+                }
+                .unwrap_or("not_requested");
+                match status {
+                    "granted" => r.child(ember::badge("Access granted", ember::Tone::Success, cx)),
+                    "pending" => r.child(ember::badge("Waiting for access", ember::Tone::Info, cx)),
+                    "expired" => r.child(ember::badge("Access expired", ember::Tone::Danger, cx)),
+                    _ => r.child(ember::badge("Gated", ember::Tone::Warning, cx)),
+                }
+            })
+            .child(hub_capability_icons(&model["capabilities"], cx));
+        let mut model_card = card(cx, 10.).p_3().flex().flex_col().gap_2().child(
+            row()
+                .justify_between()
                 .gap_2()
+                .items_start()
                 .child(
-                    row()
-                        .justify_between()
-                        .gap_2()
-                        .items_start()
-                        .child(
-                            column()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .child(title_row)
-                                .child(
-                                    row()
-                                        .gap_2()
-                                        .flex_wrap()
-                                        .child(
-                                            crate::ember::ellipsis(
-                                                ("hub-repo", i),
-                                                format!("by {publisher}"),
-                                                cx,
-                                            )
-                                            .text_size(px(11.))
-                                            .text_color(cx.theme().muted_foreground),
-                                        )
-                                        .child(caption(
-                                            format!(
-                                                "{} downloads · {} likes",
-                                                format_count(
-                                                    model["downloads"].as_u64().unwrap_or_default()
-                                                ),
-                                                format_count(
-                                                    model["likes"].as_u64().unwrap_or_default()
-                                                )
-                                            ),
-                                            cx,
-                                        )),
-                                ),
-                        )
-                        .child(
-                            control(("hub-toggle", i), action_label, false, cx)
-                                .disabled(self.busy || loading_files)
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.toggle_hub_repo(toggle_repo.clone(), &toggle_engine, cx);
-                                })),
-                        ),
-                );
-            if description_open {
-                let loading = self.manage.description_loading.as_deref() == Some(repo.as_str());
-                model_card = if loading {
-                    model_card.child(
+                    column().flex_1().min_w_0().gap_1().child(title_row).child(
                         row()
                             .gap_2()
-                            .child(ember::spinner(cx))
-                            .child(caption("Loading description…", cx)),
+                            .flex_wrap()
+                            .child(
+                                crate::ember::ellipsis(
+                                    ("hub-repo", i),
+                                    format!("by {publisher}"),
+                                    cx,
+                                )
+                                .text_size(px(11.))
+                                .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(caption(
+                                format!(
+                                    "{} downloads · {} likes",
+                                    format_count(model["downloads"].as_u64().unwrap_or_default()),
+                                    format_count(model["likes"].as_u64().unwrap_or_default())
+                                ),
+                                cx,
+                            )),
+                    ),
+                )
+                .child(
+                    control(("hub-toggle", i), action_label, false, cx)
+                        .disabled(self.busy || loading_files)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if !expanded {
+                                v.reveal_hub_details(i);
+                            }
+                            v.toggle_hub_repo(toggle_repo.clone(), &toggle_engine, cx);
+                        })),
+                ),
+        );
+        if description_open {
+            let loading = self.manage.description_loading.as_deref() == Some(repo.as_str());
+            model_card = if loading {
+                model_card.child(
+                    row()
+                        .gap_2()
+                        .child(ember::spinner(cx))
+                        .child(caption("Loading description…", cx)),
+                )
+            } else {
+                model_card.child(
+                    crate::ember::clamped_text(
+                        ("hub-desc", i),
+                        self.manage
+                            .descriptions
+                            .get(&repo)
+                            .cloned()
+                            .unwrap_or_else(|| "No description available.".into()),
+                        6,
+                        cx,
                     )
-                } else {
-                    model_card.child(
-                        crate::ember::clamped_text(
-                            ("hub-desc", i),
-                            self.manage
-                                .descriptions
-                                .get(&repo)
-                                .cloned()
-                                .unwrap_or_else(|| "No description available.".into()),
-                            6,
-                            cx,
-                        )
-                        .text_size(px(12.))
-                        .text_color(cx.theme().secondary_foreground),
-                    )
-                };
-            }
-            if expanded {
-                model_card = model_card.child(self.hub_inline_details(&repo, engine, cx));
-            }
-            result_list = result_list.child(model_card);
+                    .text_size(px(12.))
+                    .text_color(cx.theme().secondary_foreground),
+                )
+            };
         }
-        token_after(body.child(result_list))
+        if expanded {
+            model_card = model_card.child(self.hub_inline_details(&repo, engine, cx));
+        }
+        model_card
     }
 
     fn hub_inline_details(&self, repo: &str, engine: &'static str, cx: &Context<Self>) -> Div {
         let mut details = column().gap_2().w_full();
         if let Some(error) = &self.manage.hub_files_error {
-            details = details.child(crate::ember::notice_kind(
-                error.clone(),
-                crate::ember::NoticeKind::Error,
-                cx,
-            ));
+            let retry = repo.to_owned();
+            return details
+                .child(crate::ember::notice_kind(
+                    error.clone(),
+                    crate::ember::NoticeKind::Error,
+                    cx,
+                ))
+                .child(
+                    control("retry-hub-files", "Retry", false, cx)
+                        .disabled(self.busy)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.manage.hub_expanded = None;
+                            v.toggle_hub_repo(retry.clone(), engine, cx);
+                        })),
+                );
         }
         let Some(data) = self.manage.hub_files.get(repo) else {
             return details.child(
@@ -3455,7 +3556,17 @@ impl Desktop {
                     .child(caption("Loading repository files and trust details…", cx)),
             );
         };
-        details = details.child(self.hub_trust_section(repo, &data["trust"], cx));
+        let trust = &data["trust"];
+        let blocker = |queued| {
+            hub_download_blocker(
+                queued,
+                self.busy,
+                trust,
+                &self.manage.hf_token_source,
+                self.manage.hub_acknowledged.contains(repo),
+            )
+        };
+        details = details.child(self.hub_trust_section(repo, trust, cx));
         if matches!(engine, "llama.cpp" | "whisper.cpp") {
             let supported = |path: &str| {
                 let path = path.to_ascii_lowercase();
@@ -3484,11 +3595,6 @@ impl Desktop {
                 let draft = data["draft_filename"]
                     .as_str()
                     .filter(|filename| !filename.is_empty());
-                let trust = &data["trust"];
-                let requires_ack = trust["requires_acknowledgement"] == true;
-                let acknowledged = self.manage.hub_acknowledged.contains(repo);
-                let gated_without_token =
-                    trust["gated"] == true && self.manage.hf_token_source == "none";
                 if projector.is_some() || draft.is_some() {
                     let mut capabilities = column().gap_1();
                     if projector.is_some() {
@@ -3575,10 +3681,7 @@ impl Desktop {
                         .files
                         .iter()
                         .any(|file| file_queued(&self.downloads, repo, file));
-                    let busy_this = queued
-                        || self.busy
-                        || (requires_ack && !acknowledged)
-                        || gated_without_token;
+                    let blocked = blocker(queued);
                     let label = if queued {
                         "Queued".to_owned()
                     } else if is_projector || is_draft {
@@ -3615,8 +3718,8 @@ impl Desktop {
                                 )
                                 .child(
                                     control(("hub-quant", index), label, false, cx)
-                                        .tooltip("Track progress in Downloads")
-                                        .disabled(busy_this)
+                                        .tooltip(blocked.unwrap_or("Download this version to the host"))
+                                        .disabled(blocked.is_some())
                                         .on_click(cx.listener(move |v, _, _, cx| {
                                             if v.busy {
                                                 return;
@@ -3644,12 +3747,8 @@ impl Desktop {
                 }
             }
         } else {
-            let trust = &data["trust"];
-            let gated_without_token =
-                trust["gated"] == true && self.manage.hf_token_source == "none";
-            let requires_ack = trust["requires_acknowledgement"] == true;
-            let acknowledged = self.manage.hub_acknowledged.contains(repo);
             let queued = repo_queued(&self.downloads, repo);
+            let blocked = blocker(queued);
             let repo_owned = repo.to_owned();
             let engine_owned: &'static str = engine;
             details = details.child(
@@ -3688,12 +3787,8 @@ impl Desktop {
                                     true,
                                     cx,
                                 )
-                                .disabled(
-                                    queued
-                                        || self.busy
-                                        || (requires_ack && !acknowledged)
-                                        || gated_without_token,
-                                )
+                                .tooltip(blocked.unwrap_or("Download this snapshot to the host"))
+                                .disabled(blocked.is_some())
                                 .on_click(cx.listener(move |v, _, _, cx| {
                                     if v.busy {
                                         return;
@@ -3738,13 +3833,13 @@ impl Desktop {
         }
         if remote_code {
             card_div = card_div.child(caption(
-                "This repository includes non-GGUF artifacts (Transformers / Python). You are downloading weights only; do not execute untrusted code from the Hub.",
+                "This repository includes Python or Transformers files. Brazier downloads weights only. Do not run untrusted code from the Hub.",
                 cx,
             ));
         }
         if gated {
             let message = if self.manage.hf_token_source == "none" {
-                "A Hugging Face token is required for this gated model. Accept the license on the model page, then create a token and save it above."
+                "This model requires access. Accept the license on the model page, then open Hugging Face token above to save a read token."
             } else {
                 "This gated model needs access approval on Hugging Face before download can succeed."
             };
@@ -3831,7 +3926,7 @@ impl Desktop {
                         row()
                             .gap_2()
                             .items_center()
-                            .child(heading("Waiting for access"))
+                            .child(heading("Model access"))
                             .when(!requests.is_empty(), |r| {
                                 r.child(ember::badge(
                                     format!("{}", requests.len()),
@@ -3855,9 +3950,11 @@ impl Desktop {
                                     cx,
                                 )
                                 .disabled(self.manage.access_loading || self.busy)
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    v.check_access_request(None, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |v, _, _, cx| {
+                                        v.check_access_request(None, cx);
+                                    },
+                                )),
                             )
                             .child(
                                 control("refresh-hf-access", "Refresh", false, cx)
@@ -3869,7 +3966,7 @@ impl Desktop {
                     ),
             )
             .child(caption(
-                "Accept each model's terms on Hugging Face. Access is re-checked by the host; install once it is granted.",
+                "Accept the terms on Hugging Face. The host checks for access automatically.",
                 cx,
             ));
         if let Some(error) = &self.manage.access_error {
@@ -3908,13 +4005,18 @@ impl Desktop {
             } else if expired {
                 "Checking stopped — request access again".to_owned()
             } else {
-                format!(
-                    "Waiting for access · {} checks left",
-                    request["checks_left"].as_u64().unwrap_or_default()
-                )
+                match request["checks_left"].as_u64() {
+                    Some(1) => "Waiting · 1 check left".into(),
+                    Some(n) => format!("Waiting · {n} checks left"),
+                    None => "Waiting for access".into(),
+                }
             };
             let model_url = format!("https://huggingface.co/{repo}");
-            let open_label = if granted { "Open model" } else { "Request access" };
+            let open_label = if granted {
+                "Open model"
+            } else {
+                "Request access"
+            };
             let repo_for_add = repo.clone();
             let repo_for_check = repo.clone();
             let repo_for_remove = repo.clone();
@@ -3934,26 +4036,31 @@ impl Desktop {
                                 crate::ember::ellipsis(("access-repo", i), repo.clone(), cx)
                                     .font_weight(FontWeight::MEDIUM),
                             )
-                            .child(
-                                row()
-                                    .gap_1()
-                                    .when(!granted && !expired, |r| r.child(ember::spinner(cx)))
-                                    .child(ember::badge(status_text, status_tone, cx)),
+                            .child(row().child(ember::badge(status_text, status_tone, cx)))
+                            .when_some(
+                                request["last_checked_at"].as_u64().filter(|&at| at > 0),
+                                |c, at| {
+                                    c.child(caption(
+                                        format!(
+                                            "Last checked · {}",
+                                            ember::format_datetime_secs(at as i64)
+                                        ),
+                                        cx,
+                                    ))
+                                },
                             ),
                     )
-                    .child(
-                        control(("access-open", i), open_label, false, cx).on_click(
-                            cx.listener(move |v, _, _, cx| {
-                                cx.open_url(&model_url);
-                                if !v.manage.access_requests.iter().any(|request| {
-                                    request["repo_id"] == repo_for_add.as_str()
-                                        && request["granted"] == true
-                                }) {
-                                    v.add_access_request(repo_for_add.clone(), cx);
-                                }
-                            }),
-                        ),
-                    )
+                    .child(control(("access-open", i), open_label, false, cx).on_click(
+                        cx.listener(move |v, _, _, cx| {
+                            cx.open_url(&model_url);
+                            if !v.manage.access_requests.iter().any(|request| {
+                                request["repo_id"] == repo_for_add.as_str()
+                                    && request["granted"] == true
+                            }) {
+                                v.add_access_request(repo_for_add.clone(), cx);
+                            }
+                        }),
+                    ))
                     .when(!granted && !expired, |r| {
                         r.child(
                             control(("access-check", i), "Check now", false, cx)
@@ -3989,13 +4096,9 @@ impl Desktop {
             "llama.cpp"
         };
         let data = if self.panel["data"].is_array() {
-            self.panel.clone()
+            &self.panel
         } else {
-            self.manage
-                .hub_files
-                .get(repo)
-                .cloned()
-                .unwrap_or(self.panel.clone())
+            self.manage.hub_files.get(repo).unwrap_or(&self.panel)
         };
         let mut content = body
             .child(task(
@@ -4009,6 +4112,9 @@ impl Desktop {
                     .child(heading(names::model_title(repo)))
                     .child(caption("Choose a version by size and memory fit.", cx)),
             );
+        if data["trust"]["gated"] == true && self.manage.hf_token_source == "none" {
+            content = content.child(self.hf_token_card(cx));
+        }
         if data["data"].is_array() {
             let files = entries(&data["data"])
                 .iter()
@@ -4035,10 +4141,13 @@ impl Desktop {
                     .files
                     .iter()
                     .any(|file| file_queued(&self.downloads, repo, file));
-                let requires_ack = data["trust"]["requires_acknowledgement"] == true;
-                let acknowledged = self.manage.hub_acknowledged.contains(repo);
-                let gated_without_token = data["trust"]["gated"] == true
-                    && self.manage.hf_token_source == "none";
+                let blocked = hub_download_blocker(
+                    queued,
+                    self.busy,
+                    &data["trust"],
+                    &self.manage.hf_token_source,
+                    self.manage.hub_acknowledged.contains(repo),
+                );
                 content = content.child(
                     card(cx, 10.)
                         .p_3()
@@ -4071,12 +4180,8 @@ impl Desktop {
                                 false,
                                 cx,
                             )
-                            .disabled(
-                                self.busy
-                                    || queued
-                                    || (requires_ack && !acknowledged)
-                                    || gated_without_token,
-                            )
+                            .tooltip(blocked.unwrap_or("Download this version to the host"))
+                            .disabled(blocked.is_some())
                             .on_click(cx.listener({
                                 let repo = repo.to_owned();
                                 let files = group.files.clone();
@@ -4342,6 +4447,27 @@ pub(crate) fn capability_icons(caps: &Value, only_active: bool, cx: &Context<Des
     row
 }
 
+/// Keep the button state and its explanation in sync on both catalog pages.
+fn hub_download_blocker(
+    queued: bool,
+    busy: bool,
+    trust: &Value,
+    token_source: &str,
+    acknowledged: bool,
+) -> Option<&'static str> {
+    if queued {
+        Some("Track progress in Downloads")
+    } else if trust["gated"] == true && token_source == "none" {
+        Some("Add a Hugging Face token with access to this model")
+    } else if trust["requires_acknowledgement"] == true && !acknowledged {
+        Some("Review the repository details and confirm above")
+    } else if busy {
+        Some("Wait for the current operation to finish")
+    } else {
+        None
+    }
+}
+
 pub(super) fn file_queued(jobs: &[Value], repo: &str, file: &str) -> bool {
     jobs.iter().any(|job| {
         downloads::is_open_job(job)
@@ -4485,10 +4611,43 @@ fn configured_count(panel: &Value, id: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        file_queued, hub_fit, is_external_library_model, library_disk_bytes,
+        file_queued, hub_download_blocker, hub_fit, is_external_library_model, library_disk_bytes,
         model_disk_bytes, recommendation_in_library, repo_queued, HubFit,
     };
     use serde_json::json;
+
+    #[test]
+    fn download_explains_each_remaining_step_before_a_transfer_can_start() {
+        let trust = json!({"gated": true, "requires_acknowledgement": true});
+        let blocked = |queued, busy, token, acknowledged| {
+            hub_download_blocker(queued, busy, &trust, token, acknowledged)
+        };
+        assert!(
+            blocked(false, false, "none", false)
+                .unwrap()
+                .contains("token")
+        );
+        assert!(
+            blocked(false, false, "stored", false)
+                .unwrap()
+                .contains("confirm")
+        );
+        assert!(
+            blocked(false, true, "environment", true)
+                .unwrap()
+                .contains("Wait")
+        );
+        assert!(
+            blocked(true, true, "none", false)
+                .unwrap()
+                .contains("progress")
+        );
+        assert_eq!(blocked(false, false, "environment", true), None);
+        assert_eq!(
+            hub_download_blocker(false, false, &json!({}), "none", false),
+            None
+        );
+    }
 
     #[test]
     fn a_recommendation_counts_as_installed_from_any_publisher() {

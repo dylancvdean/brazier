@@ -92,7 +92,7 @@ pub enum Poll {
     Chat(String),
     Agents,
     Agent(String),
-    Zots(String),
+    Zots(String, u64),
     Models,
     Downloads,
     Devices,
@@ -122,6 +122,9 @@ pub enum JobKind {
 
 pub enum Job {
     Refresh,
+    RescanModels {
+        reload_panel: bool,
+    },
     Connect(Option<crate::pairing::Connection>),
     RecoverLocal,
     Open(String),
@@ -130,7 +133,7 @@ pub enum Job {
     Sync(String),
     Poll(Poll),
     Cancel(String),
-    Search(String),
+    Search(u64, String),
     Regenerate {
         chat: String,
         model: String,
@@ -164,8 +167,9 @@ impl Job {
         use crate::workspace::Action as A;
         match self {
             Job::Connect(_) | Job::RecoverLocal => JobKind::Exclusive,
-            Job::Refresh => JobKind::Refresh,
-            Job::Search(_) => JobKind::Search,
+            Job::RescanModels { reload_panel: true } => JobKind::Navigate,
+            Job::Refresh | Job::RescanModels { .. } => JobKind::Refresh,
+            Job::Search(..) => JobKind::Search,
             Job::Open(_) | Job::Sync(_) | Job::Cancel(_) => JobKind::Navigate,
             Job::Send { .. } | Job::Regenerate { .. } | Job::ResumeComputer(..) => JobKind::Chat,
             Job::Turn(_, job) => job.kind(),
@@ -253,7 +257,9 @@ impl Job {
             Job::Work(A::PlayVideo(_)) => "video".into(),
             Job::Open(id) => format!("open:{id}"),
             Job::Sync(id) | Job::Cancel(id) => format!("chat-sync:{id}"),
-            Job::Refresh => "refresh".into(),
+            Job::RescanModels { reload_panel: true } => "visit:Models".into(),
+            Job::Refresh | Job::RescanModels { .. } => "refresh".into(),
+            Job::Search(request, _) => request.to_string(),
             Job::Controlled(action, _) => action_key(action),
             Job::Work(action) => action_key(action),
             Job::Send { chat, .. } | Job::Regenerate { chat, .. } => format!("chat-turn:{chat}"),
@@ -295,6 +301,7 @@ fn action_key(action: &crate::workspace::Action) -> String {
         A::OpenExternalVideo(_) => "video-external".into(),
         A::Run(id, ..) => format!("agent-run:{id}"),
         A::CreateAgent(..) => "agent-create".into(),
+        A::DeleteAgent(id, _) => format!("agent-delete:{id}"),
         A::Decide(id, run, ..) => format!("agent-approval:{id}:{run}"),
         A::CancelRun(id, run) => format!("agent-cancel:{id}:{run}"),
         A::AnswerQuestion(id, run, ..) => format!("agent-answer:{id}:{run}"),
@@ -350,6 +357,7 @@ pub enum Event {
     ),
     Followup(String, uuid::Uuid, Result<Option<Value>>),
     Thread(String, Vec<Value>),
+    SelectedThread(String, Vec<Value>),
     StreamThread(String, Vec<Value>),
     ApiKey(Value, String),
     Created(String, String),
@@ -357,7 +365,7 @@ pub enum Event {
     Watching(String, bool),
     BrowserResolved(String, Option<String>),
     Snapshot(String, Vec<Value>, bool),
-    Matches(String, Vec<Value>),
+    Matches(u64, String, Vec<Value>),
     MemoryMatches(Value),
     Reasoning(String),
     ChatTool(crate::chat_extras::ToolTrace),
@@ -378,9 +386,15 @@ pub enum Event {
     AgentCreated(String),
     AgentList(Vec<Value>),
     ZotCreated(String),
-    ZotPoll(Value, String, Vec<Value>, Vec<Value>, i64, bool, i64, bool),
+    ZotPoll(
+        Value,
+        String,
+        u64,
+        Option<Result<crate::domains::agents::requests::ZotDetail>>,
+    ),
     GenerationActivity(Value),
-    AgentSent(String, Value),
+    AgentSent(String, String, Value),
+    AgentRunPanel(String, Value, String),
     AgentSnapshot(String, Value),
     AgentEvent(u64, String, String, Value),
     ComputerFrame(u64, String, String),
@@ -1062,15 +1076,19 @@ fn cancelled_computer_result(id: Value) -> Value {
 }
 
 pub async fn refresh(api: &Daemon, events: &Events) -> Result<()> {
-    events.unbounded_send(library(api, events).await?)?;
+    events.unbounded_send(library(api, events, false).await?)?;
     Ok(())
 }
 
-async fn library(api: &Daemon, events: &Events) -> Result<Event> {
+async fn library(api: &Daemon, events: &Events, rescan: bool) -> Result<Event> {
     crate::configure::hand_over_capability_overrides(api).await;
     let (chats, models, jobs, modes, default_chat, session, welcome) = tokio::join!(
         api.list(CHATS),
-        api.list("/v1/models"),
+        api.list(if rescan {
+            "/v1/models?refresh=true"
+        } else {
+            "/v1/models"
+        }),
         api.list("/api/v1/models/downloads"),
         crate::workspace::visit(api, &crate::workspace::Page::Modes),
         crate::workspace::preferences::default_chat(api),
@@ -1146,8 +1164,11 @@ async fn sync(api: &Daemon, events: &Events, id: &str) -> Result<()> {
         events.unbounded_send(Event::Removed(id.into()))?;
         return Ok(());
     }
-    let mut result = response.error_for_status()?.json::<Value>().await?;
-    let messages = serde_json::from_value(result["data"].take())?;
+    let messages = response
+        .error_for_status()?
+        .json::<crate::daemon::ListResponse>()
+        .await?
+        .data;
     events.unbounded_send(Event::Snapshot(id.into(), messages, active))?;
     Ok(())
 }
@@ -2049,8 +2070,8 @@ async fn run_stream_job(
                 let content = user_content(&api, &options, &prompt, &model).await?;
                 if options.private {
                     let saved = json!({"id":uuid::Uuid::new_v4(),"role":"user","content":content,"parent_id":history.last().map(|m|&m["id"])});
+                    events.unbounded_send(Event::Saved(text(&saved["id"])))?;
                     history.push(saved);
-                    events.unbounded_send(Event::Saved(prompt))?;
                     events.unbounded_send(Event::StreamThread(chat.clone(), history.clone()))?;
                     return stream_cancelable(
                         &api,
@@ -2090,8 +2111,8 @@ async fn run_stream_job(
                 .await?
                 .json::<Value>()
                 .await?;
+                events.unbounded_send(Event::Saved(text(&saved["id"])))?;
                 history.push(saved);
-                events.unbounded_send(Event::Saved(prompt))?;
                 events.unbounded_send(Event::StreamThread(chat.clone(), history.clone()))?;
                 let result =
                     stream_cancelable(&api, computer_api.as_ref(), &sessions, &events, &chat, &model, &history, &options, None, &mut cancel_rx)
@@ -2283,16 +2304,24 @@ async fn attachment_part(
     Ok(part)
 }
 
-async fn search_conversations(api: &Daemon, events: &Events, q: String) -> Result<()> {
+async fn search_conversations(
+    api: &Daemon,
+    events: &Events,
+    request: u64,
+    q: String,
+) -> Result<()> {
     let result = checked(
         api.request(Method::GET, "/api/v1/conversations/search")
-            .query(&[("q", &q)]),
+            .query(&[
+                ("q", q.as_str()),
+                ("message_previews", "true"),
+                ("limit", "80"),
+            ]),
     )
     .await?
-    .json::<Value>()
+    .json::<crate::daemon::ListResponse>()
     .await?;
-    let items = serde_json::from_value(result["data"].clone())?;
-    events.unbounded_send(Event::Matches(q, items))?;
+    events.unbounded_send(Event::Matches(request, q, result.data))?;
     Ok(())
 }
 
@@ -2304,14 +2333,23 @@ async fn execute(api: &Daemon, job: Job, events: &Events) -> Result<()> {
             return sync(api, events, &id).await;
         }
         Job::Sync(id) => {
-            refresh(api, events).await?;
+            events.unbounded_send(library(api, events, true).await?)?;
             return sync(api, events, &id).await;
         }
-        Job::Search(q) => {
-            search_conversations(api, events, q).await?;
+        Job::RescanModels { reload_panel } => {
+            events.unbounded_send(library(api, events, true).await?)?;
+            if reload_panel {
+                let page = crate::workspace::Page::Models;
+                let data = crate::workspace::visit(api, &page).await?;
+                events.unbounded_send(Event::Panel(page, data, String::new()))?;
+            }
             return Ok(());
         }
-        Job::Open(id) => return open(api, events, &id).await,
+        Job::Search(request, q) => {
+            search_conversations(api, events, request, q).await?;
+            return Ok(());
+        }
+        Job::Open(id) => return load_thread(api, events, &id, Event::SelectedThread).await,
         Job::Work(action) => {
             let (_controls, mut rx) = tokio::sync::mpsc::unbounded_channel();
             return crate::workspace::execute(api, action, events, &mut rx).await;
@@ -2425,12 +2463,8 @@ async fn execute_concurrent(api: Daemon, job: Job, events: &Events) -> Result<()
     match job {
         Job::Poll(_) | Job::CloseComputer(..) | Job::Turn(..) | Job::StopTurn(_) => Ok(()),
         Job::Refresh => refresh(&api, events).await,
-        Job::Search(q) => search_conversations(&api, events, q).await,
-        Job::Open(id) => open(&api, events, &id).await,
-        Job::Sync(id) => {
-            refresh(&api, events).await?;
-            sync(&api, events, &id).await
-        }
+        Job::Search(request, q) => search_conversations(&api, events, request, q).await,
+        Job::Open(id) => load_thread(&api, events, &id, Event::SelectedThread).await,
         Job::Cancel(id) => {
             cancel(&api, &id).await?;
             sync(&api, events, &id).await
@@ -2522,73 +2556,16 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                         events.unbounded_send(Event::AgentSnapshot(id, data))?;
                         Ok(())
                     }
-                    Poll::Zots(id) => {
-                        let overview = crate::domains::agents::requests::zot_overview(host).await?;
-                        let (
-                            messages,
-                            activity,
-                            messages_total,
-                            messages_has_more,
-                            activity_total,
-                            activity_has_more,
-                        ) = if id.is_empty() {
-                            (Vec::new(), Vec::new(), 0, false, 0, false)
+                    Poll::Zots(id, request) => {
+                        use crate::domains::agents::requests::{zot_detail, zot_overview};
+                        let (overview, detail) = if id.is_empty() {
+                            (zot_overview(host).await?, None)
                         } else {
-                            let safe = crate::workspace::segment(&id)?;
-                            let messages_value = crate::workspace::get(
-                                host,
-                                &format!(
-                                    "/api/v1/automations/agents/{safe}/messages?limit=120&offset=0"
-                                ),
-                            )
-                            .await
-                            .unwrap_or(Value::Null);
-                            let messages = messages_value["data"]
-                                .as_array()
-                                .or_else(|| messages_value["messages"].as_array())
-                                .cloned()
-                                .unwrap_or_default();
-                            let messages_total = messages_value["total"]
-                                .as_i64()
-                                .unwrap_or(messages.len() as i64);
-                            let messages_has_more = messages_value["has_more"]
-                                .as_bool()
-                                .unwrap_or(messages_total > messages.len() as i64);
-                            let activity_value = crate::workspace::get(
-                                host,
-                                "/api/v1/automations/activity?limit=50&offset=0",
-                            )
-                            .await
-                            .unwrap_or(Value::Null);
-                            let activity = activity_value["data"]
-                                .as_array()
-                                .cloned()
-                                .unwrap_or_default();
-                            let activity_total = activity_value["total"]
-                                .as_i64()
-                                .unwrap_or(activity.len() as i64);
-                            let activity_has_more = activity_value["has_more"]
-                                .as_bool()
-                                .unwrap_or(activity_total > activity.len() as i64);
-                            (
-                                messages,
-                                activity,
-                                messages_total,
-                                messages_has_more,
-                                activity_total,
-                                activity_has_more,
-                            )
+                            let (overview, detail) =
+                                tokio::join!(zot_overview(host), zot_detail(host, &id));
+                            (overview?, Some(detail))
                         };
-                        events.unbounded_send(Event::ZotPoll(
-                            overview,
-                            id,
-                            messages,
-                            activity,
-                            messages_total,
-                            messages_has_more,
-                            activity_total,
-                            activity_has_more,
-                        ))?;
+                        events.unbounded_send(Event::ZotPoll(overview, id, request, detail))?;
                         Ok(())
                     }
                 }
@@ -2904,7 +2881,7 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
             };
             if let Some(mut connected) = candidate {
                 connected.daemon.generation = generation.wrapping_add(1);
-                let data = library(&connected.daemon, &events).await?;
+                let data = library(&connected.daemon, &events, false).await?;
                 close_host_turn(&mut active_streams, &sessions, api.as_ref()).await;
                 let finished = finished_ops.lock().unwrap().clone();
                 for (op_id, op) in active_ops.drain() {
@@ -2944,7 +2921,7 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
             if matches!(job, Job::Connect(None)) {
                 let mut candidate = api.as_ref().unwrap().computer_client();
                 candidate.generation = generation.wrapping_add(1);
-                let data = library(&candidate, &events).await?;
+                let data = library(&candidate, &events, false).await?;
                 close_host_turn(&mut active_streams, &sessions, api.as_ref()).await;
                 let finished = finished_ops.lock().unwrap().clone();
                 for (op_id, op) in active_ops.drain() {
@@ -3015,6 +2992,52 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A reused connection skips the deepest part of reqwest's call stack.
+    // Exercise the same worker dispatch as the desktop, with fresh sockets.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn media_catalog_connects_on_a_standard_session_worker() -> Result<()> {
+        use crate::domains::models::{requests::Edit, sdcpp};
+        use crate::workspace::{Action, Page};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            for (path, response) in [
+                (
+                    "/api/v1/daemon/info",
+                    r#"{"product":"brazier","management_api":{"major":1}}"#,
+                ),
+                (sdcpp::CATALOG, r#"{"data":[{"id":"sample"}]}"#),
+                ("/api/v1/hardware", "{}"),
+            ] {
+                let (mut client, _) = listener.accept().await?;
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    anyhow::ensure!(client.read_buf(&mut request).await? > 0);
+                }
+                anyhow::ensure!(request.starts_with(format!("GET {path} ").as_bytes()));
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}",
+                    response.len()
+                );
+                client.write_all(reply.as_bytes()).await?;
+            }
+            anyhow::Ok(())
+        });
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let (api, _) = Daemon::verified(client, origin, "test".into(), None).await?;
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let job = Job::Work(Action::ModelManage(Edit::Sdcpp(sdcpp::Operation::Catalog)));
+        tokio::spawn(async move { execute_concurrent(api, job, &tx).await }).await??;
+        let Some(Event::Panel(Page::Discover, data, _)) = rx.next().await else {
+            bail!("Missing catalog response");
+        };
+        assert_eq!(data["sdcpp"]["bundles"][0]["id"], "sample");
+        server.await??;
+        Ok(())
+    }
 
     #[cfg(not(sparkle))]
     #[test]
@@ -3801,9 +3824,10 @@ mod tests {
         let Event::AgentCreated(agent_id) = agent_results.try_recv()? else {
             panic!("Missing agent session")
         };
-        let Event::AgentSent(prompt, run) = agent_results.try_recv()? else {
+        let Event::AgentSent(session, prompt, run) = agent_results.try_recv()? else {
             panic!("Missing accepted run")
         };
+        assert_eq!(session, agent_id);
         assert_eq!(prompt, "hello");
         assert!(active_run(&run));
         let page = Page::Agent(agent_id.clone());
@@ -3942,8 +3966,8 @@ mod tests {
         assert!(
             matches!(responses.try_recv(),Ok(Event::Snapshot(chat,m,false)) if chat==id&&m[0]["content"]=="Hello")
         );
-        execute(&api, Job::Search("Hello".into()), &events).await?;
-        assert!(matches!(responses.try_recv(),Ok(Event::Matches(_,m)) if m[0]["id"]==id));
+        execute(&api, Job::Search(1, "Hello".into()), &events).await?;
+        assert!(matches!(responses.try_recv(),Ok(Event::Matches(1,_,m)) if m[0]["id"]==id));
         let stale = Job::Send {
             chat: id.into(),
             model: "test".into(),

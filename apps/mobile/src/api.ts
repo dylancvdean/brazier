@@ -252,6 +252,8 @@ export type ZotMessage = {
   created_at: string;
 };
 
+export type ZotMessagePage = { data: ZotMessage[]; total?: number; has_more?: boolean };
+
 export type ZotChatStreamEvent =
   | { type: 'user_message'; message: ZotMessage }
   | { type: 'delta'; content: string }
@@ -454,6 +456,8 @@ export function daemonClient(fetch: Request, credential: Credential) {
   };
   const post = (body: object, signal?: AbortSignal) => ({ method: 'POST', body: JSON.stringify(body), signal });
   const messagesPath = (id: string) => `/api/v1/conversations/${encodeURIComponent(id)}/messages`;
+  const zotMessagePage = (id: string, limit = 120, offset = 0, signal?: AbortSignal) =>
+    json<ZotMessagePage>(`/api/v1/automations/agents/${encodeURIComponent(id)}/messages?limit=${limit}${offset ? `&offset=${offset}` : ''}`, { signal });
   const createMessage = (id: string, message: {
     parent_id: string | null; role: string; content: unknown; model?: string;
     tool_calls?: unknown[] | null; tool_call_id?: string | null; source?: string; metadata?: object;
@@ -519,8 +523,8 @@ export function daemonClient(fetch: Request, credential: Credential) {
       return { displayName: info.daemon.display_name, scopes: info.client.scopes, ...(user ? { user } : {}) };
     },
     loadedModel: async () => (await json<{ model_id: string | null }>('/api/v1/models/loaded')).model_id,
-    async models(): Promise<Model[]> {
-      return (await json<{ data: Model[] }>('/v1/models')).data.filter(isChatModel);
+    async models(refresh = false): Promise<Model[]> {
+      return (await json<{ data: Model[] }>(refresh ? '/v1/models?refresh=true' : '/v1/models')).data.filter(isChatModel);
     },
     /** `onWaiting` hears when the load is held behind another user's request, and when its turn comes.
      *  `interrupt` agrees to stop this user's own running work; see `interruptsRunningWork`. */
@@ -573,10 +577,10 @@ export function daemonClient(fetch: Request, credential: Credential) {
       await json(`/api/v1/auth/users/${encodeURIComponent(id)}`, { method: 'DELETE' });
     },
     /** Newest first. With a query: those whose title or messages contain it. */
-    async conversations(query = ''): Promise<Conversation[]> {
+    async conversations(query = '', signal?: AbortSignal): Promise<Conversation[]> {
       const search = query.trim();
       return (await json<{ data: Conversation[] }>(
-        `/api/v1/conversations${search ? `?q=${encodeURIComponent(search)}` : ''}`)).data;
+        `/api/v1/conversations${search ? `?q=${encodeURIComponent(search)}&include_matches=false` : ''}`, { signal })).data;
     },
     createConversation: (title: string) => json<Conversation>(
       '/api/v1/conversations', post({ title: Array.from(title).slice(0, 72).join('') })),
@@ -734,9 +738,9 @@ export function daemonClient(fetch: Request, credential: Credential) {
       return (await json<{ data: HubModel[] }>(
         `/api/v1/huggingface/models?q=${encodeURIComponent(query)}&engine=${encodeURIComponent(engine)}&limit=40`, { signal })).data;
     },
-    hubFiles: (repoId: string, engine: 'llama.cpp' | 'whisper.cpp' = 'llama.cpp') => json<HubFiles>(
-      `/api/v1/huggingface/models/${repoPath(repoId)}/files${engine === 'whisper.cpp' ? '?engine=whisper.cpp' : ''}`),
-    modelTrust: (repoId: string) => json<ModelTrust>(`/api/v1/huggingface/models/${repoPath(repoId)}/trust`),
+    hubFiles: (repoId: string, engine: 'llama.cpp' | 'whisper.cpp' = 'llama.cpp', signal?: AbortSignal) => json<HubFiles>(
+      `/api/v1/huggingface/models/${repoPath(repoId)}/files${engine === 'whisper.cpp' ? '?engine=whisper.cpp' : ''}`, { signal }),
+    modelTrust: (repoId: string, signal?: AbortSignal) => json<ModelTrust>(`/api/v1/huggingface/models/${repoPath(repoId)}/trust`, { signal }),
     hubToken: () => json<TokenStatus>('/api/v1/huggingface/token'),
     saveHubToken: (token: string) => json('/api/v1/huggingface/token', { method: 'PUT', body: JSON.stringify({ token }) }),
     clearHubToken: () => json('/api/v1/huggingface/token', { method: 'DELETE' }),
@@ -796,10 +800,9 @@ export function daemonClient(fetch: Request, credential: Credential) {
       await json(`/api/v1/conversations/${encodeURIComponent(id)}/turn/cancel`, post({}));
     },
     automationsOverview: () => json<AutomationsOverview>('/api/v1/automations/overview'),
-    async zotMessages(agentId: string, limit = 120): Promise<ZotMessage[]> {
-      return (await json<{ data: ZotMessage[] }>(
-        `/api/v1/automations/agents/${encodeURIComponent(agentId)}/messages?limit=${limit}`,
-      )).data;
+    zotMessagePage,
+    async zotMessages(agentId: string, limit = 120, signal?: AbortSignal): Promise<ZotMessage[]> {
+      return (await zotMessagePage(agentId, limit, 0, signal)).data;
     },
     markZotMessagesRead: (agentId: string) =>
       json<{ marked_read: number }>(`/api/v1/automations/agents/${encodeURIComponent(agentId)}/messages/read`, { method: 'POST' }),
@@ -824,9 +827,9 @@ export function daemonClient(fetch: Request, credential: Credential) {
         ...(credential.certificateSha256 ? { pin: credential.certificateSha256 } : {}),
       };
     },
-    async zotTurnActive(agentId: string, waitSeconds = 0): Promise<boolean> {
+    async zotTurnActive(agentId: string, waitSeconds = 0, signal?: AbortSignal): Promise<boolean> {
       try {
-        return (await json<{ active?: boolean }>(zotTurnPath(agentId, waitSeconds))).active === true;
+        return (await json<{ active?: boolean }>(zotTurnPath(agentId, waitSeconds), { signal })).active === true;
       } catch (cause) {
         if (olderHost(cause)) return false;
         throw cause;
@@ -895,6 +898,24 @@ export function branchSiblings(messages: readonly Message[], id: string): Messag
   if (!message) return [];
   return messages.filter((candidate) => candidate === message || (!hiddenStatus(candidate) && candidate.parent_id === message.parent_id &&
     (message.parent_id !== null || candidate.role === message.role)));
+}
+
+/** Build the visible sibling lists once for a transcript, without copying one list per message. */
+export function indexBranchSiblings(messages: readonly Message[]) {
+  const roots = new Map<string, Message[]>();
+  const children = new Map<string, Message[]>();
+  const byId = new Map<string, Message[]>();
+  for (const message of messages) {
+    if (hiddenStatus(message)) continue;
+    const groups = message.parent_id === null ? roots : children;
+    const key = message.parent_id ?? message.role;
+    let siblings = groups.get(key);
+    if (!siblings) { siblings = []; groups.set(key, siblings); }
+    siblings.push(message);
+    byId.set(message.id, siblings);
+  }
+  // An explicitly viewed superseded message still includes itself among its alternatives.
+  return (id: string) => byId.get(id) ?? branchSiblings(messages, id);
 }
 
 const blobPart = (part: unknown) => (part as { type?: unknown })?.type === 'brazier_blob';

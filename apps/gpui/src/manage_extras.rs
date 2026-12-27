@@ -992,6 +992,8 @@ pub struct ManageState {
     pub hub_skip_projector: std::collections::HashSet<String>,
     pub hub_skip_draft: std::collections::HashSet<String>,
     pub hub_acknowledged: std::collections::HashSet<String>,
+    /// The workspace that opened model setup determines which cards appear first.
+    pub setup_category: Option<&'static str>,
     pub recommended_skip_companions: std::collections::HashSet<String>,
     pub recommended_skip_drafts: std::collections::HashSet<String>,
     pub model_filter: Entity<InputState>,
@@ -1003,8 +1005,10 @@ pub struct ManageState {
     pub discover_engine: &'static str,
     pub hf_token_input: Entity<InputState>,
     pub hf_token_source: String,
-    pub hf_access_requests: Vec<Value>,
-    pub hf_checking: bool,
+    pub hf_token_expanded: bool,
+    pub hf_token_busy: bool,
+    pub hf_token_revision: u64,
+    pub hf_token_error: Option<String>,
     pub pirate: crate::domains::models::pirate::Form,
     pub voice_setup: crate::domains::voice::setup::State,
     pub integration_status: std::collections::HashMap<(String, bool, String), (Value, Value)>,
@@ -1033,16 +1037,17 @@ pub struct ManageState {
     pub error: Option<String>,
     pub models_loading: bool,
     pub discover_results: Value,
+    pub discover_scroll: ListState,
+    pub discover_header_focus: FocusHandle,
     pub discover_for_engine: String,
     pub discover_query: String,
-    pub discover_has_searched: bool,
     pub discover_loading: bool,
     pub discover_error: Option<String>,
     pub discover_request: u64,
-    pub discover_suggested_loading: bool,
     pub hub_files: std::collections::HashMap<String, Value>,
     pub hub_expanded: Option<String>,
     pub hub_files_loading: Option<String>,
+    pub hub_files_request: u64,
     pub hub_files_error: Option<String>,
     pub descriptions: std::collections::HashMap<String, String>,
     pub description_open: Option<String>,
@@ -1128,6 +1133,7 @@ impl ManageState {
             hub_skip_projector: Default::default(),
             hub_skip_draft: Default::default(),
             hub_acknowledged: Default::default(),
+            setup_category: None,
             recommended_skip_companions: Default::default(),
             recommended_skip_drafts: Default::default(),
             model_filter,
@@ -1139,8 +1145,10 @@ impl ManageState {
             discover_engine: "llama.cpp",
             hf_token_input,
             hf_token_source: "none".into(),
-            hf_access_requests: Vec::new(),
-            hf_checking: false,
+            hf_token_expanded: false,
+            hf_token_busy: false,
+            hf_token_revision: 0,
+            hf_token_error: None,
             pirate,
             integration_status: Default::default(),
             extension_recipes: Vec::new(),
@@ -1168,16 +1176,17 @@ impl ManageState {
             error: None,
             models_loading: false,
             discover_results: Value::Null,
+            discover_scroll: ListState::new(0, ListAlignment::Top, px(160.)),
+            discover_header_focus: cx.focus_handle(),
             discover_for_engine: String::new(),
             discover_query: String::new(),
-            discover_has_searched: false,
             discover_loading: false,
             discover_error: None,
             discover_request: 0,
-            discover_suggested_loading: false,
             hub_files: Default::default(),
             hub_expanded: None,
             hub_files_loading: None,
+            hub_files_request: 0,
             hub_files_error: None,
             descriptions: Default::default(),
             description_open: None,
@@ -1409,30 +1418,31 @@ impl Desktop {
         .detach();
     }
 
-    pub(crate) fn discover_load(
-        &mut self,
-        query: String,
-        has_searched: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn discover_load(&mut self, query: String, cx: &mut Context<Self>) {
         let engine = self.manage.discover_engine;
+        if self.manage.discover_loading && query == self.manage.discover_query {
+            return;
+        }
+        self.manage.discover_request = self.manage.discover_request.wrapping_add(1);
+        let request = self.manage.discover_request;
+        if query != self.manage.discover_query {
+            // An unsuccessful search must never label old results with a new query.
+            self.manage.discover_scroll.reset(0);
+            self.manage.discover_results = Value::Null;
+            self.manage.discover_for_engine.clear();
+            self.manage.hub_expanded = None;
+            self.manage.description_open = None;
+        }
+        self.manage.discover_query = query.clone();
         let Some(client) = self.queue_client.as_ref().map(|queue| queue.api()) else {
+            self.manage.discover_loading = false;
+            self.manage.discover_error = Some("Connect to a host to search for models.".into());
+            cx.notify();
             return;
         };
         let generation = self.connection_generation;
-        self.manage.discover_request = self.manage.discover_request.wrapping_add(1);
-        let request = self.manage.discover_request;
         self.manage.discover_loading = true;
         self.manage.discover_error = None;
-        if has_searched {
-            self.manage.discover_has_searched = true;
-            self.manage.discover_query = query.clone();
-            self.manage.discover_suggested_loading = false;
-        } else {
-            self.manage.discover_suggested_loading = true;
-            self.manage.discover_has_searched = false;
-            self.manage.discover_query.clear();
-        }
         let task = self.runtime.spawn(async move {
             let response = checked(
                 client
@@ -1451,7 +1461,6 @@ impl Desktop {
                     return;
                 }
                 v.manage.discover_loading = false;
-                v.manage.discover_suggested_loading = false;
                 match result {
                     Ok(hits) => {
                         v.manage.discover_for_engine = engine.to_owned();
@@ -1474,122 +1483,85 @@ impl Desktop {
             return;
         }
         self.manage.discover_engine = engine;
+        self.manage.discover_scroll.reset(0);
         self.manage.hub_expanded = None;
         self.manage.hub_files_error = None;
+        self.manage.hub_files_loading = None;
+        self.manage.hub_files.clear();
         self.manage.description_open = None;
         self.manage.discover_results = Value::Null;
         self.manage.discover_for_engine.clear();
-        self.manage.discover_has_searched = false;
+        self.manage.discover_loading = false;
         if engine == "stable-diffusion.cpp" {
+            // Catalog requests do not call discover_load. Discard any outstanding
+            // text search so its results cannot replace the catalog on return.
+            self.manage.discover_request = self.manage.discover_request.wrapping_add(1);
+            self.manage.discover_error = None;
             self.sdcpp_refresh_catalog(cx);
         } else {
-            self.discover_load(String::new(), false, cx);
+            self.discover_load(self.manage.discover_query.clone(), cx);
         }
     }
 
     pub(crate) fn toggle_hub_repo(&mut self, repo: String, engine: &str, cx: &mut Context<Self>) {
+        self.manage.hub_files_request = self.manage.hub_files_request.wrapping_add(1);
+        let request = self.manage.hub_files_request;
+        self.manage.hub_files_loading = None;
+        self.manage.hub_files_error = None;
         if self.manage.hub_expanded.as_deref() == Some(repo.as_str()) {
             self.manage.hub_expanded = None;
-            self.manage.hub_files_error = None;
             cx.notify();
             return;
         }
         self.manage.hub_expanded = Some(repo.clone());
-        self.manage.hub_files_error = None;
         self.manage.description_open = None;
+        if self.manage.hub_files.contains_key(&repo) {
+            cx.notify();
+            return;
+        }
         let Some(client) = self.queue_client.as_ref().map(|queue| queue.api()) else {
             self.manage.hub_files_error = Some("Connect to a host to list model files.".into());
             cx.notify();
             return;
         };
-        if engine == "llama.cpp" || engine == "whisper.cpp" {
-            if self.manage.hub_files.contains_key(&repo) {
-                cx.notify();
-                return;
+        let generation = self.connection_generation;
+        self.manage.hub_files_loading = Some(repo.clone());
+        let fetch_repo = repo.clone();
+        let engine = engine.to_owned();
+        let task = self.runtime.spawn(async move {
+            use crate::domains::models::requests::{hub_files_data, hub_trust};
+            if matches!(engine.as_str(), "llama.cpp" | "whisper.cpp") {
+                return hub_files_data(&client, &fetch_repo, &engine).await;
             }
-            let generation = self.connection_generation;
-            self.manage.hub_files_loading = Some(repo.clone());
-            let fetch_repo = repo.clone();
-            let engine = engine.to_owned();
-            let task = self.runtime.spawn(async move {
-                let (files, hardware, trust) = tokio::join!(
-                    crate::domains::models::requests::hub_files(&client, &fetch_repo, &engine),
-                    crate::workspace::get(&client, "/api/v1/hardware"),
-                    crate::domains::models::requests::hub_trust(&client, &fetch_repo),
-                );
-                let mut data = files?;
-                if let Ok(hw) = hardware {
-                    data["hardware"] = hw;
+            let (hardware, trust) = tokio::join!(
+                crate::workspace::get(&client, "/api/v1/hardware"),
+                hub_trust(&client, &fetch_repo),
+            );
+            anyhow::Ok(json!({
+                "repo_id":fetch_repo, "hardware":hardware.unwrap_or(Value::Null),
+                "trust":trust.unwrap_or(Value::Null),
+            }))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |v, cx| {
+                if v.connection_generation != generation
+                    || v.manage.hub_files_request != request
+                    || v.manage.hub_files_loading.as_deref() != Some(repo.as_str())
+                {
+                    return;
                 }
-                data["trust"] = trust.unwrap_or(Value::Null);
-                data["engine"] = json!(engine);
-                anyhow::Ok(data)
-            });
-            cx.spawn(async move |this, cx| {
-                let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
-                let _ = this.update(cx, |v, cx| {
-                    if v.connection_generation != generation {
-                        return;
+                v.manage.hub_files_loading = None;
+                match result {
+                    Ok(data) => {
+                        v.manage.hub_files.insert(repo, data);
                     }
-                    if v.manage.hub_files_loading.as_deref() == Some(repo.as_str()) {
-                        v.manage.hub_files_loading = None;
-                    }
-                    match result {
-                        Ok(data) => {
-                            v.manage.hub_files.insert(repo.clone(), data);
-                        }
-                        Err(error) => {
-                            v.manage.hub_files_error = Some(format!("{error:#}"));
-                        }
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-        } else {
-            if self
-                .manage
-                .hub_files
-                .get(&repo)
-                .is_some_and(|data| data["trust"].is_object())
-            {
+                    Err(error) => v.manage.hub_files_error = Some(format!("{error:#}")),
+                }
                 cx.notify();
-                return;
-            }
-            let generation = self.connection_generation;
-            self.manage.hub_files_loading = Some(repo.clone());
-            let fetch_repo = repo.clone();
-            let task = self.runtime.spawn(async move {
-                let hardware = crate::workspace::get(&client, "/api/v1/hardware")
-                    .await
-                    .unwrap_or(Value::Null);
-                let trust = crate::domains::models::requests::hub_trust(&client, &fetch_repo)
-                    .await
-                    .unwrap_or(Value::Null);
-                anyhow::Ok(json!({ "repo_id": fetch_repo, "hardware": hardware, "trust": trust }))
             });
-            cx.spawn(async move |this, cx| {
-                let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
-                let _ = this.update(cx, |v, cx| {
-                    if v.connection_generation != generation {
-                        return;
-                    }
-                    if v.manage.hub_files_loading.as_deref() == Some(repo.as_str()) {
-                        v.manage.hub_files_loading = None;
-                    }
-                    match result {
-                        Ok(data) => {
-                            v.manage.hub_files.insert(repo.clone(), data);
-                        }
-                        Err(error) => {
-                            v.manage.hub_files_error = Some(format!("{error:#}"));
-                        }
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1645,119 +1617,37 @@ impl Desktop {
     }
 
     pub(crate) fn load_access_requests(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.queue_client.as_ref().map(|queue| queue.api()) else {
+        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
-        let generation = self.connection_generation;
-        self.manage.access_request = self.manage.access_request.wrapping_add(1);
-        let request = self.manage.access_request;
-        self.manage.access_loading = true;
-        let task = self.runtime.spawn(async move {
-            let data = crate::workspace::get(&client, "/api/v1/huggingface/access").await?;
-            anyhow::Ok(entries(&data["data"]).to_vec())
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
-            let _ = this.update(cx, |v, cx| {
-                if v.connection_generation != generation || v.manage.access_request != request {
-                    return;
-                }
-                v.manage.access_loading = false;
-                v.manage.access_loaded = true;
-                match result {
-                    Ok(list) => {
-                        v.manage.access_requests = list;
-                        v.manage.access_error = None;
-                    }
-                    Err(error) => v.manage.access_error = Some(format!("{error:#}")),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        let request = client
+            .request(Method::GET, "/api/v1/huggingface/access")
+            .timeout(std::time::Duration::from_secs(45));
+        self.fetch_access_requests(request, None, cx);
     }
 
     pub(crate) fn check_access_request(&mut self, repo: Option<String>, cx: &mut Context<Self>) {
-        let Some(client) = self.queue_client.as_ref().map(|queue| queue.api()) else {
+        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
-        let generation = self.connection_generation;
-        self.manage.access_request = self.manage.access_request.wrapping_add(1);
-        let request = self.manage.access_request;
-        self.manage.access_loading = true;
-        self.manage.access_error = None;
         let body = match &repo {
             Some(repo) => json!({ "repo_id": repo }),
             None => json!({}),
         };
-        let task = self.runtime.spawn(async move {
-            let response = checked(
-                client
-                    .request(Method::POST, "/api/v1/huggingface/access/check")
-                    .json(&body),
-            )
-            .await?
-            .json::<Value>()
-            .await?;
-            Ok::<_, anyhow::Error>(entries(&response["data"]).to_vec())
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
-            let _ = this.update(cx, |v, cx| {
-                if v.connection_generation != generation || v.manage.access_request != request {
-                    return;
-                }
-                v.manage.access_loading = false;
-                match result {
-                    Ok(list) => {
-                        v.manage.access_requests = list;
-                        v.manage.access_error = None;
-                    }
-                    Err(error) => v.manage.access_error = Some(format!("{error:#}")),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        let request = client
+            .request(Method::POST, "/api/v1/huggingface/access/check")
+            .json(&body);
+        self.fetch_access_requests(request, repo, cx);
     }
 
     pub(crate) fn add_access_request(&mut self, repo: String, cx: &mut Context<Self>) {
-        let Some(client) = self.queue_client.as_ref().map(|queue| queue.api()) else {
+        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
-        let generation = self.connection_generation;
-        self.manage.access_error = None;
-        let task = self.runtime.spawn(async move {
-            let response = checked(
-                client
-                    .request(Method::POST, "/api/v1/huggingface/access")
-                    .json(&json!({ "repo_id": repo })),
-            )
-            .await?
-            .json::<Value>()
-            .await?;
-            Ok::<_, anyhow::Error>(entries(&response["data"]).to_vec())
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
-            let _ = this.update(cx, |v, cx| {
-                if v.connection_generation != generation {
-                    return;
-                }
-                match result {
-                    Ok(list) => {
-                        v.manage.access_requests = list;
-                        v.manage.access_loaded = true;
-                        v.manage.access_error = None;
-                    }
-                    Err(error) => v.manage.access_error = Some(format!("{error:#}")),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        let request = client
+            .request(Method::POST, "/api/v1/huggingface/access")
+            .json(&json!({ "repo_id": repo }));
+        self.fetch_access_requests(request, None, cx);
     }
 
     pub(crate) fn remove_access_request(&mut self, repo: String, cx: &mut Context<Self>) {
@@ -1780,29 +1670,40 @@ impl Desktop {
             cx.notify();
             return;
         }
+        let request = client.request(
+            Method::DELETE,
+            &format!("/api/v1/huggingface/access/{trimmed}"),
+        );
+        self.fetch_access_requests(request, None, cx);
+    }
+
+    fn fetch_access_requests(
+        &mut self,
+        request: reqwest::RequestBuilder,
+        checked_repo: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let generation = self.connection_generation;
+        self.manage.access_request = self.manage.access_request.wrapping_add(1);
+        let sequence = self.manage.access_request;
+        self.manage.access_loading = true;
         self.manage.access_error = None;
         let task = self.runtime.spawn(async move {
-            let response = checked(client.request(
-                Method::DELETE,
-                &format!("/api/v1/huggingface/access/{trimmed}"),
-            ))
-            .await?
-            .json::<Value>()
-            .await?;
-            Ok::<_, anyhow::Error>(entries(&response["data"]).to_vec())
+            let response = checked(request)
+                .await?
+                .json::<crate::daemon::ListResponse>()
+                .await?;
+            anyhow::Ok(response.data)
         });
         cx.spawn(async move |this, cx| {
             let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
-                if v.connection_generation != generation {
+                if v.connection_generation != generation || v.manage.access_request != sequence {
                     return;
                 }
+                v.manage.access_loading = false;
                 match result {
-                    Ok(list) => {
-                        v.manage.access_requests = list;
-                        v.manage.access_error = None;
-                    }
+                    Ok(list) => v.apply_hf_access(checked_repo.as_deref(), list),
                     Err(error) => v.manage.access_error = Some(format!("{error:#}")),
                 }
                 cx.notify();
@@ -1810,6 +1711,26 @@ impl Desktop {
         })
         .detach();
         cx.notify();
+    }
+
+    pub(crate) fn apply_hf_access(&mut self, checked_repo: Option<&str>, list: Vec<Value>) {
+        // A check for one repository returns only its status. A refresh,
+        // addition, removal, or check of all requests returns the whole queue.
+        if let Some(repo) = checked_repo {
+            if let Some(update) = list.into_iter().find(|item| item["repo_id"] == repo)
+                && let Some(current) = self
+                    .manage
+                    .access_requests
+                    .iter_mut()
+                    .find(|item| item["repo_id"] == repo)
+            {
+                *current = update;
+            }
+        } else {
+            self.manage.access_requests = list;
+            self.manage.access_loaded = true;
+        }
+        self.manage.access_error = None;
     }
 
     pub(crate) fn load_setups(&mut self, cx: &mut Context<Self>) {
@@ -2265,63 +2186,41 @@ impl Desktop {
         let host = client.generation;
         self.adapters_request = self.adapters_request.wrapping_add(1);
         let request = self.adapters_request;
+        let token_revision = self.manage.hf_token_revision;
+        let access_request = self.manage.access_request;
         let handle = self.runtime.spawn(async move {
-            let adapters = checked(client.request(Method::GET, "/api/v1/adapters"))
-                .await
-                .ok();
-            let adapters = match adapters {
-                Some(r) => r
-                    .json::<Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| v["data"].as_array().cloned())
-                    .unwrap_or_default(),
-                None => Vec::new(),
-            };
-            let token = checked(client.request(Method::GET, "/api/v1/huggingface/token"))
-                .await
-                .ok();
-            let token_source = match token {
-                Some(r) => r
-                    .json::<Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| v["source"].as_str().map(str::to_owned))
-                    .unwrap_or_else(|| "none".into()),
-                None => "none".into(),
-            };
-            let hardware = crate::workspace::get(&client, "/api/v1/hardware")
-                .await
-                .unwrap_or(Value::Null);
-            let access = checked(client.request(Method::GET, "/api/v1/huggingface/access"))
-                .await
-                .ok();
-            let access_requests = match access {
-                Some(r) => r
-                    .json::<Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| v["data"].as_array().cloned())
-                    .unwrap_or_default(),
-                None => Vec::new(),
-            };
-            (adapters, token_source, hardware, access_requests)
+            tokio::join!(
+                client.list("/api/v1/adapters"),
+                crate::workspace::get(&client, "/api/v1/huggingface/token"),
+                crate::workspace::get(&client, "/api/v1/hardware"),
+                client.list("/api/v1/huggingface/access"),
+            )
         });
         cx.spawn(async move |this, cx| {
-            if let Ok((list, token_source, hardware, access_requests)) = handle.await {
+            if let Ok((adapters, token, hardware, access)) = handle.await {
                 let _ = this.update(cx, |v, cx| {
-                    if v.connection_generation == host {
-                        v.manage.hf_token_source = token_source;
-                        if hardware.is_object() {
-                            v.manage.hardware = hardware;
-                        }
-                        v.manage.hf_access_requests = access_requests.clone();
-                        v.manage.access_requests = access_requests;
-                        v.manage.access_loaded = true;
+                    if !v.apply_adapters(host, request, adapters.unwrap_or_default()) {
+                        return;
                     }
-                    if v.apply_adapters(host, request, list) {
-                        cx.notify();
+                    if token_revision == v.manage.hf_token_revision
+                        && !v.manage.hf_token_busy
+                        && let Ok(token) = token
+                        && let Some(source) = token["source"].as_str()
+                    {
+                        v.manage.hf_token_source = source.to_owned();
                     }
+                    if let Ok(hardware) = hardware
+                        && hardware.is_object()
+                    {
+                        v.manage.hardware = hardware;
+                    }
+                    if access_request == v.manage.access_request
+                        && !v.manage.access_loading
+                        && let Ok(requests) = access
+                    {
+                        v.apply_hf_access(None, requests);
+                    }
+                    cx.notify();
                 });
             }
         })
@@ -3578,79 +3477,64 @@ impl Desktop {
         cx.notify();
     }
 
-    pub fn check_hf_access_now(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+    fn update_hf_token(&mut self, clear: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.manage.hf_token_busy
+            || self.busy
+            || !self.can_manage()
+            || self.manage.hf_token_source == "environment"
+        {
             return;
-        };
-        let host = client.generation;
-        self.manage.hf_checking = true;
-        let handle = self.runtime.spawn(async move {
-            let response = checked(
-                client
-                    .request(Method::POST, "/api/v1/huggingface/access/check")
-                    .json(&json!({})),
-            )
-            .await?
-            .json::<Value>()
-            .await?;
-            anyhow::Ok(response["data"].as_array().cloned().unwrap_or_default())
-        });
-        cx.spawn(async move |this, cx| {
-            let res = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
-            let _ = this.update(cx, |v, cx| {
-                if v.connection_generation == host {
-                    v.manage.hf_checking = false;
-                    match res {
-                        Ok(requests) => {
-                            v.manage.hf_access_requests = requests.clone();
-                            v.manage.access_requests = requests;
-                            v.manage.access_loaded = true;
-                        }
-                        Err(error) => v.manage.error = Some(format!("{error:#}")),
-                    }
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn save_hf_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let token = self
-            .manage
-            .hf_token_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_owned();
-        if token.is_empty() {
+        }
+        let token = self.manage.hf_token_input.read(cx).value();
+        if (!clear && token.trim().is_empty()) || (clear && self.manage.hf_token_source != "stored")
+        {
             return;
         }
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+            self.manage.hf_token_error = Some("Connect to a host to manage its token.".into());
+            cx.notify();
             return;
         };
-        let handle = self.runtime.spawn(async move {
-            checked(
-                client
-                    .request(Method::PUT, "/api/v1/huggingface/token")
-                    .json(&json!({ "token": token })),
-            )
-            .await?;
-            anyhow::Ok(())
-        });
+        self.manage.hf_token_busy = true;
+        self.manage.hf_token_error = None;
+        let host = client.generation;
+        let request = if clear {
+            client.request(Method::DELETE, "/api/v1/huggingface/token")
+        } else {
+            client
+                .request(Method::PUT, "/api/v1/huggingface/token")
+                .json(&json!({ "token": token.trim() }))
+        };
+        let handle = self
+            .runtime
+            .spawn(async move { checked(request).await.map(|_| ()) });
         cx.spawn_in(window, async move |this, cx| {
-            let res = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update_in(cx, |v, window, cx| {
-                match res {
+                if v.connection_generation != host {
+                    return;
+                }
+                v.manage.hf_token_busy = false;
+                match result {
                     Ok(()) => {
-                        v.manage.hf_token_source = "stored".into();
-                        v.manage
-                            .hf_token_input
-                            .update(cx, |s, cx| s.set_value("", window, cx));
-                        v.notice = "Hugging Face token saved.".into();
+                        v.manage.hf_token_revision = v.manage.hf_token_revision.wrapping_add(1);
+                        v.manage.hf_token_source = if clear { "none" } else { "stored" }.into();
+                        if !clear && v.manage.hf_token_input.read(cx).value() == token {
+                            v.manage
+                                .hf_token_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                        }
+                        v.notice = if clear {
+                            "Hugging Face token cleared."
+                        } else {
+                            "Hugging Face token saved."
+                        }
+                        .into();
                     }
-                    Err(e) => v.manage.error = Some(format!("{e:#}")),
+                    Err(error) => {
+                        v.manage.hf_token_error = Some(format!("{error:#}"));
+                        v.manage.hf_token_expanded = true;
+                    }
                 }
                 cx.notify();
             });
@@ -3660,6 +3544,63 @@ impl Desktop {
     }
 
     pub fn hf_token_card(&self, cx: &Context<Self>) -> Div {
+        let source = self.manage.hf_token_source.as_str();
+        let expanded = self.manage.hf_token_expanded;
+        let busy = self.manage.hf_token_busy;
+        let label = match source {
+            "environment" => "From host environment",
+            "stored" => "Saved on host",
+            _ => "For gated models only",
+        };
+        let can_edit = self.can_manage() && source != "environment";
+        let header = row()
+            .gap_2()
+            .items_center()
+            .flex_wrap()
+            .child(
+                crate::ember::button("toggle-hf-token")
+                    .small()
+                    .ghost()
+                    .cursor_pointer()
+                    .accessibility_label(if expanded {
+                        "Hide Hugging Face token settings"
+                    } else {
+                        "Show Hugging Face token settings"
+                    })
+                    .child(
+                        Icon::new(if expanded {
+                            Glyph::ChevronDown
+                        } else {
+                            Glyph::ChevronRight
+                        })
+                        .small(),
+                    )
+                    .child("Hugging Face token")
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.manage.hf_token_expanded = !expanded;
+                        if !expanded && can_edit {
+                            v.manage
+                                .hf_token_input
+                                .read(cx)
+                                .focus_handle(cx)
+                                .focus(w, cx);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(caption(label, cx))
+            .when(busy, |r| r.child(crate::ember::spinner(cx)));
+        if !expanded {
+            return header;
+        }
+        let mut card = section_card(cx).child(header);
+        if !can_edit {
+            return card.child(caption(if source == "environment" {
+                "The host uses its environment token. Change HF_TOKEN or HUGGING_FACE_HUB_TOKEN on the host."
+            } else {
+                "Ask the host administrator to configure access for gated models."
+            }, cx));
+        }
         let has_input = !self
             .manage
             .hf_token_input
@@ -3667,27 +3608,15 @@ impl Desktop {
             .value()
             .trim()
             .is_empty();
-        let src = self.manage.hf_token_source.as_str();
         let token_state = self.manage.hf_token_input.clone();
-        let mut card = section_card(cx)
-            .child(
-                row()
-                    .justify_between()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(heading("Hugging Face Token"))
-                    .child(
-                        control("hf-create-token", "Create a token on Hugging Face", false, cx)
-                            .on_click(|_, _, cx| {
-                                cx.open_url("https://huggingface.co/settings/tokens");
-                            }),
-                    ),
-            )
+        card = card
+            .child(caption("Public models need no token. For gated models, accept the model’s terms and save a read token on this host.", cx))
             .child(
                 row()
                     .gap_2()
                     .child(
                         div()
+                            .min_w_0()
                             .flex_1()
                             .capture_key_down(cx.listener(move |v, event: &KeyDownEvent, w, cx| {
                                 let key = &event.keystroke;
@@ -3695,130 +3624,48 @@ impl Desktop {
                                     && !key.modifiers.shift
                                     && !key.modifiers.alt
                                     && !token_state.read(cx).is_composing()
-                                    && !v.manage.loading
-                                    && !v.busy
                                 {
                                     w.prevent_default();
                                     cx.stop_propagation();
-                                    v.save_hf_token(w, cx);
+                                    if !event.is_held {
+                                        v.update_hf_token(false, w, cx);
+                                    }
                                 }
                             }))
                             .child(
                                 crate::ember::field(&self.manage.hf_token_input, cx)
                                     .small()
+                                    .disabled(busy)
                                     .aria_label("Hugging Face token"),
                             ),
                     )
                     .child(
                         control("save-hf-token", "Save token", true, cx)
-                            .disabled(!has_input || self.manage.loading || self.busy)
+                            .disabled(!has_input || busy || self.busy)
                             .on_click(cx.listener(|v, _, window, cx| {
-                                v.save_hf_token(window, cx);
+                                v.update_hf_token(false, window, cx);
                             })),
                     )
-                    .when(src == "stored", |r| {
+                    .when(source == "stored", |r| {
                         r.child(
                             control("clear-hf-token", "Clear", false, cx)
-                                .disabled(self.busy)
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    let Some(client) = v.queue_client.as_ref().map(|q| q.api()) else {
-                                        return;
-                                    };
-                                    let handle = v.runtime.spawn(async move {
-                                        checked(
-                                            client.request(Method::DELETE, "/api/v1/huggingface/token"),
-                                        )
-                                        .await?;
-                                        anyhow::Ok(())
-                                    });
-                                    cx.spawn(async move |this, cx| {
-                                        if let Ok(Ok(())) = handle.await {
-                                            let _ = this.update(cx, |v, cx| {
-                                                v.manage.hf_token_source = "none".into();
-                                                v.notice = "Hugging Face token cleared.".into();
-                                                cx.notify();
-                                            });
-                                        }
-                                    })
-                                    .detach();
+                                .disabled(busy || self.busy)
+                                .on_click(cx.listener(|v, _, window, cx| {
+                                    v.update_hf_token(true, window, cx);
                                 })),
                         )
                     }),
             )
-            .child(caption(
-                match src {
-                    "stored" => "Token saved on host for gated models. Stored locally with owner-only permissions.",
-                    "environment" => "Using HF_TOKEN from environment.",
-                    _ => "Optional read token for license-gated Hugging Face models. Stored on the selected host only.",
-                },
+            .child(
+                control("hf-create-token", "Create a token on Hugging Face", false, cx)
+                    .on_click(|_, _, cx| cx.open_url("https://huggingface.co/settings/tokens")),
+            );
+        if let Some(error) = &self.manage.hf_token_error {
+            card = card.child(crate::ember::notice_kind(
+                error.clone(),
+                crate::ember::NoticeKind::Error,
                 cx,
             ));
-        if !self.manage.access_requests.is_empty() {
-            card = card
-                .child(
-                    row()
-                        .justify_between()
-                        .gap_2()
-                        .flex_wrap()
-                        .items_center()
-                        .child(heading("Waiting for access"))
-                        .child(
-                            control(
-                                "check-hf-access",
-                                if self.manage.hf_checking { "Checking…" } else { "Check now" },
-                                false,
-                                cx,
-                            )
-                            .disabled(self.manage.hf_checking || self.busy)
-                            .on_click(cx.listener(|v, _, _, cx| v.check_hf_access_now(cx))),
-                        ),
-                )
-                .child(caption(
-                    "Accept each model’s terms on Hugging Face. Access is re-checked while this page is open; install once granted.",
-                    cx,
-                ));
-            for request in &self.manage.access_requests {
-                let status = text(&request["status"]);
-                let repo = text(&request["repo_id"]);
-                let last = request["last_checked_at"]
-                    .as_u64()
-                    .filter(|v| *v > 0)
-                    .map(|secs| crate::ember::format_datetime_secs(secs as i64))
-                    .unwrap_or_else(|| "Not checked yet".into());
-                let tone = crate::ember::Tone::from_status(&status);
-                card = card.child(
-                    column()
-                        .gap(px(2.))
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(cx.theme().border)
-                        .child(
-                            row()
-                                .gap_2()
-                                .flex_wrap()
-                                .child(div().font_weight(FontWeight::MEDIUM).child(repo))
-                                .child(crate::ember::badge(
-                                    if status.is_empty() {
-                                        "waiting".to_owned()
-                                    } else {
-                                        status.clone()
-                                    },
-                                    tone,
-                                    cx,
-                                )),
-                        )
-                        .child(caption(
-                            format!(
-                                "Last checked · {last}{}",
-                                request["checks_left"]
-                                    .as_u64()
-                                    .map(|left| format!(" · {left} checks left"))
-                                    .unwrap_or_default()
-                            ),
-                            cx,
-                        )),
-                );
-            }
         }
         card
     }

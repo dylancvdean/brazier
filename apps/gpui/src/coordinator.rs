@@ -1126,6 +1126,14 @@ impl SessionCoordinator {
         self.agent_session_id = session_id;
     }
 
+    pub fn has_conversation(&self) -> bool {
+        self.conversation_id.is_some()
+    }
+
+    pub fn has_response(&self, correlation_id: &str) -> bool {
+        self.response(correlation_id).is_some()
+    }
+
     pub fn attached_agent_session_id(&self) -> Option<&str> {
         self.agent_session_id.as_deref()
     }

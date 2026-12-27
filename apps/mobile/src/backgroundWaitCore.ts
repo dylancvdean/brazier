@@ -1,3 +1,5 @@
+import { userKey, type HostEntry } from './hosts.ts';
+
 /** Destinations a completion notification tap can navigate directly to. */
 export type NotificationScreen = 'chat' | 'generate' | 'zots' | 'agent';
 
@@ -5,6 +7,8 @@ export type NotificationScreen = 'chat' | 'generate' | 'zots' | 'agent';
 export type NotificationTarget = {
   screen: NotificationScreen;
   targetId?: string;
+  /** The paired host and user this item belongs to. No origin or credentials. */
+  account?: string;
 };
 
 /** A host request that answers when a job ends. */
@@ -41,6 +45,20 @@ export const NOTIFICATION_TAP_EVENT = 'BrazierBackgroundWaitNotificationTap';
 
 const VALID_SCREENS = new Set<NotificationScreen>(['chat', 'generate', 'zots', 'agent']);
 
+// Both native bridges already round-trip an opaque targetId string. Keep older
+// notifications readable without changing the native wait() signature.
+const scoped = 'brazier:1:';
+function notificationId(target?: NotificationTarget) {
+  return target?.account ? scoped + JSON.stringify([target.account, target.targetId ?? null]) : target?.targetId ?? null;
+}
+
+/** Never look up a chat, task or Zot on another account. The app confirms host changes. */
+export function notificationDestination(target: NotificationTarget, active: string | null, hosts: readonly HostEntry[]): HostEntry | 'here' | 'unknown' | 'unpaired' {
+  if (!target.account) return hosts.length === 1 && active === hosts[0].id + userKey(hosts[0].user) ? 'here' : 'unknown';
+  if (target.account === active) return 'here';
+  return hosts.find(host => host.id + userKey(host.user) === target.account) ?? 'unpaired';
+}
+
 export function parseNotificationTarget(raw: unknown): NotificationTarget | null {
   if (!raw || typeof raw !== 'object') return null;
   const candidate = raw as { screen?: unknown; targetId?: unknown };
@@ -50,7 +68,19 @@ export function parseNotificationTarget(raw: unknown): NotificationTarget | null
   const targetId = typeof candidate.targetId === 'string' && candidate.targetId.trim()
     ? candidate.targetId.trim()
     : undefined;
-  return { screen: candidate.screen as NotificationScreen, ...(targetId ? { targetId } : {}) };
+  const screen = candidate.screen as NotificationScreen;
+  if (targetId?.startsWith(scoped)) {
+    try {
+      const parts: unknown = JSON.parse(targetId.slice(scoped.length));
+      if (!Array.isArray(parts) || parts.length !== 2) return null;
+      const [account, id] = parts;
+      if (typeof account !== 'string' || !account.trim() || (id !== null && typeof id !== 'string')) return null;
+      return { screen, account, ...(id ? { targetId: id } : {}) };
+    } catch {
+      return null;
+    }
+  }
+  return { screen, ...(targetId ? { targetId } : {}) };
 }
 
 export function resolveAuthorization(watch: Watch): string {
@@ -97,7 +127,7 @@ export function createBackgroundWait(
         title,
         body,
         target?.screen ?? null,
-        target?.targetId ?? null,
+        notificationId(target),
         watch.pin ?? null,
       ).catch(() => undefined);
     },

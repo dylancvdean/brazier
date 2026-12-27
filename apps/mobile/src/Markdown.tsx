@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import { Linking, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { parseMarkdown, type Inline } from './markdown.ts';
 import { useTheme } from './theme.ts';
@@ -11,7 +11,7 @@ const plain = (nodes: Inline[]): string => nodes.map((node) => 'children' in nod
 const columnWidths = (rows: Inline[][][]): number[] => rows[0].map((_cell, col) =>
   Math.min(240, Math.max(72, 28 + 8 * Math.max(...rows.map((row) => plain(row[col] ?? []).length)))));
 
-export function Markdown({ text }: { text: string }) {
+export const Markdown = memo(function Markdown({ text }: { text: string }) {
   const p = useTheme();
   const blocks = useMemo(() => parseMarkdown(text), [text]);
   const styles = useMemo(() => StyleSheet.create({
@@ -101,4 +101,4 @@ export function Markdown({ text }: { text: string }) {
       return block.type === 'quote' ? <View key={key} style={styles.quote}>{body}</View> : body;
     })}
   </View>;
-}
+});

@@ -217,6 +217,30 @@ impl References {
         Ok(())
     }
 
+    pub(super) fn expects_upload(&self, id: u64, lease: &str) -> bool {
+        self.0.iter().any(|item| {
+            item.id == id && item.lease == lease && matches!(item.status, UploadStatus::Uploading)
+        })
+    }
+
+    pub(super) fn upload_blocker(&self) -> Option<&'static str> {
+        if self
+            .0
+            .iter()
+            .any(|item| matches!(item.status, UploadStatus::Failed(_)))
+        {
+            Some("Remove or replace failed uploads.")
+        } else if self
+            .0
+            .iter()
+            .any(|item| !matches!(item.status, UploadStatus::Ready))
+        {
+            Some("Waiting for uploads to finish…")
+        } else {
+            None
+        }
+    }
+
     pub(super) fn mark_uploading(&mut self, id: u64) {
         if let Some(item) = self.0.iter_mut().find(|item| item.id == id) {
             item.status = UploadStatus::Uploading;
@@ -634,12 +658,18 @@ mod tests {
         let id = prepared.added[0].id;
         assert!(matches!(prepared.added[0].status, UploadStatus::Pending));
         assert!(refs.ready_blobs().is_err());
+        let lease = &prepared.added[0].lease;
+        assert!(refs.upload_blocker().is_some());
         refs.mark_uploading(id);
+        assert!(refs.expects_upload(id, lease));
+        assert!(!refs.expects_upload(id, "other-lease"));
         assert!(matches!(
             refs.attachments().next().unwrap().status,
             UploadStatus::Uploading
         ));
         refs.mark_ready(id, "a".repeat(64));
+        assert!(!refs.expects_upload(id, lease));
+        assert!(refs.upload_blocker().is_none());
         let blobs = refs.ready_blobs()?;
         assert_eq!(blobs.len(), 1);
         assert_eq!(blobs[0].1, "a".repeat(64));
@@ -654,7 +684,12 @@ mod tests {
         )?;
         assert_eq!(replaced.removed.len(), 1);
         assert_eq!(replaced.added.len(), 1);
+        let next = &replaced.added[0];
+        refs.mark_uploading(next.id);
+        assert!(refs.expects_upload(next.id, &next.lease));
         let removed = refs.remove(Input::First, 0);
+        assert!(!refs.expects_upload(next.id, &next.lease));
+        assert!(refs.upload_blocker().is_none());
         assert_eq!(removed.len(), 1);
         assert!(refs.clear().is_empty());
         Ok(())

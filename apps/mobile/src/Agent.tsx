@@ -7,12 +7,12 @@ import { allowCompletionNotice, cancelCompletionNotice, noticeWhenDone } from '.
 import { createBottomFollower } from './bottomFollower.ts';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, AppState, Keyboard, Pressable, ScrollView, Text, View,
+  ActivityIndicator, Alert, AppState, FlatList, Keyboard, Platform, Pressable, ScrollView, Text, View,
 } from 'react-native';
 import { AgentController } from './agent/controller.ts';
 import { agentApi } from './agent/rest.ts';
 import {
-  queuedTask, stillQueued, type QueuedTask, agentErrorText, applyEvent, argsPreview, followupState, emptyView, locationLine, PERMISSION_LABELS, permissionModesFor,
+  createTaskDrafts, queuedTask, stillQueued, type QueuedTask, agentErrorText, applyEvent, argsPreview, followupState, emptyView, locationLine, PERMISSION_LABELS, permissionModesFor,
   CONTINUE_PROMPT, runIsActive, runWasInterrupted, selectableTools, summaryLine, unsentPrompt, transcriptRows, viewFromDetail,
   type AgentApproval, type AgentCapabilities, type AgentPermissionMode, type AgentSessionSummary, type AgentTool,
   type Delegation, type AgentSessionDetail, type AgentView, type TimelineEntry,
@@ -21,9 +21,10 @@ import { daemonClient, DaemonError, UnreachableError, type Credential, type Mode
 import { withReconnect } from './reconnect.ts';
 import { Markdown } from './Markdown.tsx';
 import { useTheme } from './theme.ts';
-import { engineLabel } from './hostModels.ts';
+import { chatModelDetail, isRemoteModel } from './hostModels.ts';
 import { friendlyName } from './modelNames.ts';
 import { SettingSwitch } from './SettingsUI.tsx';
+import type { ItemRequest } from './navigation.ts';
 import { WorkspaceDrawer, type Navigation } from './WorkspaceDrawer.tsx';
 import { Glyph, Action, Badge, barTextScale, Busy, Composer, dragDismiss, EmptyState, ErrorText, errorText, Group, Header, IconButton, JumpToLatest, Reasoning, Row, Segmented, SendButton, StopButton, ToolBar, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
 import { runStatusLabel } from './errors.ts';
@@ -279,11 +280,11 @@ function ChildDetail({ child, api, parent, controls, live, onBack }: {
 
 const refused = (cause: unknown) => cause instanceof DaemonError && (cause.status === 401 || cause.status === 403);
 
-export function Agent({ chatModel, voiceHost, credential, hostName, visible = true, requestedSession, onBackgroundComplete, onUnauthorized, navigation }: {
+export function Agent({ chatModel, voiceHost, credential, hostName, visible = true, modelsRevision = 0, onOpenHostModels, requestedSession, onBackgroundComplete, onUnauthorized, navigation }: {
   chatModel: string; voiceHost?: VoiceHost;
   credential: Credential; hostName: string;
-  visible?: boolean;
-  requestedSession?: { id: string; nonce: number } | null;
+  visible?: boolean; modelsRevision?: number; onOpenHostModels?: () => void;
+  requestedSession?: ItemRequest | null;
   onBackgroundComplete?: (notice: { title: string; body: string; sessionId: string }) => void;
   onUnauthorized: (error: unknown) => void;
   navigation: Navigation;
@@ -291,6 +292,11 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
   const styles = useStyles();
   const palette = useTheme();
   const api = useMemo(() => agentApi(fetch, credential), [credential]);
+  const host = useMemo(() => daemonClient(fetch, credential), [credential]);
+  const modelRequest = useRef(0);
+  const [readingModels, setReadingModels] = useState(false);
+  const [modelError, setModelError] = useState('');
+  const openingLibrary = useRef(false);
   const [view, setView] = useState<AgentView>(emptyView);
   const [sessions, setSessions] = useState<AgentSessionSummary[]>([]);
   const [active, setActive] = useState<AgentSessionSummary | null>(null);
@@ -303,9 +309,28 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
   const [showTeam, setShowTeam] = useState(false);
   const [selectedChildId, setSelectedChildId] = useState<string | null>(null);
   const [showDrawer, setShowDrawer] = useState(false);
+  const [listError, setListError] = useState('');
+  const [listLoading, setListLoading] = useState(false);
+  const drawerRead = useRef<AbortController | null>(null);
+  const listRevision = useRef(0);
+  function cancelDrawerRead() {
+    drawerRead.current?.abort();
+    drawerRead.current = null;
+    setListLoading(false);
+  }
+  function closeDrawer() {
+    cancelDrawerRead();
+    setShowDrawer(false);
+  }
+  useEffect(() => {
+    if (!visible && showDrawer) closeDrawer();
+  }, [visible, showDrawer]);
   const [text, setText] = useState('');
+  const typed = useRef(text);
+  typed.current = text;
+  const [taskDrafts] = useState(createTaskDrafts);
   const [folder, setFolder] = useState('');
-  const [busy, setBusy] = useState('');
+  const [busy, setBusy] = useState('Refreshing…');
   const [error, setError] = useState('');
   const [deciding, setDeciding] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
@@ -318,9 +343,13 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
   const watchedJob = useRef<string | null>(null);
   const activeId = useRef<string | null>(null);
   const mounted = useRef(true);
-  useEffect(() => () => {
-    mounted.current = false;
-    if (watchedJob.current) cancelCompletionNotice(watchedJob.current);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      drawerRead.current?.abort();
+      if (watchedJob.current) cancelCompletionNotice(watchedJob.current);
+    };
   }, []);
   const scroll = useRef<ScrollView>(null);
   const follower = useRef(createBottomFollower()).current;
@@ -437,7 +466,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
           },
           'Agent task finished',
           activeTitleRef.current || 'Your agent task has an update.',
-          { screen: 'agent', targetId: session },
+          { screen: 'agent', targetId: session, account: navigation.account },
         );
       } else if (state === 'active' && watchedJob.current) {
         cancelCompletionNotice(watchedJob.current);
@@ -446,7 +475,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     });
     void connect();
     return () => { isLive = false; listener.remove(); disconnect(); };
-  }, [api, watch]);
+  }, [api, watch, navigation.account]);
 
   // Mobile OSes suspend sockets in the background. On return to foreground, always
   // resync the active session from the host whether or not a run was being watched.
@@ -460,12 +489,13 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     const wanted = () => mounted.current && !signal.aborted && resyncGeneration.current === generation;
     const retryable = (cause: unknown) => cause instanceof UnreachableError;
 
+    const revision = ++listRevision.current;
     void withReconnect({
       attempt: () => api.sessions(signal),
       transient: retryable,
       wanted,
     }).then(stored => {
-      if (wanted()) setSessions(stored);
+      if (wanted() && listRevision.current === revision) setSessions(stored);
     }, () => undefined);
 
     const id = activeId.current;
@@ -566,7 +596,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
   const enabledCount = offered.filter((tool) => isOn(tool.name)).length;
   const locked = view.running || !!watch || !!busy;
   // Host-owned runs outlive this screen, so switching tasks or starting a new task stays unlocked.
-  const navLocked = !!busy || (view.running && !watch);
+  const navLocked = !!busy || deciding || (view.running && !watch);
   // Tasks sent while the agent is working; they run in order once it is done.
   const [queued, setQueued] = useState<QueuedTask[]>([]);
   const queue = useRef<QueuedTask[]>([]);
@@ -587,6 +617,14 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     setQueue([]);
     if (unsent.length) setText((current) => [...unsent, current].filter(Boolean).join('\n\n'));
   };
+
+  /** Switch only after loading succeeds. A newly created session keeps its own live input. */
+  function switchInput(next: AgentSessionDetail | null, run?: string, deleted = false) {
+    if (!deleted) taskDrafts.save(activeId.current, typed.current, queue.current, watchRef.current?.run);
+    const saved = taskDrafts.take(next?.session.id ?? null, next?.messages.map(record => record.payload), run);
+    setQueue(saved.queued);
+    setText(saved.text);
+  }
 
   function report(cause: unknown) {
     // A refusal can mean the owner turned Agent off for this user; the app asks the host what it may do now.
@@ -623,7 +661,6 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
   const reload = async (id: string) => replace((await api.session(id)).session);
 
   const refresh = () => attempt('Refreshing…', async () => {
-    const host = daemonClient(fetch, credential);
     const [available, stored, tools, limits, loaded] = await Promise.all([
       host.models(), api.sessions(), api.tools(), api.capabilities(), host.loadedModel().catch(() => null),
     ]);
@@ -641,25 +678,53 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
 
   useEffect(() => { void refresh(); }, []);
 
+  async function refreshModels(manual = false) {
+    const request = ++modelRequest.current;
+    const current = () => mounted.current && modelRequest.current === request;
+    setReadingModels(true);
+    setModelError('');
+    try {
+      const available = await host.models(manual && !!onOpenHostModels);
+      if (!current()) return;
+      setModels(available);
+      setDraft(value => available.some(entry => entry.id === value.model) ? value : { ...value, model: '' });
+    } catch (cause) {
+      if (!current()) return;
+      if (refused(cause)) onUnauthorized(cause);
+      else setModelError(errorText(cause));
+    } finally {
+      if (current()) setReadingModels(false);
+    }
+  }
+
+  const seenRevision = useRef(modelsRevision);
+  useEffect(() => {
+    if (visible && !busy && seenRevision.current !== modelsRevision) {
+      seenRevision.current = modelsRevision;
+      void refreshModels();
+    }
+  }, [modelsRevision, visible, busy]);
+
   const lastChatModel = useRef(chatModel);
   useEffect(() => {
-    if (chatModel === lastChatModel.current) return;
+    if (chatModel === lastChatModel.current || !models.some(({ id }) => id === chatModel)) return;
     lastChatModel.current = chatModel;
-    if (models.some(({ id }) => id === chatModel)) setDraft(current => ({ ...current, model: chatModel }));
+    setDraft(current => ({ ...current, model: chatModel }));
   }, [chatModel, models]);
 
+  const openedRequest = useRef<number | null>(null);
   useEffect(() => {
-    if (!requestedSession?.id) return;
-    const match = sessions.find(s => s.id === requestedSession.id);
-    if (match) void openSession(match);
-    else void api.session(requestedSession.id).then(detail => openSession(detail.session)).catch(() => undefined);
-  }, [requestedSession?.nonce]);
+    if (!requestedSession?.id || navLocked || requestedSession.nonce === openedRequest.current) return;
+    requestedSession.consume();
+    openedRequest.current = requestedSession.nonce;
+    void openSession(requestedSession.id);
+  }, [requestedSession, navLocked]);
 
   function newTask() {
-    unsend();
+    switchInput(null);
     cancelResync();
     setWatch(null);
-    setShowDrawer(false);
+    closeDrawer();
     setShowTeam(false);
     setSelectedChildId(null);
     select(null);
@@ -667,21 +732,22 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     setError('');
   }
 
-  async function openSession(session: AgentSessionSummary) {
+  async function openSession(id: string) {
     cancelResync();
-    setShowDrawer(false);
+    closeDrawer();
     setShowTeam(false);
     setSelectedChildId(null);
     await attempt('Loading task…', async () => {
       const { detail, runningElsewhere: elsewhere, interrupted, runs, liveRun } = await api.openSession(
-        session.id, () => controller.isRunning(session.id));
+        id, () => controller.isRunning(id));
       // Only detach the previous session's watch and queue once the target session actually loaded.
-      unsend();
+      if (!mounted.current) return;
+      switchInput(detail, liveRun?.id);
       setWatch(null);
       followBottom();
-      if (interrupted) cutShort.current.add(session.id);
-      setSessions((current) => current.some(entry => entry.id === session.id)
-        ? current.map((entry) => entry.id === session.id ? detail.session : entry)
+      if (interrupted) cutShort.current.add(id);
+      setSessions((current) => current.some(entry => entry.id === id)
+        ? current.map((entry) => entry.id === id ? detail.session : entry)
         : [detail.session, ...current]);
       select(detail.session, elsewhere && !liveRun);
       setView(viewFromDetail(detail));
@@ -690,9 +756,9 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
         if (latest?.status === 'failed' && latest.error) setError(agentErrorText(latest.error));
       }
       if (liveRun) {
-        followRun(session.id, liveRun.id);
+        followRun(id, liveRun.id);
       } else if (elsewhere) {
-        const latest = await api.session(session.id);
+        const latest = await api.session(id);
         select(latest.session);
         setView(viewFromDetail(latest));
       }
@@ -704,7 +770,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     const { id } = active;
     const copies: AgentSessionSummary[] = [];
     await attempt('Forking task…', async () => { copies.push(await api.fork(id)); });
-    if (copies[0]) await openSession(copies[0]);
+    if (copies[0]) await openSession(copies[0].id);
   }
 
   async function changeFiles(step: 'undo' | 'redo') {
@@ -727,8 +793,18 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
       { text: 'Delete', style: 'destructive', onPress: () => void attempt('Deleting…', async () => {
         if (controller.isRunning(session.id)) await controller.close(session.id).catch(() => undefined);
         await api.deleteSession(session.id);
+        // A pending drawer read or foreground sync may still contain this task.
+        cancelDrawerRead();
+        listRevision.current++;
+        taskDrafts.remove(session.id);
         setSessions((current) => current.filter((entry) => entry.id !== session.id));
-        if (activeId.current === session.id) { cancelResync(); setWatch(null); select(null); setView(emptyView); }
+        if (activeId.current === session.id) {
+          switchInput(null, undefined, true);
+          cancelResync();
+          setWatch(null);
+          select(null);
+          setView(emptyView);
+        }
       }) },
     ]);
   }
@@ -789,8 +865,9 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     void setTools(current.includes(name) ? current.filter((other) => other !== name) : [...current, name]);
   };
 
+  const canSubmit = !busy && !runningElsewhere && !deciding;
   function submit() {
-    if (runningElsewhere) return;
+    if (!canSubmit) return;
     const prompt = text.trim();
     if (!prompt) return;
     if (!model) return setError('Choose a model before starting a task.');
@@ -824,7 +901,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
       await api.answer(active.id, question.runId, question.questionId, reply);
       setView((current) => ({ ...current, question: null }));
     } catch (cause) {
-      setText((current) => current || reply);
+      setText(current => [reply, current].filter(Boolean).join('\n\n'));
       report(cause);
     } finally {
       setDeciding(false);
@@ -842,8 +919,10 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
           ...(draft.runtime ? { runtime_id: draft.runtime } : {}),
           ...(draft.tools ? { enabled_tools: draft.tools } : {}),
         });
+        cancelDrawerRead();
+        listRevision.current++;
         select(session);
-        setSessions((current) => [session!, ...current]);
+        setSessions((current) => [session!, ...current.filter(entry => entry.id !== session!.id)]);
       });
       if (!created || !session) return unsend([prompt]);
     }
@@ -997,7 +1076,9 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
   const status = busy || (childApproval && 'A subagent needs approval…') || view.progress || (runningElsewhere ? 'Running elsewhere. Reopen this task to refresh.'
     : view.running ? view.approvals.length ? 'Waiting for your approval…' : view.question ? 'Waiting for your answer…' : 'Working…' : '');
   const blank = !view.delegations.length && rows.length === 0 && !view.running && !queued.length;
-  const modelName = (id: string) => friendlyName(id, models.find((entry) => entry.id === id)?.name);
+  const activeModel = useMemo(() => models.find(entry => entry.id === model), [model, models]);
+  const remote = isRemoteModel(activeModel ?? { id: model });
+  const modelLabel = (remote ? 'Remote · ' : '') + friendlyName(model, activeModel?.name);
   const runtimes = (['light', 'heavy'] as const).flatMap((id) => {
     const match = capabilities?.runtimes?.find(r => r.available && (id === 'light' ? r.id === 'light' || r.id === 'simple' : r.id === 'heavy' || r.id === 'powerful'));
     return match ? [{ id: match.id as NonNullable<Draft['runtime']>, label: id === 'light' ? 'Light' : 'Heavy' }] : [];
@@ -1013,14 +1094,36 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
   const openDrawer = () => {
     Keyboard.dismiss();
     setShowDrawer(true);
-    void api.sessions().then(setSessions).catch((cause) => { if (refused(cause)) onUnauthorized(cause); });
+    setListError('');
+    cancelDrawerRead();
+    if (busy === 'Refreshing…') return;
+    const request = new AbortController();
+    drawerRead.current = request;
+    const revision = ++listRevision.current;
+    const current = () => mounted.current && !request.signal.aborted && listRevision.current === revision;
+    setListLoading(true);
+    void api.sessions(request.signal).then(stored => {
+      if (current()) setSessions(stored);
+    }, cause => {
+      if (!current()) return;
+      if (refused(cause)) onUnauthorized(cause);
+      setListError(agentErrorText(errorText(cause)));
+    }).finally(() => {
+      if (mounted.current && drawerRead.current === request) {
+        drawerRead.current = null;
+        setListLoading(false);
+      }
+    });
   };
 
   return <KeyboardScreen onEdgeSwipe={openDrawer}>
     <Header left={<IconButton filled icon={Menu} label="Menu" onPress={openDrawer} />} title={active?.title ?? 'New task'}
-      subtitle={modelName(model) || 'Choose model'} titleLabel={`Choose model. ${modelName(model) || 'None chosen'}`} titleDisabled={settled}
+      subtitle={modelLabel || 'Choose model'} titleLabel={`Choose model. ${modelLabel || 'None chosen'}`} titleDisabled={settled}
       onTitle={() => setSheet('models')}
       right={<IconButton filled icon={SquarePen} size={19} label="New task" disabled={navLocked} onPress={newTask} />} />
+    {remote ? <Text accessibilityLiveRegion="polite" style={[styles.listMeta, { textAlign: 'center', marginHorizontal: 16, marginBottom: 6 }]}>
+      Tasks and tool results go to the remote model server.
+    </Text> : null}
     {active && view.delegations.length ? <Pressable accessibilityRole="button" onPress={() => setShowTeam(true)} style={styles.strip}>
       <Glyph icon={Users} size={15} color={childApproval ? palette.accent : undefined} />
       <Text style={[styles.listMeta, styles.flex, { color: palette.soft }]}>{view.delegations.length} {view.delegations.length === 1 ? 'subagent' : 'subagents'}</Text>
@@ -1032,7 +1135,11 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
       <Text style={styles.emptyText}>{!model ? 'Choose a model to start.' : !workspace
         ? `Choose a folder on ${hostName} for the agent to work in.`
         : `Describe a task. It runs on ${hostName}, in ${folderName(workspace)}.`}</Text>
-      {!model && !busy ? <View style={{ marginTop: 6 }}><Action label="Choose model" onPress={() => setSheet('models')} /></View> : null}
+      {!model && !busy ? <View style={{ marginTop: 6 }}>
+        {error && !models.length ? <Action label="Retry" onPress={() => void refresh()} />
+          : !models.length && onOpenHostModels ? <Action label="Add a model" onPress={onOpenHostModels} />
+          : <Action label="Choose model" onPress={() => setSheet('models')} />}
+      </View> : null}
       {model && !workspace && !busy ? <View style={{ marginTop: 6 }}><Action icon={Folder} label="Choose folder" onPress={() => { setFolder(''); setSheet('workspace'); }} /></View> : null}
     </EmptyState> : <View style={styles.flex}>
       <ScrollView style={styles.flex} contentContainerStyle={styles.messages} ref={scroll}
@@ -1099,11 +1206,11 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
       </ScrollView>
       {atBottom ? null : <JumpToLatest onPress={() => { followBottom(); scroll.current?.scrollToEnd({ animated: true }); }} />}
     </View>}
-    {watch && view.running && !view.question && text.trim() && !watch.stopping ?
+    {canSubmit && watch && view.running && !view.question && text.trim() && !watch.stopping ?
       <View style={{ flexDirection: 'row', justifyContent: 'center', paddingVertical: 4 }}><Action small label="Interrupt and send" quiet onPress={() => void stop(true)} /></View> : null}
     {status ? <Busy inline label={status} /> : null}
     <Composer input={<TextInput accessibilityLabel="Task" placeholder={view.question ? 'Your answer' : active ? 'Give it more to do' : 'Describe a task'}
-      style={styles.composeInput} value={text} onChangeText={setText} multiline />}
+      style={styles.composeInput} value={text} editable={busy !== 'Loading task…'} onChangeText={setText} multiline />}
       tools={<>
         {chip(workspace ? folderName(workspace) : 'Folder', workspace ? `Folder, ${workspace}` : 'Choose folder', 'workspace')}
         {chip(PERMISSION_LABELS[mode].title, `Permissions, ${PERMISSION_LABELS[mode].title}`, 'mode')}
@@ -1111,8 +1218,8 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
       </>}
       actions={<>
         {voiceHost ? <VoiceButton host={voiceHost} mode="dictate" insert={words => setText(old => [old, words].filter(Boolean).join(' '))} /> : null}
-        {view.running ? <StopButton onPress={() => void stop()} /> : null}
-        {!view.running || text.trim() ? <SendButton label={view.question ? 'Answer' : locked ? 'Steer task' : 'Send'} disabled={runningElsewhere || !text.trim()} onPress={submit} /> : null}
+        {view.running && !busy ? <StopButton onPress={() => void stop()} /> : null}
+        {!view.running || text.trim() ? <SendButton label={view.question ? 'Answer' : locked ? 'Steer task' : 'Send'} disabled={!canSubmit || !text.trim()} onPress={submit} /> : null}
       </>} />
 
     {(() => {
@@ -1147,12 +1254,26 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
       </Sheet>;
     })()}
 
-    <Sheet title="Agent model" visible={sheet === 'models'} onClose={() => setSheet(null)}>
+    <Sheet title="Agent model" visible={sheet === 'models'} onClose={() => setSheet(null)}
+      onDismiss={() => {
+        if (openingLibrary.current) { openingLibrary.current = false; onOpenHostModels?.(); }
+      }}>
       <ScrollView contentContainerStyle={styles.sheetBody}>
-        {models.length === 0 ? <Text style={[styles.emptyText, { paddingVertical: 12 }]}>
-          No chat models on this host. Add one on the host, then refresh.</Text> : null}
-        <Group>{models.map(({ id, engine }) => <Row key={id} title={modelName(id)} detail={engine && engineLabel(engine)} checked={id === model} onPress={() => void chooseModel(id)} />)}</Group>
-        <Group><Row icon={RotateCw} title="Refresh list" trailing={<View />} disabled={!!busy} onPress={() => void refresh()} /></Group>
+        {modelError ? <ErrorText message={modelError} /> : null}
+        {!models.length && !readingModels && !modelError ? <Text style={[styles.emptyText, { paddingVertical: 12 }]}>
+          {onOpenHostModels ? `No chat models on ${hostName} yet.` : 'Ask the host administrator to add a chat model, then refresh.'}
+        </Text> : null}
+        <Group>{models.map(entry => <Row key={entry.id} title={friendlyName(entry.id, entry.name)} detail={chatModelDetail(entry)}
+          checked={entry.id === model} onPress={() => void chooseModel(entry.id)} />)}</Group>
+        <Group>
+          {onOpenHostModels ? <Row title="Add or manage models" onPress={() => {
+            setSheet(null);
+            if (Platform.OS === 'ios') openingLibrary.current = true;
+            else onOpenHostModels();
+          }} /> : null}
+          <Row icon={RotateCw} title={readingModels ? 'Refreshing…' : 'Refresh list'} trailing={<View />}
+            disabled={!!busy || readingModels} onPress={() => void refreshModels(true)} />
+        </Group>
       </ScrollView>
     </Sheet>
 
@@ -1211,20 +1332,26 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
       </ScrollView>
     </Sheet>
 
-    <WorkspaceDrawer open={showDrawer} onClose={() => setShowDrawer(false)} navigation={navigation} current="agent" busy={false}
+    <WorkspaceDrawer open={showDrawer} onClose={closeDrawer} navigation={navigation} current="agent" busy={false}
       title="Tasks" newLabel="New task" newDisabled={navLocked} onNew={newTask}>
-      <ScrollView style={styles.flex} contentContainerStyle={{ paddingHorizontal: 12, paddingTop: 6, paddingBottom: 12 }}>
-        {busy === 'Refreshing…' ? <ActivityIndicator color={palette.accent} /> : null}
-        {sessions.length === 0 && !busy ? <Text style={[styles.listMeta, { paddingHorizontal: 12, paddingVertical: 14 }]}>
-          Tasks you start from this device will be listed here.</Text> : null}
-        {sessions.map((session) => {
+      <FlatList data={sessions} keyExtractor={({ id }) => id} style={styles.flex}
+        contentContainerStyle={{ paddingHorizontal: 12, paddingTop: 6, paddingBottom: 12 }}
+        ListHeaderComponent={busy === 'Refreshing…' || listLoading ? <ActivityIndicator color={palette.accent} />
+          : listError ? <View style={{ gap: 6, paddingBottom: 8 }}>
+            <ErrorText message={listError} />
+            <Action label="Retry" small quiet icon={RotateCw} onPress={openDrawer} />
+          </View> : null}
+        ListEmptyComponent={!busy && !listLoading && !listError
+          ? <Text style={[styles.listMeta, { paddingHorizontal: 12, paddingVertical: 14 }]}>Your tasks on {hostName} will appear here.</Text>
+          : null}
+        renderItem={({ item: session }) => {
           const here = session.id === active?.id;
           const state = here && !view.running && view.summary ? 'Completed' : here && runningElsewhere ? 'Running elsewhere'
             : cutShort.current.has(session.id) ? 'Interrupted' : session.last_run_status === 'awaiting-approval' ? 'Needs approval' : runStatusLabel(session.last_run_status);
           return <Pressable key={session.id} accessibilityRole="button" accessibilityState={{ selected: here, disabled: navLocked }} disabled={navLocked}
             style={({ pressed }) => [{ flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 54, paddingLeft: 12, borderRadius: 13 },
               (here || pressed) && styles.raisedCard, navLocked && styles.disabled]}
-            onPress={() => void openSession(session)}>
+            onPress={() => void openSession(session.id)}>
             <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: /^(Running|Needs approval)/.test(state) ? palette.accent
               : /Failed|Interrupted/.test(state) ? palette.danger : state === 'Completed' ? palette.success : palette.thumb }} />
             <View style={styles.flex}>
@@ -1233,8 +1360,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
             </View>
             <IconButton icon={Trash2} size={16} color={palette.muted} label={`Delete ${session.title}`} disabled={navLocked || (here && view.running)} onPress={() => removeSession(session)} />
           </Pressable>;
-        })}
-      </ScrollView>
+        }} />
     </WorkspaceDrawer>
   </KeyboardScreen>;
 }

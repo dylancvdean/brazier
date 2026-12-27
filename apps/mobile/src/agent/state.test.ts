@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   subagentName, agentErrorText, applyEvent, argsPreview, canSendFollowup, followupState, emptyView, permissionModesFor, runWasInterrupted, selectableTools, unsentPrompt, summaryLine,
-  queuedTask, stillQueued, transcriptRows, viewFromDetail, type AgentApproval, type AgentEvent, type AgentView,
+  createTaskDrafts, queuedTask, stillQueued, transcriptRows, viewFromDetail, type AgentApproval, type AgentEvent, type AgentView,
 } from './state.ts';
 
 test('interrupt waits for cancellation and never drains the queue after an external stop or failure', () => {
@@ -357,6 +357,31 @@ test('a question waits for its answer and never outlives the run', () => {
   assert.deepEqual(waiting.question, { runId: 'r', questionId: 'q', question: 'Which port?', options: ['8080'] });
   assert.equal(applyEvent(waiting, { ...base(), type: 'question-answered', questionId: 'q', answer: '8080' }).question, null);
   assert.equal(applyEvent(waiting, { ...base(), type: 'run-cancelled' }).question, null);
+});
+
+test('task drafts stay with their session and a deleted session cannot supply a new task prompt', () => {
+  const drafts = createTaskDrafts();
+  drafts.save(null, 'New task', []);
+  drafts.save('a', 'Follow up', []);
+  assert.deepEqual(drafts.take('b'), { text: '', queued: [] });
+  assert.deepEqual(drafts.take('a'), { text: 'Follow up', queued: [] });
+  assert.deepEqual(drafts.take('a'), { text: '', queued: [] });
+  drafts.save('b', 'Delete this', [queuedTask('Also delete this')], 'run');
+  drafts.remove('b');
+  assert.deepEqual(drafts.take('b'), { text: '', queued: [] });
+  assert.deepEqual(drafts.take(null), { text: 'New task', queued: [] });
+});
+
+test('only restore unread steering to its running task, and never auto-send it into a different run', () => {
+  const drafts = createTaskDrafts();
+  const first = queuedTask('Use tabs'), second = queuedTask('Test it');
+  const consumed = { role: 'user', text: first.text, steerId: first.id, timestamp: 't' } as const;
+  drafts.save('a', 'Next draft', [first, second], 'run');
+  assert.deepEqual(drafts.take('a', [consumed], 'run'), { text: 'Next draft', queued: [second] });
+  for (const run of [undefined, 'different']) {
+    drafts.save('a', 'Next draft', [first, second], 'run');
+    assert.deepEqual(drafts.take('a', [consumed], run), { text: 'Test it\n\nNext draft', queued: [] });
+  }
 });
 
 test('a steered message is shown once and leaves the queue when the run reads it', () => {

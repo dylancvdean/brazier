@@ -14,13 +14,25 @@ pub enum Request {
 }
 type Sender = mpsc::UnboundedSender<Request>;
 
+#[cfg(not(target_os = "macos"))]
+pub struct Instance {
+    file: std::fs::File,
+    _watcher: notify::RecommendedWatcher,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // On Linux, a concurrent fork can briefly hold another descriptor for
+        // this open file. Release the lock before a replacement app starts.
+        let _ = self.file.unlock();
+    }
+}
+
 // Launching the installed app again should raise the existing window. macOS
 // already does this via the Dock and Application::on_reopen.
 #[cfg(not(target_os = "macos"))]
-pub fn instance(
-    dir: &std::path::Path,
-    tx: Sender,
-) -> anyhow::Result<Option<(std::fs::File, notify::RecommendedWatcher)>> {
+pub fn instance(dir: &std::path::Path, tx: Sender) -> anyhow::Result<Option<Instance>> {
     use notify::{RecursiveMode, Watcher};
     std::fs::create_dir_all(dir)?;
     let path = dir.join("gpui.instance");
@@ -43,7 +55,10 @@ pub fn instance(
         }
     })?;
     watcher.watch(&path, RecursiveMode::NonRecursive)?;
-    Ok(Some((file, watcher)))
+    Ok(Some(Instance {
+        file,
+        _watcher: watcher,
+    }))
 }
 
 fn icon() -> anyhow::Result<Vec<u8>> {
@@ -338,6 +353,8 @@ fn relaunch_wakes_the_existing_profile_and_quit_releases_it() {
         assert!(Instant::now() < deadline, "no reopen request");
         std::thread::sleep(Duration::from_millis(10));
     }
+    #[cfg(target_os = "linux")]
+    let _inherited = owner.file.try_clone().unwrap();
     drop(owner);
     assert!(instance(dir.path(), tx).unwrap().is_some());
 }

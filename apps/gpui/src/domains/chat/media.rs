@@ -210,7 +210,7 @@ impl Desktop {
                 blobs.push((hash.to_owned(), format));
             }
         };
-        for message in &self.messages {
+        for message in self.messages.iter() {
             for part in message["content"].as_array().into_iter().flatten() {
                 inspect_part(part, &mut self.chat_media.private_images);
             }

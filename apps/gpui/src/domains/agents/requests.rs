@@ -57,11 +57,56 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
 }
 
 pub(crate) async fn zot_overview(api: &Daemon) -> Result<Value> {
-    let mut data = get(api, "/api/v1/automations/overview").await?;
-    if let Ok(catalog) = api.list("/api/v1/tools").await {
+    let (overview, tools) = tokio::join!(
+        get(api, "/api/v1/automations/overview"),
+        api.list("/api/v1/tools")
+    );
+    let mut data = overview?;
+    if let Ok(catalog) = tools {
         data["tool_catalog"] = json!(catalog);
     }
     Ok(data)
+}
+
+#[derive(serde::Deserialize, Default, Debug)]
+pub(crate) struct ZotPage {
+    #[serde(alias = "messages")]
+    pub data: Vec<Value>,
+    #[serde(default)]
+    pub total: Option<i64>,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct ZotDetail {
+    pub messages: ZotPage,
+    pub activity: Result<ZotPage>,
+}
+
+pub(crate) async fn zot_page(api: &Daemon, id: Option<&str>, offset: usize) -> Result<ZotPage> {
+    let path = match id {
+        Some(id) => format!(
+            "/api/v1/automations/agents/{}/messages?limit=120&offset={offset}",
+            segment(id)?
+        ),
+        None => format!("/api/v1/automations/activity?limit=50&offset={offset}"),
+    };
+    Ok(checked(
+        api.request(Method::GET, &path)
+            .timeout(Duration::from_secs(30)),
+    )
+    .await?
+    .json()
+    .await?)
+}
+
+pub(crate) async fn zot_detail(api: &Daemon, id: &str) -> Result<ZotDetail> {
+    let (messages, activity) = tokio::join!(zot_page(api, Some(id), 0), zot_page(api, None, 0));
+    Ok(ZotDetail {
+        messages: messages?,
+        activity,
+    })
 }
 
 pub(crate) async fn execute(
@@ -452,7 +497,7 @@ async fn run_agent(
 ) -> Result<()> {
     let run = start_run(api, id, uuid::Uuid::new_v4(), &prompt, &images).await?;
     // Keep polling even if the subsequent session read is interrupted.
-    events.unbounded_send(Event::AgentSent(prompt, run))?;
+    events.unbounded_send(Event::AgentSent(id.to_owned(), prompt, run))?;
     Ok(())
 }
 

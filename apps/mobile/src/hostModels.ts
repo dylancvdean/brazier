@@ -156,6 +156,13 @@ export function modelName(model: Pick<HostModel, 'id'>): { name: string; repo: s
 }
 
 export const isRemoteModel = (model: HostModel) => model.id.startsWith('remote:') || model.engine === 'remote';
+
+/** What sets a model apart in the list, in a few words. */
+export const chatModelDetail = (entry: HostModel) => [
+  isRemoteModel(entry) ? 'Remote' : engineLabel(modelEngine(entry)),
+  /^remote:([^/]+)\//.exec(entry.id)?.[1],
+  entry.capabilities?.input_modalities?.includes('image') ? 'Sees images' : '', entry.capabilities?.tools ? 'Uses tools' : '',
+].filter(Boolean).join('  ·  ') || undefined;
 /** In a folder the host was pointed at, rather than downloaded by Brazier. */
 export const isExternalModel = (model: HostModel) => /^(?:gguf|mlx|mlx-vlm)-ext:/.test(model.id);
 
@@ -272,6 +279,23 @@ export function fit(bytes: number | null | undefined, hardware: HostHardware | n
 /** Model downloads only: knowledge archives and runtime builds have their own screens. */
 export const isModelJob = (job: DownloadJob) => !['wikipedia', 'knowledge', 'runtime-build'].includes(job.kind);
 export const jobIsOpen = (job: DownloadJob) => ['pending', 'downloading', 'paused'].includes(job.status);
+
+/** An idle poll shouldn't rebuild the library and every visible download card. */
+export function sameDownloads(current: readonly DownloadJob[], next: readonly DownloadJob[]) {
+  return current.length === next.length && current.every((job, index) => {
+    const other = next[index];
+    return job.id === other.id && job.kind === other.kind && job.repo_id === other.repo_id &&
+      job.filename === other.filename && job.download_group === other.download_group &&
+      job.status === other.status && job.error === other.error && job.label === other.label &&
+      job.bytes_downloaded === other.bytes_downloaded && job.total_bytes === other.total_bytes;
+  });
+}
+
+/** Prevent queuing a second copy of a snapshot or any part of a split model. */
+export function downloadPending(jobs: readonly DownloadJob[], repo: string, quant?: Quant) {
+  return jobs.some(job => job.repo_id === repo && isModelJob(job) && jobIsOpen(job) &&
+    (!quant || quant.files.some(file => file.path === job.filename)));
+}
 
 export function jobTitle(job: DownloadJob): string {
   return job.label || withoutShard(job.filename.split('/').at(-1) ?? '') || job.repo_id;

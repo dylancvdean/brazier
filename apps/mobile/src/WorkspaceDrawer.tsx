@@ -9,6 +9,8 @@ export type Mode = { id: string; label: string; icon: LucideIcon; count?: number
 
 /** What every workspace's menu shares: where inference runs, the workspaces, and the way to Settings. */
 export type Navigation = {
+  /** The current host and user for completion notification destinations. */
+  account: string;
   modes: readonly Mode[];
   /** `busy` while a reply is being written, which moving to another machine would discard. */
   host: (busy: boolean, pill?: boolean) => ReactNode;

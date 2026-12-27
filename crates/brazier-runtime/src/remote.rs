@@ -18,6 +18,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use futures::{StreamExt, stream};
 use rustls::{
     DigitallySignedStruct, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -408,8 +409,17 @@ pub async fn fetch_model_names(
 /// asleep is a normal state for a remote, and the local models are still there.
 pub async fn list_models(http: &reqwest::Client, data_dir: &Path) -> Vec<ModelDescriptor> {
     let mut models = Vec::new();
-    for connection in load(data_dir).into_iter().filter(|entry| entry.enabled) {
-        match fetch_model_names(http, &connection).await {
+    // A sleeping server shouldn't delay connecting to every other host.
+    // Bound the number of simultaneous requests and sort the final result.
+    let enabled = load(data_dir).into_iter().filter(|entry| entry.enabled);
+    let mut listings = stream::iter(enabled)
+        .map(|connection| async move {
+            let result = fetch_model_names(http, &connection).await;
+            (connection, result)
+        })
+        .buffer_unordered(4);
+    while let Some((connection, result)) = listings.next().await {
+        match result {
             Ok(names) => {
                 for name in names {
                     let mut caps = capabilities();
@@ -655,6 +665,47 @@ mod tests {
         );
         assert!(models.iter().all(|model| model.engine == ENGINE));
         assert_eq!(seen.lock().unwrap().as_deref(), Some("Bearer sk-test"));
+    }
+
+    #[tokio::test]
+    async fn remote_listings_overlap_and_keep_stable_order() {
+        // Neither listing can complete before both requests have arrived.
+        let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let app = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(move || {
+                let gate = gate.clone();
+                async move {
+                    gate.wait().await;
+                    axum::Json(serde_json::json!({"data":[{"id":"demo"}]}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let connections = ["second", "first"].map(|id| StoredConnection {
+            id: id.into(),
+            label: id.into(),
+            base_url: format!("http://{address}"),
+            api_key: None,
+            enabled: true,
+            llama_cpp_compatible: false,
+            certificate_sha256: None,
+        });
+        save(dir.path(), &connections).await.unwrap();
+        let models = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            list_models(&reqwest::Client::new(), dir.path()),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["remote:first/demo", "remote:second/demo"]
+        );
     }
 
     /// A machine that is asleep is a normal state for a remote. It must cost the

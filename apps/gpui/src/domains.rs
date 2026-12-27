@@ -11,7 +11,7 @@ use serde_json::Value;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 macro_rules! register_domains {
-    ($($domain:ident => { pages: [$($page:pat_param),+], actions: [$($(#[$attr:meta])* $action:pat_param),+] }),+ $(,)?) => {
+    ($($domain:ident => { pages: [$($page:pat_param),+], actions: [$($action:pat_param),+] }),+ $(,)?) => {
         $(pub(crate) mod $domain;)+
 
         pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<Desktop>) -> Div {
@@ -35,7 +35,9 @@ macro_rules! register_domains {
         ) -> Result<Option<Page>> {
             match action {
                 Action::Visit(page) => Ok(Some(page)),
-                $($($(#[$attr])* $action => $domain::requests::execute(api, action, events, jobs, notice).await,)+)+
+                // One await per domain. Repeating this call for every variant
+                // consumed most of a Tokio worker's stack in debug builds.
+                $($($action)|+ => $domain::requests::execute(api, action, events, jobs, notice).await,)+
             }
         }
     };

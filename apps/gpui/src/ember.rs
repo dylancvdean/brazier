@@ -964,10 +964,11 @@ pub fn avatar(user: bool, cx: &App) -> Div {
         .when_else(
             user,
             |d| {
-                d.border_color(cx.theme().input)
-                    .text_size(px(10.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("You")
+                d.border_color(cx.theme().input).child(
+                    Icon::new(Glyph::User)
+                        .with_size(px(14.))
+                        .text_color(cx.theme().secondary_foreground),
+                )
             },
             |d| {
                 d.bg(cx.theme().accent)

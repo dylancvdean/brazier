@@ -14,6 +14,13 @@ const SIDEBAR_KEY_STEP: f32 = 16.;
 #[derive(Clone, Copy)]
 struct SidebarDrag;
 
+enum HistoryEntry {
+    /// Library index and optional index of a matching message snippet.
+    Saved(usize, Option<usize>),
+    /// Host search result with no title match.
+    Content(usize),
+}
+
 const MODES: &[Page] = &[
     Page::Chat,
     Page::Zots,
@@ -123,6 +130,17 @@ impl Page {
                 .unwrap_or(Glyph::SlidersHorizontal),
         }
     }
+    fn new_command(&self) -> (&'static str, &'static str) {
+        match self {
+            Page::Agent(_) | Page::Agents => ("New Task", "Start an agent task"),
+            Page::Generate => ("New Generation", "Start an image or video draft"),
+            Page::Computer | Page::Steps(_) | Page::Control => {
+                ("New Computer Task", "Start a computer task")
+            }
+            _ => ("New Chat", "Start a conversation"),
+        }
+    }
+
     fn section(&self) -> Self {
         match self {
             Page::Agent(_) => Page::Agents,
@@ -268,6 +286,31 @@ pub fn install_menus(cx: &mut App) {
     refresh_menus(&Value::Null, cx);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopTarget {
+    Chat,
+    Zot,
+    Agent,
+    Voice,
+    Dictation,
+    Desktop,
+    Generation,
+}
+
+impl StopTarget {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Chat => "Stop Response",
+            Self::Zot => "Stop Waiting for Zot",
+            Self::Agent => "Stop Task",
+            Self::Voice => "End Voice Call",
+            Self::Dictation => "Cancel Dictation",
+            Self::Desktop => "Stop Desktop Control",
+            Self::Generation => "Stop Generation",
+        }
+    }
+}
+
 /// State-dependent menu entries. Menus are refreshed when these change so an
 /// inapplicable command is disabled instead of appearing to do nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -275,7 +318,8 @@ pub struct MenuCapabilities {
     pub can_unload: bool,
     pub can_export: bool,
     pub can_run_dream: bool,
-    pub can_stop: bool,
+    stop: Option<StopTarget>,
+    new_label: Option<&'static str>,
 }
 
 fn menu_definitions(modes: &Value, capabilities: MenuCapabilities) -> Vec<Menu> {
@@ -297,7 +341,11 @@ fn menu_definitions(modes: &Value, capabilities: MenuCapabilities) -> Vec<Menu> 
         MenuItem::action("Run Memory Dreaming", Entry::RunDream)
             .disabled(!capabilities.can_run_dream),
         MenuItem::separator(),
-        MenuItem::action("Stop Response", Entry::Stop).disabled(!capabilities.can_stop),
+        MenuItem::action(
+            capabilities.stop.unwrap_or(StopTarget::Chat).label(),
+            Entry::Stop,
+        )
+        .disabled(capabilities.stop.is_none()),
         MenuItem::action("Refresh", Entry::Refresh),
         MenuItem::separator(),
     ];
@@ -335,7 +383,7 @@ fn menu_definitions(modes: &Value, capabilities: MenuCapabilities) -> Vec<Menu> 
     vec![
         Menu::new("Brazier").items(app_items),
         Menu::new("File").items([
-            MenuItem::action("New Chat", Entry::New),
+            MenuItem::action(capabilities.new_label.unwrap_or("New Chat"), Entry::New),
             MenuItem::action("New Incognito Chat", Entry::Incognito),
             MenuItem::separator(),
             MenuItem::action("Export Conversation…", Entry::ExportChat)
@@ -365,81 +413,64 @@ fn menu_definitions(modes: &Value, capabilities: MenuCapabilities) -> Vec<Menu> 
     ]
 }
 
-/// Refresh the platform menu bar after workspace modes change.
+// StyledText ranges are byte offsets into the original string. A lowercase
+// match may span only part of an expanded character, such as İ.
+fn snippet_ranges(snippet: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut lower = String::with_capacity(snippet.len());
+    let mut offsets = Vec::with_capacity(snippet.len());
+    for (offset, ch) in snippet.char_indices() {
+        lower.extend(ch.to_lowercase());
+        offsets.resize(lower.len(), offset..offset + ch.len_utf8());
+    }
+    let mut end = 0;
+    lower
+        .match_indices(query)
+        .filter_map(|(start, matched)| {
+            let first = offsets[start].start;
+            let last = offsets[start + matched.len() - 1].end;
+            if first < end {
+                return None;
+            }
+            end = last;
+            Some(first..last)
+        })
+        .collect()
+}
+
 fn highlighted_snippet(
     cx: &App,
     id: impl Into<ElementId>,
-    snippet: String,
+    snippet: &str,
     query: &str,
 ) -> Stateful<Div> {
-    let query_lower = query.trim().to_lowercase();
-    let mut line = div()
+    let highlights = snippet_ranges(snippet, query).into_iter().map(|range| {
+        (
+            range,
+            HighlightStyle {
+                color: Some(cx.theme().primary),
+                font_weight: Some(FontWeight::SEMIBOLD),
+                ..Default::default()
+            },
+        )
+    });
+    div()
         .id(id)
-        .flex()
-        .flex_wrap()
-        .line_clamp(2)
         .min_w_0()
+        .w_full()
+        .cursor_pointer()
+        .aria_label(format!("Open matching message: {snippet}"))
         .text_size(px(11.))
-        .line_height(relative(1.35));
-    let tip = snippet.clone();
-    if query_lower.is_empty() {
-        line = line.child(div().text_color(cx.theme().muted_foreground).child(snippet));
-    } else {
-        // Map lowercased byte offsets back to original char indices so
-        // expanding/shrinking Unicode lowercases never slice mid-character.
-        let chars: Vec<char> = snippet.chars().collect();
-        let mut mapped_lower = String::with_capacity(snippet.len());
-        let mut byte_to_char: Vec<usize> = Vec::with_capacity(snippet.len() + 1);
-        for (idx, ch) in chars.iter().enumerate() {
-            for lc in ch.to_lowercase() {
-                mapped_lower.push(lc);
-                byte_to_char.resize(mapped_lower.len(), idx);
-            }
-        }
-        byte_to_char.push(chars.len());
-        let mut cursor_byte = 0usize;
-        let mut cursor_char = 0usize;
-        while let Some(found) = mapped_lower[cursor_byte..].find(&query_lower) {
-            let match_start_byte = cursor_byte + found;
-            let match_end_byte = (match_start_byte + query_lower.len()).min(mapped_lower.len());
-            let start_char = byte_to_char[match_start_byte].max(cursor_char);
-            let end_char = byte_to_char[match_end_byte]
-                .max(start_char)
-                .min(chars.len());
-            if start_char > cursor_char {
-                line = line.child(
-                    div()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(chars[cursor_char..start_char].iter().collect::<String>()),
-                );
-            }
-            if end_char > start_char {
-                line = line.child(
-                    div()
-                        .text_color(cx.theme().primary)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(chars[start_char..end_char].iter().collect::<String>()),
-                );
-            }
-            cursor_byte = match_end_byte;
-            cursor_char = end_char;
-            if cursor_byte >= mapped_lower.len() || cursor_char >= chars.len() {
-                break;
-            }
-        }
-        if cursor_char < chars.len() {
-            line = line.child(
-                div()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(chars[cursor_char..].iter().collect::<String>()),
-            );
-        }
-    }
-    line.tooltip(move |window, cx| {
-        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-    })
+        .line_height(relative(1.35))
+        .text_color(cx.theme().muted_foreground)
+        .line_clamp(3)
+        .overflow_hidden()
+        .child(StyledText::new(snippet.to_owned()).with_highlights(highlights))
 }
 
+/// Refresh the platform menu bar after workspace modes change.
 pub fn refresh_menus(modes: &Value, cx: &mut App) {
     refresh_menus_for(modes, MenuCapabilities::default(), cx);
 }
@@ -1257,6 +1288,7 @@ impl Desktop {
     }
 
     pub fn navigate(&mut self, page: Page) {
+        self.opening_chat = None;
         self.sidebar_overlay_open = false;
         let page = if page == Page::Updates {
             self.updater.check();
@@ -1379,8 +1411,7 @@ impl Desktop {
         if self.options.private && self.incognito_has_content(cx) {
             self.after_discard = Some(AfterDiscard::New(private));
         } else {
-            self.reset_chat(private, window, cx);
-            self.draft.read(cx).focus_handle(cx).focus(window, cx);
+            self.begin_new_chat(private, window, cx);
         }
         cx.notify();
     }
@@ -1549,32 +1580,30 @@ impl Desktop {
         match entry {
             Entry::Background => self.background(window, cx),
             Entry::Quit => self.request_quit(window, cx),
-            Entry::Stop => {
-                if self.streaming || self.watching {
-                    self.stop_response();
-                } else if let Page::Agent(id) = self.page.clone()
-                    && (self.agent_running_live(&id)
-                        || panels::entries(&self.panel["runs"])
-                            .iter()
-                            .any(session::active_run))
-                {
-                    self.stop_agent_session(id, cx);
-                } else if self.voice_live {
+            Entry::Stop => match self.stop_target() {
+                Some(StopTarget::Chat) => self.stop_response(window, cx),
+                Some(StopTarget::Zot) => self.stop_zot_stream(window, cx),
+                Some(StopTarget::Agent) => {
+                    if let Page::Agent(id) = &self.page {
+                        self.stop_agent_session(id.clone(), cx);
+                    }
+                }
+                Some(StopTarget::Voice) => {
                     self.status = "Stopping voice…".into();
                     self.cancel_voice_control();
-                } else if self.dictating {
+                }
+                Some(StopTarget::Dictation) => {
                     self.cancel_dictate_control();
                     self.dictating = false;
                     self.dictation_finish_requested = false;
-                } else if self.page == Page::Control && self.foreground_controls.is_some() {
+                }
+                Some(StopTarget::Desktop) => {
                     self.status = "Stopping desktop control…".into();
                     self.cancel_desktop_control();
-                } else if self.generation.running {
-                    self.start(Job::Work(Command::CancelGenerate));
-                } else {
-                    self.status = "Nothing is currently running.".into();
                 }
-            }
+                Some(StopTarget::Generation) => self.stop_generation(cx),
+                None => self.status = "Nothing is currently running.".into(),
+            },
             Entry::Sidebar => {
                 self.delete_confirm.disarm();
                 if self.sidebar_overlays(window) {
@@ -1684,14 +1713,15 @@ impl Desktop {
                 }
             }
             Entry::New => match &self.page {
-                Page::Agents | Page::Agent(_) => self.navigate(Page::Agents),
+                Page::Agents => self
+                    .fields
+                    .agent
+                    .read(cx)
+                    .focus_handle(cx)
+                    .focus(window, cx),
+                Page::Agent(_) => self.navigate(Page::Agents),
                 Page::Computer | Page::Steps(_) | Page::Control => self.navigate(Page::Computer),
-                Page::Generate => {
-                    self.fields.generate.update(cx, |input, cx| {
-                        input.set_value("", window, cx);
-                        input.focus(window, cx);
-                    });
-                }
+                Page::Generate => self.new_generation(window, cx),
                 _ => self.new_chat(false, window, cx),
             },
             Entry::Incognito => self.new_chat(true, window, cx),
@@ -1706,11 +1736,25 @@ impl Desktop {
                 self.search.read(cx).focus_handle(cx).focus(window, cx);
             }
             Entry::Refresh if self.page == Page::Host => self.refresh_hosts(cx),
+            Entry::Refresh
+                if self.page == Page::Discover
+                    && self.manage.discover_source
+                        == manage_extras::DiscoverSource::HuggingFace =>
+            {
+                self.load_library_extras(cx);
+                if self.manage.discover_engine == "stable-diffusion.cpp" {
+                    self.sdcpp_refresh_catalog(cx);
+                } else {
+                    self.discover_load(self.manage.discover_query.clone(), cx);
+                }
+            }
             Entry::Refresh => self.start(match &self.page {
                 Page::Chat if !self.chat.is_empty() && !self.options.private => {
                     Job::Sync(self.chat.clone())
                 }
-                Page::Chat | Page::Models | Page::Downloads => Job::Refresh,
+                Page::Chat | Page::Models | Page::Downloads => Job::RescanModels {
+                    reload_panel: self.page == Page::Models,
+                },
                 p => Job::Work(Command::Visit(p.clone())),
             }),
             Entry::Visit(p) => {
@@ -1722,7 +1766,18 @@ impl Desktop {
                     self.draft.read(cx).focus_handle(cx).focus(window, cx);
                 }
             }
-            Entry::Chat(id) => self.start(Job::Open(id.clone())),
+            Entry::Chat(id) => {
+                self.selected_search_chat = None;
+                if self.chat == *id && self.streaming_this_chat() {
+                    // Reloading this thread would clear the live reply.
+                    self.navigate(Page::Chat);
+                } else {
+                    self.start(Job::Open(id.clone()));
+                }
+                if self.after_discard.is_none() {
+                    self.draft.read(cx).focus_handle(cx).focus(window, cx);
+                }
+            }
             Entry::Model(id) => {
                 if !self.can_manage() && self.residency["model_id"] != id.as_str() {
                     self.status = "This device cannot switch the loaded model on this host.".into();
@@ -1836,10 +1891,11 @@ impl Desktop {
                     id_text,
                 });
             };
+            let (new_label, detail) = self.page.new_command();
             add(
-                "New Chat",
-                "Start a conversation",
-                &["new", "chat", "conversation", "create"],
+                new_label,
+                detail,
+                &["new", "create"],
                 Entry::New,
                 PaletteGroup::Actions,
                 false,
@@ -1965,15 +2021,17 @@ impl Desktop {
                 false,
                 None,
             );
-            add(
-                "Stop Response",
-                "Cancel the active response",
-                &["stop", "cancel", "abort"],
-                Entry::Stop,
-                PaletteGroup::Actions,
-                self.streaming || self.watching,
-                None,
-            );
+            if let Some(target) = self.stop_target() {
+                add(
+                    target.label(),
+                    "Cancel the active operation",
+                    &["stop", "cancel", "abort"],
+                    Entry::Stop,
+                    PaletteGroup::Actions,
+                    true,
+                    None,
+                );
+            }
             add(
                 "Unload Model",
                 "Free the loaded model",
@@ -2093,7 +2151,12 @@ impl Desktop {
                 } else {
                     title.to_owned()
                 };
-                let active = self.page == Page::Chat && self.chat == id;
+                let active = self
+                    .opening_chat
+                    .as_deref()
+                    .map_or(self.page == Page::Chat && self.chat == id, |pending| {
+                        pending == id
+                    });
                 add(
                     &label,
                     "Conversation",
@@ -2265,20 +2328,35 @@ impl Desktop {
             }};
         }
         match &self.page {
-            Page::Chat if ready!(self.draft) => {
-                if self.can_interrupt_chat(cx) {
-                    self.interrupt_and_send(cx);
-                } else {
-                    self.send(window, cx);
+            Page::Chat | Page::Voice if ready!(self.search) => {
+                let query = self.search.read(cx).value().to_string();
+                if self.last_search_query == query
+                    && let Some(id) = self.selected_search_chat.take()
+                    && self
+                        .search_chat_ids(&query.trim().to_lowercase())
+                        .any(|candidate| candidate == id)
+                {
+                    self.execute(&Entry::Chat(id), window, cx);
+                    return true;
                 }
+                if self.last_search_query != query {
+                    self.selected_search_chat = None;
+                    self.history_scroll.reset(0);
+                    self.last_search_query = query.clone();
+                }
+                self.search_request = self.search_request.wrapping_add(1);
+                self.search_messages(query.trim());
             }
+            Page::Chat if ready!(self.draft) => self.send(window, cx),
             Page::Zots if self.zots.tab == zots::ZotTab::Chat && ready!(self.zots.draft) => {
                 self.zot_send_message(window, cx)
             }
             Page::Generate if !self.busy && ready!(self.fields.generate) => {
                 self.submit_generation(cx)
             }
-            Page::Agents if !self.busy && ready!(self.fields.agent) => self.submit_agent(cx),
+            Page::Agents if !self.busy && ready!(self.fields.agent) => {
+                self.submit_agent(window, cx)
+            }
             Page::Agent(id)
                 if ready!(self.fields.agent)
                     && panels::entries(&self.panel["runs"])
@@ -2412,6 +2490,20 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
+        if self.picker.is_none()
+            && self.page == Page::Chat
+            && key.key == "escape"
+            && self.search.read(cx).focus_handle(cx).is_focused(window)
+            && !self.search.read(cx).is_composing()
+        {
+            self.search.update(cx, |s, cx| s.set_value("", window, cx));
+            self.sidebar_overlay_open = false;
+            self.draft.read(cx).focus_handle(cx).focus(window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.picker.is_none() && self.sidebar_overlay_open && key.key == "escape" {
             self.sidebar_overlay_open = false;
             window.prevent_default();
@@ -2517,6 +2609,19 @@ impl Desktop {
                 }
                 _ => return,
             }
+        } else if matches!(self.page, Page::Chat | Page::Voice)
+            && matches!(key.key.as_str(), "up" | "down")
+            && !key.modifiers.shift
+            && !key.modifiers.control
+            && !key.modifiers.platform
+            && !key.modifiers.alt
+            && self.search.read(cx).focus_handle(cx).is_focused(window)
+            && !self.search.read(cx).is_composing()
+            && !self.search.read(cx).value().trim().is_empty()
+        {
+            let query = self.search.read(cx).value().trim().to_lowercase();
+            self.move_search_selection(&query, key.key == "up");
+            cx.notify();
         } else if self
             .manage_filter
             .read(cx)
@@ -2559,9 +2664,16 @@ impl Desktop {
             && !key.modifiers.shift
             && !key.modifiers.alt
             && (key.modifiers.control || key.modifiers.platform)
-            && self.can_interrupt_chat(cx)
+            && self.draft.read(cx).focus_handle(cx).is_focused(window)
+            && !self.draft.read(cx).is_composing()
+            && self.streaming_here()
         {
-            self.interrupt_and_send(cx);
+            if self.can_interrupt_chat(cx) {
+                self.interrupt_and_send(cx);
+            } else if !self.stream_ready && self.can_submit_follow_up(cx) {
+                self.notice = "The reply is starting. Press Enter to queue your message.".into();
+                cx.notify();
+            }
         } else if key.key == "enter"
             && !key.modifiers.shift
             && !key.modifiers.alt
@@ -2586,25 +2698,7 @@ impl Desktop {
                 key.modifiers.control
             })
         {
-            if key.key == "enter"
-                && !key.modifiers.shift
-                && self.page == Page::Chat
-                && self.draft.read(cx).focus_handle(cx).is_focused(window)
-            {
-                self.send(window, cx);
-            } else if key.key == "enter"
-                && !key.modifiers.shift
-                && !key.modifiers.alt
-                && self.page == Page::Generate
-                && self
-                    .fields
-                    .generate
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window)
-            {
-                self.submit_generation(cx);
-            } else if let Some(entry) = shortcut(&key.key, key.modifiers.shift) {
+            if let Some(entry) = shortcut(&key.key, key.modifiers.shift) {
                 self.execute(&entry, window, cx);
             } else {
                 return;
@@ -2829,10 +2923,26 @@ impl Desktop {
                 } else if self.picker_models().is_empty() {
                     list = list.child(crate::ember::empty_state(
                         Glyph::Box,
-                        "No installed models",
-                        "Download a model or choose another host with models installed.",
+                        "No compatible models",
+                        if self.can_manage() {
+                            "Download a compatible model or connect to another host."
+                        } else {
+                            "Ask the host administrator to install a model, or connect to another host."
+                        },
                         cx,
-                    ));
+                    )).child(
+                        row().gap_2().justify_center().flex_wrap()
+                            .when(self.can_manage(), |r| r.child(
+                                control("picker-download", "Download Models", true, cx)
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.execute(&Entry::Visit(Page::Discover), w, cx);
+                                    })),
+                            ))
+                            .child(control("picker-connect", "Connect to a Host…", !self.can_manage(), cx)
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    v.execute(&Entry::Connections, w, cx);
+                                }))),
+                    );
                 } else {
                     list = list.child(crate::ember::empty_state(
                         Glyph::Search,
@@ -3312,7 +3422,7 @@ impl Desktop {
                             .border_color(cx.theme().border)
                             .justify_between()
                             .child(
-                                control("manage-models", "Manage Models…", false, cx).on_click(
+                                control("manage-models", "Model Library", false, cx).on_click(
                                     cx.listener(|v, _, w, cx| {
                                         v.execute(&Entry::Visit(Page::Models), w, cx)
                                     }),
@@ -3328,24 +3438,40 @@ impl Desktop {
         ))
     }
 
+    // Global Stop should target the same operation as the visible Stop
+    // button. A chat, a voice session and a generation may overlap.
+    fn stop_target(&self) -> Option<StopTarget> {
+        match &self.page {
+            _ if self.dictating => Some(StopTarget::Dictation),
+            Page::Control if self.foreground_controls.is_some() => Some(StopTarget::Desktop),
+            Page::Generate if self.generation_running() => Some(StopTarget::Generation),
+            Page::Voice if self.voice_live => Some(StopTarget::Voice),
+            Page::Zots if self.zots.selected_streaming() => Some(StopTarget::Zot),
+            Page::Agent(id)
+                if self.agent_running_live(id)
+                    || panels::entries(&self.panel["runs"])
+                        .iter()
+                        .any(session::active_run) =>
+            {
+                Some(StopTarget::Agent)
+            }
+            Page::Chat if self.streaming || self.watching => Some(StopTarget::Chat),
+            _ if self.voice_live => Some(StopTarget::Voice),
+            _ if self.streaming => Some(StopTarget::Chat),
+            _ if self.generation.running => Some(StopTarget::Generation),
+            _ => None,
+        }
+    }
+
     pub(crate) fn menu_capabilities(&self) -> MenuCapabilities {
-        let agent_running = matches!(&self.page, Page::Agent(id) if self.agent_running_live(id)
-            || panels::entries(&self.panel["runs"])
-                .iter()
-                .any(session::active_run));
         MenuCapabilities {
             can_unload: self.residency["model_id"]
                 .as_str()
                 .is_some_and(|id| !id.is_empty()),
             can_export: !self.chat.is_empty() && !self.options.private,
             can_run_dream: !self.options.private && self.queue_client.is_some(),
-            can_stop: self.streaming
-                || self.watching
-                || agent_running
-                || self.voice_live
-                || self.dictating
-                || self.generation.running
-                || (self.page == Page::Control && self.foreground_controls.is_some()),
+            stop: self.stop_target(),
+            new_label: Some(self.page.new_command().0),
         }
     }
 
@@ -3736,6 +3862,7 @@ impl Desktop {
             )
             .child({
                 let weak = cx.weak_entity();
+                let new_label = self.page.new_command().0;
                 row()
                     .id("toolbar-center")
                     .flex_1()
@@ -3745,7 +3872,7 @@ impl Desktop {
                     .context_menu(move |menu, _, _| {
                         let mut menu = menu;
                         for (label, entry) in [
-                            ("New Chat", Entry::New),
+                            (new_label, Entry::New),
                             ("New Incognito Chat", Entry::Incognito),
                             ("Toggle Sidebar", Entry::Sidebar),
                             ("Toggle Live Device & Browser Sidebar", Entry::LiveSidebar),
@@ -3794,80 +3921,135 @@ impl Desktop {
         cx.notify();
     }
 
+    fn history_results(&self, query: &str) -> &[Value] {
+        self.matches
+            .as_ref()
+            .filter(|(q, _)| q == query)
+            .map(|(_, rows)| rows.as_slice())
+            .unwrap_or_default()
+    }
+
+    // Keep title matches in library order, adding snippets where available,
+    // then append content-only matches in the host's ranking.
+    fn history_matches(&self, query: &str) -> Vec<HistoryEntry> {
+        let results = self.history_results(query);
+        let mut hits = std::collections::HashMap::new();
+        for (index, row) in results.iter().enumerate() {
+            if row["agent_session_id"].is_null()
+                && let Some(id) = row["id"].as_str()
+            {
+                hits.entry(id).or_insert(index);
+            }
+        }
+        let mut entries = Vec::new();
+        for (index, chat) in self.chats.iter().enumerate() {
+            if chat["agent_session_id"].is_null()
+                && chat["title"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .contains(query)
+            {
+                let hit = chat["id"].as_str().and_then(|id| hits.remove(id));
+                entries.push(HistoryEntry::Saved(index, hit));
+            }
+        }
+        for row in results {
+            if let Some(index) = row["id"].as_str().and_then(|id| hits.remove(id)) {
+                entries.push(HistoryEntry::Content(index));
+            }
+        }
+        entries
+    }
+
+    fn search_chat_ids<'a>(&'a self, query: &str) -> impl Iterator<Item = &'a str> {
+        let results = self.history_results(query);
+        self.history_matches(query)
+            .into_iter()
+            .filter_map(move |entry| {
+                let row = match entry {
+                    HistoryEntry::Saved(index, _) => self.chats.get(index)?,
+                    HistoryEntry::Content(index) => results.get(index)?,
+                };
+                row["id"].as_str()
+            })
+    }
+
+    fn move_search_selection(&mut self, query: &str, up: bool) {
+        // Host results may arrive after the user has selected a title.
+        // Keep the highlighted chat by ID, even if its row moves.
+        let ids: Vec<_> = self.search_chat_ids(query).collect();
+        if ids.is_empty() {
+            self.selected_search_chat = None;
+            return;
+        }
+        let index = ids
+            .iter()
+            .position(|id| Some(*id) == self.selected_search_chat.as_deref())
+            .map_or(if up { ids.len() - 1 } else { 0 }, |i| {
+                move_highlight(i, ids.len(), up, true)
+            });
+        self.selected_search_chat = Some(ids[index].to_owned());
+        if index < self.history_scroll.item_count() {
+            self.history_scroll.scroll_to_reveal_item(index);
+        }
+    }
+
     fn history(&self, window: &Window, cx: &Context<Self>) -> Div {
         let raw_query = self.search.read(cx).value().trim().to_owned();
         let query = raw_query.to_lowercase();
-        let content_results = self
-            .matches
-            .as_ref()
-            .filter(|(q, _)| !query.is_empty() && *q == query);
-        let searching = !query.is_empty() && self.searching;
-        let mut entries: Vec<(Value, Option<String>)> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for chat in &self.chats {
-            if !chat["agent_session_id"].is_null() {
-                continue;
-            }
-            let title = text(&chat["title"]).to_lowercase();
-            if query.is_empty() || title.contains(&query) {
-                let id = text(&chat["id"]);
-                seen.insert(id.clone());
-                let snippet = content_results.and_then(|(_, rows)| {
-                    rows.iter()
-                        .find(|row| text(&row["id"]) == id)
-                        .and_then(|row| {
-                            row["matches"].as_array().and_then(|matches| {
-                                matches
-                                    .iter()
-                                    .find_map(|hit| hit["snippet"].as_str().map(str::to_owned))
-                            })
-                        })
-                });
-                entries.push((chat.clone(), snippet));
-            }
+        let filtering = !query.is_empty();
+        let search_focused = filtering && self.search.read(cx).focus_handle(cx).is_focused(window);
+        let searching = filtering && self.searching;
+        // A normal library is already filtered in Event::Library. Index it
+        // directly, without scanning titles or formatting offscreen dates.
+        let entries = filtering.then(|| self.history_matches(&query));
+        let count = entries.as_ref().map_or(self.chats.len(), Vec::len);
+        let old = self.history_scroll.item_count();
+        if old == 0 && count > 0 {
+            self.history_scroll
+                .reset_with_uniform_height(count, px(ember::size::ROW + 2.));
+        } else if old != count {
+            let common = old.min(count);
+            self.history_scroll.splice(common..old, count - common);
         }
-        if let Some((_, rows)) = content_results {
-            for row in rows {
-                if !row["agent_session_id"].is_null() && row["agent_session_id"].is_string() {
-                    continue;
-                }
-                let id = text(&row["id"]);
-                if seen.contains(&id) {
-                    continue;
-                }
-                let snippet = row["matches"].as_array().and_then(|matches| {
-                    matches
-                        .iter()
-                        .find_map(|hit| hit["snippet"].as_str().map(str::to_owned))
-                });
-                seen.insert(id);
-                entries.push((row.clone(), snippet));
-            }
-        }
-        let mut list = column()
-            .id("history")
-            .flex_1()
-            .min_h_0()
-            .px(px(6.))
-            .overflow_y_scroll()
-            .gap(px(2.));
-        let mut empty = true;
+
         let today = chrono::Local::now().date_naive();
-        let mut last_period = None;
-        for (i, (chat, snippet)) in entries.iter().enumerate() {
-            empty = false;
-            // Search results are ranked rather than dated.
-            if let Some(period) = history_period(&text(&chat["updated_at"]), today)
-                .filter(|period| query.is_empty() && last_period != Some(*period))
-            {
-                last_period = Some(period);
-                list = list.child(
-                    crate::ember::section_label(period, cx)
-                        .px(px(space::SM))
-                        .when(i > 0, |label| label.pt(px(space::SM)))
-                        .pb(px(space::HAIR)),
-                );
-            }
+        let allow_tooltips = window.is_window_hovered() && window.is_window_active();
+        let render_row = cx.processor(move |view, i: usize, _, cx| {
+            let mut item = column().w_full().pb(px(2.));
+            let (chat, snippet) = if let Some(entries) = &entries {
+                let results = view.history_results(&query);
+                let (chat, hit) = match entries.get(i) {
+                    Some(HistoryEntry::Saved(index, hit)) => (view.chats.get(*index), *hit),
+                    Some(HistoryEntry::Content(index)) => (results.get(*index), Some(*index)),
+                    None => return item.into_any_element(),
+                };
+                let snippet = hit
+                    .and_then(|index| results.get(index))
+                    .and_then(|row| row["matches"].as_array())
+                    .and_then(|hits| hits.iter().find_map(|hit| hit["snippet"].as_str()));
+                (chat, snippet)
+            } else {
+                let period_at = |index: usize| {
+                    let chat = view.chats.get(index)?;
+                    history_period(chat["updated_at"].as_str()?, today)
+                };
+                if let Some(period) = period_at(i)
+                    && (i == 0 || period_at(i - 1) != Some(period))
+                {
+                    item = item.child(
+                        crate::ember::section_label(period, cx)
+                            .px(px(space::SM))
+                            .when(i > 0, |label| label.pt(px(space::SM)))
+                            .pb(px(space::HAIR)),
+                    );
+                }
+                (view.chats.get(i), None)
+            };
+            let Some(chat) = chat else {
+                return item.into_any_element();
+            };
             let title = text(&chat["title"]);
             let display_title = if title.trim().is_empty() {
                 "New conversation".into()
@@ -3875,8 +4057,15 @@ impl Desktop {
                 title.replace(['\n', '\r'], " ")
             };
             let id = text(&chat["id"]);
-            let active = self.page == Page::Chat && self.chat == id;
-            let renaming = self.rename_chat_id.as_deref() == Some(id.as_str());
+            let active = view
+                .selected_search_chat
+                .as_deref()
+                .filter(|_| search_focused)
+                .or(view.opening_chat.as_deref())
+                .map_or(view.page == Page::Chat && view.chat == id, |pending| {
+                    pending == id
+                });
+            let renaming = view.rename_chat_id.as_deref() == Some(id.as_str());
             let open_id = id.clone();
             let export_id = id.clone();
             let del_id = id.clone();
@@ -3906,7 +4095,7 @@ impl Desktop {
                     }))
                     .child(
                         div().flex_1().min_w_0().child(
-                            crate::ember::field(&self.rename_chat, cx)
+                            crate::ember::field(&view.rename_chat, cx)
                                 .small()
                                 .aria_label("Conversation title"),
                         ),
@@ -3940,10 +4129,7 @@ impl Desktop {
                                 .active(theme.foreground.opacity(0.14)),
                         )
                     })
-                    .when(
-                        window.is_window_hovered() && window.is_window_active(),
-                        |b| b.tooltip(display_title.clone()),
-                    )
+                    .when(allow_tooltips, |b| b.tooltip(display_title.clone()))
                     .on_click(cx.listener(move |v, event: &ClickEvent, window, cx| {
                         if event.click_count() == 2 {
                             v.start_inline_rename(
@@ -3955,21 +4141,25 @@ impl Desktop {
                         } else {
                             v.delete_confirm.disarm();
                             v.rename_chat_id = None;
-                            v.start(Job::Open(open_id.clone()));
+                            v.execute(&Entry::Chat(open_id.clone()), window, cx);
                             cx.notify()
                         }
                     }))
                     .into_any_element()
             };
             let mut main_col = column().flex_1().min_w_0().child(title_block);
-            if let Some(snippet) = snippet {
+            if !renaming && let Some(snippet) = snippet {
+                let selected = id.clone();
                 main_col = main_col.child(div().ml(px(10.)).mr(px(6.)).pb(px(3.)).child(
-                    crate::observed(highlighted_snippet(
-                        cx,
-                        ("chat-snippet", i),
-                        snippet.clone(),
-                        &raw_query,
-                    )),
+                    crate::observed(
+                        highlighted_snippet(cx, ("chat-snippet", i), snippet, &query).on_click(
+                            cx.listener(move |v, _, window, cx| {
+                                v.delete_confirm.disarm();
+                                v.rename_chat_id = None;
+                                v.execute(&Entry::Chat(selected.clone()), window, cx);
+                            }),
+                        ),
+                    ),
                 ));
             }
             let mut row_item = row()
@@ -3984,8 +4174,8 @@ impl Desktop {
                     r.hover(move |style| style.bg(hover_bg))
                 })
                 .child(main_col);
-            let armed = self.delete_confirm.is_armed_for(&id);
-            if armed && !self.busy {
+            let armed = view.delete_confirm.is_armed_for(&id);
+            if armed && !view.busy {
                 row_item = row_item
                     .child(
                         control(("chat-del-confirm", i), "Delete?", true, cx).on_click(
@@ -3999,13 +4189,13 @@ impl Desktop {
                     )
                     .child(
                         control(("chat-del-cancel", i), "Cancel", false, cx)
-                            .track_focus(&self.delete_confirm_focus)
+                            .track_focus(&view.delete_confirm_focus)
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.delete_confirm.disarm();
                                 cx.notify();
                             })),
                     );
-            } else if !self.busy && !renaming {
+            } else if !view.busy && !renaming {
                 let actions = row()
                     .gap_0()
                     .child(
@@ -4049,7 +4239,7 @@ impl Desktop {
                         .absolute()
                         .occlude()
                         .top_0()
-                        .bottom_0()
+                        .h(px(ember::size::ROW))
                         .right_0()
                         .flex()
                         .items_center()
@@ -4086,11 +4276,11 @@ impl Desktop {
                 let weak_rename = weak_rename.clone();
                 menu.item(PopupMenuItem::new("Open chat").on_click({
                     let weak = weak.clone();
-                    move |_, _, cx| {
+                    move |_, window, cx| {
                         let open = open.clone();
                         let _ = weak.update(cx, |v, cx| {
                             v.delete_confirm.disarm();
-                            v.start(Job::Open(open.clone()));
+                            v.execute(&Entry::Chat(open.clone()), window, cx);
                             cx.notify();
                         });
                     }
@@ -4125,8 +4315,21 @@ impl Desktop {
                         }),
                 )
             });
-            list = list.child(row_item);
-        }
+            item.child(row_item).into_any_element()
+        });
+        let mut list = column()
+            .id("history")
+            .flex_1()
+            .min_h_0()
+            .px(px(6.))
+            .when(count > 0, |d| {
+                d.child(
+                    gpui_kit::list(self.history_scroll.clone(), render_row)
+                        .flex_1()
+                        .min_h_0()
+                        .w_full(),
+                )
+            });
         if searching {
             list = list.child(crate::observed(
                 row()
@@ -4138,14 +4341,30 @@ impl Desktop {
                     .child(caption("Searching…", cx)),
             ));
         }
+        if search_focused && count > 0 && !searching {
+            let hint = if self.selected_search_chat.is_some() {
+                "↑ ↓ Select · Enter to open"
+            } else {
+                "↑ ↓ Select a conversation"
+            };
+            list = list.child(caption(hint, cx).px(px(space::SM)).py_1());
+        }
         // Until the first load finishes, an empty list says nothing about the chats.
-        if empty && !searching && (self.models_loaded || !query.is_empty()) {
+        if let Some(error) = &self.search_error
+            && filtering
+        {
+            list = list.child(
+                caption(error.clone(), cx)
+                    .px(px(space::SM))
+                    .text_color(cx.theme().danger),
+            );
+        } else if count == 0 && !searching && (self.models_loaded || filtering) {
             list = list.child(crate::observed(
                 column()
                     .id("history-empty")
                     .child(crate::ember::sidebar_empty(
-                        if query.is_empty() { "No saved chats yet" } else { "No matches" },
-                        if query.is_empty() {
+                        if !filtering { "No saved chats yet" } else { "No matches" },
+                        if !filtering {
                             String::new()
                         } else {
                             format!("No conversations match \"{raw_query}\". Search checks titles and message text.")
@@ -4504,6 +4723,18 @@ mod tests {
         MANAGE, MODES, Page, PaletteGroup, access_allows_admin, clamp_window_bounds, fuzzy_score,
         history_period, palette_match_score,
     };
+
+    #[test]
+    fn snippet_highlights_keep_original_unicode_boundaries() {
+        let line = "🌎 İSTANBUL — İstanbul";
+        let hits = super::snippet_ranges(line, "i");
+        assert_eq!(
+            hits.iter().map(|r| &line[r.clone()]).collect::<Vec<_>>(),
+            ["İ", "İ"]
+        );
+        assert_eq!(super::snippet_ranges("Café café", "café"), [0..5, 6..11]);
+        assert!(super::snippet_ranges(line, "").is_empty());
+    }
 
     #[test]
     fn conversations_group_by_the_local_day_they_changed() {

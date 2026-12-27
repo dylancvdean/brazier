@@ -27,43 +27,73 @@ use brazier_protocol::types::{
     Conversation, CreateMessage, Message, Role, UpdateConversation, UpdateMessage,
 };
 
-fn snippet_around(text: &str, needle_lower: &str) -> String {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return String::new();
+/// Find the matched bytes in the original text. A lowercase scalar may
+/// expand or change UTF-8 width. Only walk up to the match, without building
+/// a character vector and a separate offset table for the entire message.
+fn snippet_around(text: &str, needle_lower: &str) -> Option<String> {
+    let text = text.trim();
+    if needle_lower.is_empty() {
+        return None;
     }
-    let chars: Vec<char> = trimmed.chars().collect();
-    // Map every byte offset of the lowercased string back to its original char
-    // index so expanding Unicode lowercases (e.g. 'İ' -> "i\u{0307}") stay in
-    // bounds and centered on the actual match.
-    let mut lower = String::with_capacity(trimmed.len());
-    let mut byte_to_char: Vec<usize> = Vec::with_capacity(trimmed.len() + 1);
-    for (idx, ch) in chars.iter().enumerate() {
-        for lc in ch.to_lowercase() {
-            lower.push(lc);
-            byte_to_char.resize(lower.len(), idx);
-        }
-    }
-    byte_to_char.push(chars.len());
-    let (match_start, match_end) = if let Some(byte_index) = lower.find(needle_lower) {
-        let start_char = byte_to_char[byte_index];
-        let end_byte = (byte_index + needle_lower.len()).min(lower.len());
-        let end_char = byte_to_char[end_byte].max(start_char);
-        (start_char, end_char)
+    let start = text.to_lowercase().find(needle_lower)?;
+    let end = start + needle_lower.len();
+    let (start, end) = if text.is_ascii() {
+        (start, end)
     } else {
-        (0, 0)
+        let mut lower_offset = 0;
+        let mut first = 0;
+        let mut last = text.len();
+        for (offset, ch) in text.char_indices() {
+            if lower_offset <= start {
+                first = offset;
+            }
+            lower_offset += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+            if lower_offset >= end {
+                last = offset + ch.len_utf8();
+                break;
+            }
+        }
+        (first, last)
     };
-    let start = match_start.saturating_sub(48).min(chars.len());
-    let end = match_end.saturating_add(96).min(chars.len()).max(start);
-    let mut snippet: String = chars[start..end].iter().collect();
-    snippet = snippet.replace(['\n', '\r', '\t'], " ");
-    if start > 0 {
+    // Include a little more context to avoid cutting ordinary words in half,
+    // but keep very long tokens and text without spaces bounded.
+    let left = text[..start]
+        .char_indices()
+        .rev()
+        .nth(47)
+        .map_or(0, |(i, _)| i);
+    let left = text[..left]
+        .char_indices()
+        .rev()
+        .take(16)
+        .find(|(_, ch)| ch.is_whitespace())
+        .map_or(if left <= 16 { 0 } else { left }, |(i, ch)| {
+            i + ch.len_utf8()
+        });
+    let right = text[end..]
+        .char_indices()
+        .nth(96)
+        .map_or(text.len(), |(i, _)| end + i);
+    let right = text[right..]
+        .char_indices()
+        .take(16)
+        .find(|(_, ch)| ch.is_whitespace())
+        .map_or(
+            if text.len() - right <= 16 {
+                text.len()
+            } else {
+                right
+            },
+            |(i, _)| right + i,
+        );
+    let mut snippet = text[left..right].trim().replace(['\n', '\r', '\t'], " ");
+    if left > 0 {
         snippet.insert(0, '…');
     }
-    if end < chars.len() {
+    if right < text.len() {
         snippet.push('…');
     }
-    snippet
+    Some(snippet)
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1479,7 +1509,8 @@ impl Database {
             .fetch_all(&self.pool)
             .await?);
         };
-        let pattern = format!("%{}%", Self::escape_like(raw));
+        let (title_filter, pattern) = Self::search_filter(raw, 1);
+        let (message_filter, message_pattern) = Self::message_search_filter(raw)?;
         let needle = raw.to_lowercase();
         // Keep candidates for a conversation together. A JSON key or encoded
         // attachment can match LIKE without appearing in the displayed text.
@@ -1487,14 +1518,14 @@ impl Database {
             r#"SELECT {CONVERSATION_COLUMNS_QUALIFIED}, m.content_json
                FROM conversations c
                LEFT JOIN messages m ON m.conversation_id = c.id
-                 AND m.content_json LIKE ?2 ESCAPE '\'
+                 AND m.content_json {message_filter}
                WHERE c.user_id = ?3
-                 AND (c.title LIKE ?1 ESCAPE '\' OR m.id IS NOT NULL)
+                 AND (c.title {title_filter} OR m.id IS NOT NULL)
                ORDER BY c.updated_at DESC, c.id"#
         );
         let mut rows = sqlx::query(&sql)
             .bind(pattern)
-            .bind(Self::message_search_pattern(raw)?)
+            .bind(message_pattern)
             .bind(user_id)
             .fetch(&self.pool);
         let mut found: Vec<Conversation> = Vec::new();
@@ -1507,7 +1538,8 @@ impl Database {
             if title.to_lowercase().contains(&needle)
                 || row
                     .try_get::<Option<&str>, _>("content_json")?
-                    .is_some_and(|json| Self::matching_text(json, &needle).is_some())
+                    .and_then(Self::searchable_text)
+                    .is_some_and(|text| text.to_lowercase().contains(&needle))
             {
                 found.push(Conversation::from_row(&row)?);
                 if found.len() == 80 {
@@ -1518,18 +1550,47 @@ impl Database {
         Ok(found)
     }
 
-    fn message_search_pattern(raw: &str) -> anyhow::Result<String> {
-        let quoted = serde_json::to_string(raw)?;
-        Ok(format!(
-            "%{}%",
-            Self::escape_like(&quoted[1..quoted.len() - 1])
-        ))
+    // SQLite LIKE only folds ASCII. For cased Unicode use character
+    // classes as a prefilter, then verify against lowercased visible text.
+    // Only the numeric parameter index goes into SQL. Patterns stay bound.
+    fn search_filter(text: &str, index: u8) -> (String, String) {
+        if !text
+            .chars()
+            .any(|ch| !ch.is_ascii() && (ch.is_uppercase() || ch.is_lowercase()))
+        {
+            return (
+                format!(r"LIKE ?{index} ESCAPE '\'"),
+                format!("%{}%", Self::escape_like(text)),
+            );
+        }
+        let mut glob = String::from("*");
+        for ch in text.chars() {
+            match ch {
+                '[' | '*' | '?' => glob.extend(['[', ch, ']']),
+                ch if ch.is_lowercase() || ch.is_uppercase() => {
+                    glob.push('[');
+                    glob.push(ch);
+                    glob.extend(ch.to_lowercase().filter(|other| *other != ch));
+                    glob.extend(ch.to_uppercase().filter(|other| *other != ch));
+                    glob.push(']');
+                }
+                _ => glob.push(ch),
+            }
+        }
+        glob.push('*');
+        (format!("GLOB ?{index}"), glob)
     }
 
-    fn matching_text(json: &str, needle: &str) -> Option<String> {
-        let content = serde_json::from_str(json).ok()?;
-        let text = brazier_protocol::types::text_from_content(&content);
-        text.to_lowercase().contains(needle).then_some(text)
+    fn message_search_filter(raw: &str) -> anyhow::Result<(String, String)> {
+        let quoted = serde_json::to_string(raw)?;
+        Ok(Self::search_filter(&quoted[1..quoted.len() - 1], 2))
+    }
+
+    fn searchable_text(json: &str) -> Option<String> {
+        match serde_json::from_str(json).ok()? {
+            Value::String(text) => Some(text),
+            content => Some(brazier_protocol::types::text_from_content(&content)),
+        }
     }
 
     /// Matching message snippets for a content search, newest first.
@@ -1539,39 +1600,77 @@ impl Database {
         query: &str,
         limit: i64,
     ) -> anyhow::Result<Vec<ConversationSearchMatch>> {
+        Ok(self
+            .search_message_rows_of(user_id, query, limit, false)
+            .await?
+            .into_iter()
+            .map(|(_, hit)| hit)
+            .collect())
+    }
+
+    /// In sidebar mode, return the newest verified hit per saved chat. A
+    /// conversation with many hits must not crowd out every other preview.
+    pub(crate) async fn search_message_rows_of(
+        &self,
+        user_id: &str,
+        query: &str,
+        limit: i64,
+        sidebar: bool,
+    ) -> anyhow::Result<Vec<(String, ConversationSearchMatch)>> {
         let raw = query.trim();
         if raw.is_empty() {
             return Ok(Vec::new());
         }
         let max_matches = limit.clamp(1, 200) as usize;
-        // Limit verified matches, not raw JSON candidates.
-        let mut rows = sqlx::query_as::<_, (String, String, String, String, String)>(
-            r#"SELECT m.conversation_id, m.id, m.role, m.content_json, m.created_at
+        let (message_filter, message_pattern) = Self::message_search_filter(raw)?;
+        let sql = format!(
+            r#"SELECT m.conversation_id, m.id, m.role, m.content_json, m.created_at, c.title
                FROM messages m
                JOIN conversations c ON c.id = m.conversation_id
                WHERE c.user_id = ?1
-                 AND m.content_json LIKE ?2 ESCAPE '\'
-               ORDER BY m.created_at DESC, m.rowid DESC"#,
-        )
-        .bind(user_id)
-        .bind(Self::message_search_pattern(raw)?)
-        .fetch(&self.pool);
+                 AND m.content_json {message_filter}
+                 AND (NOT ?3 OR c.agent_session_id IS NULL)
+               ORDER BY m.created_at DESC, m.rowid DESC"#
+        );
+        let mut rows = sqlx::query(&sql)
+            .bind(user_id)
+            .bind(message_pattern)
+            .bind(sidebar)
+            .fetch(&self.pool);
         let needle = raw.to_lowercase();
         let mut matches = Vec::with_capacity(max_matches);
-        while let Some((conversation_id, message_id, role, content_json, created_at)) =
-            rows.try_next().await?
-        {
-            let Some(text) = Self::matching_text(&content_json, &needle) else {
+        let mut seen = std::collections::HashSet::new();
+        while let Some(row) = rows.try_next().await? {
+            let id: &str = row.try_get("conversation_id")?;
+            if sidebar && seen.contains(id) {
+                continue;
+            }
+            // JSON keys and attachment data can pass the SQL prefilter.
+            // Count only matches in the text displayed to the user.
+            let Some(text) = Self::searchable_text(row.try_get("content_json")?) else {
                 continue;
             };
-            let snippet = snippet_around(&text, &needle);
-            matches.push(ConversationSearchMatch {
-                conversation_id,
-                message_id,
-                role,
+            let Some(snippet) = snippet_around(&text, &needle) else {
+                continue;
+            };
+            if sidebar {
+                seen.insert(id.to_owned());
+            }
+            let hit = ConversationSearchMatch {
+                conversation_id: id.to_owned(),
+                message_id: row.try_get("id")?,
+                role: row.try_get("role")?,
                 snippet,
-                created_at,
-            });
+                created_at: row.try_get("created_at")?,
+            };
+            matches.push((
+                if sidebar {
+                    row.try_get("title")?
+                } else {
+                    String::new()
+                },
+                hit,
+            ));
             if matches.len() >= max_matches {
                 break;
             }
@@ -3283,8 +3382,111 @@ mod tests {
     fn snippet_around_handles_expanding_unicode_lowercase_without_panicking() {
         let prefix: String = std::iter::repeat_n('İ', 60).collect();
         let text = format!("{prefix}needle tail");
-        let snippet = snippet_around(&text, "needle");
+        let snippet = snippet_around(&text, "needle").unwrap();
         assert!(snippet.contains("needle"), "got snippet: {snippet}");
+    }
+
+    #[test]
+    fn previews_preserve_words_and_bound_long_messages() {
+        let start = "prefix ".repeat(50);
+        let end = " ending".repeat(200);
+        let text =
+            format!("{start}Betelgeuse is a red supergiant near the hunter’s shoulder.{end}");
+        let preview = snippet_around(&text, "shoulder").unwrap();
+        assert!(preview.contains("Betelgeuse"), "{preview}");
+        assert!(preview.starts_with('…') && preview.ends_with('…'));
+        let text = format!("{}Needle{}", "🙂".repeat(16_000), "界".repeat(16_000));
+        let preview = snippet_around(&text, "needle").unwrap();
+        assert!(preview.contains("Needle"));
+        assert!(preview.chars().count() <= 152);
+        assert!(snippet_around(&text, "missing").is_none());
+    }
+
+    #[tokio::test]
+    async fn chat_previews_are_distinct_user_scoped_and_ignore_agent_threads() {
+        let (_dir, db) = open().await;
+        let first = db.create_conversation("First").await.unwrap();
+        let second = db.create_conversation("Second").await.unwrap();
+        let agent = db.create_conversation("Agent").await.unwrap();
+        db.update_conversation(
+            &agent.id,
+            UpdateConversation {
+                title: None,
+                agent_session_id: Some(Some("task".into())),
+                summary: None,
+            },
+        )
+        .await
+        .unwrap();
+        let other_user = db.create_user("Guest", false).await.unwrap();
+        let private = db
+            .create_conversation_of(&other_user.id, "Guest")
+            .await
+            .unwrap();
+        for (chat, text) in [
+            (&first, "needle one"),
+            (&second, "needle two"),
+            (&second, "needle latest"),
+            (&agent, "needle in agent"),
+            (&private, "needle guest"),
+        ] {
+            db.create_message(&chat.id, message(None, Role::User, json!(text)))
+                .await
+                .unwrap();
+        }
+        let hits = db
+            .search_message_rows_of(crate::users::ADMIN_USER_ID, "needle", 2, true)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].0, "Second");
+        assert_eq!(hits[0].1.snippet, "needle latest");
+        assert_eq!(hits[1].1.conversation_id, first.id);
+        assert_eq!(
+            db.search_conversation_matches_of(crate::users::ADMIN_USER_ID, "needle", 10)
+                .await
+                .unwrap()
+                .len(),
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_search_finds_unicode_case_variants_and_literal_wildcards() {
+        let (_dir, db) = open().await;
+        let chat = db.create_conversation("CafÉ [a?*]").await.unwrap();
+        db.create_message(
+            &chat.id,
+            message(None, Role::User, json!("RÉSUMÉ [10%_?*] · Яблоко")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.list_conversations(Some("CAFÉ [a?*]"))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        for query in ["résumé [10%_?*]", "ЯБЛОКО", "яблоко", "10%_"] {
+            assert_eq!(
+                db.list_conversations(Some(query)).await.unwrap().len(),
+                1,
+                "{query}"
+            );
+            let hits = db
+                .search_conversation_matches_of(crate::users::ADMIN_USER_ID, query, 1)
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1, "{query}");
+            assert!(hits[0].snippet.contains("RÉSUMÉ"));
+        }
+        assert!(
+            db.list_conversations(Some("résumé [10%_?a]"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

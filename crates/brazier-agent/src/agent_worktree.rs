@@ -33,6 +33,15 @@ pub struct WorktreeInfo {
     pub last_applied_tree: Option<String>,
 }
 
+/// Cheap check for prompts, which are also composed synchronously. A linked
+/// worktree has a gitfile. An empty .git directory can be a sandbox mount.
+pub(crate) fn has_git_metadata(path: &Path) -> bool {
+    path.ancestors().any(|dir| {
+        let marker = dir.join(".git");
+        marker.is_file() || marker.join("HEAD").is_file()
+    })
+}
+
 /// True when `path` is inside a git working tree (primary checkout or worktree).
 pub async fn is_git_repository(path: &Path) -> bool {
     let output = Command::new("git")
@@ -44,7 +53,7 @@ pub async fn is_git_repository(path: &Path) -> bool {
         Ok(result) if result.status.success() => {
             String::from_utf8_lossy(&result.stdout).trim() == "true"
         }
-        _ => path.join(".git").exists(),
+        _ => has_git_metadata(path),
     }
 }
 
@@ -618,6 +627,22 @@ pub fn metadata_with_worktree(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn distinguish_empty_git_mounts_from_checkouts_and_worktrees() {
+        let root = tempdir().unwrap();
+        let nested = root.path().join("src");
+        std::fs::create_dir(&nested).unwrap();
+        let marker = root.path().join(".git");
+        std::fs::create_dir(&marker).unwrap();
+        assert!(!has_git_metadata(&nested));
+        std::fs::write(marker.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(has_git_metadata(&nested));
+        std::fs::remove_file(marker.join("HEAD")).unwrap();
+        std::fs::remove_dir(&marker).unwrap();
+        std::fs::write(&marker, "gitdir: /checkout/.git/worktrees/example\n").unwrap();
+        assert!(has_git_metadata(&nested));
+    }
 
     #[tokio::test]
     async fn creates_and_removes_a_worktree() {

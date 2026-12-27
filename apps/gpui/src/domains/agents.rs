@@ -1,5 +1,7 @@
 pub(crate) mod requests;
 mod commands;
+mod drafts;
+pub(crate) use drafts::AgentDrafts;
 mod editor;
 #[cfg(test)]
 pub(crate) use editor::AgentTools;
@@ -145,7 +147,7 @@ pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<De
         }));
     match &view.page {
         Page::Agents => {
-            let main = view.workspace_scroll(|scroll| scroll.child(view.new_agent(cx)));
+            let main = view.workspace_scroll(|scroll| scroll.child(view.new_agent(window, cx)));
             if view.computer.live.open {
                 let workspace_w = view.workspace_width(window);
                 let Some(live_w) = view.computer.live.effective_width(workspace_w) else {
@@ -2923,6 +2925,8 @@ impl Desktop {
         if self.busy {
             return;
         }
+        let page = self.page.clone();
+        let generation = self.connection_generation;
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -2932,7 +2936,7 @@ impl Desktop {
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picker.await {
                 let _ = this.update_in(cx, |view, _, cx| {
-                    if !view.busy {
+                    if !view.busy && view.page == page && view.connection_generation == generation {
                         view.attach_agent_paths(paths, cx);
                     }
                 });
@@ -2980,6 +2984,10 @@ impl Desktop {
             };
             if self.agent_images.len() >= AGENT_IMAGE_LIMIT {
                 limit_hit = true;
+                continue;
+            }
+            if !path.metadata().is_ok_and(|m| m.is_file() && m.len() <= AGENT_IMAGE_MAX_BYTES as u64) {
+                skipped += 1;
                 continue;
             }
             let Ok(bytes) = std::fs::read(&path) else {
@@ -3245,7 +3253,8 @@ impl Desktop {
             .iter()
             .find(|r| session::occupied_run(r));
         let has_images = !self.agent_images.is_empty();
-        let ready = !self.busy
+        let ready = !self.agent_busy()
+            && self.model_operation.is_none()
             && !self.agent_options_pending()
             && !self.agent_dispatching()
             && (!self.fields.agent.read(cx).value().trim().is_empty() || has_images);
@@ -3308,6 +3317,7 @@ impl Desktop {
             .w_full().max_w(px(WORKSPACE_WIDTH))
             .gap(px(space::SM)).border_color(cx.theme().input).p(px(space::MD))
             .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
+                cx.stop_propagation();
                 v.attach_agent_paths(paths.paths().iter().cloned(), cx);
             }));
         if matches!(self.page, Page::Agent(_)) && !self.agent_is_subagent()
@@ -3342,7 +3352,7 @@ impl Desktop {
                 .child(actions))
     }
 
-    pub(crate) fn submit_agent(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn submit_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let task = self.fields.agent.read(cx).value().trim().to_owned();
         let images: Vec<String> = self
             .agent_images
@@ -3360,8 +3370,9 @@ impl Desktop {
             cx.notify();
             return;
         }
-        self.agent_images.clear();
-        self.agent_audio.clear();
+        if self.model_operation.is_some() {
+            return;
+        }
         self.status.clear();
         let mut settings = self.fields.agent_settings.clone();
         settings.computer_use_enabled = self
@@ -3371,19 +3382,20 @@ impl Desktop {
         if settings.computer_use_targets.is_none() {
             settings.computer_use_targets = Some(self.computer.agent_config.ordered_targets());
         }
-        self.start(Job::Work(A::CreateAgent(
+        self.submit_agent_job(A::CreateAgent(
             self.model.clone(),
             task,
             self.fields.folder.read(cx).value().trim().to_owned(),
             settings,
             images,
-        )));
+        ), window, cx);
         cx.notify()
     }
 
-    fn new_agent(&self, cx: &Context<Self>) -> Div {
+    fn new_agent(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let compact = window.viewport_size().height < px(790.);
         let settings = &self.fields.agent_settings;
-        let options_locked = self.busy || self.agent_options_pending();
+        let options_locked = self.agent_busy() || self.agent_options_pending();
         let mut mode = crate::ember::group(cx);
         for (heavy, label) in [(false, "Light"), (true, "Heavy")] {
             mode = mode.child(
@@ -3507,8 +3519,8 @@ impl Desktop {
                 .label(format!("{} ▾", self.models.iter().find(|m| m["id"] == self.model)
                     // A remote model runs on its own server, so naming this host would mislead.
                     .map(|_| if self.model.starts_with("remote:") {
-                        model_name(&self.model)
-                    } else { format!("{} · {}", self.host_name(), model_name(&self.model)) })
+                        Self::composer_model_name(&self.model)
+                    } else { format!("{} · {}", self.host_name(), Self::composer_model_name(&self.model)) })
                     .unwrap_or_else(|| "Choose a model".to_owned())))
                 .disabled(options_locked || !self.can_manage())
                 .tooltip("Use a model on the execution host or one of its configured remote connections.")
@@ -3595,8 +3607,9 @@ impl Desktop {
         } else {
             folder.trim()
         };
-        let disabled = self.busy
+        let disabled = self.agent_busy()
             || self.agent_options_pending()
+            || self.model_operation.is_some()
             || self.model.is_empty()
             || (self.fields.agent.read(cx).value().trim().is_empty()
                 && self.agent_images.is_empty());
@@ -3626,12 +3639,12 @@ impl Desktop {
                 column()
                     .flex_grow(1.)
                     .flex_shrink_0()
-                    .min_h(px(210.))
+                    .min_h(px(if compact { 108. } else { 210. }))
                     .px_4()
                     .items_center()
                     .justify_center()
                     .gap_2()
-                    .child(
+                    .when(!compact, |d| d.child(
                         row()
                             .justify_center()
                             .size(px(54.))
@@ -3641,8 +3654,7 @@ impl Desktop {
                             .text_size(px(type_scale::TITLE))
                             .font_weight(FontWeight::BOLD)
                             .child(">_"),
-                    )
-                    .child(page_title("Give the agent a task"))
+                    ).child(page_title("Give the agent a task")))
                     .child(
                         div()
                             .max_w_full()

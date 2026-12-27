@@ -94,12 +94,13 @@ export function conversationStore(files: TextFiles, newId: () => string, now: ()
   });
   return {
     /** With a query: the conversations whose title, or one message, contains every word of it. */
-    async conversations(query = ''): Promise<Conversation[]> {
+    async conversations(query = '', signal?: AbortSignal): Promise<Conversation[]> {
       const words = searchWords(query);
       const chats = await list();
       if (!words.length) return chats;
       const found: Conversation[] = [];
       for (const chat of chats) {
+        if (signal?.aborted) return [];
         if (hasWords(chat.title, words) ||
             (await messages(chat.id)).some(({ role, content }) => role !== 'tool' && hasWords(messageText(content), words))) {
           found.push(chat);

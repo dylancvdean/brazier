@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   createBackgroundWait,
+  notificationDestination,
   parseNotificationTarget,
   resolveAuthorization,
   type NotificationTarget,
@@ -134,4 +135,41 @@ test('gracefully no-ops when native module is absent and normalizes headers and 
   assert.equal(resolveAuthorization({ url: 'https://host', apiKey: 'xyz' }), 'Bearer xyz');
   assert.equal(parseNotificationTarget(null), null);
   assert.deepEqual(parseNotificationTarget({ screen: 'generate', targetId: '  ' }), { screen: 'generate' });
+});
+
+
+test('cold and warm completion taps retain their host, user and opaque item IDs', async () => {
+  const { calls, controller, emitTap, setPendingTap } = mockNative();
+  const target = { screen: 'chat', account: 'office:member', targetId: 'brazier:1:abc/Δ' } as const;
+  controller.noticeWhenDone('chat:1', { url: 'https://host.local/task', apiKey: 'private-key' }, 'Finished', 'Chat', target);
+  const [, , , , , screen, targetId] = calls[0].args;
+  assert.equal(typeof targetId, 'string');
+  assert.ok(!String(targetId).includes('private-key'));
+  assert.ok(!String(targetId).includes('host.local'));
+  setPendingTap({ screen, targetId });
+  assert.deepEqual(await controller.consumePendingNotificationTap(), target);
+  const taps: NotificationTarget[] = [];
+  const unsubscribe = controller.onNotificationTap(value => taps.push(value));
+  emitTap({ screen, targetId });
+  unsubscribe();
+  assert.deepEqual(taps, [target]);
+  for (const value of ['broken', '[]', '["", "x"]', '["a", {}]']) {
+    assert.equal(parseNotificationTarget({ screen, targetId: 'brazier:1:' + value }), null);
+  }
+});
+
+test('a notification can only open on its own account and ambiguous legacy taps do not send an ID', () => {
+  const office = { id: 'office', name: 'Office', user: { id: 'member', name: 'Alex', role: 'member' as const } };
+  const home = { id: 'home', name: 'Home' };
+  const hosts = [home, office];
+  const target = { screen: 'agent', targetId: 'task-id', account: 'office:member' } as const;
+  assert.equal(notificationDestination(target, 'office:member', hosts), 'here');
+  assert.equal(notificationDestination(target, 'home', hosts), office);
+  assert.equal(notificationDestination(target, '@device', hosts), office);
+  assert.equal(notificationDestination(target, 'home', [home]), 'unpaired');
+  assert.equal(notificationDestination({ ...target, account: 'office:else' }, 'office:member', hosts), 'unpaired');
+  const legacy = { screen: 'zots', targetId: 'zot' } as const;
+  assert.equal(notificationDestination(legacy, 'home', hosts), 'unknown');
+  assert.equal(notificationDestination(legacy, '@device', [home]), 'unknown');
+  assert.equal(notificationDestination(legacy, 'home', [home]), 'here');
 });

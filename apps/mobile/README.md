@@ -16,6 +16,22 @@ device), the host's recommendations, Hugging Face search and the download
 queue. This needs an invite with host management; a phone paired without it
 sees the library and is told how to pair again.
 
+In Chat or Agent, tap the title to choose a model. With management access,
+**Add a model** or **Add or manage models** opens the host library. Back
+returns to the workspace with your draft. **Refresh list** asks the host to rescan.
+With inference access alone, the picker reads the host's current list. If the
+connection fails, **Retry** keeps your draft while reconnecting.
+
+For gated models, use **Open model page** to request access or accept the
+terms. **Hugging Face token** saves a read token on the selected host. A token
+supplied by the host's environment can only be changed there. Downloads
+continue on the host when you leave the library. **Show finished** expands
+completed downloads in the queue.
+
+The picker marks models served by another provider as **Remote**. Incognito
+keeps a chat out of Brazier history and memory. The remote server still
+receives the conversation and supported files sent to that model.
+
 ## Layout
 
 Chat, Agent, Generate and Zots share one menu (`src/WorkspaceDrawer.tsx`): the
@@ -345,6 +361,31 @@ Both hold the newest 500. `src/history.ts` has the store and the host client, `s
 The menu of Chat (`src/Conversations.tsx`) lists conversations with the one written to last first, searches them
 by title and message text, and renames and deletes them (**⋯**, or a long press), on a host through its conversation endpoints and
 on this device in `src/local/conversations.ts`.
+
+Title matches appear as you type. Press **Search** to check messages immediately,
+or wait a moment. Clear the search to return to the full list. If a host is
+unavailable, matching titles remain visible and **Retry search** checks again.
+The drawer keeps its cached conversations during refresh. **Retry** fetches
+the list again after a connection failure.
+
+Unsent text and attachments stay in memory for each chat or on-device task
+while its screen is mounted. Switching conversations returns any queued
+follow-ups to the draft they came from. Starting an incognito chat moves the
+current new-chat draft into it. Leaving incognito discards that draft.
+
+Paired Agent tasks and Zot chats also keep separate text drafts in memory.
+When you reopen a task, guidance that the running task has yet to read stays
+in its queue. If the run ended first, review that text in the composer.
+
+In **Zots**, scroll up and tap **Load older messages** to see earlier history.
+**Stop waiting** disconnects this phone from the reply. The Zot can still
+finish on the host. If delivery was interrupted, check the latest messages
+before resending any text restored to the composer.
+
+Completion notifications open on the host and account that produced them.
+The app asks before switching hosts, since doing so clears in-memory drafts.
+For older notifications with no host information and multiple paired hosts,
+open the item from its original host's history.
 
 `src/local/engine.ts` is the interface Chat talks to; a paired host and this
 device both implement it, and each on-device runtime is a `Runtime` behind it.

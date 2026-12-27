@@ -3,7 +3,7 @@ import test from 'node:test';
 import type { DownloadJob } from './api.ts';
 import {
   transferLabel, transferTitle, bundleBytes, capabilityTags, defaultDiscoverEngine, deleteWarning, discoverEngines, engineLabel, fit, groupQuants,
-  heldJobs, isExternalModel, isModelJob, jobIsOpen, jobPercent, jobStatus, jobTitle, libraryDiskBytes, managementNotice, modelEngine,
+  chatModelDetail, downloadPending, sameDownloads, heldJobs, isExternalModel, isModelJob, jobIsOpen, jobPercent, jobStatus, jobTitle, libraryDiskBytes, managementNotice, modelEngine,
   modelLibraryKey, modelName, repoCards, resolveBundle, selectLibrary, setupRequest, variantChoices, variantInstalled,
   type Bundle, type HostModel, type RepoRecommendation,
 } from './hostModels.ts';
@@ -18,6 +18,13 @@ test('a model is named by its file, without the library prefix or shard number',
   assert.deepEqual(modelName(model('mlx-vlm:mlx-community/Qwen-VL')), { name: 'Qwen-VL', repo: 'mlx-community' });
   assert.equal(modelLibraryKey('remote:vllm/org/model'), 'org/model');
   assert.equal(modelLibraryKey('sdcpp-video:wan-2.2'), 'wan-2.2');
+});
+
+test('model pickers distinguish remote servers even without engine metadata', () => {
+  assert.equal(chatModelDetail({ id: 'remote:office/agent' }), 'Remote  ·  office');
+  assert.equal(chatModelDetail({ id: 'remote:desk/agent', engine: 'llama.cpp' }), 'Remote  ·  desk');
+  assert.equal(chatModelDetail({ id: 'custom', engine: 'remote' }), 'Remote');
+  assert.equal(chatModelDetail({ id: 'file', engine: 'llama.cpp', capabilities: { tools: true } }), 'GGUF  ·  Uses tools');
 });
 
 test('the engine comes from the host, then the id', () => {
@@ -104,6 +111,33 @@ const job = (rest: Partial<DownloadJob>): DownloadJob => ({
   id: 'j', kind: 'gguf', repo_id: 'org/repo', filename: 'dir/model-00001-of-00002.gguf', status: 'downloading',
   bytes_downloaded: 500, total_bytes: 2000, error: null, label: null, ...rest,
 });
+test('queue updates ignore unchanged polls but keep progress, errors, grouping and order', () => {
+  const a = job({}), b = job({ id: 'other' });
+  assert.equal(sameDownloads([], []), true);
+  assert.equal(sameDownloads([a, b], [{ ...a }, { ...b }]), true);
+  assert.equal(sameDownloads([a, b], [b, a]), false);
+  assert.equal(sameDownloads([a], []), false);
+  for (const change of [{ status: 'paused' }, { bytes_downloaded: 501 }, { total_bytes: 2001 },
+    { download_group: 'new' }, { label: 'Updated' }, { error: 'Disk full' }]) {
+    assert.equal(sameDownloads([a], [job(change)]), false);
+  }
+});
+
+test('active shards prevent duplicate downloads without blocking other versions', () => {
+  const [model, other] = groupQuants([
+    { path: 'dir/model-00001-of-00002.gguf', size: 120 },
+    { path: 'dir/model-00002-of-00002.gguf', size: 80 },
+    { path: 'tiny.gguf', size: 60 },
+  ]);
+  const jobs = [job({ status: 'paused', filename: model.files[1].path })];
+  assert.equal(downloadPending(jobs, 'org/repo'), true);
+  assert.equal(downloadPending(jobs, 'org/repo', model), true);
+  assert.equal(downloadPending(jobs, 'org/repo', other), false);
+  assert.equal(downloadPending(jobs, 'someone/repo', model), false);
+  assert.equal(downloadPending([job({ status: 'completed' })], 'org/repo', model), false);
+  assert.equal(downloadPending([job({ kind: 'runtime-build' })], 'org/repo'), false);
+});
+
 const bytes = (value: number) => `${value} B`;
 
 test('a transfer is named after its model, not its files', () => {

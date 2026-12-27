@@ -157,3 +157,20 @@ test('a message is saved even when its conversation cannot be moved to the top',
   const { user } = await local.appendUserMessage(chat.id, [], 'hello');
   assert.deepEqual((await local.messages(chat.id)).map(({ id }) => id), [user.id]);
 });
+
+test('canceling a device search stops reading message files', async () => {
+  const controller = new AbortController();
+  const reads: string[] = [];
+  const store = conversationStore({
+    async read(name) {
+      reads.push(name);
+      if (name === 'conversations.json') return JSON.stringify([{ id: 'a', title: 'First' }, { id: 'b', title: 'Second' }]);
+      controller.abort();
+      return '[]';
+    },
+    async write() {},
+    async remove() {},
+  }, () => 'id');
+  assert.deepEqual(await store.conversations('no match', controller.signal), []);
+  assert.deepEqual(reads, ['conversations.json', 'conversation-a.json']);
+});

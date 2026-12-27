@@ -1,5 +1,6 @@
 use super::*;
 use crate::daemon::checked;
+use crate::domains::agents::requests::{ZotDetail, ZotPage, zot_detail, zot_page};
 use brazier_protocol::automations::DEFAULT_ZOT_TOOLS;
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use reqwest::Method;
@@ -30,10 +31,16 @@ pub(crate) fn local_timezone() -> (String, i64) {
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ZotStreamEvent {
+    #[serde(rename = "user_message", alias = "assistant_message")]
+    Message {
+        message: Value,
+    },
     Delta {
         content: String,
     },
     Tool {
+        #[serde(default)]
+        event: Option<brazier_protocol::automations::ZotToolEvent>,
         #[serde(default, alias = "name")]
         tool: String,
         #[serde(default)]
@@ -49,8 +56,10 @@ enum ZotStreamEvent {
 
 #[derive(Debug, PartialEq, Eq)]
 enum ZotStreamChunk {
+    Message(Value),
     Delta(String),
     Tool { tool: String, status: String },
+    ToolResult(String),
 }
 
 async fn read_zot_stream(
@@ -64,10 +73,24 @@ async fn read_zot_stream(
             if part.ends_with(b"\n") {
                 if let Some(data) = std::str::from_utf8(&pending)?.strip_prefix("data:") {
                     match serde_json::from_str(data.trim())? {
+                        ZotStreamEvent::Message { message } => {
+                            deltas.unbounded_send(ZotStreamChunk::Message(message))?;
+                        }
                         ZotStreamEvent::Delta { content } => {
                             deltas.unbounded_send(ZotStreamChunk::Delta(content))?;
                         }
-                        ZotStreamEvent::Tool { tool, status } => {
+                        ZotStreamEvent::Tool {
+                            event: Some(result),
+                            ..
+                        } => {
+                            let label = if result.summary.is_empty() {
+                                result.name.replace('_', " ")
+                            } else {
+                                result.summary
+                            };
+                            deltas.unbounded_send(ZotStreamChunk::ToolResult(label))?;
+                        }
+                        ZotStreamEvent::Tool { tool, status, .. } => {
                             deltas.unbounded_send(ZotStreamChunk::Tool { tool, status })?;
                         }
                         ZotStreamEvent::Error { message } => anyhow::bail!("{message}"),
@@ -82,23 +105,343 @@ async fn read_zot_stream(
     anyhow::bail!("Zot reply stream ended before completion")
 }
 
+enum ZotOutcome {
+    Complete,
+    Stopped,
+    Failed(String),
+}
+
 #[derive(Default)]
 struct ZotTurn {
     prompt: String,
     reply: String,
-    active_tool: Option<String>,
+    activity: Option<String>,
+    unsent: Option<String>,
+    committed: Vec<Value>,
+    // A selection change detaches the transcript without ending the host turn.
+    history: Option<(Vec<Value>, i64, bool)>,
+}
+
+impl ZotTurn {
+    fn receive(&mut self, agent_id: &str, chunk: ZotStreamChunk) {
+        match chunk {
+            ZotStreamChunk::Message(message) => {
+                if message["agent_id"]
+                    .as_str()
+                    .is_some_and(|id| id != agent_id)
+                {
+                    return;
+                }
+                match message["role"].as_str() {
+                    Some("user") => self.unsent = None,
+                    Some("assistant") => {
+                        self.unsent = None;
+                        if let Some(reply) = message["content"].as_str() {
+                            self.reply = reply.to_owned();
+                        }
+                        self.activity = Some("Reply saved".to_owned());
+                    }
+                    _ => return,
+                }
+                self.committed.push(message);
+            }
+            ZotStreamChunk::Delta(delta) => {
+                self.activity = None;
+                self.reply.push_str(&delta);
+            }
+            ZotStreamChunk::ToolResult(label) => {
+                self.activity = Some(label.chars().take(100).collect());
+            }
+            ZotStreamChunk::Tool { tool, status } => {
+                self.activity = if matches!(status.as_str(), "completed" | "failed" | "done")
+                    || tool.trim().is_empty()
+                {
+                    None
+                } else {
+                    Some(format!("Using {}…", tool.replace('_', " ")))
+                };
+            }
+        }
+    }
+}
+
+// Both endpoints page backwards from the newest item, but only the chat
+// endpoint returns its rows in chronological order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Timeline {
+    Messages,
+    Activity,
+}
+
+impl Timeline {
+    fn update(
+        self,
+        rows: &mut Vec<Value>,
+        total: &mut i64,
+        more: &mut bool,
+        mut page: ZotPage,
+        older: bool,
+    ) -> bool {
+        let chronological = self == Self::Messages;
+        if older {
+            // A new message can shift the server's offset during a page read.
+            let known: std::collections::HashSet<_> =
+                rows.iter().filter_map(|row| row["id"].as_str()).collect();
+            page.data
+                .retain(|entry| entry["id"].as_str().is_none_or(|id| !known.contains(id)));
+            if chronological {
+                page.data.append(rows);
+                *rows = page.data;
+            } else {
+                rows.append(&mut page.data);
+            }
+        } else {
+            // Keep previously loaded pages only when the new data overlaps.
+            // A cleared or replaced timeline must discard the old transcript.
+            let boundary = if chronological {
+                page.data.first()
+            } else {
+                page.data.last()
+            };
+            let overlap = boundary
+                .and_then(|row| row["id"].as_str())
+                .and_then(|id| rows.iter().position(|row| row["id"] == id));
+            let keep = overlap.map_or(0, |index| {
+                if chronological {
+                    index
+                } else {
+                    rows.len() - index - 1
+                }
+            });
+            let keep = keep.min(page.total.map_or(keep, |n| {
+                (n.max(0) as usize).saturating_sub(page.data.len())
+            }));
+            let current = if chronological {
+                &rows[keep..]
+            } else {
+                &rows[..rows.len() - keep]
+            };
+            let same = current == page.data;
+            if !same {
+                if chronological {
+                    if let Some(index) = overlap {
+                        rows.drain(..index - keep);
+                    }
+                    rows.truncate(keep);
+                    rows.append(&mut page.data);
+                } else {
+                    if let Some(index) = overlap {
+                        page.data.extend(rows.drain(index + 1..index + 1 + keep));
+                    }
+                    *rows = page.data;
+                }
+            } else if page.total.unwrap_or(rows.len() as i64) == *total
+                && page.total.map_or(page.has_more, |n| n > rows.len() as i64) == *more
+            {
+                return false;
+            }
+        }
+        *total = page
+            .total
+            .unwrap_or(rows.len() as i64)
+            .max(rows.len() as i64);
+        *more = page.total.map_or(page.has_more, |n| n > rows.len() as i64);
+        true
+    }
 }
 
 #[cfg(test)]
 mod stream_tests {
-    use super::read_zot_stream;
     #[cfg(not(sparkle))]
     use super::{Page, ZotTurn};
+    use super::{ZotStreamChunk, read_zot_stream};
     #[cfg(not(sparkle))]
-    use gpui_kit::TestAppContext;
-    #[cfg(not(sparkle))]
+    use gpui_kit::{TestAppContext, test::TestWindowExt};
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[test]
+    fn zot_pages_overlap_without_duplicate_rows_and_clear_removes_old_history() {
+        use super::{Timeline, ZotPage};
+        for timeline in [Timeline::Messages, Timeline::Activity] {
+            let batch = |ids: &[u8]| {
+                let mut rows = ids
+                    .iter()
+                    .map(|id| json!({"id":id.to_string()}))
+                    .collect::<Vec<_>>();
+                if timeline == Timeline::Activity {
+                    rows.reverse();
+                }
+                rows
+            };
+            let page = |ids: &[u8], total| ZotPage {
+                data: batch(ids),
+                total: Some(total),
+                has_more: true,
+            };
+            let mut rows = batch(&[3, 4, 5]);
+            let (mut total, mut more) = (5, true);
+            timeline.update(&mut rows, &mut total, &mut more, page(&[1, 2, 3], 5), true);
+            assert_eq!(rows, batch(&[1, 2, 3, 4, 5]));
+            assert!(!more);
+            assert!(timeline.update(&mut rows, &mut total, &mut more, page(&[4, 5, 6], 6), false));
+            assert_eq!(rows, batch(&[1, 2, 3, 4, 5, 6]));
+            assert_eq!(total, 6);
+            assert!(!more);
+            assert!(!timeline.update(&mut rows, &mut total, &mut more, page(&[4, 5, 6], 6), false));
+            timeline.update(&mut rows, &mut total, &mut more, page(&[4, 5, 6], 4), false);
+            assert_eq!(rows, batch(&[3, 4, 5, 6]));
+            timeline.update(&mut rows, &mut total, &mut more, page(&[], 0), false);
+            assert!(rows.is_empty() && !more);
+            assert_eq!(total, 0);
+        }
+    }
+
+    #[cfg(not(sparkle))]
+    #[gpui_kit::test]
+    async fn zot_long_history_renders_the_visible_rows(cx: &mut TestAppContext) {
+        crate::interactions::in_workspace(cx, |view, _, w, cx| {
+            view.update(cx, |v, cx| {
+                v.page = Page::Zots;
+                v.panel = json!({
+                    "settings":{"persistent_agent_enabled":true},
+                    "agents":[{"id":"a","name":"A","status":"active","allowed_tools":["web_search"]}]
+                });
+                v.select_zot("a".into(), w, cx);
+                v.zots.messages = (1..=120).map(|i| json!({
+                    "id":i.to_string(),"role": if i % 2 == 0 { "user" } else { "assistant" },
+                    "content":format!("An example message **{i}** with inline code and some text.")
+                })).collect();
+                v.zots.messages_has_more = true;
+                v.zots.messages_total = 125;
+                v.zots.scroll.set_follow_mode(gpui_kit::FollowMode::Tail);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.try_find(("zot-copy-message", 119usize)).is_some());
+            assert!(w.try_find(("zot-copy-message", 0usize)).is_none());
+            assert!(w.try_find("zot-load-older").is_none());
+            w.click(("zot-copy-message", 119usize), cx);
+            assert!(view.read(cx).copy_feedback_is_copied("zot-copy-a-120"));
+            view.update(cx, |v, cx| {
+                v.zots.scroll.scroll_to(gpui_kit::ListOffset::default());
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.try_find("zot-load-older").is_some());
+            assert!(w.try_find("zot-jump-bottom").is_some());
+            assert!(w.try_find(("zot-copy-message", 0usize)).is_some());
+            view.update(cx, |v, cx| {
+                let older = super::ZotPage {
+                    data: (0..5).map(|i| json!({"id":format!("older{i}"),"role":"user","content":"Older"})).collect(),
+                    total: Some(125),
+                    has_more: false,
+                };
+                v.zots.update_page(super::Timeline::Messages, older, true);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).zots.scroll.logical_scroll_top().item_ix, 5);
+            view.update(cx, |v, cx| {
+                let mut page = v.zots.messages[6..].to_vec();
+                page.push(json!({"id":"answer","role":"assistant","content":"Current"}));
+                let detail = super::ZotDetail {
+                    messages: super::ZotPage { data: page, total: Some(126), has_more: true },
+                    activity: Ok(super::ZotPage::default()),
+                };
+                assert!(v.zot_apply_result("a", Ok(detail)));
+                assert!(!v.zot_chat_visible("a"));
+                assert_eq!(v.zots.messages.len(), 126);
+                assert!(!v.zots.messages_has_more);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).zots.scroll.logical_scroll_top().item_ix, 5);
+            w.click("zot-jump-bottom", cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).zots.scroll.is_following_tail());
+            assert!(w.try_find(("zot-copy-message", 125usize)).is_some());
+            assert!(w.try_find("zot-jump-bottom").is_none());
+        }).await;
+    }
+
+    #[cfg(not(sparkle))]
+    #[gpui_kit::test]
+    async fn zot_poll_selects_a_new_agent_and_keeps_history_on_read_failure(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::session::Event;
+        crate::interactions::in_workspace(cx, |view, _, w, cx| {
+            let panel = json!({
+                "settings":{"persistent_agent_enabled":true},
+                "agents":[{"id":"a","name":"Alpha","status":"active"}]
+            });
+            view.update(cx, |v, cx| {
+                v.page = Page::Zots;
+                v.panel = json!({"settings":{"persistent_agent_enabled":true},"agents":[]});
+                v.receive(
+                    Event::ZotPoll(panel.clone(), String::new(), v.zots.detail_request, None),
+                    w,
+                    cx,
+                );
+                assert_eq!(v.zots.selected_id.as_deref(), Some("a"));
+                let page = super::ZotPage {
+                    data: vec![json!({"id":"1","role":"assistant","content":"Saved"})],
+                    ..Default::default()
+                };
+                let detail = super::ZotDetail {
+                    messages: page,
+                    activity: Ok(super::ZotPage::default()),
+                };
+                assert!(v.zot_apply_result("a", Ok(detail)));
+                let request = v.zots.detail_request;
+                v.receive(
+                    Event::ZotPoll(
+                        panel.clone(),
+                        "a".into(),
+                        request,
+                        Some(Err(anyhow::anyhow!("Offline"))),
+                    ),
+                    w,
+                    cx,
+                );
+                assert_eq!(v.zots.messages[0]["content"], "Saved");
+                assert!(v.zots.history_error.as_ref().unwrap().contains("Offline"));
+            });
+            w.render_frame(cx);
+            assert!(w.try_find("zot-retry-history").is_some());
+            assert!(w.try_find(("zot-copy-message", 0usize)).is_some());
+            view.update(cx, |v, cx| {
+                let request = v.zots.detail_request;
+                v.zots
+                    .draft
+                    .update(cx, |s, cx| s.set_value("Alpha draft", w, cx));
+                let updated = json!({
+                    "settings":{"persistent_agent_enabled":true},
+                    "agents":[{"id":"b","name":"Beta","status":"active"}]
+                });
+                v.receive(
+                    Event::ZotPoll(
+                        updated.clone(),
+                        "a".into(),
+                        request,
+                        Some(Err(anyhow::anyhow!("Not found"))),
+                    ),
+                    w,
+                    cx,
+                );
+                assert_eq!(v.zots.selected_id.as_deref(), Some("b"));
+                assert!(v.zots.draft.read(cx).value().is_empty());
+                assert_eq!(v.zots.drafts["a"], "Alpha draft");
+                assert!(v.zots.messages.is_empty());
+                assert!(v.zots.history_error.is_none());
+                v.receive(Event::ZotPoll(panel, "a".into(), request, None), w, cx);
+                assert_eq!(v.panel, updated);
+                assert_eq!(v.zots.selected_id.as_deref(), Some("b"));
+            });
+        })
+        .await;
+    }
 
     #[tokio::test]
     async fn zot_stream_distinguishes_done_error_and_early_eof() -> anyhow::Result<()> {
@@ -110,7 +453,17 @@ mod stream_tests {
             ),
             ("", Some("Zot reply stream ended before completion")),
         ] {
-            let body = format!("data: {{\"type\":\"delta\",\"content\":\"Hello\"}}\n\n{body}");
+            let user = json!({"agent_id":"a","role":"user","id":"1","content":"Hi"});
+            let events = [
+                json!({"type":"user_message","message":user}),
+                json!({"type":"tool","event":{"name":"lookup","summary":"Looked it up","ok":true}}),
+                json!({"type":"delta","content":"Hello"}),
+            ];
+            let body = events
+                .iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect::<String>()
+                + body;
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let url = format!("http://{}", listener.local_addr()?);
             let server = tokio::spawn(async move {
@@ -127,7 +480,12 @@ mod stream_tests {
             });
             let (tx, mut rx) = futures::channel::mpsc::unbounded();
             let result = read_zot_stream(reqwest::get(url).await?, tx).await;
-            assert_eq!(rx.try_recv()?, super::ZotStreamChunk::Delta("Hello".into()));
+            assert_eq!(rx.try_recv()?, ZotStreamChunk::Message(user));
+            assert_eq!(
+                rx.try_recv()?,
+                ZotStreamChunk::ToolResult("Looked it up".into())
+            );
+            assert_eq!(rx.try_recv()?, ZotStreamChunk::Delta("Hello".into()));
             assert_eq!(
                 result.err().map(|err| err.to_string()).as_deref(),
                 expected_error
@@ -135,6 +493,99 @@ mod stream_tests {
             server.await??;
         }
         Ok(())
+    }
+
+    #[cfg(not(sparkle))]
+    #[gpui_kit::test]
+    async fn zot_failed_send_restores_only_the_originating_draft(cx: &mut TestAppContext) {
+        crate::interactions::in_workspace(cx, |view, _, w, cx| {
+            view.update(cx, |v, cx| {
+                v.page = Page::Zots;
+                v.select_zot("a".into(), w, cx);
+                let mut turn = ZotTurn {
+                    unsent: Some("first".into()),
+                    ..Default::default()
+                };
+                turn.receive(
+                    "a",
+                    ZotStreamChunk::Message(json!({"id":"b1","agent_id":"b","role":"user"})),
+                );
+                assert!(turn.committed.is_empty());
+                v.zots.turns.insert("a".into(), turn);
+                v.zots.draft.update(cx, |s, cx| s.set_value("next", w, cx));
+                v.select_zot("b".into(), w, cx);
+                v.zots
+                    .draft
+                    .update(cx, |s, cx| s.set_value("unrelated", w, cx));
+                v.finish_zot_turn("a", super::ZotOutcome::Failed("Host offline".into()), w, cx);
+                assert_eq!(v.zots.draft.read(cx).value(), "unrelated");
+                assert!(v.zots.error.is_none());
+                v.select_zot("a".into(), w, cx);
+                assert_eq!(v.zots.draft.read(cx).value(), "first\n\nnext");
+                assert_eq!(v.zots.error.as_deref(), Some("Host offline"));
+                assert_eq!(v.zots.drafts["b"], "unrelated");
+            });
+        })
+        .await;
+    }
+
+    #[cfg(not(sparkle))]
+    #[gpui_kit::test]
+    async fn zot_confirmed_prompt_is_not_resubmitted_after_stream_disconnects(
+        cx: &mut TestAppContext,
+    ) {
+        crate::interactions::in_workspace(cx, |view, _, w, cx| {
+            view.update(cx, |v, cx| {
+                v.page = Page::Zots;
+                v.select_zot("a".into(), w, cx);
+                let mut turn = ZotTurn { unsent: Some("first".into()), ..Default::default() };
+                let saved = json!({"id":"1","agent_id":"a","role":"user","content":"first"});
+                turn.receive("a", ZotStreamChunk::Message(saved.clone()));
+                assert!(turn.unsent.is_none());
+                turn.receive("a", ZotStreamChunk::Delta("partial".into()));
+                turn.receive("a", ZotStreamChunk::Message(json!({"id":"2","agent_id":"a","role":"assistant","content":"saved answer"})));
+                assert_eq!(turn.reply, "saved answer");
+                v.zots.turns.insert("a".into(), turn);
+                v.zots.messages.push(saved);
+                v.zots.messages_total = 1;
+                v.zots.draft.update(cx, |s, cx| s.set_value("next", w, cx));
+                v.finish_zot_turn("a", super::ZotOutcome::Failed("Stream closed".into()), w, cx);
+                assert_eq!(v.zots.draft.read(cx).value(), "next");
+                assert_eq!(v.zots.messages.len(), 2);
+                assert_eq!(v.zots.messages_total, 2);
+                assert_eq!(v.zots.messages[1]["content"], "saved answer");
+            });
+        }).await;
+    }
+
+    #[cfg(not(sparkle))]
+    #[gpui_kit::test]
+    async fn zot_stop_keeps_background_chat_and_other_zot_running(cx: &mut TestAppContext) {
+        crate::interactions::in_workspace(cx, |view, requests, w, cx| {
+            view.update(cx, |v, cx| {
+                v.page = Page::Zots;
+                v.panel = json!({
+                    "settings":{"persistent_agent_enabled":true},
+                    "agents":[{"id":"a","name":"A","status":"active"},{"id":"b","name":"B","status":"active"}]
+                });
+                v.select_zot("a".into(), w, cx);
+                v.streaming = true;
+                v.zots.turns.insert("a".into(), ZotTurn::default());
+                v.zots.turns.insert("b".into(), ZotTurn::default());
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.try_find("zot-stop").is_some());
+            view.update(cx, |v, cx| {
+                v.execute(&crate::shell::Entry::Stop, w, cx);
+                assert!(v.notice.contains("may still reply"));
+                assert!(v.zots.error.is_none());
+                assert!(!v.zots.turns.contains_key("a"));
+                assert!(v.zots.turns.contains_key("b"));
+                assert!(v.streaming && !v.stopping);
+            });
+            assert!(requests.try_recv().is_err());
+        }).await;
     }
 
     #[cfg(not(sparkle))]
@@ -155,19 +606,24 @@ mod stream_tests {
                     ZotTurn {
                         prompt: "A prompt".into(),
                         reply: "A reply".into(),
-                        active_tool: None,
+                        ..Default::default()
                     },
                 );
                 v.select_zot("b".into(), w, cx);
-                assert_eq!(v.zots.draft.read(cx).value(), "Unsent draft");
+                assert!(v.zots.draft.read(cx).value().is_empty());
+                v.zots
+                    .draft
+                    .update(cx, |draft, cx| draft.set_value("B draft", w, cx));
                 assert!(v.zots.messages.is_empty());
                 assert!(!v.zots.turns.contains_key("b"));
                 assert!(v.zots.loading);
                 assert!(!v.zot_detail_current(0, a_request, Some("a")));
                 let b_request = v.zots.detail_request;
-                v.zots.turns.remove("a");
                 v.select_zot("a".into(), w, cx);
                 assert_eq!(v.zots.draft.read(cx).value(), "Unsent draft");
+                assert_eq!(v.zots.messages[0]["content"], "A only");
+                assert_eq!(v.zots.drafts["b"], "B draft");
+                v.zots.turns.remove("a");
                 assert!(!v.zot_detail_current(0, a_request, Some("a")));
                 assert!(!v.zot_detail_current(0, b_request, Some("b")));
                 assert!(v.zot_detail_current(0, v.zots.detail_request, Some("a")));
@@ -196,12 +652,14 @@ pub struct ZotsState {
     pub messages_loading_more: bool,
     pub activity_total: i64,
     pub activity_has_more: bool,
-    pub activity_offset: i64,
     pub activity_loading_more: bool,
+    drafts: HashMap<String, String>,
+    send_errors: HashMap<String, String>,
     turns: HashMap<String, ZotTurn>,
     stream_generation: u64,
     stream_aborts: HashMap<String, (u64, tokio::task::AbortHandle)>,
-    detail_request: u64,
+    pub(crate) detail_request: u64,
+    history_error: Option<String>,
     pub error: Option<String>,
     pub show_quiet: bool,
     expanded_report: Option<String>,
@@ -225,12 +683,63 @@ pub struct ZotsState {
     pub edit_role: Entity<InputState>,
     pub edit_instructions: Entity<TextareaState>,
     pub model_filter: Entity<InputState>,
-    pub scroll: ScrollHandle,
+    scroll: ListState,
+}
+
+impl Drop for ZotsState {
+    fn drop(&mut self) {
+        // A host change retires the old connection's readers. The host owns the actual work.
+        for (_, abort) in self.stream_aborts.values() {
+            abort.abort();
+        }
+    }
 }
 
 impl ZotsState {
-    pub(crate) fn streaming(&self) -> bool {
-        !self.turns.is_empty()
+    pub(crate) fn selected_streaming(&self) -> bool {
+        self.tab == ZotTab::Chat && !self.creating && self.turn_in_progress()
+    }
+
+    pub(crate) fn turn_in_progress(&self) -> bool {
+        self.selected_id
+            .as_ref()
+            .is_some_and(|id| self.turns.contains_key(id))
+    }
+
+    fn invalidate_detail(&mut self) -> u64 {
+        self.messages_loading_more = false;
+        self.activity_loading_more = false;
+        self.detail_request = self.detail_request.wrapping_add(1);
+        self.detail_request
+    }
+
+    fn update_page(&mut self, timeline: Timeline, page: ZotPage, older: bool) -> bool {
+        match timeline {
+            Timeline::Messages => {
+                let previous = self.messages.len();
+                let changed = timeline.update(
+                    &mut self.messages,
+                    &mut self.messages_total,
+                    &mut self.messages_has_more,
+                    page,
+                    older,
+                );
+                if older && self.messages.len() > previous {
+                    // Insert above the first visible message, preserving its anchor.
+                    self.scroll.splice(0..0, self.messages.len() - previous);
+                } else if self.messages.is_empty() {
+                    self.scroll.set_follow_mode(FollowMode::Tail);
+                }
+                changed
+            }
+            Timeline::Activity => timeline.update(
+                &mut self.activity,
+                &mut self.activity_total,
+                &mut self.activity_has_more,
+                page,
+                older,
+            ),
+        }
     }
 
     pub fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
@@ -253,12 +762,14 @@ impl ZotsState {
             messages_loading_more: false,
             activity_total: 0,
             activity_has_more: false,
-            activity_offset: 0,
             activity_loading_more: false,
+            drafts: HashMap::new(),
+            send_errors: HashMap::new(),
             turns: HashMap::new(),
             stream_generation: 0,
             stream_aborts: HashMap::new(),
             detail_request: 0,
+            history_error: None,
             error: None,
             show_quiet: false,
             expanded_report: None,
@@ -283,9 +794,8 @@ impl ZotsState {
                 .new(|cx| InputState::new(window, cx).placeholder("Success criteria (optional)")),
             goal_cadence_mins: 720,
             creating_goal: false,
-            onboarding_name: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("Optional custom name for your primary Zot")
-            }),
+            onboarding_name: cx
+                .new(|cx| InputState::new(window, cx).placeholder("For example, Scout")),
             confirm_action: None,
             steer_goal: None,
             steer_input: cx.new(|cx| {
@@ -299,7 +809,11 @@ impl ZotsState {
                     .placeholder("Standing instructions for this Zot…")
             }),
             model_filter: cx.new(|cx| InputState::new(window, cx).placeholder("Search models")),
-            scroll: ScrollHandle::new(),
+            scroll: {
+                let state = ListState::new(0, ListAlignment::Top, px(320.));
+                state.set_follow_mode(FollowMode::Tail);
+                state
+            },
         }
     }
 }
@@ -334,23 +848,75 @@ impl Desktop {
             .update(cx, |field, cx| field.set_value("", window, cx));
     }
 
+    // Use the same selection rules on entry and during background refreshes.
+    // In particular, a new Zot can appear while the initial empty state is open.
+    pub(crate) fn zot_to_select(&self, overview: &Value) -> Option<String> {
+        if overview["settings"]["persistent_agent_enabled"] != true {
+            return None;
+        }
+        let agents = overview["agents"].as_array()?;
+        if let Some(id) = self.zots.selected_id.as_deref()
+            && agents.iter().any(|agent| agent["id"] == id)
+        {
+            return (self.panel["settings"]["persistent_agent_enabled"] != true
+                || !panels::entries(&self.panel["agents"])
+                    .iter()
+                    .any(|agent| agent["id"] == id))
+            .then(|| id.to_owned());
+        }
+        agents
+            .iter()
+            .find(|agent| agent["status"] != "retired")
+            .and_then(|agent| agent["id"].as_str())
+            .map(str::to_owned)
+    }
+
     pub fn select_zot(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.zots.creating = false;
         self.zots.creating_goal = false;
         self.zots.confirm_action = None;
         if self.zots.selected_id.as_deref() != Some(&id) {
+            if let Some(previous) = self.zots.selected_id.as_ref() {
+                let text = self.zots.draft.read(cx).value().to_string();
+                if !text.is_empty() {
+                    self.zots.drafts.insert(previous.clone(), text);
+                }
+                if let Some(turn) = self.zots.turns.get_mut(previous) {
+                    turn.history = Some((
+                        std::mem::take(&mut self.zots.messages),
+                        self.zots.messages_total,
+                        self.zots.messages_has_more,
+                    ));
+                }
+            }
+            let saved = self.zots.drafts.remove(&id).unwrap_or_default();
+            self.zots
+                .draft
+                .update(cx, |draft, cx| draft.set_value(saved, window, cx));
             self.zots.messages.clear();
+            self.zots.scroll.reset(0);
+            self.zots.scroll.set_follow_mode(FollowMode::Tail);
             self.zots.activity.clear();
             self.zots.messages_total = 0;
             self.zots.messages_has_more = false;
             self.zots.messages_loading_more = false;
             self.zots.activity_total = 0;
             self.zots.activity_has_more = false;
-            self.zots.activity_offset = 0;
             self.zots.activity_loading_more = false;
             self.zots.loading = false;
-            self.zots.error = None;
-            self.zots.detail_request = self.zots.detail_request.wrapping_add(1);
+            self.zots.error = self.zots.send_errors.remove(&id);
+            self.zots.history_error = None;
+            self.zots.invalidate_detail();
+            if let Some((messages, total, more)) = self
+                .zots
+                .turns
+                .get_mut(&id)
+                .and_then(|turn| turn.history.take())
+            {
+                self.zots.messages = messages;
+                self.zots.messages_total = total;
+                self.zots.messages_has_more = more;
+            }
         }
         self.zots
             .model_filter
@@ -385,107 +951,22 @@ impl Desktop {
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
-        let current = client.clone();
+        let host = client.generation;
         let agent_id = id.to_owned();
         let selected = agent_id.clone();
-        let request = self.zots.detail_request.wrapping_add(1);
-        self.zots.detail_request = request;
+        let request = self.zots.invalidate_detail();
         self.zots.loading = true;
-        let handle = self.runtime.spawn(async move {
-            let msgs_resp = checked(
-                client
-                    .request(
-                        Method::GET,
-                        &format!("/api/v1/automations/agents/{agent_id}/messages"),
-                    )
-                    .query(&[("limit", "120"), ("offset", "0")]),
-            )
-            .await?
-            .json::<Value>()
-            .await?;
-            let act_resp = checked(
-                client
-                    .request(Method::GET, "/api/v1/automations/activity")
-                    .query(&[("limit", "50"), ("offset", "0")]),
-            )
-            .await
-            .ok();
-            let activity_value = match act_resp {
-                Some(r) => r.json::<Value>().await.ok().unwrap_or(Value::Null),
-                None => Value::Null,
-            };
-            let activity = activity_value["data"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            let messages = msgs_resp["data"]
-                .as_array()
-                .or_else(|| msgs_resp["messages"].as_array())
-                .cloned()
-                .unwrap_or_default();
-            let messages_total = msgs_resp["total"].as_i64().unwrap_or(messages.len() as i64);
-            let messages_has_more = msgs_resp["has_more"]
-                .as_bool()
-                .unwrap_or(messages_total > messages.len() as i64);
-            let activity_total = activity_value["total"]
-                .as_i64()
-                .unwrap_or(activity.len() as i64);
-            let activity_has_more = activity_value["has_more"]
-                .as_bool()
-                .unwrap_or(activity_total > activity.len() as i64);
-            anyhow::Ok((
-                agent_id,
-                messages,
-                activity,
-                messages_total,
-                messages_has_more,
-                activity_total,
-                activity_has_more,
-            ))
-        });
+        let handle = self
+            .runtime
+            .spawn(async move { zot_detail(&client, &agent_id).await });
         cx.spawn(async move |this, cx| {
             let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
-                if !v.zot_detail_current(current.generation, request, Some(&selected)) {
+                if !v.zot_detail_current(host, request, Some(&selected)) {
                     return;
                 }
                 v.zots.loading = false;
-                match result {
-                    Ok((
-                        agent_id,
-                        messages,
-                        activity,
-                        messages_total,
-                        messages_has_more,
-                        activity_total,
-                        activity_has_more,
-                    )) => {
-                        if v.zot_detail_loaded_page(
-                            &agent_id,
-                            messages,
-                            activity,
-                            messages_total,
-                            messages_has_more,
-                            activity_total,
-                            activity_has_more,
-                        ) {
-                            v.runtime.spawn(async move {
-                                let _ = current
-                                    .request(
-                                        Method::POST,
-                                        &format!(
-                                            "/api/v1/automations/agents/{agent_id}/messages/read"
-                                        ),
-                                    )
-                                    .json(&json!({}))
-                                    .send()
-                                    .await;
-                            });
-                        }
-                    }
-                    Err(e) if v.zots.error.is_none() => v.zots.error = Some(format!("{e:#}")),
-                    Err(_) => {}
-                }
+                v.zot_apply_result(&selected, result);
                 cx.notify();
             });
         })
@@ -498,166 +979,107 @@ impl Desktop {
             && self.zots.selected_id.as_deref() == selected
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn zot_detail_loaded(
-        &mut self,
-        id: &str,
-        messages: Vec<Value>,
-        activity: Vec<Value>,
-    ) -> bool {
-        let messages_total = messages.len() as i64;
-        let activity_total = activity.len() as i64;
-        self.zot_detail_loaded_page(
-            id,
-            messages,
-            activity,
-            messages_total,
-            false,
-            activity_total,
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn zot_detail_loaded_page(
-        &mut self,
-        id: &str,
-        messages: Vec<Value>,
-        activity: Vec<Value>,
-        messages_total: i64,
-        messages_has_more: bool,
-        activity_total: i64,
-        activity_has_more: bool,
-    ) -> bool {
-        if self.zots.selected_id.as_deref() != Some(id) {
-            return false;
-        }
-        self.zots.messages = messages;
-        self.zots.messages_total = messages_total;
-        self.zots.messages_has_more = messages_has_more;
-        self.zots.activity = activity;
-        self.zots.activity_total = activity_total;
-        self.zots.activity_has_more = activity_has_more;
-        self.zots.activity_offset = self.zots.activity.len() as i64;
-        self.zots.scroll.scroll_to_bottom();
-        self.page == Page::Zots
+    pub(crate) fn zot_chat_visible(&self, id: &str) -> bool {
+        self.zots.selected_id.as_deref() == Some(id)
+            && self.page == Page::Zots
             && self.zots.tab == ZotTab::Chat
             && self.panel["settings"]["persistent_agent_enabled"] == true
             && !self.zots.creating
+            && self.zots.scroll.is_following_tail()
     }
 
-    pub(crate) fn zot_is_near_bottom(&self) -> bool {
-        let max = self.zots.scroll.max_offset().y;
-        if max <= px(0.) {
-            return true;
+    pub(crate) fn zot_apply_result(&mut self, id: &str, result: anyhow::Result<ZotDetail>) -> bool {
+        if self.zots.selected_id.as_deref() != Some(id) || self.zots.turn_in_progress() {
+            return false;
         }
-        let offset = self.zots.scroll.offset().y;
-        (max + offset) <= px(72.)
+        match result {
+            Ok(detail) => self.zot_apply_detail(id, detail),
+            Err(error) => {
+                let message = format!("Could not load messages. {error:#}");
+                let changed = self.zots.history_error.as_ref() != Some(&message);
+                self.zots.history_error = Some(message);
+                changed
+            }
+        }
     }
 
-    pub(crate) fn load_older_zot_messages(&mut self, cx: &mut Context<Self>) {
-        if self.zots.messages_loading_more
-            || !self.zots.messages_has_more
-            || self.zots.selected_id.is_none()
+    fn zot_apply_detail(&mut self, id: &str, detail: ZotDetail) -> bool {
+        let mut changed = self
+            .zots
+            .update_page(Timeline::Messages, detail.messages, false);
+        let error = match detail.activity {
+            Ok(page) => {
+                changed |= self.zots.update_page(Timeline::Activity, page, false);
+                None
+            }
+            Err(e) => Some(format!("Could not load activity. {e:#}")),
+        };
+        if error != self.zots.history_error {
+            self.zots.history_error = error;
+            changed = true;
+        }
+        if self.zot_chat_visible(id)
+            && self
+                .zots
+                .messages
+                .iter()
+                .any(|message| message["role"] == "assistant" && message["read_at_ms"].is_null())
+            && let Some(client) = self.queue_client.as_ref().map(|q| q.api())
         {
-            return;
-        }
-        let Some(agent_id) = self.zots.selected_id.clone() else {
-            return;
-        };
-        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
-            return;
-        };
-        let host = client.generation;
-        let offset = self.zots.messages.len();
-        self.zots.messages_loading_more = true;
-        let request_agent = agent_id.clone();
-        let handle = self.runtime.spawn(async move {
-            let value = checked(
-                client
-                    .request(
-                        Method::GET,
-                        &format!("/api/v1/automations/agents/{agent_id}/messages"),
-                    )
-                    .query(&[("limit", "120".to_owned()), ("offset", offset.to_string())]),
-            )
-            .await?
-            .json::<Value>()
-            .await?;
-            let older = value["data"]
-                .as_array()
-                .or_else(|| value["messages"].as_array())
-                .cloned()
-                .unwrap_or_default();
-            let total = value["total"].as_i64().unwrap_or_default();
-            let has_more = value["has_more"].as_bool().unwrap_or(false);
-            Ok::<(Vec<Value>, i64, bool), anyhow::Error>((older, total, has_more))
-        });
-        cx.spawn(async move |this, cx| {
-            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
-            let _ = this.update(cx, |view, cx| {
-                if view.connection_generation != host
-                    || view.zots.selected_id.as_deref() != Some(request_agent.as_str())
-                {
-                    return;
-                }
-                view.zots.messages_loading_more = false;
-                match result {
-                    Ok((older, total, has_more)) => {
-                        let mut merged = older;
-                        merged.extend(std::mem::take(&mut view.zots.messages));
-                        view.zots.messages = merged;
-                        view.zots.messages_total = total;
-                        view.zots.messages_has_more =
-                            has_more || view.zots.messages.len() < total as usize;
-                    }
-                    Err(error) => view.zots.error = Some(format!("{error:#}")),
-                }
-                cx.notify();
+            let path = format!("/api/v1/automations/agents/{id}/messages/read");
+            self.runtime.spawn(async move {
+                let _ = client
+                    .request(Method::POST, &path)
+                    .json(&json!({}))
+                    .send()
+                    .await;
             });
-        })
-        .detach();
-        cx.notify();
+        }
+        changed
     }
 
-    pub(crate) fn load_more_zot_activity(&mut self, cx: &mut Context<Self>) {
-        if self.zots.activity_loading_more || !self.zots.activity_has_more {
+    fn load_older_zot_page(&mut self, timeline: Timeline, cx: &mut Context<Self>) {
+        let Some(selected) = self.zots.selected_id.clone() else {
             return;
-        }
+        };
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
+        let (loading, more, offset) = match timeline {
+            Timeline::Messages => (
+                &mut self.zots.messages_loading_more,
+                self.zots.messages_has_more,
+                self.zots.messages.len(),
+            ),
+            Timeline::Activity => (
+                &mut self.zots.activity_loading_more,
+                self.zots.activity_has_more,
+                self.zots.activity.len(),
+            ),
+        };
+        if *loading || !more {
+            return;
+        }
+        *loading = true;
+        let request = self.zots.detail_request;
         let host = client.generation;
-        let offset = self.zots.activity.len() as i64;
-        let selected = self.zots.selected_id.clone();
-        self.zots.activity_loading_more = true;
-        let handle = self.runtime.spawn(async move {
-            let value = checked(
-                client
-                    .request(Method::GET, "/api/v1/automations/activity")
-                    .query(&[("limit", "50".to_owned()), ("offset", offset.to_string())]),
-            )
-            .await?
-            .json::<Value>()
-            .await?;
-            let data = value["data"].as_array().cloned().unwrap_or_default();
-            let total = value["total"].as_i64().unwrap_or_default();
-            let has_more = value["has_more"].as_bool().unwrap_or(false);
-            Ok::<(Vec<Value>, i64, bool), anyhow::Error>((data, total, has_more))
-        });
+        let agent = (timeline == Timeline::Messages).then(|| selected.clone());
+        let handle = self
+            .runtime
+            .spawn(async move { zot_page(&client, agent.as_deref(), offset).await });
         cx.spawn(async move |this, cx| {
             let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |view, cx| {
-                if view.connection_generation != host || view.zots.selected_id != selected {
+                if !view.zot_detail_current(host, request, Some(&selected)) {
                     return;
                 }
-                view.zots.activity_loading_more = false;
+                match timeline {
+                    Timeline::Messages => view.zots.messages_loading_more = false,
+                    Timeline::Activity => view.zots.activity_loading_more = false,
+                }
                 match result {
-                    Ok((data, total, has_more)) => {
-                        view.zots.activity.extend(data);
-                        view.zots.activity_total = total;
-                        view.zots.activity_offset = view.zots.activity.len() as i64;
-                        view.zots.activity_has_more = has_more;
+                    Ok(page) => {
+                        view.zots.update_page(timeline, page, true);
                     }
                     Err(error) => view.zots.error = Some(format!("{error:#}")),
                 }
@@ -674,19 +1096,74 @@ impl Desktop {
         }
     }
 
-    pub fn stop_zot_stream(&mut self, cx: &mut Context<Self>) {
+    fn finish_zot_turn(
+        &mut self,
+        id: &str,
+        outcome: ZotOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(turn) = self.zots.turns.remove(id) else {
+            return;
+        };
+        let selected = self.zots.selected_id.as_deref() == Some(id);
+        if selected {
+            // Keep confirmed messages visible while the host timeline refreshes.
+            for message in turn.committed {
+                if !self
+                    .zots
+                    .messages
+                    .iter()
+                    .any(|saved| saved["id"] == message["id"])
+                {
+                    self.zots.messages.push(message);
+                    self.zots.messages_total += 1;
+                }
+            }
+        }
+        if !matches!(outcome, ZotOutcome::Complete)
+            && let Some(unsent) = turn.unsent
+        {
+            let restore = |next: &str| {
+                if next.is_empty() {
+                    unsent.clone()
+                } else {
+                    format!("{unsent}\n\n{next}")
+                }
+            };
+            if selected {
+                self.zots.draft.update(cx, |draft, cx| {
+                    draft.set_value(restore(&draft.value()), window, cx);
+                });
+            } else {
+                let pending = self.zots.drafts.entry(id.to_owned()).or_default();
+                *pending = restore(pending);
+            }
+        }
+        match outcome {
+            ZotOutcome::Complete => {}
+            ZotOutcome::Stopped => {
+                self.notice = "Stopped waiting. The Zot may still reply on the host.".to_owned();
+            }
+            ZotOutcome::Failed(error) if selected => self.zots.error = Some(error),
+            ZotOutcome::Failed(error) => {
+                self.zots.send_errors.insert(id.to_owned(), error);
+            }
+        }
+        if selected {
+            self.zot_load_detail(id, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn stop_zot_stream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(selected) = self.zots.selected_id.clone() else {
             return;
         };
         if let Some((_, abort)) = self.zots.stream_aborts.remove(&selected) {
             abort.abort();
         }
-        let had_turn = self.zots.turns.remove(&selected).is_some();
-        if had_turn {
-            self.zots.error = None;
-            self.zot_load_detail(&selected, cx);
-        }
-        cx.notify();
+        self.finish_zot_turn(&selected, ZotOutcome::Stopped, window, cx);
     }
 
     pub fn zot_send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -700,13 +1177,14 @@ impl Desktop {
         if content.is_empty() {
             return;
         }
-        self.zot_send_prompt(agent_id, content, window, cx);
+        self.zot_send_prompt(agent_id, content, true, window, cx);
     }
 
     fn zot_send_prompt(
         &mut self,
         agent_id: String,
         content: String,
+        from_composer: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -718,28 +1196,31 @@ impl Desktop {
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
-        self.zots
-            .draft
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        let unsent = from_composer.then(|| {
+            self.zots.draft.update(cx, |draft, cx| {
+                let text = draft.value().to_string();
+                draft.set_value("", window, cx);
+                text
+            })
+        });
         let host = client.generation;
         let stream = self.zots.stream_generation.wrapping_add(1);
         self.zots.stream_generation = stream;
-        self.zots.detail_request = self.zots.detail_request.wrapping_add(1);
+        self.zots.invalidate_detail();
         self.zots.loading = false;
         self.zots.turns.insert(
             agent_id.clone(),
             ZotTurn {
                 prompt: content.clone(),
-                reply: String::new(),
-                active_tool: None,
+                unsent,
+                ..Default::default()
             },
         );
         self.zots.error = None;
-        self.zots.scroll.scroll_to_bottom();
+        self.zots.scroll.set_follow_mode(FollowMode::Tail);
 
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<ZotStreamChunk>();
         let aid = agent_id.clone();
-        let overview_client = client.clone();
         let handle = self.runtime.spawn(async move {
             let resp = checked(
                 client
@@ -751,17 +1232,14 @@ impl Desktop {
                     .json(&json!({"content": content})),
             )
             .await?;
-            read_zot_stream(resp, tx).await?;
-            let overview = crate::domains::agents::requests::zot_overview(&overview_client)
-                .await
-                .ok();
-            anyhow::Ok(overview)
+            // Do not keep the composer waiting on an unrelated tools or overview read.
+            read_zot_stream(resp, tx).await
         });
         self.zots
             .stream_aborts
             .insert(agent_id.clone(), (stream, handle.abort_handle()));
 
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             while let Some(chunk) = rx.next().await {
                 if this
                     .update(cx, |v, cx| {
@@ -772,29 +1250,10 @@ impl Desktop {
                             .is_some_and(|(gen_id, _)| *gen_id == stream);
                         if v.connection_generation == host && current_stream {
                             let selected = v.zots.selected_id.as_deref() == Some(&agent_id);
-                            let follow = selected && v.zot_is_near_bottom();
                             if let Some(turn) = v.zots.turns.get_mut(&agent_id) {
-                                match chunk {
-                                    ZotStreamChunk::Delta(delta) => {
-                                        turn.active_tool = None;
-                                        turn.reply.push_str(&delta);
-                                    }
-                                    ZotStreamChunk::Tool { tool, status } => {
-                                        if matches!(
-                                            status.as_str(),
-                                            "completed" | "failed" | "done"
-                                        ) {
-                                            turn.active_tool = None;
-                                        } else if !tool.trim().is_empty() {
-                                            turn.active_tool = Some(tool);
-                                        }
-                                    }
-                                }
+                                turn.receive(&agent_id, chunk);
                             }
                             if selected {
-                                if follow {
-                                    v.zots.scroll.scroll_to_bottom();
-                                }
                                 cx.notify();
                             }
                         }
@@ -805,7 +1264,7 @@ impl Desktop {
                 }
             }
             let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
-            let _ = this.update(cx, |v, cx| {
+            let _ = this.update_in(cx, |v, window, cx| {
                 let current_stream = v
                     .zots
                     .stream_aborts
@@ -815,23 +1274,11 @@ impl Desktop {
                     return;
                 }
                 v.zots.stream_aborts.remove(&agent_id);
-                v.zots.turns.remove(&agent_id);
-                match result {
-                    Ok(Some(overview)) if v.page == Page::Zots => {
-                        v.panel = overview;
-                    }
-                    Ok(None) | Ok(Some(_)) => {}
-                    Err(e) if v.zots.selected_id.as_deref() == Some(&agent_id) => {
-                        v.zots.error = Some(format!("{e:#}"));
-                    }
-                    Err(_) => {}
-                }
-                if v.zots.selected_id.as_deref() != Some(&agent_id) {
-                    cx.notify();
-                    return;
-                }
-                v.zot_load_detail(&agent_id, cx);
-                cx.notify();
+                let outcome = match result {
+                    Ok(()) => ZotOutcome::Complete,
+                    Err(error) => ZotOutcome::Failed(format!("{error:#}")),
+                };
+                v.finish_zot_turn(&agent_id, outcome, window, cx);
             });
         })
         .detach();
@@ -848,8 +1295,7 @@ impl Desktop {
         };
         let selected = self.zots.selected_id.clone();
         let host = client.generation;
-        let request = self.zots.detail_request.wrapping_add(1);
-        self.zots.detail_request = request;
+        let request = self.zots.invalidate_detail();
         self.zots.loading = true;
         self.zots.error = None;
         let handle = self.runtime.spawn(async move {
@@ -1155,17 +1601,17 @@ impl Desktop {
                     .max_w(px(640.))
                     .child(panel_title(Glyph::Sparkles, "Meet Zot", cx))
                     .child(hint(
-                        "Zot is a persistent assistant that chats with you, watches ongoing tasks, and posts proactive updates when something changes.",
+                        "Zot can chat with you, monitor tasks and send updates when something changes.",
                         cx,
                     ))
                     .child(caption(
                         format!(
-                            "Enable persistent Zots on {} to get started.",
+                            "Zot will run on {}.",
                             self.host_name()
                         ),
                         cx,
                     ))
-                    .child(crate::ember::field_label("Optional custom name for your primary Zot", cx))
+                    .child(crate::ember::field_label("Zot name (optional)", cx))
                     .child(crate::ember::field(&self.zots.onboarding_name, cx))
                     .child(
                         row()
@@ -1489,12 +1935,21 @@ impl Desktop {
                         ),
                 )
             })
+            .when_some(self.zots.history_error.as_ref(), |d, err| {
+                d.child(row().gap_2().mx_5().my_2()
+                    .child(crate::ember::notice_kind(err.clone(), crate::ember::NoticeKind::Warning, cx).flex_1())
+                    .child(control("zot-retry-history", "Retry", false, cx)
+                        .disabled(self.zots.loading || self.zots.turn_in_progress())
+                        .on_click(cx.listener(|v, _, _, cx| v.reload_selected_zot(cx)))))
+            })
             .when_some(self.zots.error.as_ref(), |d, err| {
-                d.child(
-                    crate::ember::notice_kind(err.clone(), crate::ember::NoticeKind::Error, cx)
-                        .mx_5()
-                        .my_3(),
-                )
+                d.child(row().gap_2().mx_5().my_2()
+                    .child(crate::ember::notice_kind(err.clone(), crate::ember::NoticeKind::Error, cx).flex_1())
+                    .child(icon_button("zot-dismiss-error", Glyph::X, "Dismiss").ghost()
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.zots.error = None;
+                            cx.notify();
+                        }))))
             })
             .child(content)
     }
@@ -1526,19 +1981,190 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Div {
         let turn = self.zots.turns.get(agent_id);
+        let count = self.zots.messages.len() + usize::from(turn.is_some());
+        let previous = self.zots.scroll.item_count();
+        if count != previous {
+            let common = count.min(previous);
+            self.zots.scroll.splice(common..previous, count - common);
+        }
+        let mut thread = column().id("zot-chat-scroll").flex_1().min_h_0().relative();
+        if count != 0 {
+            let id = agent_id.to_owned();
+            let label = name.to_owned();
+            let render = cx.processor(move |view, i, _, cx| view.zot_list_item(i, &id, &label, cx));
+            thread = thread.child(gpui_kit::list(self.zots.scroll.clone(), render).size_full());
+            if !self.zots.scroll.is_following_tail() {
+                thread = thread.child(
+                    div()
+                        .absolute()
+                        .bottom(px(space::SM))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            control("zot-jump-bottom", "Go to bottom", false, cx)
+                                .icon(Glyph::ArrowDown)
+                                .rounded_full()
+                                .px(px(space::MD))
+                                .bg(cx.theme().popover)
+                                .border_1()
+                                .border_color(cx.theme().input)
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.zots.scroll.set_follow_mode(FollowMode::Tail);
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+        } else {
+            thread = thread
+                .overflow_y_scroll()
+                .items_center()
+                .px(px(space::LG + space::SM))
+                .py(px(space::LG));
+            let goals = panels::entries(&self.panel["goals"]);
+            if self.zots.loading {
+                thread = thread.child(caption("Loading messages…", cx));
+            } else if self.zots.history_error.is_none() {
+                let description = format!(
+                    "Message {name} directly, ask it to add or update ongoing tasks, and receive proactive updates here when something changes."
+                );
+                let intro = column()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .text_center()
+                    .gap(px(space::MD))
+                    .py(px(48.))
+                    .flex_shrink_0()
+                    .child(
+                        Icon::new(Glyph::Sparkles)
+                            .with_size(px(32.))
+                            .text_color(cx.theme().primary),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(type_scale::TITLE))
+                            .line_height(relative(1.2))
+                            .child(format!("Chat with {name}")),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(440.))
+                            .text_color(cx.theme().secondary_foreground.opacity(0.8))
+                            .child(description),
+                    )
+                    .child(
+                        row().gap_2().flex_wrap().justify_center().children(
+                            [
+                                "Add a daily task to prepare a morning briefing on my active goals",
+                                if goals.iter().any(|g| g["agent_id"] == agent_id) {
+                                    "Summarize the tasks you are currently tracking"
+                                } else {
+                                    "Help me set up my first ongoing task"
+                                },
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, prompt)| {
+                                let aid = agent_id.to_owned();
+                                control(("zot-starter", i), prompt, false, cx).on_click(
+                                    cx.listener(move |v, _, w, cx| {
+                                        v.zot_send_prompt(
+                                            aid.clone(),
+                                            prompt.to_owned(),
+                                            false,
+                                            w,
+                                            cx,
+                                        )
+                                    }),
+                                )
+                            }),
+                        ),
+                    );
+                thread = thread.child(intro);
+            }
+        }
+
+        let focused = self.zots.draft.read(cx).focus_handle(cx).is_focused(window);
+        let send_disabled = turn.is_some() || self.zots.draft.read(cx).value().trim().is_empty();
+        let composer = column()
+            .w_full()
+            .items_center()
+            .px(px(space::LG + space::SM))
+            .pt(px(space::SM))
+            .pb(px(space::MD))
+            .flex_shrink_0()
+            .child(
+                card(cx, radius::CARD)
+                    .flex()
+                    .w_full()
+                    .max_w(px(780.))
+                    .px(px(space::MD))
+                    .py(px(space::SM))
+                    .border_color(if focused {
+                        cx.theme().primary.opacity(0.45)
+                    } else {
+                        cx.theme().input
+                    })
+                    .gap_2()
+                    .items_end()
+                    .child(
+                        div().flex_1().child(
+                            Textarea::new(&self.zots.draft)
+                                .appearance(false)
+                                .p_0()
+                                .bordered(false)
+                                .text_size(px(type_scale::BODY)),
+                        ),
+                    )
+                    .when(turn.is_some(), |row| {
+                        row.child(
+                            icon_button("zot-stop", Glyph::Square, "Stop waiting")
+                                .danger()
+                                .tooltip(
+                                    "Stop waiting for this reply. The host may still finish it.",
+                                )
+                                .on_click(cx.listener(|v, _, window, cx| {
+                                    v.stop_zot_stream(window, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        icon_button("zot-send", Glyph::ArrowUp, "Send")
+                            .primary()
+                            .tooltip("Send (Return) · Shift+Return for a new line")
+                            .disabled(send_disabled)
+                            .when(send_disabled, |b| {
+                                b.bg(cx.theme().muted)
+                                    .text_color(cx.theme().muted_foreground)
+                            })
+                            .on_click(cx.listener(|v, _, window, cx| {
+                                v.zot_send_message(window, cx);
+                            })),
+                    ),
+            );
+
+        column().flex_1().min_h_0().child(thread).child(composer)
+    }
+
+    fn zot_list_item(
+        &self,
+        i: usize,
+        agent_id: &str,
+        name: &str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let mut thread = column()
-            .id("zot-chat-scroll")
-            .track_scroll(&self.zots.scroll)
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
+            .w_full()
             .items_center()
             .gap(px(space::LG + space::SM))
             .px(px(space::LG + space::SM))
-            .py(px(space::LG));
-
+            .py(px((space::LG + space::SM) / 2.));
         let goals = panels::entries(&self.panel["goals"]);
-        if self.zots.messages_has_more || self.zots.messages_loading_more {
+        if i == 0 && (self.zots.messages_has_more || self.zots.messages_loading_more) {
             let remaining = (self.zots.messages_total - self.zots.messages.len() as i64).max(0);
             thread = thread.child(
                 row().justify_center().child(
@@ -1555,67 +2181,13 @@ impl Desktop {
                         cx,
                     )
                     .disabled(self.zots.messages_loading_more)
-                    .on_click(cx.listener(|v, _, _, cx| v.load_older_zot_messages(cx))),
+                    .on_click(
+                        cx.listener(|v, _, _, cx| v.load_older_zot_page(Timeline::Messages, cx)),
+                    ),
                 ),
             );
         }
-        if self.zots.loading && self.zots.messages.is_empty() {
-            thread = thread.child(caption("Loading messages…", cx));
-        } else if self.zots.messages.is_empty() && turn.is_none() {
-            let description = format!(
-                "Message {name} directly, ask it to add or update ongoing tasks, and receive proactive updates here when something changes."
-            );
-            let intro = column()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .text_center()
-                .gap(px(space::MD))
-                .py(px(48.))
-                .flex_shrink_0()
-                .child(
-                    Icon::new(Glyph::Sparkles)
-                        .with_size(px(32.))
-                        .text_color(cx.theme().primary),
-                )
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(type_scale::TITLE))
-                        .line_height(relative(1.2))
-                        .child(format!("Chat with {name}")),
-                )
-                .child(
-                    div()
-                        .max_w(px(440.))
-                        .text_color(cx.theme().secondary_foreground.opacity(0.8))
-                        .child(description),
-                )
-                .child(
-                    row().gap_2().flex_wrap().justify_center().children(
-                        [
-                            "Add a daily task to prepare a morning briefing on my active goals",
-                            if goals.iter().any(|g| g["agent_id"] == agent_id) {
-                                "Summarize the tasks you are currently tracking"
-                            } else {
-                                "Help me set up my first ongoing task"
-                            },
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, prompt)| {
-                            let aid = agent_id.to_owned();
-                            control(("zot-starter", i), prompt, false, cx).on_click(cx.listener(
-                                move |v, _, w, cx| {
-                                    v.zot_send_prompt(aid.clone(), prompt.to_owned(), w, cx)
-                                },
-                            ))
-                        }),
-                    ),
-                );
-            thread = thread.child(intro);
-        }
-        for (i, msg) in self.zots.messages.iter().enumerate() {
+        if let Some(msg) = self.zots.messages.get(i) {
             let user = msg["role"] == "user";
             let kind = text(&msg["kind"]);
             let request = kind == "needs_input" || msg["needs_input"] == true;
@@ -1653,7 +2225,7 @@ impl Desktop {
             let header = row()
                 .gap_2()
                 .flex_wrap()
-                .h(px(26.))
+                .min_h(px(26.))
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -1666,7 +2238,29 @@ impl Desktop {
                     )
                 })
                 .when_some(msg_model, |r, model| r.child(caption(model, cx)))
-                .when(!msg_time.is_empty(), |r| r.child(caption(msg_time, cx)));
+                .when(!msg_time.is_empty(), |r| r.child(caption(msg_time, cx)))
+                .when(!body.is_empty(), |r| {
+                    let key = format!("zot-copy-{agent_id}-{}", text(&msg["id"]));
+                    let copied = self.copy_feedback_is_copied(&key);
+                    let value = body.clone();
+                    r.child(div().flex_1()).child(
+                        icon_button(
+                            ("zot-copy-message", i),
+                            if copied { Glyph::Check } else { Glyph::Copy },
+                            if copied { "Copied" } else { "Copy message" },
+                        )
+                        .ghost()
+                        .size(px(22.))
+                        .text_color(if copied {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().muted_foreground
+                        })
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.copy_to_clipboard(key.clone(), value.clone(), cx);
+                        })),
+                    )
+                });
             let tool_events = panels::entries(&msg["tool_events"]);
             let mut content = column().min_w_0().flex_1().gap(px(space::XS)).child(header);
             if !tool_events.is_empty() {
@@ -1711,9 +2305,7 @@ impl Desktop {
                     .child(Self::zot_avatar(user, cx))
                     .child(content),
             );
-        }
-
-        if let Some(turn) = turn {
+        } else if let Some(turn) = self.zots.turns.get(agent_id) {
             thread = thread.child(
                 row()
                     .w_full()
@@ -1747,7 +2339,7 @@ impl Desktop {
                             .child(
                                 row()
                                     .gap_2()
-                                    .h(px(26.))
+                                    .min_h(px(26.))
                                     .child(
                                         div()
                                             .font_weight(FontWeight::SEMIBOLD)
@@ -1755,11 +2347,8 @@ impl Desktop {
                                             .child(name.to_owned()),
                                     )
                                     .child(caption(
-                                        turn.active_tool
-                                            .as_deref()
-                                            .map(|tool| {
-                                                format!("Using {}…", tool.replace('_', " "))
-                                            })
+                                        turn.activity
+                                            .clone()
                                             .unwrap_or_else(|| "Replying…".to_owned()),
                                         cx,
                                     )),
@@ -1771,64 +2360,7 @@ impl Desktop {
             );
         }
 
-        let focused = self.zots.draft.read(cx).focus_handle(cx).is_focused(window);
-        let send_disabled = turn.is_some() || self.zots.draft.read(cx).value().trim().is_empty();
-        let composer = column()
-            .w_full()
-            .items_center()
-            .px(px(space::LG + space::SM))
-            .pt(px(space::SM))
-            .pb(px(space::MD))
-            .flex_shrink_0()
-            .child(
-                card(cx, radius::CARD)
-                    .flex()
-                    .w_full()
-                    .max_w(px(780.))
-                    .px(px(space::MD))
-                    .py(px(space::SM))
-                    .border_color(if focused {
-                        cx.theme().primary.opacity(0.45)
-                    } else {
-                        cx.theme().input
-                    })
-                    .gap_2()
-                    .items_end()
-                    .child(
-                        div().flex_1().child(
-                            Textarea::new(&self.zots.draft)
-                                .appearance(false)
-                                .p_0()
-                                .bordered(false)
-                                .text_size(px(type_scale::BODY)),
-                        ),
-                    )
-                    .when(turn.is_some(), |row| {
-                        row.child(
-                            icon_button("zot-stop", Glyph::Square, "Stop reply")
-                                .danger()
-                                .tooltip("Stop replying")
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    v.stop_zot_stream(cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        icon_button("zot-send", Glyph::ArrowUp, "Send")
-                            .primary()
-                            .tooltip("Send (Return) · Shift+Return for a new line")
-                            .disabled(send_disabled)
-                            .when(send_disabled, |b| {
-                                b.bg(cx.theme().muted)
-                                    .text_color(cx.theme().muted_foreground)
-                            })
-                            .on_click(cx.listener(|v, _, window, cx| {
-                                v.zot_send_message(window, cx);
-                            })),
-                    ),
-            );
-
-        column().flex_1().min_h_0().child(thread).child(composer)
+        thread.into_any_element()
     }
 
     fn zot_review_response(&self, index: usize, goal: &Value, cx: &Context<Self>) -> Div {
@@ -2438,28 +2970,31 @@ impl Desktop {
             );
         }
         if self.zots.activity_has_more || self.zots.activity_loading_more {
-            act_card = act_card.child(
-                row()
-                    .gap_2()
-                    .pt_2()
-                    .when(self.zots.activity_loading_more, |r| {
-                        r.child(crate::ember::spinner(cx))
-                    })
-                    .child(
-                        control(
-                            "zot-load-more-activity",
-                            if self.zots.activity_loading_more {
-                                "Loading activity…"
-                            } else {
-                                "Load more activity"
-                            },
-                            false,
-                            cx,
-                        )
-                        .disabled(self.zots.activity_loading_more)
-                        .on_click(cx.listener(|v, _, _, cx| v.load_more_zot_activity(cx))),
-                    ),
-            );
+            act_card =
+                act_card.child(
+                    row()
+                        .gap_2()
+                        .pt_2()
+                        .when(self.zots.activity_loading_more, |r| {
+                            r.child(crate::ember::spinner(cx))
+                        })
+                        .child(
+                            control(
+                                "zot-load-more-activity",
+                                if self.zots.activity_loading_more {
+                                    "Loading activity…"
+                                } else {
+                                    "Load more activity"
+                                },
+                                false,
+                                cx,
+                            )
+                            .disabled(self.zots.activity_loading_more)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.load_older_zot_page(Timeline::Activity, cx)
+                            })),
+                        ),
+                );
         }
         column().flex_1().min_h_0().child(body.child(act_card))
     }

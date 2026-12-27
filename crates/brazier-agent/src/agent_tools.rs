@@ -1540,7 +1540,7 @@ pub fn system_prompt_components(
     };
     let cwd_section = match session.workspace_path.as_deref().map(std::path::Path::new) {
         // Models assume a repository and burn turns on failing git commands.
-        Some(path) if path.is_dir() && !path.ancestors().any(|dir| dir.join(".git").exists()) => {
+        Some(path) if path.is_dir() && !crate::agent_worktree::has_git_metadata(path) => {
             format!(
                 "{cwd_section}\nThis folder is not in a git repository, so git commands will fail here."
             )

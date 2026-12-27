@@ -1,22 +1,23 @@
-import { ChevronDown } from 'lucide-react-native';
+import { ChevronDown, X } from 'lucide-react-native';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, AppState, Linking, Pressable, ScrollView, Text, View } from 'react-native';
 import type { PairingScope } from '../../../packages/pairing/src/invite.ts';
 import { type daemonClient, DaemonError, UnreachableError, type DownloadJob } from './api.ts';
 import {
-  downloadGroupId, downloadGroups, transferLabel, transferTitle, bundleBytes, capabilityTags, CATEGORY_BLURBS, CATEGORY_LABELS, defaultDiscoverEngine, deleteWarning, discoverEngines,
+  downloadGroupId, downloadGroups, downloadPending, sameDownloads, transferLabel, transferTitle, bundleBytes, capabilityTags, CATEGORY_BLURBS, CATEGORY_LABELS, defaultDiscoverEngine, deleteWarning, discoverEngines,
   engineLabel, fit, FIT_LABELS, groupQuants, heldJobs, isExternalModel, isModelJob, isRemoteModel, jobIsOpen, jobPercent, jobStatus,
   jobTitle, LIBRARY_SORTS, libraryDiskBytes, managementNotice, modelEngine, modelName, repoCards, resolveBundle,
   selectLibrary, setupIsOpen, setupRequest, variantChoices, variantInstalled, type Bundle, type BundleRecommendation, type DiscoverEngine,
   type HostHardware, type HostModel, type HubFiles, type HubModel, type LibrarySort, type ModelSettings as SavedSettings,
-  type ModelTrust, type Quant, type Recommendations, type RepoCard, type TokenStatus,
+  type ModelTrust, type Quant, type RepoCard, type TokenStatus,
 } from './hostModels.ts';
 import { formatBytes } from './local/huggingface.ts';
 import { ModelSettings } from './ModelSettings.tsx';
 import { friendlyName, modelTitle } from './modelNames.ts';
 import { modelKindFor, profileCount, type HostDefaults } from './modelSettings.ts';
+import { scheduleSearch } from './search.ts';
 import { useTheme } from './theme.ts';
-import { SelectionMark, Glyph, Action, Busy, dragDismiss, ErrorText, errorText, KeyboardScreen, Sheet, TextInput, useStyles, Header } from './ui.tsx';
+import { IconButton, SelectionMark, Glyph, Action, Busy, dragDismiss, ErrorText, errorText, KeyboardScreen, Sheet, TextInput, useStyles, Header } from './ui.tsx';
 
 type Client = ReturnType<typeof daemonClient>;
 type Tab = 'library' | 'recommended' | 'download';
@@ -24,7 +25,22 @@ const TABS: readonly (readonly [Tab, string])[] = [['library', 'Library'], ['rec
 const SEARCH_PAUSE = 400;
 const JOBS_EVERY_MS = 2_000;
 
-type Opened = { loading: true } | { files: HubFiles | null; trust: ModelTrust };
+type Opened = { key: string } & ({ error: string } | { files: HubFiles | null; trust: ModelTrust });
+
+/** Each resource loads independently. Finishing one must not restart the other requests. */
+function useCatalogData<T>(read: (() => Promise<T>) | undefined, describe: { current: (cause: unknown) => string }) {
+  const [data, setData] = useState<T | null>(null);
+  const [error, setError] = useState('');
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    if (!read || data !== null) return;
+    let active = true;
+    setError('');
+    void read().then(next => { if (active) setData(next); }, cause => { if (active) setError(describe.current(cause)); });
+    return () => { active = false; };
+  }, [read, data, describe, retry]);
+  return { data, setData, error: read && data === null ? error : '', retry: () => setRetry(n => n + 1) };
+}
 
 /**
  * The model library of the paired host, managed from the phone as the desktop app manages it: what is installed,
@@ -46,6 +62,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
   const [settings, setSettings] = useState<SavedSettings | null>(null);
   const [defaults, setDefaults] = useState<(HostDefaults & { hardware: HostHardware }) | null>(null);
   const [expandedGroup, expandGroup] = useState('');
+  const [showFinished, setShowFinished] = useState(false);
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
   // Downloads that an unfinished recommended install still reads its progress from.
   const [held, setHeld] = useState<Set<string>>(new Set());
@@ -54,22 +71,22 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<LibrarySort>('largest');
   const [busy, setBusy] = useState<string | null>(null);
+  const working = useRef(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   // The host stopped answering after it had been reached: what was loaded stays on screen.
   const [unreachable, setUnreachable] = useState(false);
-  const [recommendations, setRecommendations] = useState<Recommendations | null>(null);
-  const [bundles, setBundles] = useState<Bundle[] | null>(null);
   const [allBundles, setAllBundles] = useState(false);
   const [choices, setChoices] = useState<Record<string, Record<number, string>>>({});
   const [variantPicker, setVariantPicker] = useState<{ bundle: Bundle; index: number } | null>(null);
-  const [token, setToken] = useState<TokenStatus | null>(null);
-  const [tokenDraft, setTokenDraft] = useState('');
+  const [showToken, setShowToken] = useState(false);
   const [engineChoice, setEngine] = useState<DiscoverEngine | null>(null);
   const [search, setSearch] = useState('');
   const [found, setFound] = useState<{ key: string; results: HubModel[] } | null>(null);
-  const [searchError, setSearchError] = useState('');
-  const [opened, setOpened] = useState<Record<string, Opened>>({});
+  const [searchError, setSearchError] = useState<{ key: string; message: string } | null>(null);
+  const pendingSearch = useRef<ReturnType<typeof scheduleSearch> | null>(null);
+  const [searchRetry, retrySearch] = useState(0);
+  const [opened, setOpened] = useState<Opened | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
   const onChangedRef = useRef(onChanged);
   onChangedRef.current = onChanged;
@@ -87,12 +104,25 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
   const describeRef = useRef(describe);
   describeRef.current = describe;
 
+  const engine = engineChoice ?? defaultDiscoverEngine(defaults?.hardware ?? null);
+  const bundlesShown = tab === 'download' && engine === 'stable-diffusion.cpp';
+  const catalog = canManage && !blocked && !unreachable ? client : null;
+  const recommendedRead = useCatalogData(tab === 'recommended' ? catalog?.recommendations : undefined, describeRef);
+  const bundleRead = useCatalogData(tab === 'recommended' || bundlesShown ? catalog?.bundles : undefined, describeRef);
+  const tokenRead = useCatalogData(tab !== 'library' ? catalog?.hubToken : undefined, describeRef);
+  const { data: recommendations, setData: setRecommendations } = recommendedRead;
+  const { data: bundles, setData: setBundles } = bundleRead;
+  const { data: token, setData: setToken } = tokenRead;
+  const libraryRequest = useRef(0);
+  const jobsRequest = useRef(0);
+
   async function loadLibrary(active: () => boolean = () => true) {
     if (!client) return;
+    const request = ++libraryRequest.current;
     const [nextModels, nextSettings] = await Promise.all([
       client.library(), canManage ? client.modelSettings() : Promise.resolve(null),
     ]);
-    if (!active()) return;
+    if (!active() || request !== libraryRequest.current) return;
     setModels(nextModels);
     setSettings(nextSettings);
   }
@@ -111,12 +141,14 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
       try {
         if (!loaded) {
           await loadLibrary(() => active);
+          if (!active) return;
           loaded = true;
         }
         if (canManage) {
+          const request = ++jobsRequest.current;
           const next = (await client.downloadJobs()).filter(isModelJob);
-          if (!active) return;
-          setJobs(next);
+          if (!active || request !== jobsRequest.current) return;
+          setJobs(current => sameDownloads(current, next) ? current : next);
           // The host finishes a recommended install by itself; its installs are listed for as long as one
           // is unfinished, to know which downloads it still needs.
           if (setupsOpen.current) {
@@ -129,6 +161,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
           // A download that finished since the last look put a model in the library.
           if (completed && [...done].some((id) => !completed!.has(id))) {
             await loadLibrary(() => active);
+            if (!active) return;
             void client.bundles().then((list) => { if (active) setBundles(list); }, () => undefined);
             onChangedRef.current();
           }
@@ -164,59 +197,94 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
     return () => { active = false; };
   }, [client, canManage, blocked]);
 
-  const engine = engineChoice ?? defaultDiscoverEngine(defaults?.hardware ?? null);
-  const bundlesShown = tab === 'download' && engine === 'stable-diffusion.cpp';
-  useEffect(() => {
-    if (!client || !canManage || blocked || unreachable) return;
-    let active = true;
-    const failed = (cause: unknown) => { if (active) setError(describeRef.current(cause)); };
-    if (tab === 'recommended' && !recommendations) {
-      void client.recommendations().then((next) => { if (active) setRecommendations(next); }, failed);
-    }
-    if ((tab === 'recommended' || bundlesShown) && !bundles) {
-      void client.bundles().then((next) => { if (active) setBundles(next); }, failed);
-    }
-    if (tab !== 'library' && !token) void client.hubToken().then((next) => { if (active) setToken(next); }, () => undefined);
-    return () => { active = false; };
-  }, [client, canManage, blocked, unreachable, tab, bundlesShown, recommendations, bundles, token]);
-
-  // Typing searches the Hub through the host; an empty search shows what is popular.
-  const searchKey = `${engine}\n${search.trim()}`;
+  // The text and model type together identify the results and any error.
+  const words = search.trim();
+  const searchKey = `${engine}\n${words}`;
   const searching = tab === 'download' && !bundlesShown;
+  const issue = searchError?.key === searchKey ? searchError.message : '';
   useEffect(() => {
-    if (!client || !canManage || blocked || !searching) return;
-    const abort = new AbortController();
-    const timer = setTimeout(() => {
-      client.searchHub(search.trim(), engine, abort.signal).then((results) => {
-        if (abort.signal.aborted) return;
-        setFound({ key: searchKey, results });
-        setSearchError('');
-      }, (cause: unknown) => { if (!abort.signal.aborted) setSearchError(describeRef.current(cause)); });
-    }, search.trim() ? SEARCH_PAUSE : 0);
-    return () => { clearTimeout(timer); abort.abort(); };
-  // `searchKey` stands for the engine and the text.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, canManage, blocked, searching, searchKey, unreachable]);
+    if (!catalog || !searching) return;
+    setSearchError(null);
+    const request = scheduleSearch(words ? SEARCH_PAUSE : 0, signal => catalog.searchHub(words, engine, signal),
+      results => setFound({ key: searchKey, results }),
+      cause => setSearchError({ key: searchKey, message: describeRef.current(cause) }));
+    pendingSearch.current = request;
+    return () => { request.cancel(); pendingSearch.current = null; };
+  }, [catalog, searching, searchKey, words, engine, searchRetry]);
+
+  function submitSearch() {
+    if (issue) retrySearch(n => n + 1);
+    else void pendingSearch.current?.submit();
+  }
+
+  // A repository can serve several model types. Never use its GGUF files for a
+  // different engine, even when a request finishes after the user has switched.
+  const results = found?.key === searchKey ? found.results : null;
+  const repo = searching && results?.some(entry => entry.id === expanded) ? expanded : null;
+  const detailsKey = `${engine}\n${repo}`;
+  const details = opened?.key === detailsKey ? opened : null;
+  useEffect(() => {
+    if (!catalog || !repo || details) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const load = async () => {
+      try {
+        const [files, trust] = await Promise.all([
+          engine === 'llama.cpp' || engine === 'whisper.cpp' ? catalog.hubFiles(repo, engine, signal) : null,
+          catalog.modelTrust(repo, signal),
+        ]);
+        if (!signal.aborted) setOpened({ key: detailsKey, files, trust });
+      } catch (cause) {
+        if (!signal.aborted) setOpened({ key: detailsKey, error: describeRef.current(cause) });
+      }
+    };
+    void load();
+    return () => controller.abort();
+  }, [catalog, engine, repo, detailsKey, details]);
 
   async function run(id: string, action: () => Promise<unknown>, done = '') {
+    if (working.current) return;
+    working.current = true;
     setBusy(id);
     setError('');
     setNotice('');
     try {
       await action();
-      setNotice(done);
+      if (done) setNotice(done);
     } catch (cause) {
-      setError(cause instanceof UnreachableError ? `Could not reach ${hostName}. Nothing was changed: try again when it is back.` : describe(cause));
+      setError(cause instanceof UnreachableError
+        ? `Lost contact with ${hostName}. Check the library and queue before trying again.` : describe(cause));
     } finally {
+      working.current = false;
       setBusy(null);
     }
   }
   const queued = (what: string) => `${what} is queued on ${hostName}. It keeps downloading if you leave this screen.`;
-  const refreshJobs = async () => { if (client) setJobs((await client.downloadJobs()).filter(isModelJob)); };
+  async function refreshJobs() {
+    if (!client) return;
+    const request = ++jobsRequest.current;
+    try {
+      const next = (await client.downloadJobs()).filter(isModelJob);
+      if (request === jobsRequest.current) setJobs(current => sameDownloads(current, next) ? current : next);
+    } catch (cause) {
+      if (request !== jobsRequest.current) return;
+      // The host has already accepted the change. Only the queue read failed.
+      if (cause instanceof UnreachableError) setUnreachable(true);
+      else {
+        loadFailed.current = `Updating download status. ${describe(cause)}`;
+        setError(loadFailed.current);
+      }
+    }
+  }
 
   const visible = useMemo(() => selectLibrary(models ?? [], query, sort), [models, query, sort]);
-  const openJobs = jobs.filter(jobIsOpen);
-  const settledJobs = jobs.filter((job) => !jobIsOpen(job));
+  const { openJobs, settledJobs, groups, finished } = useMemo(() => {
+    const openJobs = jobs.filter(jobIsOpen);
+    const settledJobs = jobs.filter(job => !jobIsOpen(job));
+    const groups = downloadGroups([...openJobs, ...settledJobs]);
+    const finished = groups.filter(group => group.every(job => !jobIsOpen(job) && job.status !== 'failed'));
+    return { openJobs, settledJobs, groups, finished: new Set(finished) };
+  }, [jobs]);
   const hardware = defaults?.hardware ?? null;
   const tokenMissing = token?.source === 'none';
 
@@ -266,7 +334,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
     </View>;
   }
 
-  const library = models === null ? (error ? null : <Busy label={`Loading models on ${hostName}…`} />) : <>
+  const library = canManage && tab !== 'library' ? null : models === null ? (error ? null : <Busy label={`Loading models on ${hostName}…`} />) : <>
     {models.length ? <>
       <TextInput accessibilityLabel="Filter models" placeholder="Filter by name, folder, or projector"
         autoCapitalize="none" autoCorrect={false} style={styles.input} value={query} onChangeText={setQuery} />
@@ -301,13 +369,13 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
       <Text selectable style={[styles.listMeta, job.status === 'failed' && { color: palette.danger }]}>
         {jobStatus(job, formatBytes)}{active && job.status !== 'paused' && job.error ? ` · ${job.error}` : ''}</Text>
       <View style={styles.row}>
-        {job.status === 'downloading' ? <Action small label="Pause" quiet disabled={busy === id}
+        {job.status === 'downloading' ? <Action small label="Pause" quiet disabled={busy !== null}
           onPress={() => void run(id, async () => { await client!.pauseDownload(job.id); await refreshJobs(); })} /> : null}
-        {job.status === 'paused' || job.status === 'failed' ? <Action small label={job.status === 'failed' ? 'Retry' : 'Resume'} quiet disabled={busy === id}
+        {job.status === 'paused' || job.status === 'failed' ? <Action small label={job.status === 'failed' ? 'Retry' : 'Resume'} quiet disabled={busy !== null}
           onPress={() => void run(id, async () => { await client!.resumeDownload(job.id); setupsOpen.current = true; await refreshJobs(); })} /> : null}
-        {active ? <Action small label="Cancel" quiet danger disabled={busy === id}
+        {active ? <Action small label="Cancel" quiet danger disabled={busy !== null}
           onPress={() => void run(id, async () => { await client!.cancelDownload(job.id); await refreshJobs(); })} />
-          : held.has(job.id) ? null : <Action small label="Dismiss" quiet disabled={busy === id}
+          : held.has(job.id) ? null : <Action small label="Dismiss" quiet disabled={busy !== null}
             onPress={() => void run(id, async () => { await client!.dismissDownload(job.id); await refreshJobs(); })} />}
       </View>
     </View>;
@@ -316,7 +384,8 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
   const queue = jobs.length ? <View style={styles.card}>
     <Text accessibilityRole="header" style={[styles.body, { fontWeight: '600' }]}>
       Download queue{openJobs.length ? ` · ${openJobs.length} in progress` : ''}</Text>
-    {downloadGroups([...openJobs, ...settledJobs]).map(group => {
+    {groups.map(group => {
+      if (!showFinished && finished.has(group)) return null;
       if (group.length === 1) return jobCard(group[0], transferTitle(group));
       const id = group[0].download_group!;
       return <View style={styles.field} key={id}>
@@ -325,12 +394,22 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
         {expandedGroup === id ? group.map((job) => jobCard(job)) : null}
       </View>;
     })}
-    {settledJobs.length > 1 && !held.size ? <Action small label="Clear finished" quiet disabled={busy !== null}
+    {finished.size ? <Action small quiet label={showFinished ? 'Hide finished' : `Show finished (${finished.size})`}
+      onPress={() => setShowFinished(shown => !shown)} /> : null}
+    {showFinished && settledJobs.length > 1 && !held.size ? <Action small label="Clear finished" quiet disabled={busy !== null}
       onPress={() => void run('clear', async () => { await client!.clearFinishedDownloads(); await refreshJobs(); })} /> : null}
   </View> : null;
 
-  const tokenNote = (gated: boolean | undefined) => gated && tokenMissing
-    ? <Text style={styles.listMeta}>Gated on Hugging Face. Accept its terms there, then add a token below.</Text> : null;
+  const tokenNote = (gated: boolean | undefined, repos: string[] = []) => gated && tokenMissing
+    ? <View style={styles.field}>
+      <Text style={styles.listMeta}>Accept the model terms on Hugging Face, then add a read token for {hostName}.</Text>
+      <View style={styles.row}>
+        {[...new Set(repos.filter(Boolean))].map(repo => <Action small quiet key={repo}
+          label={repos.length > 1 ? `Open ${repo}` : 'Open model page'}
+          onPress={() => void Linking.openURL(`https://huggingface.co/${repo}`).catch(cause => setError(describe(cause)))} />)}
+        <Action small quiet label="Add a token" onPress={() => setShowToken(true)} />
+      </View>
+    </View> : null;
 
   function repoCard(card: RepoCard) {
     const { entry, categories } = card;
@@ -348,7 +427,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
       {entry.substituted ? <Text style={styles.listMeta}>{entry.substituted}</Text> : null}
       {entry.tight ? <Text style={styles.listMeta}>Nothing fits the host’s memory comfortably; this is the smallest build.</Text> : null}
       {entry.runtime_build ? <Text style={styles.listMeta}>Builds {entry.runtime_build.label} automatically.</Text> : null}
-      {tokenNote(entry.gated)}
+      {tokenNote(entry.gated, [entry.repo_id])}
       <Action small label={busy === id ? 'Starting…' : installed ? 'Install again' : 'Install'} quiet={installed} disabled={busy !== null || !!entry.unresolved || !request.works.length || (entry.gated && tokenMissing)}
         onPress={() => void run(id, async () => { await client!.startSetup(request); setupsOpen.current = true; await refreshJobs(); }, queued(entry.label))} />
     </View>;
@@ -363,7 +442,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
   /** A licensed model is installed only once its agreement has been accepted on the host. */
   function startBundle(bundle: Bundle, picked: Record<number, string>, id: string) {
     if (bundle.gated && tokenMissing) {
-      setError(`${bundle.label} includes a file from a gated repository. Accept its terms on Hugging Face and save an access token below first.`);
+      setShowToken(true);
       return;
     }
     const consent = bundle.consent;
@@ -393,8 +472,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
       {entry.unresolved ? <Text style={styles.listMeta}>{entry.unresolved}</Text> : null}
       {parts.length > 1 ? <Text style={styles.listMeta}>
         Two models: one makes clips from text, the other animates a picture you supply. Install either or both.</Text> : null}
-      {entry.gated && tokenMissing ? <Text style={styles.listMeta}>
-        Includes gated Hugging Face files. Accept their terms there, then add a token below.</Text> : null}
+      {tokenNote(entry.gated, entry.gated_repos)}
       <View style={styles.row}>
         {parts.map((part) => {
           const id = `rec:${category}:${part.bundle_id}`;
@@ -409,33 +487,14 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
     </View>;
   }
 
-  const tokenCard = token ? <View style={styles.card}>
-    <Text style={[styles.body, { fontWeight: '600' }]}>Hugging Face access token</Text>
-    <Text style={styles.listMeta}>{token.source === 'environment' ? `${hostName} uses HF_TOKEN from its environment.`
-      : token.source === 'stored' ? `A token is saved on ${hostName}. Paste a new one to replace it.`
-        : `Gated models need a token. It is sent to ${hostName} and kept there, not on this phone.`}</Text>
-    {token.source === 'environment' ? null : <>
-      <TextInput accessibilityLabel="Hugging Face access token" secureTextEntry autoCapitalize="none" autoCorrect={false}
-        placeholder="hf_…" style={styles.input} value={tokenDraft} onChangeText={setTokenDraft} />
-      <View style={styles.row}>
-        <Action small label="Save token" disabled={busy !== null || !tokenDraft.trim()} onPress={() => void run('token', async () => {
-          await client!.saveHubToken(tokenDraft.trim());
-          setTokenDraft('');
-          setToken(await client!.hubToken());
-        }, `The token was saved on ${hostName}.`)} />
-        {token.source === 'stored' ? <Action small label="Remove token" quiet danger disabled={busy !== null} onPress={() => Alert.alert(
-          'Remove the token?', `${hostName} can no longer download gated models until a new one is saved.`, [
-            { text: 'Cancel', style: 'cancel' },
-            { text: 'Remove', style: 'destructive', onPress: () => void run('token', async () => {
-              await client!.clearHubToken();
-              setToken(await client!.hubToken());
-            }) },
-          ])} /> : null}
-      </View>
-    </>}
-  </View> : null;
-
-  const recommended = !recommendations ? (error ? null : <Busy label={`Asking ${hostName} what it recommends…`} />) : <>
+  const retryCard = (request: { error: string; retry: () => void }) => <View style={styles.field}>
+    <ErrorText message={request.error} />
+    <Action small quiet label="Retry" onPress={request.retry} />
+  </View>;
+  const recommended = !canManage || tab !== 'recommended' ? null
+    : recommendedRead.error ? retryCard(recommendedRead)
+    : !recommendations ? <Busy label={`Asking ${hostName} what it recommends…`} /> : <>
+    {bundleRead.error ? retryCard(bundleRead) : null}
     <Text style={styles.listMeta}>
       {recommendations.tier_gb != null
         ? `Chosen for ${hostName}: sized for ${recommendations.tier_gb} GB of ${recommendations.memory_source === 'vram' ? 'video' : 'system'} memory.`
@@ -475,28 +534,12 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
           </View>)}
       </View>;
     }) : null}
-    {tokenCard}
   </>;
-
-  function toggleRepo(repo: HubModel) {
-    if (expanded === repo.id) return setExpanded(null);
-    setExpanded(repo.id);
-    if (opened[repo.id] && !('loading' in opened[repo.id])) return;
-    setOpened((current) => ({ ...current, [repo.id]: { loading: true } }));
-    const files = engine === 'llama.cpp' || engine === 'whisper.cpp' ? client!.hubFiles(repo.id, engine) : Promise.resolve(null);
-    Promise.all([files, client!.modelTrust(repo.id)]).then(([list, trust]) => {
-      setOpened((current) => ({ ...current, [repo.id]: { files: list, trust } }));
-    }, (cause: unknown) => {
-      setOpened(({ [repo.id]: _failed, ...rest }) => rest);
-      setExpanded((current) => current === repo.id ? null : current);
-      setError(describe(cause));
-    });
-  }
 
   /** Gated and remote-code repositories are confirmed before anything is fetched, as on the desktop. */
   function download(repo: string, trust: ModelTrust, id: string, what: string, action: () => Promise<unknown>) {
     if (trust.gated && tokenMissing) {
-      setError('This model is gated on Hugging Face. Save an access token below first.');
+      setShowToken(true);
       return;
     }
     const start = () => void run(id, async () => { await action(); await refreshJobs(); }, queued(what));
@@ -514,6 +557,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
 
   function quantRow(repo: HubModel, trust: ModelTrust, quant: Quant, preferred: string | null) {
     const id = `get:${repo.id}/${quant.key}`;
+    const queued = downloadPending(openJobs, repo.id, quant);
     const installed = models?.some((model) => model.repo_id === repo.id && modelName(model).name === quant.name);
     const verdict = quant.projector ? '' : FIT_LABELS[fit(quant.size, hardware)];
     return <View key={quant.key} style={{ gap: 4 }}>
@@ -523,8 +567,8 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
         quant.files.some((file) => file.path === preferred) ? 'Suggested' : '', quant.projector ? 'Adds image input' : '', verdict,
         installed ? 'Installed' : '',
       ].filter(Boolean).join(' · ')}</Text>
-      <Action small label={busy === id ? 'Queuing…' : installed ? 'Download again' : quant.projector ? 'Add capability' : 'Download'}
-        quiet={installed} disabled={busy !== null}
+      <Action small label={queued ? 'Queued' : busy === id ? 'Queuing…' : installed ? 'Download again' : quant.projector ? 'Add capability' : 'Download'}
+        quiet={installed} disabled={busy !== null || queued || (trust.gated && tokenMissing)}
         onPress={() => download(repo.id, trust, id, quant.name, async () => {
           const group = quant.files.length > 1 ? downloadGroupId() : undefined;
           for (const file of quant.files) {
@@ -535,9 +579,12 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
   }
 
   function hubCard(repo: HubModel) {
-    const state = expanded === repo.id ? opened[repo.id] : undefined;
+    const selected = expanded === repo.id;
+    const state = selected ? details : null;
+    const queued = selected && downloadPending(openJobs, repo.id);
     return <View key={repo.id} style={styles.card}>
-      <Pressable accessibilityRole="button" accessibilityState={{ expanded: !!state }} onPress={() => toggleRepo(repo)} style={{ gap: 4 }}>
+      <Pressable accessibilityRole="button" accessibilityState={{ expanded: selected }}
+        onPress={() => setExpanded(selected ? null : repo.id)} style={{ gap: 4 }}>
         <Text style={styles.body}>{modelTitle(repo.id)}</Text>
         <Text style={styles.listMeta}>{[
           repo.id,
@@ -546,14 +593,17 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
           repo.preferred_quantizer ? 'Unsloth preferred' : '',
         ].filter(Boolean).join(' · ')}</Text>
       </Pressable>
-      {!state ? null : 'loading' in state ? <Busy inline label="Loading files…" /> : <>
+      {!selected ? null : !state ? <Busy inline label="Loading files…" /> : 'error' in state
+        ? retryCard({ error: state.error, retry: () => setOpened(null) }) : <>
+        {tokenNote(state.trust.gated, [repo.id])}
         {state.trust.license ? <Text style={styles.listMeta}>License: {state.trust.license}</Text> : null}
         {state.files ? (state.files.data.length
           ? groupQuants(state.files.data).map((quant) => quantRow(repo, state.trust, quant, state.files!.preferred_filename))
           : <Text style={styles.listMeta}>No {engine === 'whisper.cpp' ? 'Whisper' : 'GGUF'} files found in this repo.</Text>)
           : <>
             <Text style={styles.body}>Full model snapshot</Text>
-            <Action small label={busy === `get:${repo.id}` ? 'Queuing…' : 'Download'} disabled={busy !== null}
+            <Action small label={queued ? 'Queued' : busy === `get:${repo.id}` ? 'Queuing…' : 'Download'}
+              disabled={busy !== null || queued || (state.trust.gated && tokenMissing)}
               onPress={() => download(repo.id, state.trust, `get:${repo.id}`, repo.id,
                 () => engine === 'fish-mlx' || engine === 'vllm-omni' || engine === 'streaming-asr'
                   ? client!.queueSpeech(repo.id, engine) : client!.queueSnapshot(repo.id, engine === 'mlx-vlm' ? 'mlx-vlm' : 'mlx-lm'))} />
@@ -577,6 +627,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
         bundle.requires_license_acceptance ? (bundle.consent?.accepted ? 'License accepted' : 'License required') : '',
       ].filter(Boolean).join(' · ')}</Text>
       <Text style={styles.listMeta}>{bundle.summary}</Text>
+      {tokenNote(bundle.gated, resolved.components.filter(component => component.gated).map(component => component.repo_id))}
       {bundle.components.map((component, index) => component.variants?.length ? <Pressable key={index} accessibilityRole="button"
         accessibilityLabel={`${component.role} size: ${picked[index] ?? 'default'}`} style={[styles.input, styles.row, { justifyContent: 'space-between' }]}
         onPress={() => setVariantPicker({ bundle, index })}>
@@ -584,19 +635,18 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
         <Text style={styles.listMeta}>{picked[index] ?? 'Default size'}</Text><Glyph icon={ChevronDown} size={14} />
       </Pressable> : null)}
       <Action small label={busy === id ? 'Queuing…' : bundle.installed ? 'Install again' : 'Install'} quiet={bundle.installed}
-        disabled={busy !== null} onPress={() => startBundle(bundle, picked, id)} />
+        disabled={busy !== null || (bundle.gated && tokenMissing)} onPress={() => startBundle(bundle, picked, id)} />
     </View>;
   }
 
   const engines = discoverEngines(hardware, defaults?.settings?.voice_enabled);
   const shownBundles = (bundles ?? []).filter((bundle) => allBundles || bundle.featured || bundle.installed);
-  const results = found?.key === searchKey ? found.results : null;
-  const discover = <>
+  const discover = !canManage || tab !== 'download' ? null : <>
     <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginHorizontal: -16 }}
       contentContainerStyle={[styles.row, { flexWrap: 'nowrap', paddingHorizontal: 16 }]} accessibilityRole="radiogroup" accessibilityLabel="Model type">
       {engines.map(({ id, label }) => <Pressable key={id} accessibilityRole="radio" accessibilityState={{ checked: engine === id }}
         style={[styles.chip, engine === id && styles.chipOn]}
-        onPress={() => { setEngine(id); setExpanded(null); setOpened({}); }}>
+        onPress={() => { setEngine(id); setExpanded(null); }}>
         <Text style={[styles.chipText, engine === id && { color: palette.accent }]}>{label}</Text>
       </Pressable>)}
     </ScrollView>
@@ -604,19 +654,25 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
     {bundlesShown ? <>
       <Text style={styles.listMeta}>{allBundles ? 'Every preconfigured model · installs each required file'
         : 'Recommended models · installs every required file'}</Text>
-      {bundles === null ? (error ? null : <Busy label="Loading models…" />) : shownBundles.map(bundleCard)}
+      {bundleRead.error ? retryCard(bundleRead) : bundles === null ? <Busy label="Loading models…" /> : shownBundles.map(bundleCard)}
       {bundles && bundles.some((bundle) => !bundle.featured && !bundle.installed) ? <Action quiet
         label={allBundles ? 'Show only the recommended models' : `Show all ${bundles.length} preconfigured models`}
         onPress={() => setAllBundles((shown) => !shown)} /> : null}
     </> : <>
-      <TextInput accessibilityLabel="Search Hugging Face" placeholder="Model name or author"
-        autoCapitalize="none" autoCorrect={false} returnKeyType="search" style={styles.input} value={search} onChangeText={setSearch} />
-      {searchError ? <ErrorText message={searchError} /> : results === null ? <Busy inline label={search.trim() ? 'Searching…' : 'Loading suggestions…'} />
-        : <Text style={styles.listMeta}>{search.trim() ? `${results.length} result${results.length === 1 ? '' : 's'}` : 'Suggested · popular & recent'}</Text>}
+      <View style={styles.inline}>
+        <TextInput accessibilityLabel="Search Hugging Face" placeholder="Model name or author"
+          autoCapitalize="none" autoCorrect={false} returnKeyType="search" style={[styles.input, styles.flex]} value={search}
+          onChangeText={text => { setSearch(text); setExpanded(null); }} onSubmitEditing={submitSearch} />
+        {search ? <IconButton label="Clear search" icon={X} onPress={() => { setSearch(''); setExpanded(null); }} /> : null}
+      </View>
+      {issue ? <View style={styles.field}>
+        <ErrorText message={issue} />
+        <Action small quiet label="Retry search" onPress={submitSearch} />
+      </View> : results === null ? <Busy inline label={words ? 'Searching…' : 'Loading suggestions…'} />
+        : <Text style={styles.listMeta}>{words ? `${results.length} result${results.length === 1 ? '' : 's'}` : 'Suggested · popular & recent'}</Text>}
       {results?.map(hubCard)}
-      {results && !results.length ? <Text style={styles.body}>No models match. Try a model name or an author.</Text> : null}
+      {!issue && results && !results.length ? <Text style={styles.body}>No models match. Try a model name or an author.</Text> : null}
     </>}
-    {tokenCard}
   </>;
 
   const picking = variantPicker ? variantPicker.bundle.components[variantPicker.index] : null;
@@ -635,10 +691,22 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
           </View> : <View style={styles.card}><Text style={styles.body}>{managementNotice(hostName)}</Text></View>}
           {error ? <ErrorText message={error} /> : null}
           {notice ? <Text accessibilityLiveRegion="polite" style={styles.listMeta}>{notice}</Text> : null}
-          {queue}
+          {canManage && tab !== 'library' && (tokenRead.error ? retryCard(tokenRead) : token ?
+            <View style={styles.row}>
+              <Action small quiet label="Hugging Face token" onPress={() => setShowToken(true)} />
+              <Text style={styles.listMeta}>{token.source === 'none' ? 'For gated models only' : 'Configured'}</Text>
+            </View> : null)}
+          {canManage ? queue : null}
           {!canManage || tab === 'library' ? library : tab === 'recommended' ? recommended : discover}
         </>}
     </ScrollView>
+    {canManage && client && !blocked && token ? <TokenSheet visible={showToken} hostName={hostName} client={client}
+      token={token} describe={describe} close={() => setShowToken(false)} changed={next => {
+        setToken(next);
+        setNotice(next.configured ? `Token saved on ${hostName}.` : `Token removed from ${hostName}.`);
+        setOpened(null);
+        setShowToken(false);
+      }} /> : null}
     <Sheet title={picking ? `${picking.role} size` : ''} visible={variantPicker !== null} onClose={() => setVariantPicker(null)}>
       <ScrollView>
         {picking && variantPicker ? [{ label: '', note: 'Default size', approx_bytes: picking.approx_bytes }, ...picking.variants ?? []].map((variant) => {
@@ -661,4 +729,52 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
       </ScrollView>
     </Sheet>
   </KeyboardScreen>;
+}
+
+/** Keep token entry local to the sheet. Typing must not rebuild the entire catalog. */
+function TokenSheet({ visible, hostName, client, token, close, changed, describe }: {
+  visible: boolean; hostName: string; client: Client; token: TokenStatus; close: () => void;
+  changed: (token: TokenStatus) => void; describe: (cause: unknown) => string;
+}) {
+  const styles = useStyles();
+  const [draft, setDraft] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const dismiss = () => { setDraft(''); setError(''); close(); };
+  async function update(remove: boolean) {
+    if (saving || token.source === 'environment' || (!remove && !draft.trim())) return;
+    setSaving(true);
+    setError('');
+    try {
+      if (remove) await client.clearHubToken();
+      else await client.saveHubToken(draft.trim());
+      setDraft('');
+      changed(remove ? { configured: false, source: 'none' } : { configured: true, source: 'stored' });
+    } catch (cause) {
+      setError(describe(cause));
+    } finally {
+      setSaving(false);
+    }
+  }
+  return <Sheet title="Hugging Face token" visible={visible} onClose={dismiss}>
+    <ScrollView contentContainerStyle={styles.sheetBody} keyboardShouldPersistTaps="handled">
+      <Text style={styles.body}>{token.source === 'environment' ? `${hostName} uses HF_TOKEN from its environment.`
+        : token.source === 'stored' ? `A token is saved on ${hostName}. Paste a new one to replace it.`
+          : `Gated models need a read token. The token is stored on ${hostName}.`}</Text>
+      {token.source === 'environment' ? null : <>
+        <TextInput accessibilityLabel="Hugging Face access token" secureTextEntry autoCapitalize="none" autoCorrect={false}
+          placeholder="hf_…" style={styles.input} value={draft} onChangeText={setDraft} editable={!saving}
+          returnKeyType="done" onSubmitEditing={() => void update(false)} />
+        {error ? <ErrorText message={error} /> : null}
+        <View style={styles.row}>
+          <Action small label={saving ? 'Updating…' : 'Save token'} disabled={saving || !draft.trim()} onPress={() => void update(false)} />
+          {token.source === 'stored' ? <Action small label="Remove token" quiet danger disabled={saving} onPress={() => Alert.alert(
+            'Remove the token?', `${hostName} can no longer download gated models until a new one is saved.`, [
+              { text: 'Cancel', style: 'cancel' },
+              { text: 'Remove', style: 'destructive', onPress: () => void update(true) },
+            ])} /> : null}
+        </View>
+      </>}
+    </ScrollView>
+  </Sheet>;
 }

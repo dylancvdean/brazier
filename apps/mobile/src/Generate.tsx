@@ -181,12 +181,12 @@ export function Generate({ generator: api, hostName, visible, navigation, onUnau
           api.watch,
           'Generation finished',
           'Your image or video is ready.',
-          { screen: 'generate', targetId: 'active' },
+          { screen: 'generate', targetId: 'active', account: navigation.account },
         );
       }
     });
     return () => listener.remove();
-  }, [api]);
+  }, [api, navigation.account]);
 
   // The screen stays mounted behind the chat, so models installed on the host
   // since it was last open are picked up when it is shown again.

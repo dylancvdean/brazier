@@ -507,6 +507,17 @@ impl UserStore<'_> {
             .await
     }
 
+    /// A title and the newest matching message for each saved chat.
+    pub async fn chat_message_previews(
+        &self,
+        query: &str,
+        limit: i64,
+    ) -> anyhow::Result<Vec<(String, ConversationSearchMatch)>> {
+        self.db
+            .search_message_rows_of(self.user_id, query, limit, true)
+            .await
+    }
+
     pub async fn create_conversation(&self, title: &str) -> anyhow::Result<Conversation> {
         self.db.create_conversation_of(self.user_id, title).await
     }

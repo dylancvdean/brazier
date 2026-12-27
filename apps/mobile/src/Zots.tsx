@@ -1,5 +1,5 @@
 import { Bell, Check, Menu, Orbit, RefreshCw, X } from 'lucide-react-native';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { AppState, Keyboard, Pressable, ScrollView, Text, View } from 'react-native';
 import {
   DaemonError,
@@ -7,7 +7,7 @@ import {
   type AutomationsOverview,
   type PersistentAgent,
   type PersistentGoal,
-  type ZotMessage,
+  type ZotMessagePage,
   type ZotToolEvent,
   type ZotTurnWatch,
 } from './api.ts';
@@ -18,13 +18,15 @@ import { withReconnect } from './reconnect.ts';
 import { useTheme } from './theme.ts';
 import {
   Action, Badge, Busy, Composer, dragDismiss, EmptyState, ErrorText, errorText, Glyph, Header, IconButton, KeyboardScreen, Segmented,
-  SendButton, Sheet, StopButton, TextInput, useStyles,
+  JumpToLatest, SendButton, Sheet, StopButton, TextInput, useStyles,
 } from './ui.tsx';
+import { emptyThread, promptWasSaved, updateZotThread } from './zotThreads.ts';
+import type { ItemRequest } from './navigation.ts';
 import { WorkspaceDrawer, type Navigation } from './WorkspaceDrawer.tsx';
 
 export type ZotClient = {
   automationsOverview(): Promise<AutomationsOverview>;
-  zotMessages(agentId: string, limit?: number): Promise<ZotMessage[]>;
+  zotMessagePage(agentId: string, limit?: number, offset?: number, signal?: AbortSignal): Promise<ZotMessagePage>;
   markZotMessagesRead(agentId: string): Promise<{ marked_read: number }>;
   streamZotMessage(
     agentId: string,
@@ -33,7 +35,7 @@ export type ZotClient = {
     options?: { model?: string | null; signal?: AbortSignal },
   ): Promise<void>;
   zotTurnWatch(agentId: string): ZotTurnWatch;
-  zotTurnActive(agentId: string, waitSeconds?: number): Promise<boolean>;
+  zotTurnActive(agentId: string, waitSeconds?: number, signal?: AbortSignal): Promise<boolean>;
   steerGoal(goalId: string, note: string): Promise<PersistentGoal>;
   runGoal(goalId: string): Promise<import('./api.ts').AutomationActivity>;
   updateGoal(
@@ -103,6 +105,11 @@ function ToolChips({ events }: { events: readonly ZotToolEvent[] }) {
   </View>;
 }
 
+type Turn = {
+  agentId: string; agentName: string; controller: AbortController;
+  unsent?: string; before: ReadonlySet<string> | null;
+};
+
 export function Zots({
   client, hostName, visible, initialOverview = null, requestedAgent = null,
   onOverview, onBackgroundComplete, onUnauthorized, navigation,
@@ -111,7 +118,7 @@ export function Zots({
   hostName: string;
   visible: boolean;
   initialOverview?: AutomationsOverview | null;
-  requestedAgent?: { id: string; nonce: number } | null;
+  requestedAgent?: ItemRequest | null;
   onOverview?: (overview: AutomationsOverview) => void;
   onBackgroundComplete?: (notice: { title: string; body: string; agentId: string }) => void;
   onUnauthorized: (error: unknown) => void;
@@ -123,9 +130,11 @@ export function Zots({
   const [selectedId, setSelectedId] = useState<string>(() => activeZotsOf(initialOverview)[0]?.id ?? '');
   const [showDrawer, setShowDrawer] = useState(false);
   const [tab, setTab] = useState<'chat' | 'tasks'>('chat');
-  const [messages, setMessages] = useState<ZotMessage[]>([]);
-  const [draft, setDraft] = useState('');
-  const [sending, setSending] = useState(false);
+  const [threads, dispatch] = useReducer(updateZotThread, new Map());
+  const [loadingOlder, setLoadingOlder] = useState('');
+  const [atBottom, setAtBottom] = useState(true);
+  const [running, setRunning] = useState<string | null>(null);
+  const sending = running !== null;
   const [streamed, setStreamed] = useState('');
   const [streamTools, setStreamTools] = useState<ZotToolEvent[]>([]);
   const [busy, setBusy] = useState('');
@@ -146,19 +155,32 @@ export function Zots({
   visibleRef.current = visible;
   const scroll = useRef<ScrollView>(null);
   const follower = useRef(createBottomFollower()).current;
-  const currentTurn = useRef<AbortController | null>(null);
-  const activeTurn = useRef<{ agentId: string; agentName: string } | null>(null);
+  function followBottom() {
+    follower.follow();
+    setAtBottom(true);
+  }
+  const activeTurn = useRef<Turn | null>(null);
+  const historyRead = useRef<AbortController | null>(null);
+  const overviewRead = useRef(0);
   const watchedJob = useRef<string | null>(null);
-  const detached = useRef(false);
   const suspended = useRef(false);
   const selectedIdRef = useRef(selectedId);
-  selectedIdRef.current = selectedId;
 
   const agents = useMemo(() => activeZotsOf(overview), [overview]);
   const selectedAgent = useMemo(
     () => agents.find((agent) => agent.id === selectedId) ?? agents[0] ?? null,
     [agents, selectedId],
   );
+  const agentId = selectedAgent?.id ?? '';
+  const inChat = useRef(false);
+  selectedIdRef.current = agentId;
+  inChat.current = visible && tab === 'chat';
+  const thread = threads.get(agentId) ?? emptyThread;
+  const messages = thread.messages ?? [];
+  const replyingHere = running === agentId;
+  const draft = thread.draft;
+  const setDraft = (text: string) => dispatch({ type: 'edit', id: agentId, text });
+
   const agentGoals = useMemo(
     () => (overview?.goals ?? []).filter((goal) => !selectedAgent || goal.agent_id === selectedAgent.id),
     [overview, selectedAgent],
@@ -174,83 +196,122 @@ export function Zots({
     else setError(errorText(cause));
   }
 
+  // Notify the parent after commit, never inside a React state updater.
+  const publish = useRef(onOverview);
+  publish.current = onOverview;
+  useEffect(() => { if (overview) publish.current?.(overview); }, [overview]);
+
   async function refreshOverview(silent = false): Promise<AutomationsOverview | null> {
+    const request = ++overviewRead.current;
     if (!silent) setBusy('Refreshing…');
     try {
       const next = await client.automationsOverview();
-      if (!mounted.current) return null;
+      if (!mounted.current || request !== overviewRead.current) return null;
       setOverview(next);
-      onOverview?.(next);
       setWebhookDraft((current) => showSettings ? current : (next.settings.notify_webhook_url ?? ''));
       const activeList = activeZotsOf(next);
       if (activeList.length && !activeList.some((agent) => agent.id === selectedIdRef.current)) {
-        setSelectedId(activeList[0]!.id);
+        pick(activeList[0]!.id);
       }
       return next;
     } catch (cause) {
-      if (mounted.current && !silent) report(cause);
+      if (mounted.current && !silent && request === overviewRead.current) report(cause);
       return null;
     } finally {
       if (mounted.current && !silent) setBusy((current) => current === 'Refreshing…' ? '' : current);
     }
   }
 
-  async function loadMessages(agentId: string, markRead = false): Promise<ZotMessage[]> {
-    if (!agentId) return [];
-    const list = await client.zotMessages(agentId, 120);
-    if (!mounted.current) return list;
-    if (selectedIdRef.current === agentId) {
-      setMessages(list);
-    }
-    if (markRead && visibleRef.current && list.some((msg) => msg.role === 'assistant' && msg.read_at_ms == null)) {
-      void client.markZotMessagesRead(agentId).then(() => {
-        if (!mounted.current) return;
-        setOverview((prev) => {
-          if (!prev) return prev;
-          const next = {
-            ...prev,
-            unread_counts: { ...(prev.unread_counts ?? {}), [agentId]: 0 },
-          };
-          onOverview?.(next);
-          return next;
-        });
-      }, () => undefined);
-    }
-    return list;
+  function markRead(id: string) {
+    if (!inChat.current || id !== selectedIdRef.current || !follower.following()) return;
+    void client.markZotMessagesRead(id).then(() => {
+      if (!mounted.current || selectedIdRef.current !== id) return;
+      setOverview(prev => prev ? { ...prev, unread_counts: { ...prev.unread_counts, [id]: 0 } } : prev);
+    }, () => undefined);
   }
 
-  async function followZotTurn(agentId: string): Promise<void> {
-    let active = await withReconnect({
-      attempt: () => client.zotTurnActive(agentId, 0),
-      transient: (cause) => !(cause instanceof DaemonError) || cause.status === undefined,
-      wanted: () => mounted.current && selectedIdRef.current === agentId,
-    }).catch(() => false);
-    if (active && mounted.current) {
-      setSending(true);
-    }
+  async function loadMessages(id: string, read = false, offset = 0) {
+    if (!id || selectedIdRef.current !== id) return;
+    historyRead.current?.abort();
+    const controller = new AbortController();
+    historyRead.current = controller;
+    const current = () => mounted.current && !controller.signal.aborted && selectedIdRef.current === id;
+    setLoadingOlder(offset ? id : '');
     try {
-      for (let failures = 0; active && mounted.current && selectedIdRef.current === agentId;) {
-        try {
-          active = await client.zotTurnActive(agentId, 20);
-          failures = 0;
-        } catch (cause) {
-          if ((cause instanceof DaemonError && cause.status !== undefined) || (failures += 1) > 12) break;
-          await new Promise((resolve) => setTimeout(resolve, 1500));
-        }
+      const page = await client.zotMessagePage(id, 120, offset, controller.signal);
+      if (!current()) return;
+      if (!Array.isArray(page.data)) throw Error('The host did not return a message list.');
+      dispatch({ type: 'loaded', id, page, older: offset > 0 });
+      if (read && page.data.some(msg => msg.agent_id === id && msg.role === 'assistant' && msg.read_at_ms == null)) {
+        markRead(id);
       }
-      if (!mounted.current) return;
-      await Promise.all([refreshOverview(true), loadMessages(agentId, visibleRef.current)]);
+      return page.data;
+    } catch (cause) {
+      if (!current()) return;
+      if (cause instanceof DaemonError && cause.status === 401) onUnauthorized(cause);
+      else dispatch({ type: 'historyError', id, error: errorText(cause), older: offset > 0 });
     } finally {
-      if (mounted.current) setSending(false);
+      if (offset && mounted.current && historyRead.current === controller) setLoadingOlder('');
+    }
+  }
+
+  function finishTurn(turn: Turn) {
+    if (activeTurn.current !== turn) return;
+    activeTurn.current = null;
+    if (watchedJob.current) {
+      cancelCompletionNotice(watchedJob.current);
+      watchedJob.current = null;
+    }
+    if (mounted.current) {
+      setRunning(null);
+      setStreamed('');
+      setStreamTools([]);
+    }
+  }
+
+  function failedTurn(turn: Turn, cause: unknown) {
+    if (!mounted.current || activeTurn.current !== turn) return;
+    if (cause instanceof DaemonError && cause.status === 401) onUnauthorized(cause);
+    const error = turn.controller.signal.aborted
+      ? `Stopped waiting. ${turn.agentName} may still reply on ${hostName}.` : errorText(cause);
+    dispatch({ type: 'failed', id: turn.agentId, error, unsent: turn.unsent });
+  }
+
+  async function followZotTurn(turn: Turn) {
+    const { agentId: id, controller: { signal } } = turn;
+    const wanted = () => mounted.current && activeTurn.current === turn && !signal.aborted;
+    const check = (wait: number) => withReconnect({
+      attempt: () => client.zotTurnActive(id, wait, signal),
+      transient: cause => !(cause instanceof DaemonError) || cause.status === undefined,
+      wanted,
+    });
+    try {
+      let active = await check(0);
+      while (active && wanted()) active = await check(20);
+      if (!wanted()) return;
+      const latest = selectedIdRef.current === id
+        ? loadMessages(id, true)
+        : turn.unsent ? client.zotMessagePage(id, 120, 0, signal).then(page => page.data) : undefined;
+      const [, saved] = await Promise.all([refreshOverview(true), latest]);
+      if (wanted() && turn.unsent && !promptWasSaved(id, turn.unsent, turn.before, saved)) {
+        dispatch({ type: 'failed', id, unsent: turn.unsent,
+          error: 'Could not confirm delivery. Check the latest messages before sending again.' });
+      }
+    } catch (cause) {
+      failedTurn(turn, cause);
+    } finally {
+      finishTurn(turn);
     }
   }
 
   useEffect(() => {
     mounted.current = true;
-    void refreshOverview();
     return () => {
       mounted.current = false;
-      currentTurn.current?.abort();
+      overviewRead.current++;
+      historyRead.current?.abort();
+      activeTurn.current?.controller.abort();
+      activeTurn.current = null;
       if (watchedJob.current) {
         cancelCompletionNotice(watchedJob.current);
         watchedJob.current = null;
@@ -258,24 +319,26 @@ export function Zots({
     };
   }, [client]);
 
-  // Reload whenever screen becomes visible or the selected Zot changes.
   useEffect(() => {
-    if (!visible) return;
-    void refreshOverview(true);
-    const id = selectedAgent?.id;
-    if (id) {
-      follower.follow();
-      void loadMessages(id, true).catch(report);
-    }
-  }, [visible, selectedAgent?.id]);
+    if (visible) void refreshOverview(!!overview);
+  }, [visible, client]);
 
-  // Handle deep-link navigation to a specific Zot (e.g., notification tap or in-app banner).
+  useEffect(() => {
+    if (!visible || !agentId || tab !== 'chat') return;
+    followBottom();
+    void loadMessages(agentId, true);
+    return () => historyRead.current?.abort();
+  }, [client, visible, tab, agentId]);
+
   useEffect(() => {
     if (!requestedAgent?.id) return;
-    setSelectedId(requestedAgent.id);
+    requestedAgent.consume();
+    pick(requestedAgent.id);
     setTab('chat');
-    follower.follow();
-    void Promise.all([refreshOverview(true), loadMessages(requestedAgent.id, true)]).catch(() => undefined);
+    setShowDrawer(false);
+    followBottom();
+    if (agentId === requestedAgent.id && inChat.current) void loadMessages(agentId, true);
+    if (!agents.some(agent => agent.id === requestedAgent.id)) void refreshOverview(true);
   }, [requestedAgent?.nonce]);
 
   // Register background completion watch when app backgrounds during a Zot turn,
@@ -286,12 +349,13 @@ export function Zots({
       cancelCompletionNotice(watchedJob.current);
       watchedJob.current = null;
     }
-    const turn = currentTurn.current;
-    const running = activeTurn.current;
-    if (running && turn) {
-      detached.current = true;
-      turn.abort();
-      void followZotTurn(running.agentId);
+    const previous = activeTurn.current;
+    if (previous) {
+      // The old stream may end after the replacement watch starts.
+      const follow = { ...previous, controller: new AbortController() };
+      activeTurn.current = follow;
+      previous.controller.abort();
+      void followZotTurn(follow);
       return;
     }
     const id = selectedIdRef.current;
@@ -316,96 +380,87 @@ export function Zots({
             client.zotTurnWatch(running.agentId),
             `${running.agentName} replied`,
             'Tap to view the update.',
-            { screen: 'zots', targetId: running.agentId },
+            { screen: 'zots', targetId: running.agentId, account: navigation.account },
           );
         }
       }
     });
     return () => listener.remove();
-  }, [client]);
+  }, [client, navigation.account]);
 
   async function sendMessage(textOverride?: string) {
     const agent = selectedAgent;
     const content = (textOverride ?? draft).trim();
-    if (!agent || !content || sending) return;
+    if (!agent || !content || activeTurn.current) return;
     setError('');
     setNotice('');
-    if (textOverride === undefined) setDraft('');
+    dispatch({ type: 'sending', id: agent.id, keepDraft: textOverride !== undefined });
     Keyboard.dismiss();
-    follower.follow();
+    followBottom();
 
-    const turn = new AbortController();
-    currentTurn.current = turn;
-    activeTurn.current = { agentId: agent.id, agentName: agent.name };
+    const turn: Turn = {
+      agentId: agent.id, agentName: agent.name, controller: new AbortController(),
+      unsent: textOverride === undefined ? draft : undefined,
+      before: thread.messages && new Set(thread.messages.map(message => message.id)),
+    };
+    activeTurn.current = turn;
     allowCompletionNotice();
-    setSending(true);
+    setRunning(agent.id);
     setStreamed('');
     setStreamTools([]);
 
-    let assistantReply: ZotMessage | null = null;
-    let streamedText = '';
+    let preview = '';
     try {
       await client.streamZotMessage(
         agent.id,
         content,
-        (event) => {
-          if (!mounted.current) return;
-          if (event.type === 'user_message') {
-            setMessages((prev) => prev.some((m) => m.id === event.message.id) ? prev : [...prev, event.message]);
+        event => {
+          if (!mounted.current || activeTurn.current !== turn || turn.controller.signal.aborted) return;
+          if (event.type === 'user_message' || event.type === 'assistant_message') {
+            if (event.message.agent_id !== agent.id) return;
+            turn.unsent = undefined;
+            if (selectedIdRef.current === agent.id) {
+              historyRead.current?.abort();
+              setLoadingOlder('');
+            }
+            dispatch({ type: 'committed', id: agent.id, message: event.message });
+            if (event.type === 'assistant_message') {
+              preview = event.message.content || preview;
+              setStreamed('');
+              setStreamTools([]);
+            }
           } else if (event.type === 'delta') {
-            streamedText += event.content;
-            setStreamed(streamedText);
+            preview += event.content;
+            setStreamed(preview);
           } else if (event.type === 'tool') {
-            setStreamTools((prev) => [...prev, event.event]);
-          } else if (event.type === 'assistant_message') {
-            assistantReply = event.message;
-            setMessages((prev) => prev.some((m) => m.id === event.message.id) ? prev : [...prev, event.message]);
-            setStreamed('');
-            setStreamTools([]);
+            setStreamTools(prev => [...prev, event.event]);
           }
         },
-        { signal: turn.signal },
+        { signal: turn.controller.signal },
       );
-
-      if (!mounted.current) return;
-      await Promise.all([refreshOverview(true), loadMessages(agent.id, visibleRef.current)]);
-
-      if (!visibleRef.current && AppState.currentState === 'active') {
-        const rawPreview = (assistantReply as ZotMessage | null)?.content || streamedText || 'Tap to view the reply.';
-        const preview = rawPreview.replace(/\s+/g, ' ').trim().slice(0, 120);
+      if (!mounted.current || activeTurn.current !== turn) return;
+      await Promise.all([refreshOverview(true), loadMessages(agent.id, true)]);
+      if (!mounted.current || activeTurn.current !== turn) return;
+      if ((!inChat.current || selectedIdRef.current !== agent.id) && AppState.currentState === 'active') {
         onBackgroundComplete?.({
           title: `${agent.name} replied`,
-          body: preview || 'Tap to view the reply.',
+          body: (preview || 'Tap to view the reply.').replace(/\s+/g, ' ').trim().slice(0, 120),
           agentId: agent.id,
         });
       }
     } catch (cause) {
-      if (!mounted.current) return;
-      if (detached.current) {
-        // Handled by followZotTurn on foreground resume.
-        return;
-      }
-      if (!turn.signal.aborted) {
-        report(cause);
-      }
+      failedTurn(turn, cause);
     } finally {
-      if (currentTurn.current === turn) currentTurn.current = null;
-      if (activeTurn.current?.agentId === agent.id) activeTurn.current = null;
-      if (watchedJob.current === `zot:${agent.id}`) {
-        cancelCompletionNotice(watchedJob.current);
-        watchedJob.current = null;
-      }
-      detached.current = false;
-      if (mounted.current) {
-        setSending(false);
-        setStreamed('');
-        setStreamTools([]);
-      }
+      finishTurn(turn);
     }
   }
 
   function stopReply() {
-    currentTurn.current?.abort();
+    const turn = activeTurn.current;
+    if (!turn) return;
+    turn.controller.abort();
+    failedTurn(turn, null);
+    finishTurn(turn);
   }
 
   async function mutateGoal(label: string, action: () => Promise<void>) {
@@ -434,7 +489,6 @@ export function Zots({
       setOverview((prev) => {
         if (!prev) return prev;
         const next = { ...prev, settings: { ...prev.settings, ...updated } };
-        onOverview?.(next);
         return next;
       });
       setWebhookDraft(updated.notify_webhook_url ?? '');
@@ -448,7 +502,96 @@ export function Zots({
   }
 
   const openDrawer = () => { Keyboard.dismiss(); setShowDrawer(true); };
-  const pick = (id: string) => { setSelectedId(id); setRespondingId(null); setRespondingNote(''); };
+  function pick(id: string) {
+    setSelectedId(id);
+    setRespondingId(null);
+    setRespondingNote('');
+    setError('');
+    setNotice('');
+  }
+  // Streaming tokens and new composer input do not change the saved rows.
+  const goalAction = useRef(mutateGoal);
+  goalAction.current = mutateGoal;
+  const savedRows = useMemo(() => !selectedAgent || tab !== 'chat' ? null : messages.map((msg) => {
+    const isUser = msg.role === 'user';
+    const isProactive = msg.kind === 'proactive' || msg.kind === 'needs_input' || msg.kind === 'task_update';
+    const linkedGoal = msg.goal_id ? agentGoals.find((goal) => goal.id === msg.goal_id) ?? null : null;
+    const isPendingInput = msg.kind === 'needs_input' && linkedGoal?.status === 'needs_input';
+    const isResolvedInput = msg.kind === 'needs_input' && !isPendingInput;
+    const stamp = formatLocalTimestamp(msg.created_at_ms || msg.created_at);
+
+    if (isUser) {
+      return <View key={msg.id} style={{ gap: 4, alignItems: 'flex-end' }}>
+        <View style={styles.userBubble}><Text selectable style={styles.body}>{msg.content}</Text></View>
+        {stamp ? <Text style={styles.listMeta}>{stamp}</Text> : null}
+      </View>;
+    }
+
+    return <View key={msg.id} style={styles.assistant}>
+      <View style={[styles.row, { gap: 6 }]}>
+        <Text style={[styles.label, { color: palette.text }]}>{selectedAgent.name}</Text>
+        {isPendingInput ? <Badge label="Needs your input" tone="accent" /> : isResolvedInput ? <Badge label="Input resolved" />
+          : isProactive ? <Badge label="Proactive update" tone="accent" /> : null}
+      </View>
+
+      <ToolChips events={msg.tool_events} />
+
+      {isPendingInput ? <View style={[styles.card, { borderColor: palette.accent }]}><Markdown text={msg.content} /></View>
+        : <View style={isResolvedInput && { opacity: 0.78 }}><Markdown text={msg.content} /></View>}
+
+      {isPendingInput && linkedGoal ? <View style={{ gap: 8 }}>
+        <View style={styles.row}>
+          <Action small
+            label={respondingId === msg.id ? 'Cancel' : 'Respond & Resume'}
+            disabled={!!busy}
+            onPress={() => {
+              if (respondingId === msg.id) {
+                setRespondingId(null);
+                setRespondingNote('');
+              } else {
+                setRespondingId(msg.id);
+                setRespondingNote(linkedGoal.steering_note ?? '');
+              }
+            }}
+          />
+          <Action small
+            label="Resume & Run Now"
+            quiet
+            disabled={!!busy}
+            onPress={() => void goalAction.current(`Resuming ${linkedGoal.title}…`, async () => {
+              await client.updateGoal(linkedGoal.id, { status: 'active' });
+              await client.runGoal(linkedGoal.id);
+              setNotice(`Resumed and ran ${linkedGoal.title}.`);
+            })}
+          />
+        </View>
+        {respondingId === msg.id ? <View style={[styles.row, { alignItems: 'stretch' }]}>
+          <TextInput
+            accessibilityLabel="Response to resume task"
+            style={[styles.input, styles.flex]}
+            placeholder="Reply to resume this task…"
+            value={respondingNote}
+            onChangeText={setRespondingNote}
+          />
+          <Action small
+            label="Send"
+            disabled={!respondingNote.trim() || !!busy}
+            onPress={() => void goalAction.current(`Steering ${linkedGoal.title}…`, async () => {
+              await client.steerGoal(linkedGoal.id, respondingNote.trim());
+              setRespondingId(null);
+              setRespondingNote('');
+              setNotice(`Resumed ${linkedGoal.title} with your response.`);
+            })}
+          />
+        </View> : null}
+      </View> : null}
+
+      <Text style={styles.listMeta}>
+        {[msg.model, stamp].filter(Boolean).join(' · ')}
+      </Text>
+    </View>;
+  }), [selectedAgent, tab, messages, agentGoals, palette, styles, respondingId, respondingNote, busy, client]);
+
   const unreadElsewhere = agents.some(({ id }) => id !== selectedAgent?.id && (unreadCounts[id] ?? 0) > 0);
 
   return <KeyboardScreen onEdgeSwipe={openDrawer}>
@@ -474,11 +617,20 @@ export function Zots({
     {!selectedAgent ? <EmptyState icon={Orbit} title="No active Zots">
       <Text style={styles.emptyText}>Enable Zots on {hostName} in the desktop app to chat with them here.</Text>
     </EmptyState> : tab === 'chat' ? <>
-      {messages.length === 0 && !sending ? <EmptyState icon={Orbit} title={selectedAgent.name}>
+      {thread.historyError ? <View style={[styles.field, { paddingHorizontal: 14 }]}>
+        <ErrorText message={thread.historyError} />
+        <Action quiet small label="Retry" disabled={loadingOlder === agentId}
+          onPress={() => void loadMessages(agentId, !thread.olderError, thread.olderError ? messages.length : 0)} />
+      </View> : null}
+      {thread.sendError ? <ErrorText message={thread.sendError} style={{ marginHorizontal: 14, marginTop: 6 }} /> : null}
+      {thread.messages === null && !replyingHere ? <View style={styles.flex}>
+        {thread.historyError ? null : <Busy label="Loading messages…" />}
+      </View> : messages.length === 0 && !replyingHere ? <EmptyState icon={Orbit} title={selectedAgent.name}>
         <Text style={styles.emptyText}>
           {selectedAgent.role_description || `Connected to ${selectedAgent.name} on ${hostName}.`}
         </Text>
         <Action
+          disabled={sending}
           label={agentGoals.length === 0 ? 'Set up my first ongoing task' : 'Summarize current tasks'}
           quiet
           onPress={() => void sendMessage(
@@ -487,104 +639,43 @@ export function Zots({
               : 'Summarize the tasks you are currently tracking',
           )}
         />
-      </EmptyState> : <ScrollView ref={scroll} style={styles.flex} contentContainerStyle={styles.messages}
+      </EmptyState> : <View style={styles.flex}><ScrollView key={agentId} ref={scroll} style={styles.flex} contentContainerStyle={styles.messages}
+        maintainVisibleContentPosition={thread.hasMore ? { minIndexForVisible: 1 } : undefined}
         onContentSizeChange={() => { if (follower.following()) scroll.current?.scrollToEnd({ animated: false }); }}
         scrollEventThrottle={64}
-        onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) =>
-          follower.scrolled({ top: contentOffset.y, contentHeight: contentSize.height, viewHeight: layoutMeasurement.height })}
+        onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) => {
+          const wasFollowing = follower.following();
+          follower.scrolled({ top: contentOffset.y, contentHeight: contentSize.height, viewHeight: layoutMeasurement.height });
+          if (!wasFollowing && follower.following() && unreadCounts[agentId]) markRead(agentId);
+          setAtBottom(follower.following());
+        }}
         keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
-        {messages.map((msg) => {
-          const isUser = msg.role === 'user';
-          const isProactive = msg.kind === 'proactive' || msg.kind === 'needs_input' || msg.kind === 'task_update';
-          const linkedGoal = msg.goal_id ? agentGoals.find((goal) => goal.id === msg.goal_id) ?? null : null;
-          const isPendingInput = msg.kind === 'needs_input' && linkedGoal?.status === 'needs_input';
-          const isResolvedInput = msg.kind === 'needs_input' && !isPendingInput;
-          const stamp = formatLocalTimestamp(msg.created_at_ms || msg.created_at);
+        {thread.hasMore ? <Action quiet small label={loadingOlder === agentId ? 'Loading older messages…' : 'Load older messages'}
+          disabled={loadingOlder === agentId} onPress={() => void loadMessages(agentId, false, messages.length)} /> : null}
+        {savedRows}
 
-          if (isUser) {
-            return <View key={msg.id} style={{ gap: 4, alignItems: 'flex-end' }}>
-              <View style={styles.userBubble}><Text selectable style={styles.body}>{msg.content}</Text></View>
-              {stamp ? <Text style={styles.listMeta}>{stamp}</Text> : null}
-            </View>;
-          }
-
-          return <View key={msg.id} style={styles.assistant}>
-            <View style={[styles.row, { gap: 6 }]}>
-              <Text style={[styles.label, { color: palette.text }]}>{selectedAgent.name}</Text>
-              {isPendingInput ? <Badge label="Needs your input" tone="accent" /> : isResolvedInput ? <Badge label="Input resolved" />
-                : isProactive ? <Badge label="Proactive update" tone="accent" /> : null}
-            </View>
-
-            <ToolChips events={msg.tool_events} />
-
-            {isPendingInput ? <View style={[styles.card, { borderColor: palette.accent }]}><Markdown text={msg.content} /></View>
-              : <View style={isResolvedInput && { opacity: 0.78 }}><Markdown text={msg.content} /></View>}
-
-            {isPendingInput && linkedGoal ? <View style={{ gap: 8 }}>
-              <View style={styles.row}>
-                <Action small
-                  label={respondingId === msg.id ? 'Cancel' : 'Respond & Resume'}
-                  disabled={!!busy}
-                  onPress={() => {
-                    if (respondingId === msg.id) {
-                      setRespondingId(null);
-                      setRespondingNote('');
-                    } else {
-                      setRespondingId(msg.id);
-                      setRespondingNote(linkedGoal.steering_note ?? '');
-                    }
-                  }}
-                />
-                <Action small
-                  label="Resume & Run Now"
-                  quiet
-                  disabled={!!busy}
-                  onPress={() => void mutateGoal(`Resuming ${linkedGoal.title}…`, async () => {
-                    await client.updateGoal(linkedGoal.id, { status: 'active' });
-                    await client.runGoal(linkedGoal.id);
-                    setNotice(`Resumed and ran ${linkedGoal.title}.`);
-                  })}
-                />
-              </View>
-              {respondingId === msg.id ? <View style={[styles.row, { alignItems: 'stretch' }]}>
-                <TextInput
-                  accessibilityLabel="Response to resume task"
-                  style={[styles.input, styles.flex]}
-                  placeholder="Reply to resume this task…"
-                  value={respondingNote}
-                  onChangeText={setRespondingNote}
-                />
-                <Action small
-                  label="Send"
-                  disabled={!respondingNote.trim() || !!busy}
-                  onPress={() => void mutateGoal(`Steering ${linkedGoal.title}…`, async () => {
-                    await client.steerGoal(linkedGoal.id, respondingNote.trim());
-                    setRespondingId(null);
-                    setRespondingNote('');
-                    setNotice(`Resumed ${linkedGoal.title} with your response.`);
-                  })}
-                />
-              </View> : null}
-            </View> : null}
-
-            <Text style={styles.listMeta}>
-              {[msg.model, stamp].filter(Boolean).join(' · ')}
-            </Text>
-          </View>;
-        })}
-
-        {sending ? <View style={styles.assistant}>
+        {replyingHere ? <View style={styles.assistant}>
           <Text style={[styles.label, { color: palette.text }]}>{selectedAgent.name}</Text>
           <ToolChips events={streamTools} />
           {streamed ? <Markdown text={streamed} /> : null}
           <Busy inline label={`${selectedAgent.name} is replying…`} />
         </View> : null}
-      </ScrollView>}
+      </ScrollView>
+        {atBottom ? null : <JumpToLatest onPress={() => {
+          followBottom();
+          if (unreadCounts[agentId]) markRead(agentId);
+          scroll.current?.scrollToEnd({ animated: true });
+        }} />}
+      </View>}
 
+      {running && !replyingHere ? <View style={[styles.inline, { paddingHorizontal: 14 }]}>
+        <Text style={[styles.listMeta, styles.flex]}>{activeTurn.current?.agentName} is replying…</Text>
+        <Action small quiet label="View reply" onPress={() => pick(running)} />
+      </View> : null}
       <Composer input={<TextInput accessibilityLabel={`Message ${selectedAgent.name}`} placeholder={`Message ${selectedAgent.name}`}
         style={styles.composeInput} value={draft} onChangeText={setDraft} multiline />}
-        actions={sending ? <StopButton label="Stop reply" onPress={stopReply} />
-          : <SendButton label="Send message" disabled={!draft.trim()} onPress={() => void sendMessage()} />} />
+        actions={replyingHere ? <StopButton label="Stop waiting" onPress={stopReply} />
+          : <SendButton label="Send message" disabled={sending || !draft.trim()} onPress={() => void sendMessage()} />} />
     </> : <ScrollView style={styles.flex} contentContainerStyle={styles.panel} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
       {agentGoals.length === 0 ? <View style={styles.card}>
         <Text style={styles.body}>No ongoing tasks yet</Text>

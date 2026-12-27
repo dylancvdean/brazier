@@ -8,6 +8,12 @@ use std::{
     time::Duration,
 };
 
+/// Deserialize list responses once, skipping unused pagination and metadata.
+#[derive(serde::Deserialize)]
+pub(crate) struct ListResponse {
+    pub data: Vec<Value>,
+}
+
 pub struct Daemon {
     pub(crate) generation: u64,
     client: Client,
@@ -281,14 +287,15 @@ impl Daemon {
     }
 
     pub async fn list(&self, path: &str) -> Result<Vec<Value>> {
-        let mut body = checked(
+        let body = checked(
             self.request(Method::GET, path)
                 .timeout(Duration::from_secs(30)),
         )
         .await?
-        .json::<Value>()
-        .await?;
-        serde_json::from_value(body["data"].take()).context("Expected a list")
+        .json::<ListResponse>()
+        .await
+        .context("Expected a list")?;
+        Ok(body.data)
     }
 }
 

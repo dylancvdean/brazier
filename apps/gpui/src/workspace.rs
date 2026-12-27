@@ -361,6 +361,7 @@ pub async fn execute(
     events: &UnboundedSender<Event>,
     jobs: &mut UnboundedReceiver<Job>,
 ) -> Result<()> {
+    let agent_submission = matches!(&action, Action::CreateAgent(..) | Action::Run(..));
     let mut notice = String::new();
     let Some(page) = crate::domains::execute(api, action, events, jobs, &mut notice).await? else {
         return Ok(());
@@ -369,7 +370,11 @@ pub async fn execute(
     if matches!(page, Page::Chat | Page::Models | Page::Downloads) {
         crate::session::refresh(api, events).await?;
     }
-    events.unbounded_send(Event::Panel(page, data, notice))?;
+    let event = match page {
+        Page::Agent(id) if agent_submission => Event::AgentRunPanel(id, data, notice),
+        _ => Event::Panel(page, data, notice),
+    };
+    events.unbounded_send(event)?;
     Ok(())
 }
 

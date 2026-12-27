@@ -99,7 +99,7 @@ pub(crate) async fn hub_files(api: &Daemon, repo: &str, engine: &str) -> Result<
     )
 }
 
-async fn hub_files_data(api: &Daemon, repo: &str, engine: &str) -> Result<Value> {
+pub(crate) async fn hub_files_data(api: &Daemon, repo: &str, engine: &str) -> Result<Value> {
     let (files, hardware, trust) = tokio::join!(
         hub_files(api, repo, engine),
         get(api, "/api/v1/hardware"),
@@ -229,13 +229,8 @@ fn sdcpp_operation_error(context: &str, message: String) -> Value {
 }
 
 async fn load_sdcpp_catalog(api: &Daemon) -> Result<(Value, Value)> {
-    let catalog = get(api, sdcpp::CATALOG).await?;
+    let bundles = Value::Array(api.list(sdcpp::CATALOG).await?);
     let hardware = get(api, "/api/v1/hardware").await.unwrap_or(Value::Null);
-    let bundles = catalog["data"]
-        .as_array()
-        .cloned()
-        .map(Value::Array)
-        .unwrap_or_else(|| json!([]));
     Ok((bundles, hardware))
 }
 

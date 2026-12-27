@@ -8,7 +8,7 @@ import type { InstalledModel } from './models.ts';
 /** What Chat needs to produce a reply. A paired host and this device both provide it. */
 export type ChatEngine = {
   loadedModel?(): Promise<string | null>;
-  models(): Promise<Model[]>;
+  models(refresh?: boolean): Promise<Model[]>;
   /** Load the model so the first reply does not wait for it. */
   /** A host says through `onWaiting` when the load is held behind another user's request. */
   prepare(modelId: string, signal?: AbortSignal, onWaiting?: (waiting: boolean) => void, interrupt?: boolean): Promise<unknown>;
@@ -24,7 +24,7 @@ export type ChatEngine = {
 /** The engine plus where its conversations are kept: the host, or this device. */
 export type ChatBackend = ChatEngine & {
   /** Newest first. With a query: those whose title or messages contain it. */
-  conversations(query?: string): Promise<Conversation[]>;
+  conversations(query?: string, signal?: AbortSignal): Promise<Conversation[]>;
   suggestTitle?(chat: Conversation, model: string, prompt: string, answer: string): Promise<Conversation | undefined>;
   renameConversation(id: string, title: string): Promise<Conversation>;
   deleteConversation(id: string): Promise<void>;

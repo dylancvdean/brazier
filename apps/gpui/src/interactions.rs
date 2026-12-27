@@ -159,7 +159,7 @@ async fn reopening_a_streaming_conversation_selects_it_again(cx: &mut TestAppCon
 
             v.start(Job::Open(id.into()));
             assert!(matches!(requests.try_recv(), Ok(Job::Open(chat)) if chat == id));
-            v.receive(Event::Thread(id.into(), vec![]), w, cx);
+            v.receive(Event::SelectedThread(id.into(), vec![]), w, cx);
             assert_eq!(v.chat, id);
             v.receive(Event::Watching(id.into(), true), w, cx);
             assert!(v.watching);
@@ -278,11 +278,20 @@ async fn a_zot_reply_is_cached_in_chat_mode_without_marking_it_read(cx: &mut Tes
                 cx,
             );
             v.page = Page::Chat;
-            assert!(!v.zot_detail_loaded("primary", messages.clone(), vec![]));
+            use crate::domains::agents::requests::{ZotDetail, ZotPage};
+            let detail = ZotDetail {
+                messages: ZotPage {
+                    data: messages.clone(),
+                    ..Default::default()
+                },
+                activity: Ok(ZotPage::default()),
+            };
+            assert!(v.zot_apply_result("primary", Ok(detail)));
+            assert!(!v.zot_chat_visible("primary"));
             assert_eq!(v.zots.messages, messages);
             v.receive(Event::Panel(Page::Zots, overview, String::new()), w, cx);
             assert_eq!(v.zots.messages, messages);
-            assert!(v.zot_detail_loaded("primary", messages, vec![]));
+            assert!(v.zot_chat_visible("primary"));
         });
     })
     .await;
@@ -809,8 +818,12 @@ async fn sidebar_search_shows_snippets_and_rename_export_delete_actions(cx: &mut
                 json!({"id":"one","title":"First chat"}),
                 json!({"id":"two","title":"Second chat"}),
             ];
+            v.search
+                .update(cx, |search, cx| search.set_value("needle", w, cx));
+            v.last_search_query = "needle".into();
             v.receive(
                 Event::Matches(
+                    v.search_request,
                     "needle".into(),
                     vec![json!({
                         "id":"two",
@@ -821,9 +834,6 @@ async fn sidebar_search_shows_snippets_and_rename_export_delete_actions(cx: &mut
                 w,
                 cx,
             );
-            v.search
-                .update(cx, |search, cx| search.set_value("needle", w, cx));
-            v.last_search_query = "needle".into();
             cx.notify();
         });
         w.render_frame(cx);
@@ -831,6 +841,20 @@ async fn sidebar_search_shows_snippets_and_rename_export_delete_actions(cx: &mut
         assert!(w.try_find(("chat-rename", 0usize)).is_some());
         assert!(w.try_find(("chat-export", 0usize)).is_some());
         assert!(w.try_find(("chat-del", 0usize)).is_some());
+        w.click(("chat-snippet", 0usize), cx);
+        assert!(matches!(requests.try_recv(), Ok(Job::Open(id)) if id == "two"));
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::SelectedThread("two".into(), vec![
+                    json!({"id":"root","role":"user","content":"Q"}),
+                    json!({"id":"m1","role":"assistant","parent_id":"root","content":"the needle is here"}),
+                    json!({"id":"m2","role":"assistant","parent_id":"root","content":"Other branch"}),
+                ]),
+                w, cx,
+            );
+            assert_eq!(v.leaf.as_deref(), Some("m1"));
+        });
+        w.render_frame(cx);
         w.click(("chat-export", 0usize), cx);
         assert!(matches!(
             requests.try_recv(),
@@ -2420,9 +2444,9 @@ async fn stopped_turn_waits_for_ack_and_late_events_cannot_clear_its_successor(
             let Ok(Job::Turn(old, _)) = requests.try_recv() else {
                 panic!("first turn")
             };
-            v.stop_response();
+            v.stop_response(w, cx);
             v.start(send());
-            v.stop_response();
+            v.stop_response(w, cx);
             assert!(v.streaming && v.stopping);
             assert!(matches!(requests.try_recv(), Ok(Job::StopTurn(id)) if id == old));
             assert!(requests.try_recv().is_err());
@@ -2778,13 +2802,13 @@ async fn chat_voice_only_starts_from_an_empty_first_turn(cx: &mut TestAppContext
         view.update(cx, |v, cx| {
             v.modes = json!({"voice": true});
             v.models = vec![compatible_voice_model_fixture()];
-            v.messages = vec![json!({"role":"user","content":"Earlier"})];
+            *v.messages.edit() = vec![json!({"role":"user","content":"Earlier"})];
             cx.notify();
         });
         w.render_frame(cx);
         assert!(w.try_find("chat-voice").is_none());
         view.update(cx, |v, cx| {
-            v.messages.clear();
+            v.messages.edit().clear();
             v.modes = json!({"voice": false});
             cx.notify();
         });
@@ -3346,6 +3370,38 @@ async fn prepared_remote_model_survives_a_local_residency_poll(cx: &mut TestAppC
             assert_eq!(v.picker_model(), "remote-model");
             v.receive(Event::ModelResidency(json!({"model_id": null})), w, cx);
             assert_eq!(v.picker_model(), "");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn chat_shows_the_send_destination_before_loading_and_explicit_refresh_rescans(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.model = "remote:work/demo".into();
+            v.models = vec![json!({"id":v.model, "engine":"remote"})];
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("picker").label(), Some("Remote · work/demo"));
+        view.update(cx, |v, cx| {
+            assert_eq!(v.loaded_picker_model(), "");
+            v.execute(&Entry::Refresh, w, cx);
+            assert!(matches!(
+                requests.try_recv(),
+                Ok(Job::RescanModels {
+                    reload_panel: false
+                })
+            ));
+            v.page = Page::Models;
+            v.execute(&Entry::Refresh, w, cx);
+            assert!(matches!(
+                requests.try_recv(),
+                Ok(Job::RescanModels { reload_panel: true })
+            ));
         });
     })
     .await;
@@ -3947,6 +4003,7 @@ async fn agent_run_coordination_tracks_task_and_approval_alongside_chat(cx: &mut
         view.update(cx, |v, cx| {
             v.receive(
                 Event::AgentSent(
+                    "task-session".into(),
                     "agent task".into(),
                     json!({"id": "run-1", "sessionId": "task-session"}),
                 ),
@@ -6710,7 +6767,7 @@ async fn agent_can_choose_remote_inference_on_this_computer(cx: &mut TestAppCont
             v.fields
                 .agent
                 .update(cx, |field, cx| field.set_value("Read the project", w, cx));
-            v.submit_agent(cx);
+            v.submit_agent(w, cx);
         });
         assert!(
             matches!(requests.try_recv(), Ok(Job::Work(Command::CreateAgent(id,..))) if id == model)
@@ -7072,6 +7129,1386 @@ async fn computer_control_page_keeps_computer_sessions_sidebar(cx: &mut TestAppC
         assert!(w.try_find("add-computer").is_some());
         assert!(w.try_find(("history-item", 0usize)).is_some());
         assert!(w.try_find("zot-new").is_none());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn unsent_chat_and_attachment_survive_navigation_but_private_drafts_do_not(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("note.txt");
+    std::fs::write(&file, b"note").unwrap();
+    in_workspace(cx, |view, _, w, cx| {
+        w.input("unsent", cx);
+        view.update(cx, |v, cx| {
+            v.attach_paths([file.clone()], cx);
+            v.receive(Event::Thread("other".into(), vec![]), w, cx);
+            assert!(!v.options.has_attachments());
+            v.sidebar_overlay_open = true;
+            v.new_chat(false, w, cx);
+            assert!(!v.sidebar_overlay_open);
+            assert_eq!(v.draft.read(cx).value().as_ref(), "unsent");
+            assert_eq!(v.options.files, vec![file.clone()]);
+            assert_eq!(v.attached_file_sizes.get(&file), Some(&4));
+            v.new_chat(true, w, cx);
+            assert!(v.draft.read(cx).value().is_empty());
+            assert!(!v.options.has_attachments());
+        });
+        w.input("private text", cx);
+        view.update(cx, |v, cx| v.new_chat(false, w, cx));
+        w.render_frame(cx);
+        w.click("discard", cx);
+        let v = view.read(cx);
+        assert!(!v.options.private);
+        assert_eq!(v.draft.read(cx).value().as_ref(), "unsent");
+        assert_eq!(v.options.files, vec![file.clone()]);
+        assert!(v.drafts.is_empty());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn retry_after_save_regenerates_once_and_keeps_the_next_draft(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        start_chat_turn(view, requests, w, cx, "thread", "repeat");
+        w.input("repeat", cx);
+        view.update(cx, |v, cx| {
+            v.receive(Event::Saved("u1".into()), w, cx);
+            v.receive(Event::StreamThread("thread".into(), vec![json!({"id":"u1","role":"user","content":"repeat"})]), w, cx);
+            v.receive(Event::StreamFinished("thread".into(), Err(anyhow::anyhow!("engine stopped"))), w, cx);
+            assert!(v.failed_send.is_none());
+            assert!(v.failed_regenerate.is_some());
+            assert!(v.notice.is_empty() && v.status.is_empty());
+            assert!(v.send_error.as_deref().unwrap().contains("engine stopped"));
+            assert_eq!(v.messages.len(), 1);
+            v.model = "replacement".into();
+            v.options.files.push("next-draft.txt".into());
+            assert_eq!(v.draft.read(cx).value().as_ref(), "repeat");
+        });
+        w.render_frame(cx);
+        w.click("retry-send", cx);
+        assert!(matches!(requests.try_recv(), Ok(Job::Turn(_, job))
+            if matches!(&*job, Job::Regenerate { history, model, options, .. }
+                if history.len() == 1 && history[0]["id"] == "u1" && model == "replacement" && !options.has_attachments())));
+        assert_eq!(view.read(cx).draft.read(cx).value().as_ref(), "repeat");
+        assert!(view.read(cx).options.has_attachments());
+    }).await;
+}
+
+#[gpui_kit::test]
+async fn retry_before_save_never_submits_a_different_draft(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        start_chat_turn(view, requests, w, cx, "thread", "first");
+        w.input("not ready to send", cx);
+        view.update(cx, |v, cx| {
+            v.receive(Event::StreamFinished("thread".into(), Err(anyhow::anyhow!("offline"))), w, cx);
+            assert!(v.messages.is_empty());
+        });
+        w.render_frame(cx);
+        w.click("retry-send", cx);
+        assert!(matches!(requests.try_recv(), Ok(Job::Turn(_, job))
+            if matches!(&*job, Job::Send { prompt, history, .. } if prompt == "first" && history.is_empty())));
+        assert_eq!(view.read(cx).draft.read(cx).value().as_ref(), "not ready to send");
+    }).await;
+}
+
+#[gpui_kit::test]
+async fn sidebar_search_is_scoped_and_escape_returns_to_composer(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.new_chat(true, w, cx);
+            v.draft.update(cx, |s, cx| s.set_value("private", w, cx));
+            v.draft_nonempty = true;
+            v.execute(&Entry::Search, w, cx);
+        });
+        w.render_frame(cx);
+        assert!(view.read(cx).search.read(cx).focus_handle(cx).is_focused(w));
+        w.input("new", cx);
+        assert_eq!(view.read(cx).search.read(cx).value().as_ref(), "new");
+        w.press("enter", cx);
+        let Ok(Job::Search(request, q)) = requests.try_recv() else {
+            panic!("expected message search")
+        };
+        assert_eq!(q, "new");
+        view.update(cx, |v, cx| {
+            assert!(v.after_discard.is_none());
+            assert!(v.options.private);
+            let stale = request.wrapping_sub(1);
+            v.receive(
+                Event::OperationFinished(
+                    v.connection_generation,
+                    1,
+                    crate::session::JobKind::Search,
+                    stale.to_string(),
+                    Err(anyhow::anyhow!("old")),
+                ),
+                w,
+                cx,
+            );
+            assert!(v.searching);
+            assert!(v.search_error.is_none());
+            v.receive(
+                Event::Matches(request, q, vec![json!({"id":"fresh"})]),
+                w,
+                cx,
+            );
+            v.receive(Event::Matches(stale, "new".into(), vec![]), w, cx);
+            assert_eq!(v.matches.as_ref().unwrap().1[0]["id"], "fresh");
+        });
+        w.press("escape", cx);
+        let v = view.read(cx);
+        assert!(v.search.read(cx).value().is_empty());
+        assert!(v.draft.read(cx).focus_handle(cx).is_focused(w));
+        assert_eq!(v.draft.read(cx).value().as_ref(), "private");
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn empty_chat_links_to_downloads_and_respects_host_permissions(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.models_loaded = true;
+            v.session = json!({"access":{"can_manage":false}});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("setup").is_none());
+        assert!(w.try_find("browse-models").is_none());
+        assert!(w.try_find("open-connections").is_some());
+        view.update(cx, |v, cx| {
+            v.session = json!({"access":{"can_manage":true}});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("browse-models", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Visit(Page::Discover)))
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn enter_queues_after_the_saved_answer_and_undo_restores_text(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        start_chat_turn(view, requests, w, cx, "", "First");
+        view.update(cx, |v, cx| {
+            v.receive(Event::Ready, w, cx);
+            v.draft.read(cx).focus_handle(cx).focus(w, cx);
+        });
+        w.input("Second", cx);
+        w.press("enter", cx);
+        assert!(requests.try_recv().is_err());
+        assert_eq!(view.read(cx).queued_follow_up(), Some("Second"));
+        w.render_frame(cx);
+        w.click("unqueue-follow-up", cx);
+        assert!(view.read(cx).queued_follow_up().is_none());
+        assert_eq!(view.read(cx).draft.read(cx).value().as_ref(), "Second");
+        w.press("enter", cx);
+        view.update(cx, |v, cx| {
+            v.receive(Event::Created("saved".into(), "First".into()), w, cx);
+            v.receive(Event::Saved("u".into()), w, cx);
+            v.receive(Event::StreamThread("saved".into(), vec![
+                json!({"id":"u", "role":"user", "content":"First"}),
+                json!({"id":"a", "role":"assistant", "content":"Answer", "parent_id":"u"})
+            ]), w, cx);
+            assert_eq!(v.queued_follow_up(), Some("Second"));
+            v.receive(Event::StreamFinished("saved".into(), Ok(())), w, cx);
+            assert_eq!(v.turn_coordinator_key.as_deref(), Some("saved"));
+            assert!(v.queued_follow_up().is_none());
+            assert_eq!(v.messages.last().unwrap()["parent_id"], "a");
+        });
+        assert!(matches!(requests.try_recv(), Ok(Job::Turn(_, job))
+            if matches!(&*job, Job::Send { history, chat, prompt, .. }
+                if chat == "saved" && prompt == "Second" && history.len() == 2 && history[1]["id"] == "a")));
+        assert!(requests.try_recv().is_err());
+    }).await;
+}
+
+#[gpui_kit::test]
+async fn stopping_or_switching_chats_never_dispatches_a_queued_follow_up(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let active = start_chat_turn(view, requests, w, cx, "one", "First");
+        view.update(cx, |v, cx| {
+            v.draft.update(cx, |s, cx| s.set_value("Follow up", w, cx));
+            v.send(w, cx);
+            v.stop_response(w, cx);
+            assert_eq!(v.draft.read(cx).value().as_ref(), "Follow up");
+            assert!(matches!(requests.try_recv(), Ok(Job::StopTurn(id)) if id == active));
+            v.receive(Event::StreamFinished("one".into(), Ok(())), w, cx);
+            assert!(requests.try_recv().is_err());
+        });
+        start_chat_turn(view, requests, w, cx, "two", "First");
+        view.update(cx, |v, cx| {
+            v.draft
+                .update(cx, |s, cx| s.set_value("Do not send elsewhere", w, cx));
+            v.send(w, cx);
+            v.receive(Event::Thread("three".into(), vec![]), w, cx);
+            v.receive(Event::StreamFinished("two".into(), Ok(())), w, cx);
+            assert!(v.draft.read(cx).value().is_empty());
+            assert!(requests.try_recv().is_err());
+            v.receive(Event::Thread("two".into(), vec![]), w, cx);
+            assert_eq!(v.draft.read(cx).value().as_ref(), "Do not send elsewhere");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn latest_chat_selection_wins_and_navigation_cancels_an_open(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.start(Job::Open("first".into()));
+            v.start(Job::Open("second".into()));
+            assert!(matches!(requests.try_recv(), Ok(Job::Open(id)) if id == "first"));
+            assert!(matches!(requests.try_recv(), Ok(Job::Open(id)) if id == "second"));
+            v.receive(Event::SelectedThread("second".into(), vec![]), w, cx);
+            v.receive(Event::SelectedThread("first".into(), vec![]), w, cx);
+            assert_eq!(v.chat, "second");
+            v.start(Job::Open("third".into()));
+            v.new_chat(false, w, cx);
+            v.receive(Event::SelectedThread("third".into(), vec![]), w, cx);
+            assert!(v.chat.is_empty());
+            assert!(v.opening_chat.is_none());
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn shortcuts_survive_removal_of_the_focused_editor(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        w.render_frame(cx);
+        assert!(view.read(cx).draft.read(cx).focus_handle(cx).is_focused(w));
+        view.update(cx, |v, cx| {
+            v.page = Page::Discover;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.render_frame(cx);
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-k"
+            } else {
+                "ctrl-k"
+            },
+            cx,
+        );
+        assert!(view.read(cx).picker == Some(Picker::Commands));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn a_background_reply_updates_chat_without_leaving_the_current_page(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        start_chat_turn(view, requests, w, cx, "", "Question");
+        view.update(cx, |v, cx| {
+            v.page = Page::Discover;
+            v.receive(Event::Created("new".into(), "Question".into()), w, cx);
+            v.receive(Event::Saved("u".into()), w, cx);
+            v.receive(
+                Event::StreamThread(
+                    "new".into(),
+                    vec![
+                        json!({"id":"u", "role":"user", "content":"Question"}),
+                        json!({"id":"a", "role":"assistant", "parent_id":"u", "content":"Answer"}),
+                    ],
+                ),
+                w,
+                cx,
+            );
+            v.receive(Event::StreamFinished("new".into(), Ok(())), w, cx);
+            assert!(v.page == Page::Discover);
+            v.navigate(Page::Chat);
+            assert_eq!(v.chat, "new");
+            assert_eq!(v.messages[1]["content"], "Answer");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn background_save_failure_restores_the_prompt_only_in_its_chat(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        start_chat_turn(view, requests, w, cx, "", "Remember this");
+        view.update(cx, |v, cx| {
+            v.receive(Event::Thread("other".into(), vec![]), w, cx);
+            v.draft
+                .update(cx, |d, cx| d.set_value("Other draft", w, cx));
+            v.receive(Event::Created("original".into(), "Title".into()), w, cx);
+            v.receive(
+                Event::StreamFinished("original".into(), Err(anyhow::anyhow!("offline"))),
+                w,
+                cx,
+            );
+            assert_eq!(v.draft.read(cx).value().as_ref(), "Other draft");
+            assert!(v.failed_send.is_none());
+            v.receive(Event::Thread("original".into(), vec![]), w, cx);
+            assert_eq!(v.draft.read(cx).value().as_ref(), "Remember this");
+            v.receive(Event::Thread("other".into(), vec![]), w, cx);
+            assert_eq!(v.draft.read(cx).value().as_ref(), "Other draft");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn deleting_a_chat_drops_pending_and_queued_messages(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let active = start_chat_turn(view, requests, w, cx, "", "First");
+        view.update(cx, |v, cx| {
+            v.draft.update(cx, |d, cx| d.set_value("Second", w, cx));
+            v.send(w, cx);
+            v.receive(Event::Created("deleted".into(), "First".into()), w, cx);
+            v.receive(Event::Removed("deleted".into()), w, cx);
+            assert!(matches!(requests.try_recv(), Ok(Job::StopTurn(id)) if id == active));
+            v.receive(
+                Event::StreamFinished("deleted".into(), Err(anyhow::anyhow!("removed"))),
+                w,
+                cx,
+            );
+            assert!(requests.try_recv().is_err());
+            assert!(v.pending_send.is_none());
+            assert!(v.pending_chat_jobs.is_empty());
+            assert!(v.drafts.is_empty());
+            assert!(v.draft.read(cx).value().is_empty());
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn modified_enter_interrupts_a_ready_reply_and_sends_the_new_draft(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let active = start_chat_turn(view, requests, w, cx, "active", "First");
+        view.update(cx, |v, cx| {
+            v.receive(Event::Ready, w, cx);
+            v.draft.read(cx).focus_handle(cx).focus(w, cx);
+        });
+        w.input("Correction", cx);
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            },
+            cx,
+        );
+        assert!(matches!(requests.try_recv(), Ok(Job::StopTurn(id)) if id == active));
+        view.update(cx, |v, cx| {
+            v.receive(Event::StreamFinished("active".into(), Ok(())), w, cx);
+        });
+        assert!(matches!(requests.try_recv(), Ok(Job::Turn(_, job))
+            if matches!(&*job, Job::Send { prompt, .. } if prompt == "Correction")));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn long_history_renders_the_visible_rows_and_keeps_its_scroll_anchor(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, _, w, cx| {
+        let messages = (0..200)
+            .map(|i| {
+                json!({"id":i.to_string(), "parent_id": (i>0).then(|| (i-1).to_string()),
+                "role": if i % 2 == 0 { "user" } else { "assistant" },
+                "content": format!("An example message **{i}** with `inline code` and some text.")})
+            })
+            .collect();
+        view.update(cx, |v, cx| {
+            v.receive(Event::Thread("long".into(), messages), w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).scroll.item_count(), 200);
+        assert!(view.read(cx).scroll.is_following_tail());
+        assert!(w.try_find(("copy", 199usize)).is_some());
+        assert!(w.try_find(("copy", 0usize)).is_none());
+        view.update(cx, |v, cx| {
+            v.scroll.scroll_to(gpui_kit::ListOffset {
+                item_ix: 44,
+                offset_in_item: gpui_kit::px(0.),
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("copy", 44usize)).is_some());
+        assert!(w.try_find(("copy", 199usize)).is_none());
+        assert!(w.try_find("jump-bottom").is_some());
+        view.update(cx, |v, cx| {
+            v.streaming = true;
+            v.streaming_chat = v.chat.clone();
+            v.streaming_revision = v.chat_revision;
+            v.receive(Event::Delta("A long answer. ".repeat(300)), w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).scroll.logical_scroll_top().item_ix, 44);
+        w.click("jump-bottom", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).scroll.is_following_tail());
+        assert!(w.try_find("jump-bottom").is_none());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn agent_drafts_survive_navigation_and_both_stages_of_failed_submission(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("photo.png");
+    std::fs::write(&image, TINY_PNG).unwrap();
+    let audio = dir.path().join("notes.wav");
+    std::fs::write(&audio, b"RIFF").unwrap();
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agents;
+            v.model = "test".into();
+            v.fields.agent.update(cx, |s, cx| s.set_value("Explore", w, cx));
+            v.attach_agent_paths([image, audio.clone()], cx);
+            v.send_agent_input(false, w, cx);
+            assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::CreateAgent(_,prompt,_,_,images))) if prompt == "Explore" && images.len()==1));
+            assert!(v.agent_images.is_empty() && v.fields.agent.read(cx).value().is_empty());
+            v.receive(Event::OperationFinished(v.connection_generation,1,crate::session::JobKind::Agent,
+                "agent-create".into(),Err(anyhow::anyhow!("workspace unavailable"))),w,cx);
+            assert_eq!(v.fields.agent.read(cx).value().as_ref(), "Explore");
+            assert_eq!(v.agent_images.len(), 1);
+            assert_eq!(v.agent_audio.as_slice(), std::slice::from_ref(&audio));
+
+            v.send_agent_input(false, w, cx);
+            assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::CreateAgent(..)))));
+            v.receive(Event::AgentCreated("one".into()), w, cx);
+            assert!(v.page == Page::Agent("one".into()));
+            v.receive(Event::AgentRunPanel("one".into(),json!({"session":{"id":"one"},"runs":[],"data":[]}),"First run failed".into()), w, cx);
+            v.receive(Event::OperationFinished(v.connection_generation,2,crate::session::JobKind::Agent,
+                "agent-create".into(),Ok(())),w,cx);
+            assert_eq!(v.fields.agent.read(cx).value().as_ref(), "Explore");
+            assert_eq!(v.agent_images.len(), 1);
+
+            v.receive(Event::Panel(Page::Agent("two".into()), json!({"session":{"id":"two"}}), String::new()), w, cx);
+            assert!(v.fields.agent.read(cx).value().is_empty());
+            assert!(v.agent_images.is_empty() && v.agent_audio.is_empty());
+            v.fields.agent.update(cx, |s, cx| s.set_value("Other", w, cx));
+            v.receive(Event::Panel(Page::Agent("one".into()), json!({"session":{"id":"one"}}), String::new()), w, cx);
+            assert_eq!(v.fields.agent.read(cx).value().as_ref(), "Explore");
+            assert_eq!(v.agent_images.len(), 1);
+            assert_eq!(v.agent_audio, [audio]);
+        });
+    }).await;
+}
+
+#[gpui_kit::test]
+async fn late_agent_run_cannot_switch_tasks_or_erase_an_identical_new_draft(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            let open = |id: &str| {
+                Event::Panel(
+                    Page::Agent(id.into()),
+                    json!({"session":{"id":id},"runs":[],"data":[]}),
+                    String::new(),
+                )
+            };
+            v.receive(open("one"), w, cx);
+            v.fields
+                .agent
+                .update(cx, |s, cx| s.set_value("Continue", w, cx));
+            v.send_agent_input(false, w, cx);
+            assert!(
+                matches!(requests.try_recv(), Ok(Job::Work(Command::Run(id,_,_))) if id == "one")
+            );
+            v.receive(open("two"), w, cx);
+            v.fields
+                .agent
+                .update(cx, |s, cx| s.set_value("Continue", w, cx));
+            v.receive(
+                Event::AgentSent(
+                    "one".into(),
+                    "Continue".into(),
+                    json!({"id":"run","sessionId":"one"}),
+                ),
+                w,
+                cx,
+            );
+            v.receive(
+                Event::AgentRunPanel("one".into(), json!({"session":{"id":"one"}}), String::new()),
+                w,
+                cx,
+            );
+            v.receive(
+                Event::OperationFinished(
+                    v.connection_generation,
+                    3,
+                    crate::session::JobKind::Agent,
+                    "agent-run:one".into(),
+                    Ok(()),
+                ),
+                w,
+                cx,
+            );
+            assert!(v.page == Page::Agent("two".into()));
+            assert_eq!(v.panel["session"]["id"], "two");
+            assert_eq!(v.panel["runs"], json!([]));
+            assert_eq!(v.panel["data"], json!([]));
+            assert_eq!(v.fields.agent.read(cx).value().as_ref(), "Continue");
+            v.receive(open("one"), w, cx);
+            assert!(v.fields.agent.read(cx).value().is_empty());
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn long_sidebar_only_renders_visible_chats(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.chats = (0..400)
+                .map(|i| {
+                    json!({"id":format!("c{i}"),"title":format!("Conversation {i}"),
+                    "updated_at":"2026-01-14 13:45:56"})
+                })
+                .collect();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).history_scroll.item_count(), 400);
+        assert!(w.try_find(("chat", 0usize)).is_some());
+        assert!(w.try_find(("chat", 399usize)).is_none());
+        view.update(cx, |v, cx| {
+            v.history_scroll.scroll_to_end();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("chat", 0usize)).is_none());
+        assert!(w.try_find(("chat", 399usize)).is_some());
+        w.click(("chat", 399usize), cx);
+        assert!(matches!(requests.try_recv(), Ok(Job::Open(id)) if id == "c399"));
+        view.update(cx, |v, cx| {
+            v.search
+                .update(cx, |input, cx| input.set_value("conversation 123", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).history_scroll.item_count(), 1);
+        w.click(("chat", 0usize), cx);
+        assert!(matches!(requests.try_recv(), Ok(Job::Open(id)) if id == "c123"));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn saved_chat_appears_immediately_and_keeps_its_live_reply_across_navigation(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        start_chat_turn(view, requests, w, cx, "", "Question");
+        let history = vec![json!({"id":"u", "role":"user","content":"Question"})];
+        view.update(cx, |v, cx| {
+            v.receive(Event::Created("running".into(), "Question".into()), w, cx);
+            v.receive(Event::Saved("u".into()), w, cx);
+            v.receive(
+                Event::StreamThread("running".into(), history.clone()),
+                w,
+                cx,
+            );
+            v.receive(Event::Delta("Before ".into()), w, cx);
+            assert_eq!(v.chats[0]["id"], "running");
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click(("chat", 0usize), cx);
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |v, cx| {
+            assert_eq!(v.reply, "Before ");
+            v.receive(Event::Thread("other".into(), vec![]), w, cx);
+            v.status = "Other status".into();
+            v.receive(Event::Delta("and ".into()), w, cx);
+            v.receive(Event::Stats(json!({"completion_tokens":2})), w, cx);
+            assert_eq!(v.status, "Other status");
+            assert!(v.stats.is_empty());
+            assert!(!v.streaming_this_chat());
+            v.new_chat(true, w, cx);
+            assert!(!v.incognito_has_content(cx));
+            v.new_chat(false, w, cx);
+            v.start(Job::Open("running".into()));
+            assert!(matches!(requests.try_recv(), Ok(Job::Open(id)) if id == "running"));
+            v.receive(Event::SelectedThread("running".into(), history), w, cx);
+            assert!(v.streaming_this_chat());
+            v.receive(Event::Delta("after".into()), w, cx);
+            assert_eq!(v.reply, "Before and after");
+            v.receive(Event::StreamFinished("running".into(), Ok(())), w, cx);
+            assert!(v.reply.is_empty());
+            assert!(v.live_segments.is_empty());
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn follow_up_controls_are_scoped_to_the_visible_stream(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        start_chat_turn(view, requests, w, cx, "active", "Question");
+        view.update(cx, |v, cx| {
+            v.receive(Event::Thread("other".into(), vec![]), w, cx);
+            v.receive(Event::Watching("other".into(), true), w, cx);
+            v.stop_response(w, cx);
+            assert!(matches!(requests.try_recv(), Ok(Job::Cancel(id)) if id == "other"));
+            assert!(!v.stopping);
+            v.receive(Event::Watching("other".into(), false), w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("view-active-chat", cx);
+        assert!(matches!(requests.try_recv(), Ok(Job::Open(id)) if id == "active"));
+        view.update(cx, |v, cx| {
+            v.receive(Event::SelectedThread("active".into(), vec![]), w, cx);
+            v.receive(Event::Watching("active".into(), true), w, cx);
+            v.draft.read(cx).focus_handle(cx).focus(w, cx);
+        });
+        w.input("Next", cx);
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            },
+            cx,
+        );
+        assert!(view.read(cx).queued_follow_up().is_none());
+        assert_eq!(view.read(cx).draft.read(cx).value().as_ref(), "Next");
+        w.render_frame(cx);
+        assert!(w.try_find("view-active-chat").is_none());
+        w.click("queue-chat", cx);
+        assert_eq!(view.read(cx).queued_follow_up(), Some("Next"));
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn generation_setup_hides_missing_defaults_and_respects_host_permissions(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Generate;
+            v.panel = json!({"models":[],"runtime":{}});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("default-media").is_none());
+        assert!(w.try_find("generate-recommended").is_some());
+        view.update(cx, |v, cx| {
+            v.session = json!({"access":{"can_manage":false}});
+            v.fields.generate.update(cx, |field, cx| {
+                field.set_value("new draft", w, cx);
+                field.focus(w, cx);
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("generate-discover").is_none());
+        assert!(w.try_find("generate-recommended").is_none());
+        w.press("enter", cx);
+        assert!(requests.try_recv().is_err());
+        assert_eq!(
+            view.read(cx).fields.generate.read(cx).value().as_ref(),
+            "new draft"
+        );
+        view.update(cx, |v, cx| {
+            v.panel = json!({"models":[{"id":"sdcpp-image:installed","operations":["image"]}],
+                "runtime":{"default_image_gen_model":"sdcpp-image:installed"}});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("default-media").is_some());
+        w.press("enter", cx);
+        assert!(
+            matches!(requests.try_recv(), Ok(Job::Controlled(Command::Generate(_,model,body,_),_))
+            if model == "sdcpp-image:installed" && body["prompt"] == "new draft")
+        );
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn generation_retry_never_reuses_an_unrelated_prompt_or_invents_a_seed(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Generate;
+            v.panel = json!({"data":[]});
+            v.fields.generate.update(cx, |field, cx| field.set_value("an old prompt",w,cx));
+            v.submit_generation(cx);
+            v.execute(&Entry::New,w,cx);
+            assert_eq!(v.fields.generate.read(cx).value().as_ref(),"an old prompt");
+            v.receive(Event::OperationFinished(0,1,crate::session::JobKind::Generate,
+                "generate:image".into(),Err(anyhow::anyhow!("unavailable"))), w,cx);
+            cx.notify();
+        });
+        assert!(matches!(requests.try_recv(),Ok(Job::Controlled(Command::Generate(_,_,body,_),_)) if body["seed"].is_null()));
+        w.render_frame(cx);
+        assert!(w.try_find("retry-generation").is_some());
+        assert!(w.try_find("retry-generation-seed").is_none());
+        view.update(cx, |v, cx| {
+            v.fields.generate.update(cx, |field, cx| field.set_value("",w,cx));
+            v.submit_generation(cx);
+            assert!(v.generation.error.is_some());
+            assert!(v.generation.last_request.is_none());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("retry-generation").is_none());
+        view.update(cx, |v,cx| {
+            v.generation.history_id = Some("old".into());
+            v.generation.field("negative_prompt").update(cx, |field,cx| field.set_value("old detail", w,cx));
+            v.execute(&Entry::New,w,cx);
+            assert!(v.generation.history_id.is_none());
+            assert!(v.generation.field("negative_prompt").read(cx).value().is_empty());
+            assert!(v.generation.error.is_none());
+        });
+        assert!(requests.try_recv().is_err());
+    }).await;
+}
+
+#[gpui_kit::test]
+async fn workspace_commands_stop_the_visible_job_before_a_background_chat(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let chat = start_chat_turn(view, requests, w, cx, "running", "Question");
+        view.update(cx, |v, cx| {
+            v.page = Page::Generate;
+            v.panel = json!({"data":[]});
+            v.fields
+                .generate
+                .update(cx, |field, cx| field.set_value("forest", w, cx));
+            v.submit_generation(cx);
+            v.show_picker(Picker::Commands, w, cx);
+            let entries = v.palette_entries(cx);
+            assert!(entries.iter().any(|row| row.label == "New Generation"));
+            assert!(entries.iter().any(|row| row.label == "Stop Generation"));
+            assert!(!entries.iter().any(|row| row.label == "New Chat"));
+            v.execute(&Entry::Stop, w, cx);
+            v.execute(&Entry::Stop, w, cx);
+            assert!(v.generation.stopping);
+            assert!(v.streaming && !v.stopping);
+        });
+        let Ok(Job::Controlled(Command::Generate(..), mut control)) = requests.try_recv() else {
+            panic!("missing generation")
+        };
+        assert!(matches!(control.try_recv(), Ok(Job::Stop)));
+        assert!(control.try_recv().is_err());
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("session".into());
+            v.panel = json!({"runs":[{"id":"run","status":"running"}]});
+            v.execute(&Entry::Stop, w, cx);
+            assert!(!v.stopping);
+            v.page = Page::Chat;
+            v.execute(&Entry::Stop, w, cx);
+            assert!(v.stopping);
+        });
+        assert!(matches!(requests.try_recv(),Ok(Job::StopTurn(id)) if id == chat));
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn generation_setup_prioritizes_the_requested_model_and_resets_for_chat(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let recommendations = || {
+            Event::Panel(
+                Page::Recommendations,
+                json!({
+                    "state": {},
+                    "categories": {
+                        "text": {"id":"chat", "files":[{}], "label":"Text"},
+                        "image": {"id":"still", "bundle_id":"pic", "label":"Image"},
+                        "video": {"id":"video", "bundle_id":"clip", "label":"Video"}
+                    }
+                }),
+                String::new(),
+            )
+        };
+        view.update(cx, |v, cx| {
+            v.page = Page::Generate;
+            v.panel = json!({"models":[],"runtime":{}});
+            cx.notify();
+        });
+        w.click("Video", cx);
+        w.click("generate-recommended", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Visit(Page::Recommendations)))
+        ));
+        for _ in 0..2 {
+            view.update(cx, |v, cx| v.receive(recommendations(), w, cx));
+            w.render_frame(cx);
+            assert!(w.find(("video", 0usize)).bounds().top() < w.find("text").bounds().top());
+        }
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.receive(recommendations(), w, cx);
+        });
+        w.render_frame(cx);
+        assert!(w.find("text").bounds().top() < w.find(("image", 0usize)).bounds().top());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn generation_download_models_opens_media_catalog_and_supersedes_text_search(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Generate;
+            v.panel = json!({"models":[],"runtime":{}});
+            v.manage.discover_request = 17;
+            v.manage.discover_loading = true;
+            v.manage.discover_results = json!({"data":[{"id":"chat"}]});
+            cx.notify();
+        });
+        w.click("generate-discover", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Visit(Page::Discover)))
+        ));
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::Panel(Page::Discover, json!({}), String::new()),
+                w,
+                cx,
+            );
+        });
+        let manage = &view.read(cx).manage;
+        assert_eq!(manage.setup_category, Some("image"));
+        assert_eq!(manage.discover_engine, "stable-diffusion.cpp");
+        assert_ne!(manage.discover_request, 17);
+        assert!(!manage.discover_loading);
+        assert!(manage.discover_results.is_null());
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::ModelManage(_)))
+        ));
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.models_loaded = true;
+            v.model.clear();
+            v.models.clear();
+            v.receive(
+                Event::Panel(Page::Discover, json!({}), String::new()),
+                w,
+                cx,
+            );
+        });
+        assert_eq!(view.read(cx).manage.setup_category, None);
+        assert_eq!(view.read(cx).manage.discover_engine, "llama.cpp");
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn narrow_media_catalog_keeps_refresh_in_view_and_variant_buttons_local(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{Bounds, WindowBounds, px, size};
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            Default::default(),
+            size(px(560.), px(980.)),
+        ))),
+        ..Default::default()
+    };
+    in_workspace_with_options(cx, options, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Discover;
+            v.manage.discover_engine = "stable-diffusion.cpp";
+            v.manage.setup_category = Some("video");
+            v.sdcpp.catalog_loading = true;
+            v.sdcpp.bundles = vec![json!({
+                "id":"sample", "label":"Video model", "modality":"video",
+                "components":[{"role":"Model","path":"small","variants":[
+                    {"label":"Small","path":"small"},{"label":"Full","path":"full"}
+                ]}]
+            })];
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let refresh = w.find("sdcpp-refresh").bounds();
+        assert!(
+            refresh.left() > px(0.) && refresh.right() <= px(536.),
+            "{refresh:?}"
+        );
+        w.click("sdcpp-variant-sample-0-0", cx);
+        assert!(view.read(cx).sdcpp.choices.is_empty());
+        w.click("sdcpp-variant-sample-0-1", cx);
+        assert_eq!(view.read(cx).sdcpp.choices["sample"][&0], "Full");
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn failed_edit_keeps_branch_context_and_cancel_restores_the_unrelated_draft(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.model = "model".into();
+            v.receive(
+                Event::Thread(
+                    "thread".into(),
+                    vec![
+                        json!({"id":"u","role":"user","content":"Original"}),
+                        json!({"id":"a","role":"assistant","content":"Answer","parent_id":"u"}),
+                    ],
+                ),
+                w,
+                cx,
+            );
+            v.draft
+                .update(cx, |d, cx| d.set_value("Unrelated draft", w, cx));
+            v.options.files.push("draft.txt".into());
+        });
+        w.click(("edit", 0usize), cx);
+        view.update(cx, |v, cx| {
+            v.draft.update(cx, |d, cx| d.set_value("Revised", w, cx));
+            v.send(w, cx);
+        });
+        assert!(matches!(requests.try_recv(), Ok(Job::Turn(_, job))
+            if matches!(&*job, Job::Send { prompt, branching: true, history, options, .. }
+                if prompt == "Revised" && history.is_empty() && !options.has_attachments())));
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::StreamFinished("thread".into(), Err(anyhow::anyhow!("offline"))),
+                w,
+                cx,
+            );
+            assert_eq!(v.edit_parent, Some(None));
+            assert_eq!(v.draft.read(cx).value().as_ref(), "Revised");
+            assert!(!v.options.has_attachments());
+            assert!(v.send_error.as_deref().unwrap().contains("offline"));
+            v.draft
+                .update(cx, |d, cx| d.set_value("Revised again", w, cx));
+            v.send(w, cx);
+            assert_eq!(v.draft.read(cx).value().as_ref(), "Unrelated draft");
+            v.draft
+                .update(cx, |d, cx| d.set_value("Newer draft", w, cx));
+            v.receive(
+                Event::StreamFinished("thread".into(), Err(anyhow::anyhow!("again"))),
+                w,
+                cx,
+            );
+            assert_eq!(v.draft.read(cx).value().as_ref(), "Revised again");
+        });
+        assert!(matches!(requests.try_recv(), Ok(Job::Turn(_, job))
+            if matches!(&*job, Job::Send { prompt, branching: true, history, options, .. }
+                if prompt == "Revised again" && history.is_empty() && !options.has_attachments())));
+        w.click("cancel-edit-message", cx);
+        assert!(view.read(cx).leaf.is_none());
+        assert!(view.read(cx).send_error.is_none());
+        assert_eq!(view.read(cx).draft.read(cx).value().as_ref(), "Newer draft");
+        assert!(view.read(cx).options.has_attachments());
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn keyboard_search_tracks_selection_across_preview_results_and_opens_the_match(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.chats = vec![
+                json!({"id":"a","title":"Travel notes"}),
+                json!({"id":"b","title":"Trip notes"}),
+                json!({"id":"c","title":"Map"}),
+            ];
+            v.execute(&Entry::Search, w, cx);
+        });
+        w.input("notes", cx);
+        w.press("enter", cx);
+        let Ok(Job::Search(request, query)) = requests.try_recv() else {
+            panic!("Expected a search before a result is selected");
+        };
+        w.press("down", cx);
+        assert_eq!(view.read(cx).selected_search_chat.as_deref(), Some("a"));
+        w.press("down", cx);
+        assert_eq!(view.read(cx).selected_search_chat.as_deref(), Some("b"));
+        view.update(cx, |v, cx| {
+            v.receive(Event::Matches(request, query, vec![
+                json!({"id":"b","title":"Trip notes","matches":[{"snippet":"notes"}]}),
+                json!({"id":"c","title":"Map","matches":[{"snippet":"extra notes","message_id":"m"}]}),
+            ]), w, cx);
+        });
+        w.press("down", cx);
+        assert_eq!(view.read(cx).selected_search_chat.as_deref(), Some("c"));
+        w.press("down", cx);
+        assert_eq!(view.read(cx).selected_search_chat.as_deref(), Some("a"));
+        w.press("up", cx);
+        w.press("enter", cx);
+        assert!(matches!(requests.try_recv(), Ok(Job::Open(id)) if id == "c"));
+        assert!(requests.try_recv().is_err());
+        assert!(view.read(cx).selected_search_chat.is_none());
+        assert!(view.read(cx).draft.read(cx).focus_handle(cx).is_focused(w));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn download_models_keeps_tokens_optional_and_resets_them_on_host_change(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Discover;
+            v.manage.discover_for_engine = "llama.cpp".into();
+            v.manage.discover_results = json!({"data":[{"id":"demo/Chat-GGUF"}]});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("hub-toggle", 0usize)).is_some());
+        assert!(w.try_find("save-hf-token").is_none());
+        w.click("toggle-hf-token", cx);
+        assert!(w.try_find("save-hf-token").is_some());
+        assert!(
+            view.read(cx)
+                .manage
+                .hf_token_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(w)
+        );
+        w.input("fake-token-for-test", cx);
+        w.press("enter", cx);
+        assert!(view.read(cx).manage.hf_token_error.is_some());
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |v, cx| {
+            v.receive(Event::Host(1, "Next host".into(), None, None), w, cx);
+            assert!(v.manage.hf_token_input.read(cx).value().is_empty());
+            assert!(!v.manage.hf_token_expanded);
+            assert!(v.manage.hf_token_error.is_none());
+            v.page = Page::Discover;
+            v.manage.hf_token_source = "stored".into();
+            cx.notify();
+        });
+        w.click("toggle-hf-token", cx);
+        assert!(w.try_find("clear-hf-token").is_some());
+        view.update(cx, |v, cx| {
+            v.manage.hf_token_source = "environment".into();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("clear-hf-token").is_none());
+        assert!(w.try_find("save-hf-token").is_none());
+        view.update(cx, |v, cx| {
+            v.manage.hf_token_source = "none".into();
+            v.session = json!({"access":{"can_manage":false}});
+            assert!(!v.can_manage());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("save-hf-token").is_none());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn host_deletions_forget_only_missing_chats_without_leaving_the_workspace(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.welcome.initialized = true;
+            v.chats = vec![
+                json!({"id":"keep"}),
+                json!({"id":"deleted"}),
+                json!({"id":"active"}),
+            ];
+            v.draft
+                .update(cx, |d, cx| d.set_value("Unsent new chat", w, cx));
+            for id in ["keep", "deleted", "active"] {
+                v.receive(Event::Thread(id.into(), vec![]), w, cx);
+                v.draft
+                    .update(cx, |d, cx| d.set_value(format!("Draft for {id}"), w, cx));
+            }
+            v.page = Page::Generate;
+            v.fields
+                .generate
+                .update(cx, |d, cx| d.set_value("Ocean cliffs", w, cx));
+            v.opening_chat = Some("keep".into());
+            v.receive(
+                Event::Library(
+                    vec![json!({"id":"keep"})],
+                    vec![],
+                    vec![],
+                    serde_json::Value::Null,
+                    v.preference_scope.clone(),
+                    crate::session::QueueClient::fixture(0, v.runtime.clone()),
+                ),
+                w,
+                cx,
+            );
+            assert!(v.page == Page::Generate);
+            assert_eq!(v.fields.generate.read(cx).value(), "Ocean cliffs");
+            assert_eq!(v.opening_chat.as_deref(), Some("keep"));
+            assert!(v.chat.is_empty());
+            assert_eq!(v.draft.read(cx).value(), "Unsent new chat");
+            assert_eq!(v.drafts.len(), 1);
+            assert_eq!(v.drafts["keep"].text, "Draft for keep");
+            v.receive(Event::SelectedThread("keep".into(), vec![]), w, cx);
+            assert_eq!(v.draft.read(cx).value(), "Draft for keep");
+            v.page = Page::Agents;
+            v.receive(Event::Removed("keep".into()), w, cx);
+            assert!(v.page == Page::Agents);
+            assert!(v.drafts.is_empty());
+            assert_eq!(v.draft.read(cx).value(), "Unsent new chat");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn a_slow_library_refresh_keeps_a_new_streaming_conversation_reachable(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        start_chat_turn(view, requests, w, cx, "", "New title");
+        view.update(cx, |v, cx| {
+            v.welcome.initialized = true;
+            v.receive(Event::Created("live".into(), "New title".into()), w, cx);
+            v.draft
+                .update(cx, |d, cx| d.set_value("Second prompt", w, cx));
+            v.receive(Event::Thread("older".into(), vec![]), w, cx);
+            v.receive(
+                Event::Library(
+                    vec![json!({"id":"older"})],
+                    vec![],
+                    vec![],
+                    serde_json::Value::Null,
+                    v.preference_scope.clone(),
+                    crate::session::QueueClient::fixture(0, v.runtime.clone()),
+                ),
+                w,
+                cx,
+            );
+            assert_eq!(v.chat, "older");
+            assert_eq!(v.chats[0]["id"], "live");
+            assert_eq!(v.drafts["live"].text, "Second prompt");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn large_catalog_only_renders_visible_results(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Discover;
+            v.manage.discover_for_engine = "llama.cpp".into();
+            let rows = (0..100)
+                .map(|i| {
+                    json!({
+                        "id":format!("publisher/Assistant-{i}-GGUF"),
+                        "downloads":i*123, "likes":i, "gated": i % 3 == 0,
+                        "estimated_memory_bytes": 2400000000u64,
+                        "tags":["gguf"], "preferred_quantizer":true,
+                        "capabilities":{"input_modalities":["text","image"]},
+                    })
+                })
+                .collect::<Vec<_>>();
+            v.manage.discover_results = json!({"data":rows});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("hub-toggle", 0usize)).is_some());
+        assert!(w.try_find(("hub-toggle", 99usize)).is_none());
+        assert_eq!(view.read(cx).manage.discover_scroll.item_count(), 101);
+        view.update(cx, |v, cx| {
+            v.manage.discover_scroll.scroll_to_end();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("hub-toggle", 0usize)).is_none());
+        assert!(w.try_find(("hub-toggle", 99usize)).is_some());
+        view.update(cx, |v, cx| {
+            v.manage.discover_scroll.scroll_to(Default::default());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("hf-public", cx);
+        assert_eq!(view.read(cx).manage.discover_scroll.item_count(), 67);
+        w.click("hf-popular", cx);
+        w.click(("hub-toggle", 0usize), cx);
+        assert_eq!(
+            view.read(cx).manage.hub_expanded.as_deref(),
+            Some("publisher/Assistant-98-GGUF")
+        );
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn model_search_refresh_and_retry_keep_the_submitted_query_and_results_together(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, jobs, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Discover;
+            v.manage.discover_for_engine = "llama.cpp".into();
+            v.manage.discover_results = json!({"data":[{"id":"demo/Old-GGUF"}]});
+            v.fields.search.read(cx).focus_handle(cx).focus(w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("search-hub").disabled(), Some(true));
+        w.press("enter", cx);
+        assert_eq!(view.read(cx).manage.discover_request, 0);
+        w.input("lunar", cx);
+        assert_ne!(w.find("search-hub").disabled(), Some(true));
+        w.click("search-hub", cx);
+        assert_eq!(view.read(cx).manage.discover_query, "lunar");
+        assert!(w.try_find(("hub-toggle", 0usize)).is_none());
+        assert!(view.read(cx).manage.discover_error.is_some());
+        view.update(cx, |v, cx| {
+            v.fields
+                .search
+                .update(cx, |s, cx| s.set_value("unsubmitted", w, cx));
+        });
+        w.click("retry-discover", cx);
+        assert_eq!(view.read(cx).manage.discover_query, "lunar");
+        assert_eq!(view.read(cx).manage.discover_request, 2);
+        w.click("refresh", cx);
+        assert!(jobs.try_recv().is_err());
+        assert_eq!(view.read(cx).manage.discover_request, 3);
+        assert_eq!(view.read(cx).manage.discover_query, "lunar");
+        w.click("trending-hub", cx);
+        assert!(view.read(cx).fields.search.read(cx).value().is_empty());
+        assert!(view.read(cx).manage.discover_query.is_empty());
+        assert_eq!(view.read(cx).manage.discover_request, 4);
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn model_details_offer_retry_and_drop_incompatible_versions_on_engine_change(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Discover;
+            v.manage.discover_for_engine = "llama.cpp".into();
+            v.manage.discover_results = json!({"data":[{"id":"demo/Example"}]});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click(("hub-toggle", 0usize), cx);
+        assert!(view.read(cx).manage.hub_files_error.is_some());
+        w.click("retry-hub-files", cx);
+        assert_eq!(view.read(cx).manage.hub_files_request, 2);
+        view.update(cx, |v, cx| {
+            v.manage
+                .hub_files
+                .insert("demo/Example".into(), json!({"data":[]}));
+            v.discover_set_engine("whisper.cpp", cx);
+            assert!(v.manage.hub_files.is_empty());
+            assert!(v.manage.hub_files_error.is_none());
+            assert!(v.manage.hub_expanded.is_none());
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn checking_one_gated_model_preserves_the_other_access_requests(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Discover;
+            let other = json!({"repo_id":"other/model","status":"pending","checks_left":10});
+            v.apply_hf_access(
+                None,
+                vec![
+                    other.clone(),
+                    json!({"repo_id":"org/gated","status":"pending"}),
+                ],
+            );
+            v.apply_hf_access(
+                Some("org/gated"),
+                vec![json!({
+                    "repo_id":"org/gated","status":"granted","granted":true,"last_checked_at":10000
+                })],
+            );
+            assert_eq!(v.manage.access_requests.len(), 2);
+            assert_eq!(v.manage.access_requests[0], other);
+            assert_eq!(v.manage.access_requests[1]["granted"], true);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("access-check", 0usize)).is_some());
+        assert!(w.try_find(("access-check", 1usize)).is_none());
+        assert!(w.try_find(("access-open", 1usize)).is_some());
+        view.update(cx, |v, cx| {
+            v.apply_hf_access(None, vec![]);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("access-check", 0usize)).is_none());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn short_catalog_exposes_the_first_model_and_brings_versions_into_view(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{Bounds, WindowBounds, px, size};
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            Default::default(),
+            size(px(560.), px(540.)),
+        ))),
+        ..Default::default()
+    };
+    in_workspace_with_options(cx, options, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Discover;
+            v.manage.discover_for_engine = "llama.cpp".into();
+            let models = (0..20)
+                .map(|i| json!({"id":format!("publisher/Model-{i}-GGUF")}))
+                .collect::<Vec<_>>();
+            v.manage.discover_results = json!({"data":models});
+            v.manage.hub_files.insert(
+                "publisher/Model-0-GGUF".into(),
+                json!({
+                    "data":[{"path":"Model-0-Q4.gguf"}]
+                }),
+            );
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let choose = w.find(("hub-toggle", 0usize)).bounds();
+        assert!(choose.bottom() < w.viewport_size().height, "{choose:?}");
+        w.click(("hub-toggle", 0usize), cx);
+        w.render_frame(cx);
+        let download = w.find(("hub-quant", 0usize)).bounds();
+        assert!(download.bottom() < w.viewport_size().height, "{download:?}");
+        assert!(w.find(("hub-toggle", 0usize)).bounds().top() < choose.top());
     })
     .await;
 }

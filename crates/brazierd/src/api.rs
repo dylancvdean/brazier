@@ -2922,7 +2922,11 @@ async fn list_conversations(
         .list_conversations(query.q.as_deref())
         .await
         .map_err(ApiError::internal)?;
-    let query_text = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
+    let query_text = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty() && query.include_matches != Some(false));
     let Some(query_text) = query_text else {
         return Ok(Json(json!({ "data": conversations })));
     };
@@ -2953,6 +2957,9 @@ async fn list_conversations(
 #[derive(Debug, Deserialize)]
 struct ConversationSearchQuery {
     q: String,
+    /// Clients that already have the library filter titles locally.
+    #[serde(default)]
+    message_previews: bool,
     #[serde(default)]
     limit: Option<i64>,
 }
@@ -2968,6 +2975,18 @@ async fn search_conversations(
         return Ok(Json(json!({ "query": q, "data": [], "matches": [] })));
     }
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    if query.message_previews {
+        let hits = auth
+            .store(&state)
+            .chat_message_previews(q, limit)
+            .await
+            .map_err(ApiError::internal)?;
+        let data: Vec<_> = hits
+            .into_iter()
+            .map(|(title, hit)| json!({ "id":hit.conversation_id, "title":title, "matches":[hit] }))
+            .collect();
+        return Ok(Json(json!({ "query":q, "data":data })));
+    }
     let conversations = auth
         .store(&state)
         .list_conversations(Some(q))
@@ -3005,6 +3024,8 @@ async fn search_conversations(
 #[derive(Debug, Deserialize)]
 struct ConversationListQuery {
     q: Option<String>,
+    /// List-only clients can skip the second message scan for snippets.
+    include_matches: Option<bool>,
 }
 
 async fn export_conversation(
@@ -3109,12 +3130,23 @@ struct MessagePageQuery {
     offset: Option<usize>,
 }
 
+// Serialize directly from the stored messages instead of building another
+// JSON tree for every chat open and background refresh.
+#[derive(serde::Serialize)]
+struct MessagePage {
+    data: Vec<crate::types::Message>,
+    total: usize,
+    limit: usize,
+    offset: usize,
+    has_more: bool,
+}
+
 async fn list_messages(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
     Query(query): Query<MessagePageQuery>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<MessagePage>> {
     owned_conversation(&state, &auth, &id).await?;
     let messages = auth
         .store(&state)
@@ -3124,15 +3156,18 @@ async fn list_messages(
     let total = messages.len();
     let offset = query.offset.unwrap_or(0);
     let limit = query.limit.unwrap_or(total).max(1);
-    let data: Vec<_> = messages.into_iter().skip(offset).take(limit).collect();
-    let next_offset = offset.saturating_add(data.len());
-    Ok(Json(json!({
-        "data": data,
-        "total": total,
-        "limit": limit,
-        "offset": offset,
-        "has_more": next_offset < total,
-    })))
+    let data = if offset == 0 && limit >= total {
+        messages
+    } else {
+        messages.into_iter().skip(offset).take(limit).collect()
+    };
+    Ok(Json(MessagePage {
+        has_more: offset.saturating_add(data.len()) < total,
+        data,
+        total,
+        limit,
+        offset,
+    }))
 }
 
 /// Held for reading while an upload or a message makes a file its own, and for
@@ -3808,16 +3843,10 @@ async fn get_blob(
 }
 
 async fn huggingface_token_status(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    Ok(Json(json!({
-        "configured": hf_auth::token_configured(&state.data_dir),
-        "source": if std::env::var("HF_TOKEN").is_ok() || std::env::var("HUGGING_FACE_HUB_TOKEN").is_ok() {
-            "environment"
-        } else if hf_auth::token_file(&state.data_dir).is_file() {
-            "stored"
-        } else {
-            "none"
-        }
-    })))
+    let source = hf_auth::token_source(&state.data_dir);
+    Ok(Json(
+        json!({ "configured": source != "none", "source": source }),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -3941,10 +3970,13 @@ fn hf_access_state_for(requests: &[crate::hf_access::AccessRequest], repo_id: &s
     }
 }
 
-async fn list_hf_access_requests(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    let requests = crate::hf_access::load(&state.data_dir);
+fn hf_access_list(requests: &[crate::hf_access::AccessRequest]) -> Json<Value> {
     let data: Vec<Value> = requests.iter().map(hf_access_request_json).collect();
-    Ok(Json(json!({ "data": data })))
+    Json(json!({ "data": data }))
+}
+
+async fn list_hf_access_requests(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    Ok(hf_access_list(&crate::hf_access::load(&state.data_dir)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -4020,7 +4052,7 @@ async fn add_hf_access_request(
     let requests = crate::hf_access::add(&state.data_dir, &request.repo_id)
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(json!({ "data": requests })))
+    Ok(hf_access_list(&requests))
 }
 
 async fn remove_hf_access_request(
@@ -4030,7 +4062,7 @@ async fn remove_hf_access_request(
     let requests = crate::hf_access::remove(&state.data_dir, &repo_path)
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(json!({ "data": requests })))
+    Ok(hf_access_list(&requests))
 }
 
 #[derive(Debug, Deserialize)]
@@ -11708,7 +11740,22 @@ async fn resume_model_download(
     Ok(Json(json!({ "resumed": request.job_id })))
 }
 
-async fn list_models(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+#[derive(Deserialize, Default)]
+struct ModelListQuery {
+    #[serde(default)]
+    refresh: bool,
+}
+
+async fn list_models(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(query): Query<ModelListQuery>,
+) -> ApiResult<Json<Value>> {
+    // Explicit library refreshes should pick up newly copied files and
+    // servers that came online after startup. Ordinary reads stay cached.
+    if query.refresh && auth.has_scope(crate::client_auth::ClientScope::Management) {
+        state.invalidate_models_cache().await;
+    }
     let models = state.runtime.models().await.map_err(ApiError::internal)?;
     let settings = state.runtime.settings().await;
     let extra_paths: Vec<PathBuf> = settings
@@ -20860,10 +20907,38 @@ mod tests {
         );
         assert_eq!(found["data"][0]["matches"][0]["message_id"], message_ids[1]);
 
+        let (status, previews) = get_request(
+            &app,
+            "/api/v1/conversations/search?q=message&message_previews=true",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{previews}");
+        assert_eq!(previews["data"].as_array().unwrap().len(), 1);
+        assert_eq!(previews["data"][0]["id"], id);
+        assert_eq!(previews["data"][0]["title"], "New conversation");
+        assert_eq!(
+            previews["data"][0]["matches"][0]["message_id"],
+            message_ids[2]
+        );
+
         let (_, listed) = get_request(&app, "/api/v1/conversations?q=needle").await;
         assert_eq!(listed["data"].as_array().unwrap().len(), 1);
         assert_eq!(listed["data"][0]["id"], id);
         assert_eq!(listed["data"][0]["matches"].as_array().unwrap().len(), 1);
+
+        let (status, compact) =
+            get_request(&app, "/api/v1/conversations?q=needle&include_matches=false").await;
+        assert_eq!(status, StatusCode::OK, "{compact}");
+        assert_eq!(compact["data"].as_array().unwrap().len(), 1);
+        assert_eq!(compact["data"][0]["id"], id);
+        assert!(compact["data"][0].get("matches").is_none());
+        assert!(compact.get("matches").is_none());
+        let (_, absent) = get_request(
+            &app,
+            "/api/v1/conversations?q=unmatched&include_matches=false",
+        )
+        .await;
+        assert_eq!(absent["data"], json!([]));
     }
 
     #[tokio::test]
@@ -21254,6 +21329,46 @@ mod tests {
         )
         .await;
         assert_eq!(body["cancelled"], false);
+    }
+
+    #[tokio::test]
+    async fn manual_model_refresh_rescans_the_library_only_for_managers() {
+        use crate::client_auth::ClientScope;
+        let dir = tempdir().unwrap();
+        let mut state = test_state(dir.path()).await;
+        state.api_keys = vec!["owner-key".into()];
+        let pairing = state
+            .db
+            .create_pairing_request("Chat", &[ClientScope::Inference], 60)
+            .await
+            .unwrap();
+        let client = state
+            .db
+            .claim_pairing_request(&pairing.request.id, &pairing.code)
+            .await
+            .unwrap();
+        let app = router(state);
+        let models = async |path: &str, key: &str| {
+            let (status, body) = request_with_api_key(&app, "GET", path, Value::Null, key).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == "sdcpp-image:test/model")
+        };
+        assert!(!models("/v1/models", "owner-key").await);
+        let model = sdcpp::image_root(dir.path()).join("test/model");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("model.gguf"), b"weights").unwrap();
+        std::fs::write(
+            model.join("manifest.json"),
+            br#"{"modality":"image","args":{},"single_file":"model.gguf","supports_init_image":false}"#,
+        ).unwrap();
+        assert!(!models("/v1/models", "owner-key").await);
+        assert!(!models("/v1/models?refresh=true", &client.api_key).await);
+        assert!(models("/v1/models?refresh=true", "owner-key").await);
+        assert!(models("/v1/models", &client.api_key).await);
     }
 
     #[tokio::test]
@@ -23970,7 +24085,7 @@ done
         let state = test_state(dir.path()).await;
         let app = router(state.clone());
 
-        let (status, _) = json_request(
+        let (status, added) = json_request(
             &app,
             "POST",
             "/api/v1/huggingface/access",
@@ -23982,6 +24097,12 @@ done
         let (status, body) =
             json_request(&app, "GET", "/api/v1/huggingface/access", json!({})).await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(added, body);
+        assert_eq!(added["data"][0]["status"], "pending");
+        assert_eq!(
+            added["data"][0]["checks_left"],
+            crate::hf_access::MAX_CHECKS
+        );
         let data = body["data"].as_array().unwrap();
         assert_eq!(data.len(), 1);
         assert_eq!(data[0]["repo_id"], "org/gated-model");
@@ -23989,8 +24110,16 @@ done
         assert_eq!(data[0]["granted"], false);
         assert_eq!(data[0]["expired"], false);
 
-        // The full repo path (owner/name) is one wildcard segment.
         let (status, _) = json_request(
+            &app,
+            "POST",
+            "/api/v1/huggingface/access",
+            json!({"repo_id":"example/other"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // The full repo path (owner/name) is one wildcard segment.
+        let (status, removed) = json_request(
             &app,
             "DELETE",
             "/api/v1/huggingface/access/org/gated-model",
@@ -24000,7 +24129,18 @@ done
         assert_eq!(status, StatusCode::OK);
 
         let (_, body) = json_request(&app, "GET", "/api/v1/huggingface/access", json!({})).await;
-        assert_eq!(body["data"].as_array().unwrap().len(), 0);
+        assert_eq!(body, removed);
+        assert_eq!(body["data"].as_array().unwrap().len(), 1);
+        assert_eq!(removed["data"][0]["repo_id"], "example/other");
+        assert_eq!(removed["data"][0]["waiting"], true);
+        let (_, empty) = json_request(
+            &app,
+            "DELETE",
+            "/api/v1/huggingface/access/example/other",
+            json!({}),
+        )
+        .await;
+        assert_eq!(empty["data"], json!([]));
     }
 
     #[tokio::test]

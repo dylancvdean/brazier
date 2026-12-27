@@ -26,9 +26,14 @@ impl Desktop {
     }
 
     pub(crate) fn submit_generation(&mut self, cx: &mut Context<Self>) {
-        if self.busy || self.page != Page::Generate || self.generation_locked() {
+        if self.page != Page::Generate || self.generation_locked()
+            || self.generation.references.upload_blocker().is_some()
+        {
             return;
         }
+        // A validation error for a new draft must never offer to re-run
+        // a previous request with different inputs.
+        self.generation.last_request = None;
         let kind = self.generation.kind();
         let prompt = self.fields.generate.read(cx).value().trim().to_owned();
         if prompt.is_empty() {
@@ -81,32 +86,19 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.generation_locked() {
+        if self.generation_locked() || self.generation.error.is_none() {
             return;
         }
-        let Some(mut request) = self.generation.last_request.clone() else {
+        let Some(request) = self.generation.last_request.clone() else {
             return;
         };
         if with_seed {
-            let seed = request
-                .body["seed"]
-                .as_i64()
-                .or_else(|| {
-                    self.generation
-                        .field("seed")
-                        .read(cx)
-                        .value()
-                        .trim()
-                        .parse::<i64>()
-                        .ok()
-                })
-                .or(self.generation.locked_seed)
-                .unwrap_or_else(draft::random_seed)
-                .max(0);
+            let Some(seed) = request.body["seed"].as_i64() else {
+                // A server-generated random seed is unknown after a failed run.
+                return;
+            };
             self.generation.lock(seed, window, cx);
-            request.body["seed"] = json!(seed);
         }
-        self.generation.last_request = Some(request.clone());
         self.generation.error = None;
         self.generation.preview_error = None;
         self.generation.stopping = false;
@@ -123,6 +115,9 @@ impl Desktop {
     }
 
     pub(crate) fn stop_generation(&mut self, cx: &mut Context<Self>) {
+        if self.generation.stopping {
+            return;
+        }
         self.generation.stopping = true;
         self.generation.error = None;
         let mut sent = false;
@@ -168,9 +163,16 @@ impl Desktop {
     }
 
     pub(crate) fn new_generation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.generation_locked() {
+            return;
+        }
         let removed = self.generation.references.clear();
         self.release_attachments(removed);
-        self.fields.generate.update(cx, |field, cx| field.set_value("", window, cx));
+        self.fields.generate.update(cx, |field, cx| {
+            field.set_value("", window, cx);
+            field.focus(window, cx);
+        });
+        self.sidebar_overlay_open = false;
         let state = &mut self.generation;
         state.field("negative_prompt").update(cx, |field, cx| field.set_value("", window, cx));
         state.history_id = None;
@@ -180,6 +182,7 @@ impl Desktop {
         state.reset_inspector();
         state.scroll.set_offset(Default::default());
         state.error = None;
+        state.last_request = None;
         state.preview_error = None;
         state.revision += 1;
         self.video_player = None;
@@ -210,9 +213,6 @@ impl Desktop {
                         ember::sidebar_new("new-generation", "New generation", cx)
                             .disabled(locked)
                             .on_click(cx.listener(|v, _, window, cx| {
-                                if v.generation_locked() {
-                                    return;
-                                }
                                 v.new_generation(window, cx);
                                 cx.notify();
                             })),
@@ -416,7 +416,7 @@ impl Desktop {
             return;
         }
         let Some(api) = self.queue_client.as_ref().map(|q| q.api()) else {
-            self.generation.error = Some("Connect to a host to load more history.".into());
+            self.notice = "Connect to a host to load more history.".into();
             cx.notify();
             return;
         };
@@ -470,8 +470,7 @@ impl Desktop {
                         v.load_generation_thumbnails(cx);
                     }
                     Err(error) => {
-                        v.generation.error =
-                            Some(format!("Could not load more history: {error:#}"));
+                        v.notice = format!("Could not load more history: {error:#}");
                     }
                 }
                 cx.notify();
@@ -499,11 +498,9 @@ impl Desktop {
                             return;
                         }
                         if v.generation.video != video {
-                            let removed = v.generation.switch_modality(video);
+                            let mut removed = v.generation.switch_modality(video);
+                            removed.extend(v.generation.ensure_model(&v.panel, &v.models, window, cx));
                             v.release_attachments(removed);
-                            let library = v.models.clone();
-                            v.generation
-                                .ensure_model(&v.panel, &library, window, cx);
                             cx.notify();
                         }
                     })),
@@ -527,20 +524,36 @@ impl Desktop {
         let available = generation_models(&self.panel, &self.models)
             .iter()
             .filter(|m| supports_media(m, kind));
-        let mut models = row().flex_wrap().gap(px(ember::space::SM)).child(
-            ember::choice_button("default-media", "Host default", state.model.is_empty(), cx)
-                .disabled(locked)
-                .on_click(cx.listener(|v, _, window, cx| {
-                    if v.generation_locked() {
-                        return;
-                    }
-                    let removed = v.generation.references.clear();
-                    v.release_attachments(removed);
-                    v.generation.select_model(String::new());
-                    v.generation.apply_bundle_defaults(&v.panel, window, cx);
-                    cx.notify();
-                })),
-        );
+        let model = state.effective_model(&self.panel);
+        let default = state.host_default(&self.panel);
+        let has_default = if default.is_empty() {
+            // Older hosts choose the model themselves and omit runtime settings.
+            !self.panel["runtime"].is_object()
+        } else {
+            available.clone().any(|m| m["id"] == default)
+        };
+        let has_models = available.clone().next().is_some();
+        let needs_model = if state.model.is_empty() {
+            !has_default
+        } else {
+            !available.clone().any(|m| m["id"] == model)
+        };
+        let mut models = row().flex_wrap().gap(px(ember::space::SM))
+            .when(has_default, |row| {
+                row.child(
+                    ember::choice_button("default-media", "Host default", state.model.is_empty(), cx)
+                        .disabled(locked)
+                        .on_click(cx.listener(|v, _, window, cx| {
+                            if v.generation_locked() || v.generation.model.is_empty() {
+                                return;
+                            }
+                            let removed = v.generation.select_model(String::new());
+                            v.release_attachments(removed);
+                            v.generation.apply_bundle_defaults(&v.panel, window, cx);
+                            cx.notify();
+                        })),
+                )
+            });
         for (i, model) in available.clone().enumerate() {
             let id = text(&model["id"]);
             models = models.child(
@@ -552,73 +565,58 @@ impl Desktop {
                             return;
                         }
                         if v.generation.model != id {
-                            let removed = v.generation.references.clear();
+                            let removed = v.generation.select_model(id.clone());
                             v.release_attachments(removed);
-                            v.generation.select_model(id.clone());
                             v.generation.apply_bundle_defaults(&v.panel, window, cx);
                         }
                         cx.notify();
                     })),
             );
         }
-        let model = state.effective_model(&self.panel);
-        let available_count = available.clone().count();
         let form = section_card(cx)
             .child(crate::ember::field_label("Model", cx))
-            .child(models)
-            .when(state.model.is_empty(), |card| {
+            .when(has_models || has_default, |card| card.child(models))
+            .when(state.model.is_empty() && has_default, |card| {
                 card.child(caption(
-                    if state.needs_model(&self.panel) {
-                        "No host default set. Select a model or set a default in Manage → Generate."
-                            .into()
-                    } else if model.is_empty() {
+                    if model.is_empty() {
                         "The host will choose its default model.".into()
                     } else {
-                        format!("Host default: {}", model_name(model))
+                        format!("Host default · {}", model_name(model))
                     },
                     cx,
                 ))
             })
-            .when(available_count == 0, |card| {
-                card.child(
-                    column()
+            .when(needs_model && !has_models, |card| {
+                let can_manage = self.can_manage();
+                let label = match (state.video, can_manage) {
+                    (true, true) => "Download a video model to generate videos on this host.",
+                    (false, true) => "Download an image model to generate images on this host.",
+                    (true, false) => "Ask the host administrator to install a video model.",
+                    (false, false) => "Ask the host administrator to install an image model.",
+                };
+                card.child(hint(label, cx)).when(can_manage, |card| {
+                    card.child(row()
                         .gap_2()
-                        .child(hint(
-                            "No image or video models are installed for this media type yet.",
-                            cx,
-                        ))
-                        .child(
-                            row()
-                                .gap_2()
-                                .flex_wrap()
-                                .child(task(
-                                    "generate-models",
-                                    "Model library",
-                                    A::Visit(Page::Models),
-                                    cx,
-                                ))
-                                .child(task(
-                                    "generate-recommended",
-                                    "Recommended models",
-                                    A::Visit(Page::Recommendations),
-                                    cx,
-                                ))
-                                .child(task(
-                                    "generate-discover",
-                                    "Download models",
-                                    A::Visit(Page::Discover),
-                                    cx,
-                                )),
-                        ),
-                )
+                        .flex_wrap()
+                        .child(task("generate-recommended", "Recommended models", A::Visit(Page::Recommendations), cx)
+                            .map(|b| ember::accent_tint(b, cx)))
+                        .child(task("generate-discover", "Download models", A::Visit(Page::Discover), cx))
+                        .child(task("generate-models", "Model library", A::Visit(Page::Models), cx)))
+                })
+            })
+            .when(needs_model && has_models, |card| {
+                card.child(hint("Select a compatible model above.", cx))
             })
             .child(
                 row()
                     .justify_between()
+                    .flex_wrap()
                     .gap(px(ember::space::SM))
                     .child(crate::ember::field_label("Prompt", cx))
                     .child(caption(
-                        if cfg!(target_os = "macos") {
+                        if needs_model {
+                            "Shift+Enter for a new line"
+                        } else if cfg!(target_os = "macos") {
                             "Return to generate · Shift+Return for a new line"
                         } else {
                             "Enter to generate · Shift+Enter for a new line"
@@ -677,6 +675,8 @@ impl Desktop {
                                 }
                                 let slots = v.generation.slots(&v.panel);
                                 let removed = v.generation.references.remove_unsupported(slots);
+                                v.generation.error = None;
+                                v.generation.last_request = None;
                                 v.release_attachments(removed);
                                 v.generation.revision += 1;
                                 cx.notify();
@@ -690,14 +690,18 @@ impl Desktop {
                     .justify_end()
                     .gap(px(ember::space::SM))
                     .when(!self.generation_running(), |row| {
-                        let missing = if state.needs_model(&self.panel) {
+                        let missing = if needs_model && !has_models {
+                            Some("Install a compatible model to generate.")
+                        } else if needs_model {
                             Some("Choose a model to generate.")
                         } else if self.fields.generate.read(cx).value().trim().is_empty() {
                             Some("Write a prompt to generate.")
                         } else if state.has_field_errors() {
                             Some("Fix the highlighted settings to generate.")
+                        } else if !state.references.allowed(slots) {
+                            Some("Remove unsupported attachments.")
                         } else {
-                            None
+                            state.references.upload_blocker()
                         };
                         row.when_some(missing.filter(|_| !locked), |row, reason| {
                             row.child(caption(reason, cx))
@@ -714,12 +718,7 @@ impl Desktop {
                                 cx,
                             )
                             .icon(Glyph::Sparkles)
-                            .disabled(
-                                locked
-                                    || state.needs_model(&self.panel)
-                                    || self.fields.generate.read(cx).value().trim().is_empty()
-                                    || state.has_field_errors(),
-                            )
+                            .disabled(locked || missing.is_some())
                             .on_click(cx.listener(|v, _, _, cx| v.submit_generation(cx))),
                         )
                     })
@@ -1025,6 +1024,8 @@ impl Desktop {
                                         return;
                                     }
                                     let removed = v.generation.references.remove(track, 0);
+                                    v.generation.error = None;
+                                    v.generation.last_request = None;
                                     v.release_attachments(removed);
                                     v.generation.revision += 1;
                                     cx.notify();
@@ -1079,7 +1080,9 @@ impl Desktop {
                     .child(status_icon)
                     .child(div().max_w(px(170.)).truncate().child(filename.clone()))
                     .child(
-                        control((label, index), format!("{filename} ×"), false, cx)
+                        icon_button((label, index), Glyph::X, format!("Remove {filename}"))
+                            .ghost()
+                            .size(px(ember::size::ICON_TARGET))
                             .disabled(locked)
                             .tooltip(format!("Remove {filename}"))
                             .on_click(cx.listener(move |v, _, _, cx| {
@@ -1087,6 +1090,8 @@ impl Desktop {
                                     return;
                                 }
                                 let removed = v.generation.references.remove(slot, index);
+                                v.generation.error = None;
+                                v.generation.last_request = None;
                                 v.release_attachments(removed);
                                 v.generation.revision += 1;
                                 cx.notify();
@@ -1145,6 +1150,7 @@ impl Desktop {
     }
 
     fn attach_references(&mut self, slot: Slot, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.generation.last_request = None;
         let next_id = self.generation.next_attachment_id;
         let mut id_counter = next_id;
         let result = self
@@ -1187,7 +1193,11 @@ impl Desktop {
                     .map_err(anyhow::Error::from)
                     .and_then(|inner| inner);
                 let _ = view.update(cx, |v, cx| {
-                    if v.connection_generation != host_generation {
+                    // Removal may have released the lease before the upload
+                    // reached the host. Release it again on completion.
+                    if v.connection_generation != host_generation
+                        || !v.generation.references.expects_upload(id, &lease)
+                    {
                         v.runtime.spawn(async move {
                             let _ = checked(release_api.request(
                                 Method::DELETE,
@@ -1199,14 +1209,8 @@ impl Desktop {
                     }
                     match result {
                         Ok((id, hash)) => {
-                            v.generation.references.mark_ready(id, hash.clone());
+                            v.generation.references.mark_ready(id, hash);
                             v.generation.revision += 1;
-                            if v.generation.error
-                                .as_deref()
-                                .is_some_and(|error| error.contains("failed to upload"))
-                            {
-                                v.generation.error = None;
-                            }
                         }
                         Err(error) => {
                             let message = format!("{error:#}");
@@ -1688,6 +1692,7 @@ impl Desktop {
         state.references = Default::default();
         state.revision += 1;
         state.error = None;
+        state.last_request = None;
         state.field_errors.clear();
         state.fullscreen_image = false;
         state.reset_inspector();
@@ -2140,7 +2145,7 @@ impl Desktop {
                         row()
                             .gap_2()
                             .flex_wrap()
-                            .when(state.last_request.is_some(), |row| {
+                            .when_some(state.last_request.as_ref(), |row, request| {
                                 row.child(
                                     control("retry-generation", "Retry", false, cx)
                                         .disabled(self.busy)
@@ -2148,7 +2153,7 @@ impl Desktop {
                                             v.retry_generation(false, window, cx)
                                         })),
                                 )
-                                .child(
+                                .when(request.body["seed"].as_i64().is_some(), |row| row.child(
                                     control(
                                         "retry-generation-seed",
                                         "Retry with same seed",
@@ -2159,11 +2164,12 @@ impl Desktop {
                                     .on_click(cx.listener(|v, _, window, cx| {
                                         v.retry_generation(true, window, cx)
                                     })),
-                                )
+                                ))
                             })
                             .child(control("dismiss-generation-error", "Dismiss", false, cx).on_click(
                                 cx.listener(|v, _, _, cx| {
                                     v.generation.error = None;
+                                    v.generation.last_request = None;
                                     v.generation.preview_error = None;
                                     cx.notify();
                                 }),

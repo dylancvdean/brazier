@@ -68,12 +68,8 @@ impl Desktop {
             return;
         }
         let prompt = self.fields.agent.read(cx).value().trim().to_string();
-        let images: Vec<String> = self
-            .agent_images
-            .iter()
-            .map(|image| image.data_url.clone())
-            .collect();
-        if prompt.is_empty() && images.is_empty() {
+        let has_images = !self.agent_images.is_empty();
+        if prompt.is_empty() && !has_images {
             return;
         }
         let active = entries(&self.panel["runs"]).iter()
@@ -157,7 +153,7 @@ impl Desktop {
                 _ => self.notice = "This command requires an existing agent session.".into(),
             }
             self.fields.agent.update(cx, |field, cx| field.set_value("", window, cx));
-        } else if !interrupt && images.is_empty() && self.agent_question().is_some() {
+        } else if !interrupt && !has_images && self.agent_question().is_some() {
             self.answer_agent_question(prompt, cx);
             self.fields.agent.update(cx, |field, cx| field.set_value("", window, cx));
         } else if let Page::Agent(id) = self.page.clone() {
@@ -190,26 +186,26 @@ impl Desktop {
             } else if let Some(run) = active {
                 if session::interrupted_run(run) {
                     self.notice = "Resume or discard the interrupted run first.".into();
-                } else if !images.is_empty() {
+                } else if has_images {
                     self.notice = "Wait for the current run to finish before attaching images. Queued follow-ups carry text only.".into();
                 } else {
                     self.queue_agent(id, interrupt.then(|| text(&run["id"])), window, cx);
                 }
             } else {
-                if self.agent_busy() {
+                if self.agent_busy() || self.model_operation.is_some() {
                     return;
                 }
-                self.fields
-                    .agent
-                    .update(cx, |input, cx| input.set_value("", window, cx));
-                self.agent_images.clear();
-                self.agent_audio.clear();
                 self.status.clear();
-                self.start(Job::Work(A::Run(id, prompt, images)));
+                let images = self
+                    .agent_images
+                    .iter()
+                    .map(|image| image.data_url.clone())
+                    .collect();
+                self.submit_agent_job(A::Run(id, prompt, images), window, cx);
                 self.agent_scroll_to_bottom();
             }
         } else {
-            self.submit_agent(cx);
+            self.submit_agent(window, cx);
         }
         cx.notify();
     }

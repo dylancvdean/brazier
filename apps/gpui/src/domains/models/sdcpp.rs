@@ -308,21 +308,6 @@ impl State {
         }
     }
 
-    fn choose_variant(&mut self, bundle: &Value, index: usize, label: String) {
-        let bundle_id = bundle_id(bundle);
-        let chosen = self.choices.entry(bundle_id).or_default();
-        let component = bundle["components"]
-            .as_array()
-            .and_then(|components| components.get(index));
-        let Some(component) = component else {
-            return;
-        };
-        let current = selected_label(component, chosen.get(&index).map(String::as_str));
-        if current == label {
-            return;
-        }
-        chosen.insert(index, label);
-    }
 }
 
 pub(crate) fn bundle_id(bundle: &Value) -> String {
@@ -381,11 +366,16 @@ fn slugify(picked: &[String]) -> String {
 /// switches keep the shared install directory and id.
 pub(crate) fn resolve_bundle(bundle: &Value, choices: &BTreeMap<usize, String>) -> Value {
     let mut picked = Vec::new();
-    let mut components = bundle["components"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    for (index, component) in components.iter_mut().enumerate() {
+    let mut resolved = bundle.clone();
+    if !resolved["components"].is_array() {
+        resolved["components"] = json!([]);
+    }
+    for (index, component) in resolved["components"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
         let Some(wanted) = choices.get(&index) else {
             continue;
         };
@@ -410,8 +400,6 @@ pub(crate) fn resolve_bundle(bundle: &Value, choices: &BTreeMap<usize, String>) 
             }
         }
     }
-    let mut resolved = bundle.clone();
-    resolved["components"] = json!(components);
     if !picked.is_empty() {
         let slug = slugify(&picked);
         let id = bundle_id(bundle);
@@ -489,26 +477,28 @@ pub(crate) fn shortlisted(bundle: &Value) -> bool {
         || bundle["installed"] == true
 }
 
-pub(crate) fn visible_bundles(bundles: &[Value], show_all: bool) -> Vec<Value> {
-    let featured: Vec<Value> = bundles
-        .iter()
-        .filter(|bundle| shortlisted(bundle))
-        .cloned()
-        .collect();
-    if show_all || featured.is_empty() {
-        bundles.to_vec()
+fn visible_bundles<'a>(
+    bundles: &'a [Value],
+    show_all: bool,
+    preferred: Option<&str>,
+) -> (Vec<&'a Value>, usize) {
+    let matches = |bundle: &Value| {
+        preferred.is_none_or(|kind| bundle["modality"].as_str().unwrap_or("image") == kind)
+    };
+    let mut visible: Vec<_> = bundles.iter().filter(|bundle| shortlisted(bundle)).collect();
+    // A short list containing only images would hide every video option.
+    let hidden = if visible.iter().any(|bundle| matches(bundle)) {
+        bundles.len() - visible.len()
     } else {
-        featured
-    }
-}
-
-pub(crate) fn hidden_bundle_count(bundles: &[Value]) -> usize {
-    let featured = bundles.iter().filter(|bundle| shortlisted(bundle)).count();
-    if featured == 0 {
         0
-    } else {
-        bundles.len().saturating_sub(featured)
+    };
+    if show_all || hidden == 0 {
+        visible = bundles.iter().collect();
     }
+    if preferred.is_some() {
+        visible.sort_by_key(|bundle| !matches(bundle));
+    }
+    (visible, hidden)
 }
 
 pub(crate) fn component_has_in_place_choice(
@@ -714,11 +704,16 @@ impl Desktop {
                 cx,
             ));
         }
+        // A first-time Generate user is looking for a ready-to-install bundle.
+        let catalog_first = matches!(self.manage.setup_category, Some("video" | "image"));
+        if catalog_first {
+            panel = panel.child(self.sdcpp_catalog_panel(cx));
+        }
         panel = panel.child(self.sdcpp_assemble_card(cx));
         if let Some(proposal) = &state.proposal {
             panel = panel.child(self.sdcpp_proposal_card(proposal, cx));
         }
-        panel.child(self.sdcpp_catalog_panel(cx))
+        panel.when(!catalog_first, |panel| panel.child(self.sdcpp_catalog_panel(cx)))
     }
 
     fn sdcpp_consent_card(&self, bundle: &Value, cx: &Context<Self>) -> Div {
@@ -973,22 +968,23 @@ impl Desktop {
     fn sdcpp_catalog_panel(&self, cx: &Context<Self>) -> Div {
         let state = &self.sdcpp;
         let bundles = &state.bundles;
-        let featured_count = bundles.iter().filter(|bundle| shortlisted(bundle)).count();
-        let showing_all = state.show_all || featured_count == 0;
-        let visible = visible_bundles(bundles, showing_all);
-        let hidden = hidden_bundle_count(bundles);
+        let preferred = self.manage.setup_category.filter(|key| matches!(*key, "image" | "video"));
+        let (visible, hidden) = visible_bundles(bundles, state.show_all, preferred);
+        let showing_all = state.show_all || hidden == 0;
         let header = column()
+            .flex_1()
+            .min_w_0()
             .gap(px(space::XS))
             .child(heading(if showing_all {
-                "Every preconfigured model · installs each required file"
+                "All preconfigured models"
             } else {
-                "Recommended models · installs every required file"
+                "Recommended models"
             }))
             .child(caption(
-                "Curated image and video bundles. Choosing a size downloads every file the model needs.",
+                "Choose a size, then install all the files the model needs.",
                 cx,
             ));
-        let mut actions = row().gap_1().items_center();
+        let mut actions = row().flex_shrink_0().gap_1().items_center();
         if state.catalog_loading {
             actions = actions.child(crate::ember::spinner(cx));
         }
@@ -1060,11 +1056,11 @@ impl Desktop {
             catalog = catalog.child(crate::ember::empty_state(
                 Glyph::Box,
                 "No stable-diffusion.cpp bundles",
-                "Refresh the catalog or assemble a model from Hugging Face above.",
+                "Refresh the catalog or assemble a model from Hugging Face.",
                 cx,
             ));
         }
-        for bundle in &visible {
+        for bundle in visible {
             catalog = catalog.child(self.sdcpp_bundle_card(
                 bundle,
                 hardware,
@@ -1103,10 +1099,11 @@ impl Desktop {
         let id = bundle_id(bundle);
         let label = bundle_label(bundle);
         let chosen = self.sdcpp.choices.get(&id).cloned().unwrap_or_default();
-        let resolved = resolve_bundle(bundle, &chosen);
-        let installed = bundle_installed(bundle, &resolved, &chosen, installed_ids);
-        let queued = bundle_queued(&resolved, &self.downloads);
-        let total_bytes = bundle_bytes(&resolved);
+        let resolved = (!chosen.is_empty()).then(|| resolve_bundle(bundle, &chosen));
+        let resolved = resolved.as_ref().unwrap_or(bundle);
+        let installed = bundle_installed(bundle, resolved, &chosen, installed_ids);
+        let queued = bundle_queued(resolved, &self.downloads);
+        let total_bytes = bundle_bytes(resolved);
         let diffusion_bytes = resolved["components"]
             .as_array()
             .into_iter()
@@ -1223,10 +1220,7 @@ impl Desktop {
             ));
         }
 
-        let components = bundle["components"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let components = entries(&bundle["components"]);
         let mut component_list = column().gap_2();
         for (component_index, component) in components.iter().enumerate() {
             let component_key = component["repo_id"].as_str().unwrap_or_default();
@@ -1246,10 +1240,7 @@ impl Desktop {
                         .child(div().font_weight(FontWeight::MEDIUM).child(role))
                         .child(caption(format!("{component_key} · {flag}"), cx)),
                 );
-            let options = component["variants"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
+            let options = entries(&component["variants"]);
             if !options.is_empty() {
                 let selected =
                     selected_label(component, chosen.get(&component_index).map(String::as_str));
@@ -1260,13 +1251,13 @@ impl Desktop {
                     if let Some(bytes) = option["approx_bytes"].as_u64() {
                         display.push_str(&format!(" · {}", downloads::format_bytes(bytes)));
                     }
-                    let bundle_for_click = bundle.clone();
-                    let label_for_click = option_label.clone();
+                    let bundle_id = id.clone();
+                    let active = option_label == selected;
                     option_row = option_row.child(
                         crate::ember::choice_button(
                             format!("sdcpp-variant-{id}-{component_index}-{variant_index}"),
                             display,
-                            option_label == selected,
+                            active,
                             cx,
                         )
                         .disabled(
@@ -1275,9 +1266,12 @@ impl Desktop {
                                 || self.sdcpp.saving,
                         )
                         .on_click(cx.listener(move |v, _, _, cx| {
-                            v.sdcpp
-                                .choose_variant(&bundle_for_click, component_index, label_for_click.clone());
-                            cx.notify();
+                            if !active {
+                                v.sdcpp.choices.entry(bundle_id.clone())
+                                    .or_default()
+                                    .insert(component_index, option_label.clone());
+                                cx.notify();
+                            }
                         })),
                     );
                 }
@@ -1301,7 +1295,7 @@ impl Desktop {
             .sdcpp
             .installing
             .as_deref()
-            .is_some_and(|id| id == bundle_id(bundle));
+            .is_some_and(|installing| installing == id);
         let install_label = if queued {
             "Queued".to_owned()
         } else if installed {
@@ -1386,7 +1380,7 @@ fn ember_field_label(label: &'static str, cx: &App) -> Div {
 mod tests {
     use super::{
         assemble_body, bundle_bytes, bundle_id, bundle_installed, bundle_queued, consent_body,
-        gated_blocked, hidden_bundle_count, license_required, queue_target, resolve_bundle,
+        gated_blocked, license_required, queue_target, resolve_bundle,
         selected_label, visible_bundles,
     };
     use std::collections::{BTreeMap, HashSet};
@@ -1625,17 +1619,35 @@ mod tests {
             json!({"id": "installed", "featured": false, "origin": "builtin", "installed": true}),
             json!({"id": "other", "featured": false, "origin": "builtin", "installed": false}),
         ];
-        let ids = |list: Vec<Value>| {
-            list.into_iter()
-                .map(|bundle| bundle_id(&bundle))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(ids(visible_bundles(&bundles, false)), vec!["featured", "custom", "installed"]);
-        assert_eq!(ids(visible_bundles(&bundles, true)).len(), 4);
-        assert_eq!(hidden_bundle_count(&bundles), 1);
+        let ids = |list: Vec<&Value>| list.into_iter().map(bundle_id).collect::<Vec<_>>();
+        let (featured, hidden) = visible_bundles(&bundles, false, None);
+        assert_eq!(ids(featured), vec!["featured", "custom", "installed"]);
+        assert_eq!(hidden, 1);
+        let (all, hidden) = visible_bundles(&bundles, true, None);
+        assert_eq!(ids(all).len(), 4);
+        assert_eq!(hidden, 1);
         let no_featured = vec![json!({"id": "other", "featured": false, "origin": "builtin", "installed": false})];
-        assert_eq!(ids(visible_bundles(&no_featured, false)), vec!["other"]);
-        assert_eq!(hidden_bundle_count(&no_featured), 0);
+        let (all, hidden) = visible_bundles(&no_featured, false, None);
+        assert_eq!(ids(all), vec!["other"]);
+        assert_eq!(hidden, 0);
+    }
+
+    #[test]
+    fn generation_catalog_keeps_requested_modality_in_view_even_when_not_featured() {
+        let mut bundles = vec![
+            json!({"id":"still","modality":"image","featured":true}),
+            json!({"id":"clip","modality":"video"}),
+            json!({"id":"more","modality":"image"}),
+        ];
+        let (visible, hidden) = visible_bundles(&bundles, false, Some("video"));
+        assert_eq!(bundle_id(visible[0]), "clip");
+        assert_eq!(visible.len(), 3);
+        assert_eq!(hidden, 0);
+        bundles[1]["featured"] = json!(true);
+        let (visible, hidden) = visible_bundles(&bundles, false, Some("video"));
+        assert_eq!(bundle_id(visible[0]), "clip");
+        assert_eq!(visible.len(), 2);
+        assert_eq!(hidden, 1);
     }
 
     #[test]
