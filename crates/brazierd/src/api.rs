@@ -930,7 +930,12 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             "/v1/chat/completions",
             post(chat_completions).layer(DefaultBodyLimit::max(70 * 1024 * 1024)),
         )
-        .route("/v1/audio/transcriptions", post(audio_transcriptions))
+        // The audio arrives as base64 in JSON. A minute of 16 kHz dictation is
+        // about 2.6 MB of it, over axum's 2 MiB default.
+        .route(
+            "/v1/audio/transcriptions",
+            post(audio_transcriptions).layer(DefaultBodyLimit::max(TRANSCRIPTION_MAX_BYTES)),
+        )
         .route(
             "/v1/audio/transcriptions/sessions",
             post(create_streaming_transcription),
@@ -5777,7 +5782,9 @@ fn peer_addr(extensions: &axum::http::Extensions) -> Option<SocketAddr> {
 fn client_is_loopback(client: &ClientAddr) -> bool {
     client
         .0
-        .map(|addr| addr.ip().is_loopback())
+        // A dual-stack `::` listener reports a client that dialled 127.0.0.1
+        // as `::ffff:127.0.0.1`, which is not `is_loopback` until canonical.
+        .map(|addr| addr.ip().to_canonical().is_loopback())
         .unwrap_or(false)
 }
 
@@ -11830,6 +11837,9 @@ struct CreateStreamingTranscription {
 }
 
 const STREAMING_TRANSCRIPTION_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// A JSON transcription request: base64 grows the audio by a third, and the
+/// desktop app attaches audio files of up to 32 MB.
+const TRANSCRIPTION_MAX_BYTES: usize = 48 * 1024 * 1024;
 
 struct StreamingTranscriptionSession {
     /// The user whose device opened it; their other devices may follow it.
@@ -12195,6 +12205,7 @@ async fn audio_transcriptions(
             .into_response());
         }
         let stream_events = stream! {
+            let mut finished = false;
             while let Some(item) = events.recv().await {
                 match item {
                     Ok(streaming_asr::WorkerEvent::Status { phase, message, latency_ms }) => {
@@ -12216,6 +12227,7 @@ async fn audio_transcriptions(
                             }).to_string()));
                     }
                     Ok(streaming_asr::WorkerEvent::Done { text }) => {
+                        finished = true;
                         yield Ok::<Event, Infallible>(Event::default()
                             .event("transcription.done")
                             .data(json!({
@@ -12226,18 +12238,33 @@ async fn audio_transcriptions(
                             }).to_string()));
                     }
                     Ok(streaming_asr::WorkerEvent::Error { message }) => {
+                        finished = true;
                         yield Ok::<Event, Infallible>(Event::default()
                             .event("error")
                             .data(json!({ "error": { "message": message } }).to_string()));
                         break;
                     }
                     Err(error) => {
+                        finished = true;
                         yield Ok::<Event, Infallible>(Event::default()
                             .event("error")
                             .data(json!({ "error": { "message": error.to_string() } }).to_string()));
                         break;
                     }
                 }
+            }
+            // The worker can fail before it sends any event (no interpreter,
+            // a worker that will not start). Its error is only in the task's
+            // result, so it is sent here rather than ending the stream silently.
+            if !finished {
+                let message = match transcription.await {
+                    Ok(Err(error)) => error.to_string(),
+                    Err(error) => error.to_string(),
+                    Ok(Ok(_)) => "The transcription ended without a result.".to_owned(),
+                };
+                yield Ok::<Event, Infallible>(Event::default()
+                    .event("error")
+                    .data(json!({ "error": { "message": message } }).to_string()));
             }
             let _ = tokio::fs::remove_file(&wav).await;
         };
@@ -21315,6 +21342,105 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, parsed)
+    }
+
+    // A scheduled run that never records its outcome (the daemon stopped
+    // mid-run) used to leave the job due at an occurrence key that was
+    // already taken, so it never ran again.
+    #[tokio::test]
+    async fn a_scheduled_job_whose_run_was_interrupted_runs_again() {
+        use brazier_protocol::automations::CreateScheduledJob;
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let job = state
+            .db
+            .create_scheduled_job(
+                ADMIN,
+                CreateScheduledJob {
+                    name: "Morning check".into(),
+                    agent_id: None,
+                    kind: "agent_prompt".into(),
+                    prompt: "Check".into(),
+                    model: None,
+                    allowed_tools: Vec::new(),
+                    schedule_kind: "interval".into(),
+                    interval_minutes: Some(60),
+                    daily_hour: None,
+                    daily_minute: None,
+                    run_at_ms: None,
+                    missed_policy: "coalesce".into(),
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+        let now = brazier_storage::automation_store::now_ms();
+        let due = now - 1_000;
+        state
+            .db
+            .record_scheduled_job_outcome(ADMIN, &job.id, "completed", None, None, Some(due), false)
+            .await
+            .unwrap();
+        let job = state.db.get_scheduled_job(ADMIN, &job.id).await.unwrap();
+        // The occurrence was taken by a run the daemon never finished.
+        state
+            .db
+            .enqueue_automation_task(
+                ADMIN,
+                &format!("job:{}:{}:{due}", job.id, job.revision),
+                "scheduled_job",
+                None,
+                None,
+                Some(&job.id),
+            )
+            .await
+            .unwrap();
+        state.db.interrupt_running_automation_tasks().await.unwrap();
+
+        let started = crate::automations::dispatch_due_job(&state, ADMIN, &job, due, now, 0)
+            .await
+            .unwrap();
+        assert!(!started);
+        let after = state.db.get_scheduled_job(ADMIN, &job.id).await.unwrap();
+        assert!(after.next_run_at_ms.is_some_and(|next| next > now));
+
+        // The next occurrence starts, and is reserved before the run begins.
+        let due = after.next_run_at_ms.unwrap();
+        let later = due + 1_000;
+        let started = crate::automations::dispatch_due_job(&state, ADMIN, &after, due, later, 0)
+            .await
+            .unwrap();
+        assert!(started);
+        let reserved = state.db.get_scheduled_job(ADMIN, &job.id).await.unwrap();
+        assert!(reserved.next_run_at_ms.is_some_and(|next| next > later));
+    }
+
+    // A daemon listening on `::` sees a local client that dialled 127.0.0.1
+    // as an IPv4-mapped IPv6 peer.
+    #[test]
+    fn an_ipv4_mapped_loopback_peer_is_loopback() {
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:5000".parse().unwrap();
+        assert!(client_is_loopback(&ClientAddr(Some(mapped))));
+        let remote: SocketAddr = "[::ffff:192.168.1.5]:5000".parse().unwrap();
+        assert!(!client_is_loopback(&ClientAddr(Some(remote))));
+    }
+
+    // Desktop dictation runs up to 60 s and is sent as base64 WAV in JSON,
+    // about 2.6 MB, which is over axum's 2 MiB default body limit.
+    #[tokio::test]
+    async fn a_minute_of_dictation_fits_the_transcription_body_limit() {
+        use base64::Engine as _;
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state);
+        let pcm = vec![0_u8; 60 * 32_000];
+        let body = json!({
+            "file_base64": base64::engine::general_purpose::STANDARD.encode(&pcm),
+            "mime_type": "audio/wav",
+            "stream": false,
+        });
+        let (status, _) = json_request(&app, "POST", "/v1/audio/transcriptions", body).await;
+        assert_ne!(status, StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[test]
