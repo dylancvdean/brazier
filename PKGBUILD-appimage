@@ -3,7 +3,7 @@
 pkgname=brazier-bin
 # Pacman reserves `-` as the separator before pkgrel, so encode upstream
 # prerelease separators with `_` in pkgver.
-pkgver=0.5.8_beta.15
+pkgver=0.5.10_beta.6
 pkgrel=1
 pkgdesc='Desktop client and local API for open-weight AI models (AppImage)'
 arch=('x86_64')
@@ -36,26 +36,28 @@ optdepends=(
 # Stripping an AppImage corrupts its embedded runtime and payload.
 options=(!strip !debug)
 _pkgver="${pkgver//_/-}"
+# Version the local downloads too. makepkg reuses an existing file by name.
+_raw="https://raw.githubusercontent.com/dylancvdean/brazier/v${_pkgver}"
 source=(
-  "Brazier.AppImage::https://github.com/dylancvdean/brazier/releases/download/v${_pkgver}/Brazier.AppImage"
-  "assets/brazier-icon.png"
-  "LICENSE::https://raw.githubusercontent.com/dylancvdean/brazier/v${_pkgver}/LICENSE"
-  "THIRD_PARTY_NOTICES.md::https://raw.githubusercontent.com/dylancvdean/brazier/v${_pkgver}/THIRD_PARTY_NOTICES.md"
+  "Brazier-${_pkgver}.AppImage::${url}/releases/download/v${_pkgver}/Brazier.AppImage"
+  "brazier-icon-${_pkgver}.png::${_raw}/assets/brazier-icon.png"
+  "LICENSE-${_pkgver}::${_raw}/LICENSE"
+  "THIRD_PARTY_NOTICES-${_pkgver}.md::${_raw}/THIRD_PARTY_NOTICES.md"
 )
-noextract=('Brazier.AppImage')
+noextract=("Brazier-${_pkgver}.AppImage")
 sha256sums=(
-  'cd91ad597b5fea0c0307d1466d9b1f63f2044c60de223c5b90882e2d30ac7bd8'
+  '3a7580e393cf8cf6966e09391201508529a0749cd638164f5df9c68edf343348'
   '67281f70a7d8c90757519d812d13b391abb02ffc125f921fd34f598b303509b4'
   '821a8169603e993693146b1f169c6027caa81489b5b193fceeabb89f78bb75f7'
-  '4217ca3d074029fc6197989a0ab675201786fd374e39246942697e57f5d3ea0d'
+  'a026a83ebaf6449523897fc73d02e25118b636092e494f88bebf1ecc0048f090'
 )
 
 package() {
-  install -Dm755 "${srcdir}/Brazier.AppImage" "${pkgdir}/opt/${pkgname}/Brazier.AppImage"
-  install -Dm644 "${srcdir}/brazier-icon.png" "${pkgdir}/usr/share/pixmaps/brazier.png"
-  install -Dm644 "${srcdir}/brazier-icon.png" "${pkgdir}/usr/share/icons/hicolor/1024x1024/apps/brazier.png"
-  install -Dm644 "${srcdir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
-  install -Dm644 "${srcdir}/THIRD_PARTY_NOTICES.md" \
+  install -Dm755 "${srcdir}/Brazier-${_pkgver}.AppImage" "${pkgdir}/opt/${pkgname}/Brazier.AppImage"
+  install -Dm644 "${srcdir}/brazier-icon-${_pkgver}.png" "${pkgdir}/usr/share/pixmaps/brazier.png"
+  install -Dm644 "${srcdir}/brazier-icon-${_pkgver}.png" "${pkgdir}/usr/share/icons/hicolor/1024x1024/apps/brazier.png"
+  install -Dm644 "${srcdir}/LICENSE-${_pkgver}" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "${srcdir}/THIRD_PARTY_NOTICES-${_pkgver}.md" \
     "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_NOTICES.md"
 
   install -dm755 "${pkgdir}/usr/bin"
