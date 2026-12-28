@@ -981,6 +981,18 @@ where
     }
 }
 
+/// The timeout a `bash` call asked for, kept within Brazier's own limit. A
+/// value too large for a `Duration` (such as `1e20`) is the limit, not a panic.
+fn bash_timeout(arguments: &Value) -> Duration {
+    arguments
+        .get("timeout")
+        .and_then(Value::as_f64)
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+        .map(|seconds| Duration::try_from_secs_f64(seconds).unwrap_or(MAX_SHELL_TIMEOUT))
+        .unwrap_or(DEFAULT_SHELL_TIMEOUT)
+        .min(MAX_SHELL_TIMEOUT)
+}
+
 /// pi's result text for command output: the tail, with a notice naming where
 /// the whole output was saved.
 async fn bash_output(
@@ -1042,14 +1054,7 @@ pub(super) async fn bash(
         .context("`command` is required")?;
     // pi has no default timeout. Brazier keeps its own, so an unattended run
     // cannot hang on a command that never exits.
-    let seconds = arguments
-        .get("timeout")
-        .and_then(Value::as_f64)
-        .filter(|seconds| seconds.is_finite() && *seconds > 0.0);
-    let timeout = seconds
-        .map(Duration::from_secs_f64)
-        .unwrap_or(DEFAULT_SHELL_TIMEOUT)
-        .min(MAX_SHELL_TIMEOUT);
+    let timeout = bash_timeout(arguments);
     // `bash` always runs in the workspace: its schema has no `cwd`, so none is
     // read from the arguments.
     let (mut command, _) = build_command_with_shell(
@@ -1141,6 +1146,16 @@ pub(super) async fn bash(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_huge_bash_timeout_is_clamped_rather_than_a_panic() {
+        assert_eq!(bash_timeout(&json!({"timeout": 1e20})), MAX_SHELL_TIMEOUT);
+        assert_eq!(bash_timeout(&json!({"timeout": 5})), Duration::from_secs(5));
+        assert_eq!(
+            bash_timeout(&json!({})),
+            DEFAULT_SHELL_TIMEOUT.min(MAX_SHELL_TIMEOUT)
+        );
+    }
 
     #[test]
     fn format_size_matches_pi() {

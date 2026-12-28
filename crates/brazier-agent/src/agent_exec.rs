@@ -2763,26 +2763,65 @@ enum StreamKind {
 
 /// Copy a child pipe into the shared buffer, trimming the front when it grows
 /// past the retention limit.
+///
+/// The pipe is read as bytes rather than lines: a process that prints one
+/// byte that is not UTF-8 must not end the copy, because the pipe would then
+/// close and the next write would kill the process with SIGPIPE. A line that
+/// never ends, such as a `\r` progress bar, is flushed once it is large.
 async fn pump<R>(pipe: R, buffer: Arc<Mutex<String>>, prefix: &str)
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let mut reader = BufReader::new(pipe).lines();
-    while let Ok(Some(line)) = reader.next_line().await {
-        let mut guard = buffer.lock().await;
+    const MAX_PENDING_LINE_BYTES: usize = 64 * 1024;
+    let mut pipe = pipe;
+    let mut chunk = vec![0_u8; 8 * 1024];
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        let read = match pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        pending.extend_from_slice(&chunk[..read]);
+        let complete = match pending.iter().rposition(|byte| *byte == b'\n') {
+            Some(index) => index + 1,
+            None if pending.len() >= MAX_PENDING_LINE_BYTES => utf8_prefix_len(&pending),
+            None => continue,
+        };
+        let text: Vec<u8> = pending.drain(..complete).collect();
+        append_process_output(&buffer, prefix, &text).await;
+    }
+    if !pending.is_empty() {
+        pending.push(b'\n');
+        append_process_output(&buffer, prefix, &pending).await;
+    }
+}
+
+/// The length of the longest prefix that does not end inside a UTF-8
+/// sequence, so a flush never splits a character in two.
+fn utf8_prefix_len(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes.len(),
+        Err(error) if error.error_len().is_none() => error.valid_up_to().max(1),
+        Err(_) => bytes.len(),
+    }
+}
+
+async fn append_process_output(buffer: &Mutex<String>, prefix: &str, bytes: &[u8]) {
+    let text = String::from_utf8_lossy(bytes);
+    let mut guard = buffer.lock().await;
+    for line in text.split_inclusive('\n') {
         guard.push_str(prefix);
-        guard.push_str(&line);
-        guard.push('\n');
-        if guard.len() > MAX_PROCESS_BUFFER_BYTES {
-            let excess = guard.len() - MAX_PROCESS_BUFFER_BYTES;
-            // Cut on a char boundary so the buffer stays valid UTF-8.
-            let cut = guard
-                .char_indices()
-                .map(|(index, _)| index)
-                .find(|index| *index >= excess)
-                .unwrap_or(0);
-            guard.replace_range(..cut, "");
-        }
+        guard.push_str(line);
+    }
+    if guard.len() > MAX_PROCESS_BUFFER_BYTES {
+        let excess = guard.len() - MAX_PROCESS_BUFFER_BYTES;
+        // Cut on a char boundary so the buffer stays valid UTF-8.
+        let cut = guard
+            .char_indices()
+            .map(|(index, _)| index)
+            .find(|index| *index >= excess)
+            .unwrap_or(0);
+        guard.replace_range(..cut, "");
     }
 }
 
@@ -4060,6 +4099,28 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn background_output_survives_bytes_that_are_not_utf8() {
+        let buffer = Arc::new(Mutex::new(String::new()));
+        pump(&b"a\xff\nafter\nno newline"[..], Arc::clone(&buffer), "").await;
+        let output = buffer.lock().await.clone();
+        assert_eq!(output, "a\u{FFFD}\nafter\nno newline\n");
+    }
+
+    #[tokio::test]
+    async fn background_output_keeps_a_character_split_across_reads() {
+        let (mut writer, reader) = tokio::io::duplex(4);
+        let buffer = Arc::new(Mutex::new(String::new()));
+        let task = tokio::spawn(pump(reader, Arc::clone(&buffer), "[stderr] "));
+        writer.write_all(b"caf\xC3").await.unwrap();
+        writer.flush().await.unwrap();
+        tokio::task::yield_now().await;
+        writer.write_all(b"\xA9\n").await.unwrap();
+        drop(writer);
+        task.await.unwrap();
+        assert_eq!(buffer.lock().await.as_str(), "[stderr] caf\u{e9}\n");
+    }
     use brazier_protocol::agent_types::{
         AgentPermissionMode, AgentPermissionSettings, CreateAgentSession,
     };
@@ -4860,6 +4921,12 @@ startxref
         if broker.backend().enforces(SandboxProfile::Workspace) {
             return true;
         }
+        // A skipped sandbox test reports ok, so CI must never skip one.
+        assert!(
+            std::env::var_os("CI").is_none() && std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "CI must exercise the sandbox: {}",
+            broker.backend().capabilities().detail
+        );
         eprintln!(
             "skipping no-network sandbox test: {}",
             broker.backend().capabilities().detail

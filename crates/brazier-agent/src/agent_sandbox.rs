@@ -1288,10 +1288,24 @@ fn bubblewrap_args_with_git(
 
 fn sandbox_workspace_path(request: &SandboxRequest<'_>) -> PathBuf {
     let root = PathBuf::from("/tmp/brazier-workspace");
-    match request.cwd.strip_prefix(request.workspace) {
-        Ok(relative) if relative.as_os_str().is_empty() => root,
-        Ok(relative) => root.join(relative),
-        Err(_) => root,
+    // The workspace is canonical, but a working directory the agent named can
+    // reach it through a symlink (`/home` linked to another disk). Compared as
+    // written it is not inside the workspace, and the command would quietly
+    // run at the workspace root instead of where it was asked to.
+    let relative = request
+        .cwd
+        .strip_prefix(request.workspace)
+        .map(Path::to_path_buf)
+        .ok()
+        .or_else(|| {
+            let cwd = std::fs::canonicalize(request.cwd).ok()?;
+            cwd.strip_prefix(request.workspace)
+                .ok()
+                .map(Path::to_path_buf)
+        });
+    match relative {
+        Some(relative) if !relative.as_os_str().is_empty() => root.join(relative),
+        _ => root,
     }
 }
 
@@ -1333,6 +1347,23 @@ mod tests {
         assert_eq!(
             sandbox_workspace_path(&request).to_str(),
             Some("/tmp/brazier-workspace")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_working_directory_reached_through_a_symlink_keeps_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = std::fs::canonicalize(dir.path()).unwrap().join("workspace");
+        std::fs::create_dir_all(workspace.join("sub")).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&workspace, &link).unwrap();
+        let cwd = link.join("sub");
+        let mut request = request(SandboxProfile::Workspace, &workspace, &workspace);
+        request.cwd = &cwd;
+        assert_eq!(
+            sandbox_workspace_path(&request),
+            Path::new("/tmp/brazier-workspace/sub")
         );
     }
 
