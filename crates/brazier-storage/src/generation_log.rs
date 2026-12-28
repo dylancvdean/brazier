@@ -54,21 +54,95 @@ fn log_path(data_dir: &Path) -> PathBuf {
 }
 
 fn read(data_dir: &Path) -> Vec<GenerationEntry> {
-    let Ok(raw) = std::fs::read(log_path(data_dir)) else {
-        return Vec::new();
+    match std::fs::read(log_path(data_dir)) {
+        Ok(raw) => parse(&raw).0,
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The entries that can be read, and whether the file as a whole could not.
+///
+/// Entries are read one by one so a damaged one does not hide the rest, and a
+/// file cut short (a crash mid-write, a full disk) still gives back every
+/// entry before the cut.
+fn parse(raw: &[u8]) -> (Vec<GenerationEntry>, bool) {
+    let (values, damaged) = match serde_json::from_slice::<Vec<Value>>(raw) {
+        Ok(values) => (values, false),
+        Err(_) => (salvage(raw), true),
     };
-    // Entries are read one by one so a damaged one does not hide the rest.
-    serde_json::from_slice::<Vec<Value>>(&raw)
-        .unwrap_or_default()
+    let entries = values
         .into_iter()
         .filter_map(|entry| serde_json::from_value(entry).ok())
-        .collect()
+        .collect();
+    (entries, damaged)
+}
+
+/// The complete values at the start of a JSON array that does not parse.
+fn salvage(raw: &[u8]) -> Vec<Value> {
+    let skip = |at: &mut usize, bytes: &[u8]| {
+        while *at < raw.len() && bytes.contains(&raw[*at]) {
+            *at += 1;
+        }
+    };
+    let mut values = Vec::new();
+    let mut at = 0;
+    skip(&mut at, b" \t\r\n");
+    if raw.get(at) != Some(&b'[') {
+        return values;
+    }
+    at += 1;
+    loop {
+        skip(&mut at, b" \t\r\n,");
+        let mut stream = serde_json::Deserializer::from_slice(&raw[at..]).into_iter::<Value>();
+        match stream.next() {
+            Some(Ok(value)) => {
+                at += stream.byte_offset();
+                values.push(value);
+            }
+            _ => return values,
+        }
+    }
+}
+
+/// Read the log for a change that writes it back. A file that exists but
+/// cannot be read fails the change rather than being replaced. One that does
+/// not parse is copied aside first, so the write that follows never destroys
+/// the only copy of what it held.
+fn read_for_update(data_dir: &Path) -> anyhow::Result<Vec<GenerationEntry>> {
+    let path = log_path(data_dir);
+    let raw = match std::fs::read(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).context("read generation log"),
+    };
+    let (entries, damaged) = parse(&raw);
+    if damaged {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or(0);
+        let aside = data_dir.join(format!("generations.json.damaged-{stamp}"));
+        std::fs::copy(&path, &aside).context("keep a copy of the damaged generation log")?;
+        tracing::warn!(
+            path = %aside.display(),
+            kept = entries.len(),
+            "generation log was damaged; kept a copy and the entries that could be read"
+        );
+    }
+    Ok(entries)
 }
 
 fn write(data_dir: &Path, entries: &[GenerationEntry]) -> anyhow::Result<()> {
     let path = log_path(data_dir);
     let partial = path.with_extension("json.part");
-    std::fs::write(&partial, serde_json::to_vec(entries)?).context("write generation log")?;
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::File::create(&partial).context("write generation log")?;
+        file.write_all(&serde_json::to_vec(entries)?)
+            .context("write generation log")?;
+        // Flushed before the rename, so a crash cannot leave an empty log.
+        file.sync_all().context("write generation log")?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -103,7 +177,7 @@ pub fn record(
         metadata: metadata.clone(),
     };
     let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut entries = read(data_dir);
+    let mut entries = read_for_update(data_dir)?;
     entries.insert(0, entry.clone());
     let mut kept = 0;
     entries.retain(|existing| {
@@ -134,7 +208,7 @@ pub fn list_all(data_dir: &Path) -> Vec<GenerationEntry> {
 /// False when the user has no entry with this id.
 pub fn delete(data_dir: &Path, user_id: &str, id: &str) -> anyhow::Result<bool> {
     let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut entries = read(data_dir);
+    let mut entries = read_for_update(data_dir)?;
     let before = entries.len();
     entries.retain(|entry| !(entry.id == id && entry.user_id == user_id));
     if entries.len() == before {
@@ -147,7 +221,7 @@ pub fn delete(data_dir: &Path, user_id: &str, id: &str) -> anyhow::Result<bool> 
 /// Drop a removed user's history. Returns the blobs its entries pointed at.
 pub fn delete_user(data_dir: &Path, user_id: &str) -> anyhow::Result<Vec<String>> {
     let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut entries = read(data_dir);
+    let mut entries = read_for_update(data_dir)?;
     let blobs: Vec<String> = entries
         .iter()
         .filter(|entry| entry.user_id == user_id)
@@ -218,6 +292,38 @@ mod tests {
 
         std::fs::write(log_path(dir.path()), b"not json").unwrap();
         assert!(list(dir.path(), ADMIN).is_empty());
+    }
+
+    // A log cut short by a crash or a full disk must not be replaced by a
+    // one-entry log the next time something is generated.
+    #[test]
+    fn recording_after_a_truncated_log_keeps_the_earlier_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        for sha in ['a', 'b', 'c'] {
+            record(dir.path(), ADMIN, "image", &blob(sha), &json!({})).unwrap();
+        }
+        let mut raw = std::fs::read(log_path(dir.path())).unwrap();
+        raw.truncate(raw.len() - 1);
+        std::fs::write(log_path(dir.path()), &raw).unwrap();
+        assert_eq!(list(dir.path(), ADMIN).len(), 3);
+
+        record(dir.path(), ADMIN, "image", &blob('e'), &json!({})).unwrap();
+        assert_eq!(list(dir.path(), ADMIN).len(), 4);
+    }
+
+    #[test]
+    fn an_unreadable_log_is_kept_aside_before_it_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(log_path(dir.path()), b"not json").unwrap();
+        record(dir.path(), ADMIN, "image", &blob('f'), &json!({})).unwrap();
+        assert_eq!(list(dir.path(), ADMIN).len(), 1);
+        let kept: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains("damaged"))
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read(kept[0].path()).unwrap(), b"not json");
     }
 
     #[test]
