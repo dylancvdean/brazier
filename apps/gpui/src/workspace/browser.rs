@@ -2893,21 +2893,19 @@ async fn stream_reply(
     )
     .await?;
     let mut accumulator = StreamAccumulator::default();
-    let mut buffer = String::new();
+    // Decoded a whole line at a time: a chunk can end inside a character.
+    let mut buffer = crate::session::StreamLines::default();
     let mut raw = String::new();
     let mut terminal = false;
     loop {
         let Some(bytes) = response.chunk().await? else {
             break;
         };
-        let chunk = String::from_utf8_lossy(&bytes);
         if !accumulator.saw_data && raw.len() < 1_000_000 {
-            raw.push_str(&chunk);
+            raw.push_str(&String::from_utf8_lossy(&bytes));
         }
-        buffer.push_str(&chunk);
-        while let Some(position) = buffer.find('\n') {
-            let line = buffer[..position].trim_end_matches('\r').to_owned();
-            buffer.drain(..=position);
+        buffer.push(&bytes);
+        while let Some(line) = buffer.next_line() {
             let Some(data) = line.strip_prefix("data:") else {
                 continue;
             };
@@ -2933,7 +2931,8 @@ async fn stream_reply(
             break;
         }
     }
-    if !terminal && let Some(data) = buffer.trim().strip_prefix("data:") {
+    let rest = buffer.remainder();
+    if !terminal && let Some(data) = rest.trim().strip_prefix("data:") {
         let data = data.trim();
         if data == "[DONE]" {
             terminal = true;
