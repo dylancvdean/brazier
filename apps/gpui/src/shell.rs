@@ -325,7 +325,7 @@ pub struct MenuCapabilities {
 fn menu_definitions(modes: &Value, capabilities: MenuCapabilities) -> Vec<Menu> {
     use gpui_kit::component::input;
     let mut workspace = vec![
-        MenuItem::action("Find Conversations", Entry::Search),
+        MenuItem::action("Search Sidebar", Entry::Search),
         MenuItem::action("Toggle Sidebar", Entry::Sidebar),
         MenuItem::action("Toggle Live Device & Browser Sidebar", Entry::LiveSidebar),
         MenuItem::action("Choose Model…", Entry::ChooseModel),
@@ -593,6 +593,37 @@ pub(crate) fn model_detail(model: &Value) -> String {
         return "Local library".into();
     }
     parts.join(" · ")
+}
+
+fn select_history_result(
+    targets: &[(usize, &str)],
+    selected: Option<&str>,
+    up: bool,
+    scroll: &ListState,
+) -> Option<String> {
+    if targets.is_empty() {
+        return None;
+    }
+    let index = targets
+        .iter()
+        .position(|(_, id)| Some(*id) == selected)
+        .map_or(if up { targets.len() - 1 } else { 0 }, |i| {
+            move_highlight(i, targets.len(), up, true)
+        });
+    let (row, id) = targets[index];
+    if row < scroll.item_count() {
+        if scroll.bounds_for_item(row).is_some() {
+            scroll.scroll_to_reveal_item(row);
+        } else {
+            // Unmeasured rows have zero estimated height. Anchor by index when wrapping
+            // to a distant result so it is measured in the next frame.
+            scroll.scroll_to(ListOffset {
+                item_ix: if row == 1 && index == 0 { 0 } else { row },
+                offset_in_item: px(0.),
+            });
+        }
+    }
+    Some(id.to_owned())
 }
 
 fn move_highlight(index: usize, count: usize, up: bool, wrap: bool) -> usize {
@@ -1246,9 +1277,17 @@ impl Desktop {
     pub fn reset_highlight(&mut self, cx: &App) {
         self.selected_index =
             if self.picker == Some(Picker::Models) && self.filter.read(cx).value().is_empty() {
+                let selected = if self.page == Page::Chat
+                    && !self.model.is_empty()
+                    && self.model_operation.is_none()
+                {
+                    self.model.as_str()
+                } else {
+                    self.picker_model()
+                };
                 self.picker_models()
                     .into_iter()
-                    .position(|m| m["id"] == self.picker_model())
+                    .position(|m| m["id"] == selected)
                     .unwrap_or_default()
             } else {
                 0
@@ -1311,6 +1350,7 @@ impl Desktop {
             return;
         }
         self.loading_page = None;
+        self.computer.leave_task();
         self.delete_confirm.disarm();
         if !MODES.contains(&page.section()) {
             self.manage_page = page.section();
@@ -1633,7 +1673,16 @@ impl Desktop {
                 self.navigate(Page::Customization);
             }
             Entry::ChooseModel => {
-                self.navigate(Page::Chat);
+                if !matches!(self.page, Page::Agent(_) | Page::Agents | Page::Computer) {
+                    self.navigate(Page::Chat);
+                }
+                if matches!(self.page, Page::Agent(_)) && !self.can_change_agent_model() {
+                    self.notice =
+                        "Stop or finish the running task before changing its model.".into();
+                    cx.notify();
+                    return;
+                }
+                self.sidebar_overlay_open = false;
                 self.show_picker(Picker::Models, window, cx)
             }
             Entry::Connections => {
@@ -1719,7 +1768,12 @@ impl Desktop {
                     .read(cx)
                     .focus_handle(cx)
                     .focus(window, cx),
-                Page::Agent(_) => self.navigate(Page::Agents),
+                Page::Agent(_) => {
+                    self.navigate(Page::Agents);
+                    if self.loading_page == Some(Page::Agents) {
+                        self.workspace_focus.focus(window, cx);
+                    }
+                }
                 Page::Computer | Page::Steps(_) | Page::Control => self.navigate(Page::Computer),
                 Page::Generate => self.new_generation(window, cx),
                 _ => self.new_chat(false, window, cx),
@@ -1727,13 +1781,18 @@ impl Desktop {
             Entry::Incognito => self.new_chat(true, window, cx),
             Entry::Privacy => self.new_chat(!self.options.private, window, cx),
             Entry::Search => {
-                self.navigate(Page::Chat);
+                if self.sidebar_search_input().is_none() {
+                    self.navigate(Page::Chat);
+                }
+                let Some(field) = self.sidebar_search_input().cloned() else {
+                    return;
+                };
                 if self.sidebar_overlays(window) {
                     self.sidebar_overlay_open = true;
                 } else {
                     self.sidebar_visible = true;
                 }
-                self.search.read(cx).focus_handle(cx).focus(window, cx);
+                field.read(cx).focus_handle(cx).focus(window, cx);
             }
             Entry::Refresh if self.page == Page::Host => self.refresh_hosts(cx),
             Entry::Refresh
@@ -1784,7 +1843,7 @@ impl Desktop {
                     cx.notify();
                     return;
                 }
-                if !picking_model {
+                if !picking_model && !matches!(self.page, Page::Agent(_) | Page::Agents) {
                     self.navigate(Page::Chat);
                 }
                 if self.busy
@@ -1925,7 +1984,11 @@ impl Desktop {
             );
             add(
                 "Choose Model…",
-                "Switch the chat model",
+                match self.page {
+                    Page::Agent(_) | Page::Agents => "Switch the task model",
+                    Page::Computer => "Choose a computer use model",
+                    _ => "Switch the chat model",
+                },
                 &["model", "choose", "switch", "llm", "vram"],
                 Entry::ChooseModel,
                 PaletteGroup::Actions,
@@ -1966,10 +2029,32 @@ impl Desktop {
                 false,
                 None,
             );
+            let (label, detail, keyword) = match self.page {
+                Page::Agents | Page::Agent(_) => (
+                    "Search Tasks",
+                    "Find tasks by title, folder, model or status",
+                    "agent",
+                ),
+                Page::Computer | Page::Steps(_) | Page::Control => (
+                    "Search Computer Sessions",
+                    "Find sessions by title, target, model, status or date",
+                    "computer",
+                ),
+                Page::Generate => (
+                    "Search Generations",
+                    "Find a saved generation by prompt or filename",
+                    "generate",
+                ),
+                _ => (
+                    "Search Conversations",
+                    "Find chats by title or message",
+                    "chat",
+                ),
+            };
             add(
-                "Search Conversations",
-                "Find chats by title or message",
-                &["search", "find", "history", "chat"],
+                label,
+                detail,
+                &["search", "find", "history", keyword],
                 Entry::Search,
                 PaletteGroup::Actions,
                 false,
@@ -2320,6 +2405,40 @@ impl Desktop {
         entries
     }
 
+    fn sidebar_search_input(&self) -> Option<&Entity<InputState>> {
+        match self.page {
+            Page::Agents | Page::Agent(_) => Some(&self.fields.agent_search),
+            Page::Computer | Page::Steps(_) | Page::Control => Some(&self.fields.computer_search),
+            Page::Generate => Some(&self.generation.history_search),
+            Page::Chat | Page::Voice => Some(&self.search),
+            _ => None,
+        }
+    }
+
+    pub(super) fn open_agent_history(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.agent_rename_id = None;
+        self.fields.agent_history.selected = None;
+        self.execute(&Entry::Visit(Page::Agent(id)), window, cx);
+        if self.loading_page.is_some() {
+            // The loading panel temporarily unmounts the composer. Restore focus on arrival.
+            self.workspace_focus.focus(window, cx);
+        } else {
+            self.fields
+                .agent
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        }
+    }
+
     fn submit_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         macro_rules! ready {
             ($field:expr) => {{
@@ -2346,6 +2465,12 @@ impl Desktop {
                 }
                 self.search_request = self.search_request.wrapping_add(1);
                 self.search_messages(query.trim());
+            }
+            _ if self
+                .sidebar_search_input()
+                .is_some_and(|field| ready!(field)) =>
+            {
+                self.open_local_search_selection(window, cx);
             }
             Page::Chat if ready!(self.draft) => self.send(window, cx),
             Page::Zots if self.zots.tab == zots::ZotTab::Chat && ready!(self.zots.draft) => {
@@ -2491,14 +2616,27 @@ impl Desktop {
             return;
         }
         if self.picker.is_none()
-            && self.page == Page::Chat
             && key.key == "escape"
-            && self.search.read(cx).focus_handle(cx).is_focused(window)
-            && !self.search.read(cx).is_composing()
+            && let Some(field) = self.sidebar_search_input()
+            && field.read(cx).focus_handle(cx).is_focused(window)
         {
-            self.search.update(cx, |s, cx| s.set_value("", window, cx));
+            if field.read(cx).is_composing() {
+                return;
+            }
+            field.update(cx, |s, cx| s.set_value("", window, cx));
+            // Programmatic resets do not emit a user edit event.
+            if let Some(history) = self.local_history_mut() {
+                history.reset();
+                self.agent_search_collapsed.clear();
+            }
             self.sidebar_overlay_open = false;
-            self.draft.read(cx).focus_handle(cx).focus(window, cx);
+            let focus = match self.page {
+                Page::Chat => self.draft.read(cx).focus_handle(cx),
+                Page::Agents | Page::Agent(_) => self.fields.agent.read(cx).focus_handle(cx),
+                Page::Generate => self.fields.generate.read(cx).focus_handle(cx),
+                _ => self.workspace_focus.clone(),
+            };
+            focus.focus(window, cx);
             window.prevent_default();
             cx.stop_propagation();
             cx.notify();
@@ -2609,18 +2747,22 @@ impl Desktop {
                 }
                 _ => return,
             }
-        } else if matches!(self.page, Page::Chat | Page::Voice)
-            && matches!(key.key.as_str(), "up" | "down")
+        } else if matches!(key.key.as_str(), "up" | "down")
             && !key.modifiers.shift
             && !key.modifiers.control
             && !key.modifiers.platform
             && !key.modifiers.alt
-            && self.search.read(cx).focus_handle(cx).is_focused(window)
-            && !self.search.read(cx).is_composing()
-            && !self.search.read(cx).value().trim().is_empty()
+            && let Some(field) = self.sidebar_search_input()
+            && field.read(cx).focus_handle(cx).is_focused(window)
+            && !field.read(cx).is_composing()
+            && !field.read(cx).value().trim().is_empty()
         {
-            let query = self.search.read(cx).value().trim().to_lowercase();
-            self.move_search_selection(&query, key.key == "up");
+            let query = field.read(cx).value().trim().to_lowercase();
+            if matches!(self.page, Page::Chat | Page::Voice) {
+                self.move_search_selection(&query, key.key == "up");
+            } else {
+                self.move_local_search_selection(&query, key.key == "up");
+            }
             cx.notify();
         } else if self
             .manage_filter
@@ -3564,12 +3706,10 @@ impl Desktop {
             tasks.push(("Chat", Page::Chat));
         }
         let agent_running = self.agent_stream.is_some()
-            || self.agent_sessions.iter().any(|session| {
-                matches!(
-                    session["last_run_status"].as_str(),
-                    Some("running" | "awaiting-approval")
-                )
-            });
+            || self
+                .agent_sessions
+                .iter()
+                .any(panels::agent_session_running);
         if agent_running && section != Page::Agents {
             tasks.push(("Agent", Page::Agents));
         }
@@ -3975,24 +4115,89 @@ impl Desktop {
             })
     }
 
+    fn local_history_mut(&mut self) -> Option<&mut panels::HistoryList> {
+        match self.page {
+            Page::Agents | Page::Agent(_) => Some(&mut self.fields.agent_history),
+            Page::Computer | Page::Steps(_) | Page::Control => {
+                Some(&mut self.fields.computer_history)
+            }
+            Page::Generate => Some(&mut self.generation.history_list),
+            _ => None,
+        }
+    }
+
+    fn local_history_targets(&self, query: &str) -> Vec<(usize, &str)> {
+        let (rows, sources) = match self.page {
+            Page::Agents | Page::Agent(_) => return self.agent_search_targets(query),
+            Page::Computer | Page::Steps(_) | Page::Control => (
+                panels::entries(&self.panel["sessions"]),
+                self.computer_history_sources(query),
+            ),
+            Page::Generate => (
+                panels::entries(&self.panel["data"]),
+                self.generation_history_sources(query),
+            ),
+            _ => return vec![],
+        };
+        sources
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, source)| Some((index, rows.get(source)?["id"].as_str()?)))
+            .collect()
+    }
+
+    fn move_local_search_selection(&mut self, query: &str, up: bool) {
+        let Some(history) = self.local_history_mut() else {
+            return;
+        };
+        let scroll = history.scroll.clone();
+        let selected = history.selected.take();
+        let targets = self.local_history_targets(query);
+        let next = select_history_result(&targets, selected.as_deref(), up, &scroll);
+        if let Some(history) = self.local_history_mut() {
+            history.selected = next;
+        }
+    }
+
+    fn open_local_search_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || (self.page == Page::Generate && self.generation_locked()) {
+            return;
+        }
+        let Some(input) = self.sidebar_search_input() else {
+            return;
+        };
+        let query = input.read(cx).value().trim().to_lowercase();
+        if query.is_empty() {
+            return;
+        }
+        let selected = self
+            .local_history_mut()
+            .and_then(|history| history.selected.take());
+        let matches = self.local_history_targets(&query);
+        // A refresh can remove a highlighted result. Never silently open its neighbor.
+        let choice = match selected {
+            Some(id) => matches.iter().find(|(_, candidate)| *candidate == id),
+            None => matches.first(),
+        };
+        let Some((_, id)) = choice else { return };
+        let id = (*id).to_owned();
+        match self.page {
+            Page::Agents | Page::Agent(_) => self.open_agent_history(id, window, cx),
+            Page::Computer | Page::Steps(_) | Page::Control => {
+                self.open_computer_history(id, window, cx)
+            }
+            Page::Generate => self.open_generation_history(&id, window, cx),
+            _ => {}
+        }
+    }
+
     fn move_search_selection(&mut self, query: &str, up: bool) {
         // Host results may arrive after the user has selected a title.
         // Keep the highlighted chat by ID, even if its row moves.
-        let ids: Vec<_> = self.search_chat_ids(query).collect();
-        if ids.is_empty() {
-            self.selected_search_chat = None;
-            return;
-        }
-        let index = ids
-            .iter()
-            .position(|id| Some(*id) == self.selected_search_chat.as_deref())
-            .map_or(if up { ids.len() - 1 } else { 0 }, |i| {
-                move_highlight(i, ids.len(), up, true)
-            });
-        self.selected_search_chat = Some(ids[index].to_owned());
-        if index < self.history_scroll.item_count() {
-            self.history_scroll.scroll_to_reveal_item(index);
-        }
+        let targets: Vec<_> = self.search_chat_ids(query).enumerate().collect();
+        let selected = self.selected_search_chat.as_deref();
+        self.selected_search_chat =
+            select_history_result(&targets, selected, up, &self.history_scroll);
     }
 
     fn history(&self, window: &Window, cx: &Context<Self>) -> Div {
@@ -4601,7 +4806,7 @@ impl Desktop {
         let content = match self.visible_section() {
             Page::Chat | Page::Voice => self.history(window, cx).into_any_element(),
             Page::Agents | Page::Generate | Page::Computer | Page::Zots => {
-                self.workspace_history(cx).into_any_element()
+                self.workspace_history(window, cx).into_any_element()
             }
             _ => self.management(cx).into_any_element(),
         };

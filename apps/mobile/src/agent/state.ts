@@ -2,6 +2,7 @@
  * The Agent screen's view of one session, as a pure reduction of the events the
  * agent core emits.
  */
+import { runStatusLabel } from '../errors.ts';
 import type {
   AgentApproval, AgentEvent, AgentMessage, AgentPermissionMode, AgentPermissionSettings, AgentRunSummary,
   AgentQuestion, Delegation, ExecutionLocation, SandboxDescription, ToolExecutionRecord,
@@ -12,6 +13,7 @@ export type { AgentApproval, AgentEvent, AgentMessage, AgentPermissionMode, Agen
 export type AgentSessionSummary = {
   runtime_metadata?: {
     kind?: string; parent_session_id?: string;
+    worktree?: { source_path?: string; branch?: string; path?: string } | null;
     /** Turns whose file changes can be undone or restored. Absent on hosts without undo. */
     undo?: unknown[]; redo?: unknown[];
   } | null;
@@ -19,6 +21,28 @@ export type AgentSessionSummary = {
   permission_mode: AgentPermissionMode; permission_settings: AgentPermissionSettings;
   enabled_tools?: string[] | null; last_run_status: string; created_at: string; updated_at: string;
 };
+
+/** Group a checkout with its source, without changing where a running session works. */
+export function taskFolder(session: AgentSessionSummary): string {
+  return session.runtime_metadata?.worktree?.source_path || session.workspace_path || '';
+}
+
+/** Match every word, including the status shown on the phone and a worktree's branch or source folder. */
+export function filterTasks(
+  sessions: readonly AgentSessionSummary[], query: string,
+  status = (session: AgentSessionSummary) => runStatusLabel(session.last_run_status),
+): readonly AgentSessionSummary[] {
+  const search = query.trim().toLowerCase();
+  if (!search) return sessions;
+  const terms = search.split(/\s+/);
+  return sessions.filter(session => {
+    const tree = session.runtime_metadata?.worktree;
+    const text = [session.title, session.model, session.runtime_id, session.last_run_status, status(session),
+      session.workspace_path || 'No folder', tree?.source_path, tree?.path, tree?.branch].join(' ').toLowerCase();
+    return terms.every(term => text.includes(term));
+  });
+}
+
 export type AgentSessionDetail = {
   delegations?: Delegation[];
   session: AgentSessionSummary;
@@ -172,6 +196,10 @@ export function stillQueued(queue: readonly QueuedTask[], messages: readonly Age
   return queue.filter(({ id }) => !read.has(id));
 }
 
+function promptCount(text: string, messages: readonly AgentMessage[]): number {
+  return messages.reduce((count, message) => message.role === 'user' && message.text === text ? count + 1 : count, 0);
+}
+
 /**
  * A paired agent may keep running after switching tasks. Only a return to that
  * same run can restore a live queue. Otherwise return unread instructions as
@@ -180,12 +208,31 @@ export function stillQueued(queue: readonly QueuedTask[], messages: readonly Age
 export function createTaskDrafts() {
   type Draft = { text: string; queued: readonly QueuedTask[]; run?: string };
   const drafts = new Map<string | null, Draft>();
+  const pending = new Map<string, { task: QueuedTask; priorCopies: number }>();
   return {
+    // A network error can happen after the host committed a task. Keep the
+    // request ID when switching sessions, even if there is no draft text.
+    unconfirmed(id: string, task: QueuedTask, before: readonly AgentMessage[]) {
+      pending.set(id, { task, priorCopies: promptCount(task.text, before) });
+    },
+    needsCheck(id: string) { return pending.has(id); },
+    checkStart(id: string, stored: readonly AgentMessage[], runs: readonly { id: string }[]) {
+      const start = pending.get(id);
+      if (!start) return;
+      pending.delete(id);
+      const { task, priorCopies } = start;
+      // Legacy hosts can lack a run record. Compare occurrences, since the
+      // phone and host clocks can disagree and users can repeat a prompt.
+      const accepted = runs.some(run => run.id === task.id)
+        || stored.some(message => message.role === 'user' && message.steerId === task.id)
+        || promptCount(task.text, stored) > priorCopies;
+      return { text: task.text, accepted };
+    },
     save(id: string | null, text: string, queued: readonly QueuedTask[], run?: string) {
       if (text || queued.length) drafts.set(id, { text, queued, run });
       else drafts.delete(id);
     },
-    remove(id: string) { drafts.delete(id); },
+    remove(id: string) { drafts.delete(id); pending.delete(id); },
     take(id: string | null, messages: readonly AgentMessage[] = [], run?: string) {
       const draft = drafts.get(id);
       if (!draft) return { text: '', queued: [] };
@@ -211,15 +258,18 @@ export function followupState(status: string, stopping: boolean, queued: number,
 export const CONTINUE_PROMPT = 'Continue from where you stopped.';
 
 /**
- * The last task on screen when the host holds no copy of it (the run failed before reaching the host), else null.
- * The run stamps the stored copy on this device after the screen's, so a stored task with the same words from
- * before then is an earlier one.
+ * A failed task is safe to repeat only if the host lacks the last copy on screen.
+ * Clocks can differ or be missing. An exact ID or timestamp also survives compaction.
  */
 export function unsentPrompt(shown: readonly AgentMessage[], stored: readonly AgentMessage[]): string | null {
-  const asked = shown.filter((message) => message.role === 'user').at(-1);
+  const asked = shown.findLast(message => message.role === 'user');
   if (!asked) return null;
-  return stored.some((message) => message.role === 'user' && message.text === asked.text &&
-    Date.parse(message.timestamp) >= Date.parse(asked.timestamp)) ? null : asked.text;
+  if (promptCount(asked.text, stored) >= promptCount(asked.text, shown)) return null;
+  const saved = stored.some(message => message.role === 'user' && (
+    (asked.steerId && message.steerId === asked.steerId)
+    || (message.text === asked.text && asked.timestamp && message.timestamp === asked.timestamp)
+  ));
+  return saved ? null : asked.text;
 }
 
 /** The view of a session as the host stored it. */
@@ -237,7 +287,7 @@ export function viewFromDetail(detail: AgentSessionDetail): AgentView {
 }
 
 /** Assistant text worth a bubble: tool-only turns and a literal "null" from weak models are blank. */
-function assistantText(text: unknown): string {
+export function assistantText(text: unknown): string {
   if (typeof text !== 'string') return '';
   const trimmed = text.trim();
   return !trimmed || trimmed === 'null' || trimmed === 'undefined' ? '' : text;
@@ -273,17 +323,17 @@ export function transcriptRows(view: Pick<AgentView, 'messages' | 'timeline'>): 
       askedAt.set(call.id, times);
     }
   }
-  const rows = [
-    ...view.messages.flatMap((message, index) => isVisible(message)
-      ? [{ row: { kind: 'message' as const, key: `m${index}`, message }, at: message.timestamp, order: 0, index }] : []),
-    ...view.timeline.map((entry, index) => ({
-      row: { kind: 'tool' as const, key: `t${index}-${entry.toolCallId}`, entry },
-      at: askedAt.get(entry.toolCallId)?.shift() ?? entry.timestamp, order: 1, index,
-    })),
-  ];
   // Messages carry ISO timestamps; stored tool calls carry the host database's `YYYY-MM-DD HH:MM:SS` (UTC).
   const time = (at: string) => Date.parse(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(at) ? `${at.replace(' ', 'T')}Z` : at) || 0;
-  rows.sort((a, b) => time(a.at) - time(b.at) || a.order - b.order || a.index - b.index);
+  const rows = [
+    ...view.messages.flatMap((message, index) => isVisible(message)
+      ? [{ row: { kind: 'message' as const, key: `m${index}`, message }, at: time(message.timestamp), order: 0, index }] : []),
+    ...view.timeline.map((entry, index) => ({
+      row: { kind: 'tool' as const, key: `t${index}-${entry.toolCallId}`, entry },
+      at: time(askedAt.get(entry.toolCallId)?.shift() ?? entry.timestamp), order: 1, index,
+    })),
+  ];
+  rows.sort((a, b) => a.at - b.at || a.order - b.order || a.index - b.index);
   return rows.map(({ row }) => row);
 }
 

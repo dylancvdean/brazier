@@ -292,6 +292,10 @@ async fn a_zot_reply_is_cached_in_chat_mode_without_marking_it_read(cx: &mut Tes
             v.receive(Event::Panel(Page::Zots, overview, String::new()), w, cx);
             assert_eq!(v.zots.messages, messages);
             assert!(v.zot_chat_visible("primary"));
+            v.sidebar_overlay_open = true;
+            assert!(!v.zot_chat_visible("primary"));
+            v.sidebar_overlay_open = false;
+            assert!(v.zot_chat_visible("primary"));
         });
     })
     .await;
@@ -3679,21 +3683,161 @@ async fn agent_stream_events_update_live_text_tools_and_approvals(cx: &mut TestA
     .await;
 }
 
+fn browser_task(id: &str, goal: &str) -> serde_json::Value {
+    json!({
+        "session": {"id":id,"title":"Test","target":"browser","model_id":"vision",
+                    "permission_mode":"ask","status":"active"},
+        "steps": [{"role":"user","content":goal}],
+        "memories": [], "pending": null, "proposal": null,
+        "setup": {"browser":{"available":true}}
+    })
+}
+
+#[gpui_kit::test]
+async fn computer_history_and_manual_suggestions_do_not_start_automatic_work(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let page = Page::Steps("saved".into());
+        let goal = "Open the page";
+        let mut history = browser_task("saved", goal);
+        view.update(cx, |v, cx| {
+            v.page = Page::Computer;
+            v.fields
+                .browser
+                .update(cx, |s, cx| s.set_value(goal, w, cx));
+            v.loading_page = Some(page.clone());
+            v.receive(
+                Event::Panel(page.clone(), history.clone(), String::new()),
+                w,
+                cx,
+            );
+            assert!(v.page == page);
+            assert_eq!(v.fields.browser.read(cx).value(), goal);
+            assert!(!v.computer.auto_armed);
+            assert!(v.computer.auto_session.is_none());
+            history["proposal"] = json!({"type":"visit_url","url":"https://example.com"});
+            v.receive(
+                Event::Panel(page.clone(), history.clone(), String::new()),
+                w,
+                cx,
+            );
+            v.receive(
+                Event::OperationFinished(
+                    v.connection_generation,
+                    1,
+                    crate::session::JobKind::Desktop,
+                    "browser".into(),
+                    Ok(()),
+                ),
+                w,
+                cx,
+            );
+            assert!(v.computer.auto_session.is_none());
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("submit").is_some());
+        w.click("steps-computer-auto", cx);
+        assert!(!view.read(cx).computer.auto_loop);
+        w.click("steps-computer-auto", cx);
+        assert!(view.read(cx).computer.auto_loop);
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |v, cx| {
+            v.navigate(Page::Chat);
+            v.receive(Event::Panel(page.clone(), history, String::new()), w, cx);
+            assert!(v.page == Page::Chat);
+            assert!(v.computer.auto_session.is_none());
+        });
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn computer_task_acknowledgements_respect_navigation_manual_mode_and_edited_drafts(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let goal = "Open the page";
+        let submit = || Job::Work(Command::BrowserTask("saved".into(), goal.into()));
+        let ack = |content| Event::ComputerTaskPanel {
+            id: "saved".into(),
+            goal: goal.into(),
+            created: false,
+            data: browser_task("saved", content),
+        };
+        view.update(cx, |v, cx| {
+            v.page = Page::Steps("saved".into());
+            v.panel = browser_task("saved", "Earlier task");
+            v.fields
+                .browser
+                .update(cx, |s, cx| s.set_value("New draft", w, cx));
+            for scenario in ["left", "manual", "changed"] {
+                v.computer.auto_loop = scenario != "manual";
+                v.start(submit());
+                v.start(submit());
+                assert!(matches!(
+                    requests.try_recv(),
+                    Ok(Job::Work(Command::BrowserTask(..)))
+                ));
+                assert!(requests.try_recv().is_err());
+                if scenario == "left" {
+                    v.navigate(Page::Chat);
+                    v.page = Page::Steps("saved".into());
+                }
+                v.computer.auto_loop = true;
+                v.receive(
+                    ack(if scenario == "changed" {
+                        "Other device"
+                    } else {
+                        goal
+                    }),
+                    w,
+                    cx,
+                );
+                v.receive(
+                    Event::OperationFinished(
+                        v.connection_generation,
+                        1,
+                        crate::session::JobKind::Desktop,
+                        "computer-task".into(),
+                        Ok(()),
+                    ),
+                    w,
+                    cx,
+                );
+                if scenario == "left" {
+                    assert_eq!(v.panel["steps"][0]["content"], "Earlier task");
+                }
+                assert_eq!(v.fields.browser.read(cx).value(), "New draft");
+                assert!(!v.computer.auto_armed);
+                assert!(v.computer.auto_session.is_none());
+                assert!(requests.try_recv().is_err());
+            }
+        });
+    })
+    .await;
+}
+
 #[gpui_kit::test]
 async fn computer_auto_advances_browser_steps_and_pauses_for_approval(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
-            v.page = Page::Steps("browser".into());
-            v.panel = json!({
-                "session": {"target": "browser", "status": "active"},
-                "steps": [{"role": "user", "content": "Open the page"}],
-                "pending": null,
-                "proposal": null
-            });
-            v.computer.auto_loop = true;
-            v.computer.auto_session = None;
-            v.computer.auto_armed = true;
-            v.advance_computer_auto(cx);
+            v.page = Page::Computer;
+            let goal = "Open the page";
+            v.fields.browser.update(cx, |s, cx| s.set_value(goal, w, cx));
+            v.start(Job::Work(Command::StartBrowser(goal.into(), "vision".into(), Default::default())));
+            assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::StartBrowser(..)))));
+            v.receive(Event::ComputerTaskPanel {
+                id: "browser".into(), goal: goal.into(), created: true, data: browser_task("browser", goal),
+            }, w, cx);
+            assert!(v.page == Page::Steps("browser".into()));
+            assert_eq!(v.fields.browser.read(cx).value(), "");
+            assert!(requests.try_recv().is_err());
+            v.receive(Event::OperationFinished(
+                v.connection_generation, 0, crate::session::JobKind::Desktop,
+                "computer-task".into(), Ok(()),
+            ), w, cx);
         });
         assert!(matches!(
             requests.try_recv(),
@@ -4746,7 +4890,7 @@ async fn generation_inspector_zooms_with_controls_keyboard_and_escape(cx: &mut T
                 "metadata":{"prompt":"picture","width":400,"height":200}
             }]});
             v.generation.history_id = Some("pic".into());
-            v.image_cache.insert(
+            v.generation.previews.full.insert(
                 hash.clone(),
                 std::sync::Arc::new(gpui_kit::Image::from_bytes(
                     gpui_kit::ImageFormat::Png,
@@ -4822,6 +4966,116 @@ async fn generation_numeric_validation_is_inline_and_precise(cx: &mut TestAppCon
             }
             _ => panic!("expected generation with validated numeric values"),
         }
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn generation_history_restores_both_draft_fields_after_multiple_previews(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Generate;
+            v.panel = json!({"data":[
+                {"id":"one","prompt":"Mountain","negative_prompt":"Trees"},
+                {"id":"two","prompt":"Lake","negative_prompt":"Fog"}
+            ]});
+            v.fields
+                .generate
+                .update(cx, |field, cx| field.set_value("Ocean\nshore", w, cx));
+            v.generation
+                .field("negative_prompt")
+                .update(cx, |field, cx| field.set_value("Boats", w, cx));
+            v.generation
+                .field("seed")
+                .update(cx, |field, cx| field.set_value("18", w, cx));
+            cx.notify();
+        });
+        w.click(("generation-history", 0usize), cx);
+        w.click(("generation-history", 1usize), cx);
+        assert_eq!(
+            view.read(cx).fields.generate.read(cx).value().as_ref(),
+            "Lake"
+        );
+        w.click("restore-generation-draft", cx);
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.fields.generate.read(cx).value().as_ref(), "Ocean\nshore");
+        assert_eq!(
+            v.generation
+                .field("negative_prompt")
+                .read(cx)
+                .value()
+                .as_ref(),
+            "Boats"
+        );
+        assert_eq!(v.generation.field("seed").read(cx).value().as_ref(), "18");
+        assert!(v.generation.history_id.is_none());
+        assert!(v.fields.generate.read(cx).focus_handle(cx).is_focused(w));
+        assert!(w.try_find("restore-generation-draft").is_none());
+        w.click(("generation-history", 0usize), cx);
+        view.update(cx, |v, cx| {
+            // The result can disappear while the user is looking at it.
+            v.panel["data"] = json!([]);
+            v.generation_panel_synced(None, cx);
+            v.enter_generate(w, cx);
+            assert_eq!(v.fields.generate.read(cx).value().as_ref(), "Ocean\nshore");
+            assert_eq!(
+                v.generation
+                    .field("negative_prompt")
+                    .read(cx)
+                    .value()
+                    .as_ref(),
+                "Boats"
+            );
+        });
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn generation_history_keeps_edits_as_a_pair_when_returning_to_generate(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Generate;
+            v.panel = json!({"data":[{"id":"one","prompt":"Dunes","negative_prompt":"Rain"}]});
+            v.fields
+                .generate
+                .update(cx, |field, cx| field.set_value("Unsent", w, cx));
+            v.open_generation_history("one", w, cx);
+            v.fields
+                .generate
+                .update(cx, |field, cx| field.set_value("Sunlit dunes", w, cx));
+            v.enter_generate(w, cx);
+            assert_eq!(v.fields.generate.read(cx).value().as_ref(), "Sunlit dunes");
+            assert_eq!(
+                v.generation
+                    .field("negative_prompt")
+                    .read(cx)
+                    .value()
+                    .as_ref(),
+                "Rain"
+            );
+            assert!(v.generation.history_id.is_none());
+            v.open_generation_history("one", w, cx);
+            v.execute(&Entry::New, w, cx);
+            v.enter_generate(w, cx);
+            assert!(v.fields.generate.read(cx).value().is_empty());
+            assert!(
+                v.generation
+                    .field("negative_prompt")
+                    .read(cx)
+                    .value()
+                    .is_empty()
+            );
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("restore-generation-draft").is_none());
+        assert!(requests.try_recv().is_err());
     })
     .await;
 }
@@ -5036,6 +5290,10 @@ async fn computer_sidebar_filters_sessions_and_deletes_with_shared_confirmation(
         assert!(crate::panels::computer_session_matches(&item, "fara running"));
         assert!(crate::panels::computer_session_matches(&item, "desktop 2026"));
         assert!(!crate::panels::computer_session_matches(&item, "browser"));
+        let other = json!({"id":"10697465-e7fc-4da4-96a0-f331e810e317","title":"Pricing review 014"});
+        assert!(!crate::panels::computer_session_matches(&other, "review 317"));
+        assert!(crate::panels::computer_session_matches(&other, "10697465"));
+        assert!(crate::panels::computer_session_matches(&other, other["id"].as_str().unwrap()));
 
         view.update(cx, |v, cx| {
             v.fields
@@ -5108,8 +5366,11 @@ async fn agent_folder_prefills_source_without_starting_task(cx: &mut TestAppCont
         assert!(w.try_find(("agent-folder", 2usize)).is_none());
         w.click(("agent-folder-new", 0usize), cx);
         assert_eq!(view.read(cx).fields.folder.read(cx).value(), "/repo/web");
+        w.click(("worktree", 2usize), cx);
+        assert_eq!(view.read(cx).fields.agent_settings.worktree, Some(false));
         w.click(("agent-folder-new", 1usize), cx);
         assert_eq!(view.read(cx).fields.folder.read(cx).value(), "/other/web");
+        assert_eq!(view.read(cx).fields.agent_settings.worktree, None);
         assert!(requests.try_recv().is_err());
     })
     .await;
@@ -5142,6 +5403,269 @@ async fn agent_folder_groups_collapse_and_expand_on_header_click(cx: &mut TestAp
         assert!(w.try_find(("history-item", 0usize)).is_some());
         assert!(w.try_find(("history-item", 1usize)).is_some());
         assert!(w.try_find(("history-item", 2usize)).is_some());
+    })
+    .await;
+}
+
+fn search_shortcut() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    }
+}
+
+#[gpui_kit::test]
+async fn agent_sidebar_search_reveals_distant_rows_and_restores_closed_folders(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agents;
+            v.fields
+                .agent
+                .update(cx, |input, cx| input.set_value("Draft in progress", w, cx));
+            v.agent_sessions = (0..400).map(|i| json!({
+                "id":i.to_string(), "title":format!("Task {i}"), "workspace_path":"/repo/web",
+                "last_run_status":"completed"
+            })).collect();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).fields.agent_history.scroll.item_count(), 401);
+        assert!(w.try_find(("history-item", 0usize)).is_some());
+        assert!(w.try_find(("history-item", 399usize)).is_none());
+        w.click(("agent-folder", 0usize), cx);
+        assert_eq!(view.read(cx).fields.agent_history.scroll.item_count(), 1);
+        w.press(search_shortcut(), cx);
+        assert!(
+            view.read(cx)
+                .fields
+                .agent_search
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(w)
+        );
+        w.input("TASK", cx);
+        w.press("up", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            view.read(cx).fields.agent_history.selected.as_deref(),
+            Some("399")
+        );
+        assert!(w.try_find(("history-item", 399usize)).is_some());
+        w.press("down", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            view.read(cx).fields.agent_history.selected.as_deref(),
+            Some("0")
+        );
+        assert!(w.try_find(("history-item", 0usize)).is_some());
+        w.press("escape", cx);
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert!(v.page == Page::Agents);
+        assert!(v.fields.agent_search.read(cx).value().is_empty());
+        assert!(v.fields.agent_history.selected.is_none());
+        assert_eq!(v.fields.agent_history.scroll.item_count(), 1);
+        assert!(w.try_find(("history-item", 0usize)).is_none());
+        assert!(v.fields.agent.read(cx).focus_handle(cx).is_focused(w));
+        assert_eq!(
+            v.fields.agent.read(cx).value().as_ref(),
+            "Draft in progress"
+        );
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn agent_sidebar_selection_uses_visible_groups_and_survives_refresh(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let a = json!({"id":"a","workspace_path":"/wk/web","title":"Fix menu"});
+        let b = json!({"id":"b","workspace_path":"/wk/api","title":"Fix headers","last_run_status":"running"});
+        let c = json!({"id":"c","workspace_path":"/wk/web","title":"Fix fonts"});
+        let child = json!({"id":"child","title":"Fix child","runtime_metadata":{"kind":"subagent"}});
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("open".into());
+            v.agent_sessions = vec![child, a.clone(), b.clone(), c.clone()];
+            v.sidebar_visible = false;
+            v.execute(&Entry::Search, w, cx);
+        });
+        w.input("fix", cx);
+        w.press("down", cx);
+        w.press("down", cx);
+        assert_eq!(view.read(cx).fields.agent_history.selected.as_deref(), Some("c"));
+        view.update(cx, |v, cx| {
+            let mut done = b.clone();
+            done["last_run_status"] = json!("completed");
+            v.receive(Event::AgentList(vec![done, c, a]), w, cx);
+            assert!(v.agent_background_outcome.as_deref().unwrap().contains("Fix headers"));
+        });
+        w.press("enter", cx);
+        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::Visit(Page::Agent(id)))) if id == "c"));
+        assert!(view.read(cx).fields.agent_history.selected.is_none());
+        view.update(cx, |v, cx| {
+            v.receive(Event::Panel(Page::Agent("c".into()), json!({"session":{"id":"c"}}), String::new()), w, cx);
+        });
+        w.render_frame(cx);
+        assert!(view.read(cx).fields.agent.read(cx).focus_handle(cx).is_focused(w));
+        assert!(requests.try_recv().is_err());
+    }).await;
+}
+
+#[gpui_kit::test]
+async fn agent_sidebar_enter_ignores_missing_task_and_collapsed_groups(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let first = json!({"id":"a","workspace_path":"/wk/web","title":"Fix menu"});
+        let second = json!({"id":"b","workspace_path":"/wk/api","title":"Fix headers"});
+        view.update(cx, |v, cx| {
+            v.page = Page::Agents;
+            v.agent_sessions = vec![first.clone(), second.clone(), json!({"id":"c","title":"Fix font"})];
+            v.execute(&Entry::Search, w, cx);
+        });
+        w.input("fix", cx);
+        w.press("up", cx);
+        view.update(cx, |v, cx| v.receive(Event::AgentList(vec![first, second]), w, cx));
+        w.press("enter", cx);
+        assert!(requests.try_recv().is_err());
+        w.click(("agent-folder", 0usize), cx);
+        w.press(search_shortcut(), cx);
+        w.press("enter", cx);
+        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::Visit(Page::Agent(id)))) if id == "b"));
+    }).await;
+}
+
+#[gpui_kit::test]
+async fn computer_sidebar_keyboard_follows_sessions_after_refresh(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Computer;
+            let rows: Vec<_> = (0..400).map(|i| json!({
+                "id":i.to_string(), "title":format!("Pricing {i}"), "target":"browser"
+            })).collect();
+            v.panel = json!({"sessions":rows});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).fields.computer_history.scroll.item_count(), 400);
+        assert!(w.try_find(("history-item", 399usize)).is_none());
+        assert!(w.try_find(("open", 4usize)).is_some());
+        assert!(w.try_find(("open", 5usize)).is_none());
+        w.click("all-computer-sessions",cx);
+        w.input("PRICING browser",cx);
+        w.press("up",cx);
+        w.render_frame(cx);
+        assert!(w.try_find(("history-item",399usize)).is_some());
+        assert_eq!(view.read(cx).fields.computer_history.selected.as_deref(), Some("399"));
+        w.press("down",cx);
+        w.render_frame(cx);
+        assert!(w.try_find(("history-item",0usize)).is_some());
+        w.press("up",cx);
+        view.update(cx,|v,cx| {
+            v.panel["sessions"].as_array_mut().unwrap().reverse();
+            v.sidebar_overlay_open = true;
+            cx.notify();
+        });
+        w.press("enter",cx);
+        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::Visit(Page::Steps(id)))) if id == "399"));
+        assert!(!view.read(cx).sidebar_overlay_open);
+        assert!(view.read(cx).fields.computer_history.selected.is_none());
+        assert!(requests.try_recv().is_err());
+    }).await;
+}
+
+#[gpui_kit::test]
+async fn generation_history_keyboard_previews_only_and_ignores_stale_results(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Generate;
+            let rows: Vec<_> = (0..200).map(|i| json!({
+                "id":i.to_string(), "metadata":{"prompt":format!("Waves {i}"), "model_id":"DreamWorld", "seed":i},
+                "modality":"image"
+            })).collect();
+            v.panel = json!({"data":rows, "has_more":true, "total":220});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("generation-history",199usize)).is_none());
+        assert!(w.try_find("load-more-history").is_some());
+        w.press(search_shortcut(),cx);
+        w.input("WAVES world",cx);
+        w.press("up",cx);
+        w.render_frame(cx);
+        assert!(w.try_find(("generation-history",199usize)).is_some());
+        assert!(w.try_find("load-more-history").is_some());
+        assert_eq!(view.read(cx).generation.history_list.selected.as_deref(),Some("199"));
+        view.update(cx,|v,cx| {
+            v.panel["data"].as_array_mut().unwrap().pop();
+            cx.notify();
+        });
+        w.press("enter",cx);
+        assert!(view.read(cx).generation.history_id.is_none());
+        w.press("up",cx);
+        view.update(cx, |v,cx| {
+            v.generation.running = true;
+            cx.notify();
+        });
+        w.press("enter",cx);
+        assert!(view.read(cx).generation.history_id.is_none());
+        view.update(cx, |v,cx| {
+            v.generation.running = false;
+            v.sidebar_overlay_open = true;
+            v.panel["data"].as_array_mut().unwrap().reverse();
+            cx.notify();
+        });
+        w.press("enter",cx);
+        assert_eq!(view.read(cx).generation.history_id.as_deref(),Some("198"));
+        assert_eq!(view.read(cx).fields.generate.read(cx).value().as_ref(),"Waves 198");
+        assert!(!view.read(cx).sidebar_overlay_open);
+        w.render_frame(cx);
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).generation.scroll.offset().y, gpui_kit::px(0.));
+        w.press("enter",cx);
+        assert!(requests.try_recv().is_err());
+        w.press(search_shortcut(),cx);
+        w.press("escape",cx);
+        assert!(view.read(cx).generation.history_search.read(cx).value().is_empty());
+        assert!(view.read(cx).fields.generate.read(cx).focus_handle(cx).is_focused(w));
+        assert!(requests.try_recv().is_err());
+    }).await;
+}
+
+#[gpui_kit::test]
+async fn sidebar_search_stays_in_each_searchable_workspace(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        for page in [
+            Page::Computer,
+            Page::Steps("test".into()),
+            Page::Generate,
+            Page::Chat,
+            Page::Voice,
+        ] {
+            let input = view.update(cx, |v, cx| {
+                v.page = page.clone();
+                v.sidebar_visible = false;
+                v.execute(&Entry::Search, w, cx);
+                match page {
+                    Page::Computer | Page::Steps(_) => v.fields.computer_search.clone(),
+                    Page::Generate => v.generation.history_search.clone(),
+                    _ => v.search.clone(),
+                }
+            });
+            w.render_frame(cx);
+            assert!(view.read(cx).page == page);
+            assert!(view.read(cx).sidebar_visible || view.read(cx).sidebar_overlay_open);
+            assert!(input.read(cx).focus_handle(cx).is_focused(w));
+            w.input("hello", cx);
+            assert_eq!(input.read(cx).value().as_ref(), "hello");
+            w.press("escape", cx);
+            assert!(input.read(cx).value().is_empty());
+            assert!(!view.read(cx).sidebar_overlay_open);
+        }
+        assert!(requests.try_recv().is_err());
     })
     .await;
 }
@@ -5725,7 +6249,10 @@ async fn a_finished_browser_task_shows_one_entry_per_step_and_frees_the_task_box
                 "memories": [], "pending": null, "proposal": null,
                 "setup": {"browser":{"available":true}}
             });
-            v.receive(Event::Panel(Page::Steps("browser".into()), panel, String::new()), w, cx);
+            v.computer.pending_task_auto = Some(true);
+            v.receive(Event::ComputerTaskPanel {
+                id: "browser".into(), goal: "Do the task".into(), created: false, data: panel,
+            }, w, cx);
             assert_eq!(v.fields.browser.read(cx).value(), "");
             cx.notify();
         });
@@ -6184,7 +6711,7 @@ async fn host_selector_shows_health_and_navigates_with_arrow_keys(cx: &mut TestA
 
 #[gpui_kit::test]
 async fn computer_auto_step_cap_is_per_task_and_rearms_after_new_task(cx: &mut TestAppContext) {
-    in_workspace(cx, |view, requests, _w, cx| {
+    in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Steps("browser".into());
             let mut steps = vec![json!({"role":"user","content":"Open the page"})];
@@ -6213,8 +6740,17 @@ async fn computer_auto_step_cap_is_per_task_and_rearms_after_new_task(cx: &mut T
                 .as_array_mut()
                 .unwrap()
                 .push(json!({"role":"user","content":"Check the footer"}));
-            v.computer.auto_armed = true;
-            v.advance_computer_auto(cx);
+            v.computer.pending_task_auto = Some(true);
+            v.receive(
+                Event::ComputerTaskPanel {
+                    id: "browser".into(),
+                    goal: "Check the footer".into(),
+                    created: false,
+                    data: v.panel.clone(),
+                },
+                w,
+                cx,
+            );
         });
         assert!(matches!(
             requests.try_recv(),
@@ -6744,6 +7280,104 @@ async fn goal_completion_sends_the_main_agent_objective(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+async fn agent_model_shortcut_targets_this_task_and_blocks_running_tasks(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let shortcut = if cfg!(target_os="macos") { "cmd-shift-m" } else { "ctrl-shift-m" };
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("here".into());
+            v.panel = json!({"session":{"model":"remote:lab/coder"},"runs":[{"status":"running"}]});
+            v.model = "chat".into();
+            v.models = vec![json!({"id":"local"}), json!({"id":"remote:lab/coder"})];
+            v.fields.agent.read(cx).focus_handle(cx).focus(w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("agent-remote-notice").is_some());
+        w.press(shortcut, cx);
+        assert!(view.read(cx).picker.is_none());
+        assert!(view.read(cx).page == Page::Agent("here".into()));
+        view.update(cx, |v, cx| {
+            v.panel["runs"] = json!([]);
+            cx.notify();
+        });
+        w.press(shortcut, cx);
+        assert!(view.read(cx).picker == Some(Picker::Models));
+        assert_eq!(view.read(cx).selected_index, 1);
+        w.click(("entry", 0usize), cx);
+        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::LoadAgent(id,false))) if id=="local"));
+        view.update(cx, |v, cx| finish_model_load(v, "local", w, cx));
+        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::SetAgentModel(session, model)))
+            if session=="here" && model=="local"));
+        assert_eq!(view.read(cx).model,"chat");
+        assert!(requests.try_recv().is_err());
+    }).await;
+}
+
+#[gpui_kit::test]
+async fn agent_setup_preserves_drafts_and_scopes_recommendations(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agents;
+            v.models_loaded = true;
+            v.models = vec![json!({"id":"image","operations":["image"]})];
+            v.fields.agent.update(cx, |input, cx| {
+                input.set_value("Keep my instructions", w, cx)
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("agent-recommended").is_some());
+        w.click(("agent-suggestion", 1usize), cx);
+        w.click(("agent-suggestion", 1usize), cx);
+        let draft = view.read(cx).fields.agent.read(cx).value().to_string();
+        assert_eq!(
+            draft,
+            "Keep my instructions\n\nRun the test suite and report what fails."
+        );
+        w.click("agent-recommended", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Visit(Page::Recommendations)))
+        ));
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::Panel(Page::Recommendations, json!({}), String::new()),
+                w,
+                cx,
+            );
+            assert_eq!(v.manage.setup_category, Some("agent"));
+            assert_eq!(v.fields.agent.read(cx).value().as_ref(), draft);
+            v.page = Page::Agents;
+            v.hosts.access = json!({"can_manage":false});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("agent-recommended").is_none());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn chat_picker_highlights_the_send_destination_when_another_model_is_loaded(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.model = "remote:lab/test".into();
+            v.models = vec![json!({"id":"local"}), json!({"id":"remote:lab/test"})];
+            v.residency = json!({"model_id":"local"});
+            v.execute(&Entry::ChooseModel, w, cx);
+        });
+        assert_eq!(view.read(cx).selected_index, 1);
+        w.press("enter", cx);
+        assert!(
+            matches!(requests.try_recv(), Ok(Job::Work(Command::Load(id))) if id=="remote:lab/test")
+        );
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn agent_can_choose_remote_inference_on_this_computer(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         let model = "remote:lab/gguf:example";
@@ -6758,7 +7392,7 @@ async fn agent_can_choose_remote_inference_on_this_computer(cx: &mut TestAppCont
         w.press("escape", cx);
         w.render_frame(cx);
         assert!(view.read(cx).picker.is_none());
-        w.click("agent-inference", cx);
+        w.click("picker", cx);
         assert!(view.read(cx).picker == Some(Picker::Models));
         w.click(("entry", 0usize), cx);
         assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::Load(id))) if id == model));

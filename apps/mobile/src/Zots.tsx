@@ -20,14 +20,14 @@ import {
   Action, Badge, Busy, Composer, dragDismiss, EmptyState, ErrorText, errorText, Glyph, Header, IconButton, KeyboardScreen, Segmented,
   JumpToLatest, SendButton, Sheet, StopButton, TextInput, useStyles,
 } from './ui.tsx';
-import { emptyThread, promptWasSaved, updateZotThread } from './zotThreads.ts';
+import { emptyThread, formatCadence, promptWasSaved, updateZotThread } from './zotThreads.ts';
 import type { ItemRequest } from './navigation.ts';
 import { WorkspaceDrawer, type Navigation } from './WorkspaceDrawer.tsx';
 
 export type ZotClient = {
   automationsOverview(): Promise<AutomationsOverview>;
   zotMessagePage(agentId: string, limit?: number, offset?: number, signal?: AbortSignal): Promise<ZotMessagePage>;
-  markZotMessagesRead(agentId: string): Promise<{ marked_read: number }>;
+  markZotMessagesRead(agentId: string, through: string): Promise<{ marked_read: number; remaining_unread?: number }>;
   streamZotMessage(
     agentId: string,
     content: string,
@@ -77,14 +77,6 @@ function formatLocalTimestamp(input: number | string | null | undefined): string
   }
 }
 
-function formatCadence(minutes: number): string {
-  if (minutes < 60) return `Every ${minutes}m`;
-  const hours = Math.round(minutes / 60);
-  if (hours < 24) return `Every ${hours}h`;
-  const days = Math.round(hours / 24);
-  return `Every ${days}d`;
-}
-
 function activeZotsOf(overview: AutomationsOverview | null): PersistentAgent[] {
   if (!overview) return [];
   const active = overview.agents.filter((agent) => agent.status !== 'retired');
@@ -127,7 +119,13 @@ export function Zots({
   const styles = useStyles();
   const palette = useTheme();
   const [overview, setOverview] = useState<AutomationsOverview | null>(initialOverview);
-  const [selectedId, setSelectedId] = useState<string>(() => activeZotsOf(initialOverview)[0]?.id ?? '');
+  const [selection, setSelection] = useState<{ id: string; nonce?: number }>(() => ({
+    id: activeZotsOf(initialOverview)[0]?.id ?? '',
+  }));
+  // Resolve a notification on the first visible render. Never open or mark the
+  // primary Zot read while waiting to find the requested one.
+  const target = requestedAgent?.id && requestedAgent.nonce !== selection.nonce ? requestedAgent : selection;
+  const selectedId = target.id;
   const [showDrawer, setShowDrawer] = useState(false);
   const [tab, setTab] = useState<'chat' | 'tasks'>('chat');
   const [threads, dispatch] = useReducer(updateZotThread, new Map());
@@ -148,7 +146,11 @@ export function Zots({
   // Unattended push webhook settings sheet.
   const [showSettings, setShowSettings] = useState(false);
   const [webhookDraft, setWebhookDraft] = useState(initialOverview?.settings.notify_webhook_url ?? '');
+  const [webhookError, setWebhookError] = useState('');
   const [savingWebhook, setSavingWebhook] = useState(false);
+  const settingsVisible = useRef(showSettings);
+  settingsVisible.current = showSettings;
+  const savedWebhook = useRef<{ request: number; url: string | null } | null>(null);
 
   const mounted = useRef(true);
   const visibleRef = useRef(visible);
@@ -162,19 +164,21 @@ export function Zots({
   const activeTurn = useRef<Turn | null>(null);
   const historyRead = useRef<AbortController | null>(null);
   const overviewRead = useRef(0);
+  const unreadPage = useRef<{ id: string; through: string } | null>(null);
+  const receipts = useRef(new Map<string, { through: string; request?: number; remaining?: number }>());
   const watchedJob = useRef<string | null>(null);
   const suspended = useRef(false);
   const selectedIdRef = useRef(selectedId);
 
   const agents = useMemo(() => activeZotsOf(overview), [overview]);
   const selectedAgent = useMemo(
-    () => agents.find((agent) => agent.id === selectedId) ?? agents[0] ?? null,
+    () => agents.find((agent) => agent.id === selectedId) ?? null,
     [agents, selectedId],
   );
   const agentId = selectedAgent?.id ?? '';
   const inChat = useRef(false);
-  selectedIdRef.current = agentId;
-  inChat.current = visible && tab === 'chat';
+  selectedIdRef.current = selectedId;
+  inChat.current = visible && tab === 'chat' && !showDrawer && !showSettings;
   const thread = threads.get(agentId) ?? emptyThread;
   const messages = thread.messages ?? [];
   const replyingHere = running === agentId;
@@ -189,6 +193,7 @@ export function Zots({
     () => agentGoals.filter((goal) => goal.status === 'active' || goal.status === 'needs_input').length,
     [agentGoals],
   );
+  const goalsById = useMemo(() => new Map(agentGoals.map(goal => [goal.id, goal])), [agentGoals]);
   const unreadCounts = overview?.unread_counts ?? {};
 
   function report(cause: unknown) {
@@ -207,13 +212,22 @@ export function Zots({
     try {
       const next = await client.automationsOverview();
       if (!mounted.current || request !== overviewRead.current) return null;
-      setOverview(next);
-      setWebhookDraft((current) => showSettings ? current : (next.settings.notify_webhook_url ?? ''));
-      const activeList = activeZotsOf(next);
-      if (activeList.length && !activeList.some((agent) => agent.id === selectedIdRef.current)) {
-        pick(activeList[0]!.id);
+      // The overview may have counted messages before a concurrent receipt
+      // reached the host. Do not restore that badge when it arrives late.
+      const unread_counts = { ...next.unread_counts };
+      for (const [id, receipt] of receipts.current) {
+        if (receipt.request === request && receipt.remaining != null) unread_counts[id] = receipt.remaining;
       }
-      return next;
+      // A webhook save can finish while this overview is in flight. Keep
+      // the saved URL and still accept new tasks, agents and unread counts.
+      const saved = savedWebhook.current;
+      const settings = saved?.request === request
+        ? { ...next.settings, notify_webhook_url: saved.url } : next.settings;
+      const merged = { ...next, unread_counts, settings };
+      setOverview(merged);
+      const first = activeZotsOf(merged)[0];
+      if (first && !selectedIdRef.current) pick(first.id);
+      return merged;
     } catch (cause) {
       if (mounted.current && !silent && request === overviewRead.current) report(cause);
       return null;
@@ -222,13 +236,25 @@ export function Zots({
     }
   }
 
-  function markRead(id: string) {
-    if (!inChat.current || id !== selectedIdRef.current || !follower.following()) return;
-    void client.markZotMessagesRead(id).then(() => {
-      if (!mounted.current || selectedIdRef.current !== id) return;
-      setOverview(prev => prev ? { ...prev, unread_counts: { ...prev.unread_counts, [id]: 0 } } : prev);
-    }, () => undefined);
-  }
+  // A page loaded behind the drawer is still unread. Acknowledge it only
+  // after the chat renders at the bottom, including when the overlay closes.
+  useEffect(() => {
+    const page = unreadPage.current;
+    if (!page || page.id !== agentId || !inChat.current || !follower.following()
+      || suspended.current || AppState.currentState !== 'active') return;
+    unreadPage.current = null;
+    const { id, through } = page;
+    receipts.current.set(id, page);
+    void client.markZotMessagesRead(id, through).then(result => {
+      if (!mounted.current || receipts.current.get(id) !== page) return;
+      const remaining = result?.remaining_unread ?? 0;
+      receipts.current.set(id, { through, request: overviewRead.current, remaining });
+      setOverview(prev => prev && (prev.unread_counts?.[id] ?? 0) !== remaining
+        ? { ...prev, unread_counts: { ...prev.unread_counts, [id]: remaining } } : prev);
+    }, () => {
+      if (mounted.current && receipts.current.get(id) === page && !unreadPage.current) unreadPage.current = page;
+    });
+  }, [client, visible, tab, agentId, showDrawer, showSettings, atBottom, thread.messages]);
 
   async function loadMessages(id: string, read = false, offset = 0) {
     if (!id || selectedIdRef.current !== id) return;
@@ -241,10 +267,11 @@ export function Zots({
       const page = await client.zotMessagePage(id, 120, offset, controller.signal);
       if (!current()) return;
       if (!Array.isArray(page.data)) throw Error('The host did not return a message list.');
-      dispatch({ type: 'loaded', id, page, older: offset > 0 });
-      if (read && page.data.some(msg => msg.agent_id === id && msg.role === 'assistant' && msg.read_at_ms == null)) {
-        markRead(id);
+      if (read && !offset) {
+        const last = page.data.findLast(msg => msg.agent_id === id && msg.role === 'assistant' && msg.read_at_ms == null);
+        unreadPage.current = last?.id ? { id, through: last.id } : null;
       }
+      dispatch({ type: 'loaded', id, page, older: offset > 0 });
       return page.data;
     } catch (cause) {
       if (!current()) return;
@@ -292,7 +319,8 @@ export function Zots({
       const latest = selectedIdRef.current === id
         ? loadMessages(id, true)
         : turn.unsent ? client.zotMessagePage(id, 120, 0, signal).then(page => page.data) : undefined;
-      const [, saved] = await Promise.all([refreshOverview(true), latest]);
+      void refreshOverview(true);
+      const saved = await latest;
       if (wanted() && turn.unsent && !promptWasSaved(id, turn.unsent, turn.before, saved)) {
         dispatch({ type: 'failed', id, unsent: turn.unsent,
           error: 'Could not confirm delivery. Check the latest messages before sending again.' });
@@ -320,26 +348,24 @@ export function Zots({
   }, [client]);
 
   useEffect(() => {
-    if (visible) void refreshOverview(!!overview);
-  }, [visible, client]);
+    if (!requestedAgent?.id) return;
+    pick(requestedAgent.id, requestedAgent.nonce);
+    setTab('chat');
+    setShowDrawer(false);
+    setShowSettings(false);
+    requestedAgent.consume();
+  }, [requestedAgent?.nonce]);
+
+  useEffect(() => {
+    if (visible) void refreshOverview(!!overview && !!selectedAgent);
+  }, [visible, client, target.nonce]);
 
   useEffect(() => {
     if (!visible || !agentId || tab !== 'chat') return;
     followBottom();
     void loadMessages(agentId, true);
     return () => historyRead.current?.abort();
-  }, [client, visible, tab, agentId]);
-
-  useEffect(() => {
-    if (!requestedAgent?.id) return;
-    requestedAgent.consume();
-    pick(requestedAgent.id);
-    setTab('chat');
-    setShowDrawer(false);
-    followBottom();
-    if (agentId === requestedAgent.id && inChat.current) void loadMessages(agentId, true);
-    if (!agents.some(agent => agent.id === requestedAgent.id)) void refreshOverview(true);
-  }, [requestedAgent?.nonce]);
+  }, [client, visible, tab, agentId, target.nonce]);
 
   // Register background completion watch when app backgrounds during a Zot turn,
   // and cancel + reload Zot messages on foreground resume.
@@ -359,16 +385,17 @@ export function Zots({
       return;
     }
     const id = selectedIdRef.current;
-    if (id) {
-      void Promise.all([refreshOverview(true), loadMessages(id, visibleRef.current)]).catch(() => undefined);
-    }
+    if (!visibleRef.current) return;
+    void refreshOverview(true);
+    if (id && id === agentId && inChat.current) void loadMessages(id, true);
   };
 
   useEffect(() => {
     const listener = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
-        if (suspended.current) resumeRef.current();
+        const resuming = suspended.current;
         suspended.current = false;
+        if (resuming) resumeRef.current();
       } else if (state === 'background') {
         suspended.current = true;
         const running = activeTurn.current;
@@ -439,8 +466,11 @@ export function Zots({
         { signal: turn.controller.signal },
       );
       if (!mounted.current || activeTurn.current !== turn) return;
-      await Promise.all([refreshOverview(true), loadMessages(agent.id, true)]);
-      if (!mounted.current || activeTurn.current !== turn) return;
+      // The saved reply is already on screen. A slow overview or history read
+      // must not keep Stop waiting visible or block the next draft.
+      finishTurn(turn);
+      void refreshOverview(true);
+      void loadMessages(agent.id, true);
       if ((!inChat.current || selectedIdRef.current !== agent.id) && AppState.currentState === 'active') {
         onBackgroundComplete?.({
           title: `${agent.name} replied`,
@@ -479,31 +509,40 @@ export function Zots({
     }
   }
 
+  function openNotifications() {
+    setWebhookError('');
+    setWebhookDraft(overview?.settings.notify_webhook_url ?? '');
+    setShowSettings(true);
+  }
+
   async function saveWebhook(nextUrl: string | null) {
+    if (savingWebhook) return;
     setError('');
     setNotice('');
+    setWebhookError('');
     setSavingWebhook(true);
     try {
       const updated = await client.updateAutomationSettings({ notify_webhook_url: nextUrl });
       if (!mounted.current) return;
-      setOverview((prev) => {
-        if (!prev) return prev;
-        const next = { ...prev, settings: { ...prev.settings, ...updated } };
-        return next;
-      });
+      savedWebhook.current = { request: overviewRead.current, url: updated.notify_webhook_url ?? null };
+      setOverview(prev => prev && { ...prev, settings: { ...prev.settings, ...updated } });
       setWebhookDraft(updated.notify_webhook_url ?? '');
       setNotice(nextUrl ? 'Push webhook saved.' : 'Push webhook cleared.');
       setShowSettings(false);
     } catch (cause) {
-      if (mounted.current) report(cause);
+      if (!mounted.current) return;
+      if (cause instanceof DaemonError && cause.status === 401) onUnauthorized(cause);
+      else if (settingsVisible.current) setWebhookError(errorText(cause));
+      else setError(errorText(cause));
     } finally {
       if (mounted.current) setSavingWebhook(false);
     }
   }
 
   const openDrawer = () => { Keyboard.dismiss(); setShowDrawer(true); };
-  function pick(id: string) {
-    setSelectedId(id);
+  function pick(id: string, nonce?: number) {
+    selectedIdRef.current = id;
+    setSelection(previous => ({ id, nonce: nonce ?? previous.nonce }));
     setRespondingId(null);
     setRespondingNote('');
     setError('');
@@ -515,7 +554,7 @@ export function Zots({
   const savedRows = useMemo(() => !selectedAgent || tab !== 'chat' ? null : messages.map((msg) => {
     const isUser = msg.role === 'user';
     const isProactive = msg.kind === 'proactive' || msg.kind === 'needs_input' || msg.kind === 'task_update';
-    const linkedGoal = msg.goal_id ? agentGoals.find((goal) => goal.id === msg.goal_id) ?? null : null;
+    const linkedGoal = msg.goal_id ? goalsById.get(msg.goal_id) : undefined;
     const isPendingInput = msg.kind === 'needs_input' && linkedGoal?.status === 'needs_input';
     const isResolvedInput = msg.kind === 'needs_input' && !isPendingInput;
     const stamp = formatLocalTimestamp(msg.created_at_ms || msg.created_at);
@@ -590,7 +629,7 @@ export function Zots({
         {[msg.model, stamp].filter(Boolean).join(' · ')}
       </Text>
     </View>;
-  }), [selectedAgent, tab, messages, agentGoals, palette, styles, respondingId, respondingNote, busy, client]);
+  }), [selectedAgent, tab, messages, goalsById, palette, styles, respondingId, respondingNote, busy, client]);
 
   const unreadElsewhere = agents.some(({ id }) => id !== selectedAgent?.id && (unreadCounts[id] ?? 0) > 0);
 
@@ -599,10 +638,7 @@ export function Zots({
       <IconButton filled icon={Menu} label={unreadElsewhere ? 'Menu, unread messages' : 'Menu'} onPress={openDrawer} />
       {unreadElsewhere ? <View pointerEvents="none" style={{ position: 'absolute', top: 1, right: 1, width: 10, height: 10, borderRadius: 5, backgroundColor: palette.accent }} /> : null}
     </View>} title={selectedAgent ? selectedAgent.name : 'Zots'}
-      right={<IconButton filled icon={Bell} size={19} label="Zot notifications" onPress={() => {
-        setWebhookDraft(overview?.settings.notify_webhook_url ?? '');
-        setShowSettings(true);
-      }} />} />
+      right={<IconButton filled icon={Bell} size={19} label="Zot notifications" disabled={!overview || savingWebhook} onPress={openNotifications} />} />
 
     <View style={{ paddingHorizontal: 16, paddingTop: 2, paddingBottom: 6 }}>
       <Segmented label="View" value={tab} onChange={setTab} options={[['chat', 'Chat'], ['tasks', `Tasks${activeGoalCount > 0 ? `  ${activeGoalCount}` : ''}`]]} />
@@ -614,15 +650,23 @@ export function Zots({
     </Text> : null}
     {busy ? <Busy inline label={busy} /> : null}
 
-    {!selectedAgent ? <EmptyState icon={Orbit} title="No active Zots">
-      <Text style={styles.emptyText}>Enable Zots on {hostName} in the desktop app to chat with them here.</Text>
+    {!selectedAgent ? busy ? null : <EmptyState icon={Orbit}
+      title={selectedId ? 'This Zot is unavailable' : error ? 'Could not load Zots' : 'No active Zots'}>
+      <Text style={styles.emptyText}>{selectedId
+        ? `Refresh or choose another Zot from the menu on ${hostName}.`
+        : error ? `Check your connection to ${hostName}.`
+          : `Enable Zots on ${hostName} in the desktop app to chat with them here.`}</Text>
+      <Action quiet label="Refresh" onPress={() => { setError(''); void refreshOverview(); }} />
     </EmptyState> : tab === 'chat' ? <>
       {thread.historyError ? <View style={[styles.field, { paddingHorizontal: 14 }]}>
         <ErrorText message={thread.historyError} />
         <Action quiet small label="Retry" disabled={loadingOlder === agentId}
           onPress={() => void loadMessages(agentId, !thread.olderError, thread.olderError ? messages.length : 0)} />
       </View> : null}
-      {thread.sendError ? <ErrorText message={thread.sendError} style={{ marginHorizontal: 14, marginTop: 6 }} /> : null}
+      {thread.sendError ? <View style={[styles.inline, { paddingHorizontal: 14, marginTop: 6 }]}>
+        <ErrorText message={thread.sendError} style={styles.flex} />
+        <IconButton icon={X} size={17} label="Dismiss message" onPress={() => dispatch({ type: 'dismissSendError', id: agentId })} />
+      </View> : null}
       {thread.messages === null && !replyingHere ? <View style={styles.flex}>
         {thread.historyError ? null : <Busy label="Loading messages…" />}
       </View> : messages.length === 0 && !replyingHere ? <EmptyState icon={Orbit} title={selectedAgent.name}>
@@ -640,18 +684,18 @@ export function Zots({
           )}
         />
       </EmptyState> : <View style={styles.flex}><ScrollView key={agentId} ref={scroll} style={styles.flex} contentContainerStyle={styles.messages}
-        maintainVisibleContentPosition={thread.hasMore ? { minIndexForVisible: 1 } : undefined}
+        maintainVisibleContentPosition={{ minIndexForVisible: 1 }}
         onContentSizeChange={() => { if (follower.following()) scroll.current?.scrollToEnd({ animated: false }); }}
         scrollEventThrottle={64}
         onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) => {
-          const wasFollowing = follower.following();
           follower.scrolled({ top: contentOffset.y, contentHeight: contentSize.height, viewHeight: layoutMeasurement.height });
-          if (!wasFollowing && follower.following() && unreadCounts[agentId]) markRead(agentId);
           setAtBottom(follower.following());
         }}
         keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
-        {thread.hasMore ? <Action quiet small label={loadingOlder === agentId ? 'Loading older messages…' : 'Load older messages'}
-          disabled={loadingOlder === agentId} onPress={() => void loadMessages(agentId, false, messages.length)} /> : null}
+        <View collapsable={false}>
+          {thread.hasMore ? <Action quiet small label={loadingOlder === agentId ? 'Loading older messages…' : 'Load older messages'}
+            disabled={loadingOlder === agentId} onPress={() => void loadMessages(agentId, false, messages.length)} /> : null}
+        </View>
         {savedRows}
 
         {replyingHere ? <View style={styles.assistant}>
@@ -663,7 +707,6 @@ export function Zots({
       </ScrollView>
         {atBottom ? null : <JumpToLatest onPress={() => {
           followBottom();
-          if (unreadCounts[agentId]) markRead(agentId);
           scroll.current?.scrollToEnd({ animated: true });
         }} />}
       </View>}
@@ -766,13 +809,10 @@ export function Zots({
         <Text style={styles.body}>Push webhook URL</Text>
         <Text style={styles.listMeta}>
           {overview?.settings.notify_webhook_url
-            ? `Sending scheduled Zot updates to ${overview.settings.notify_webhook_url}`
+            ? 'Scheduled Zot updates go to your saved webhook.'
             : 'Optional webhook (such as ntfy.sh or Pushover) so scheduled Zot updates can notify your phone even when Brazier is closed.'}
         </Text>
-        <Action label={overview?.settings.notify_webhook_url ? 'Edit webhook URL' : 'Set webhook URL'} quiet onPress={() => {
-          setWebhookDraft(overview?.settings.notify_webhook_url ?? '');
-          setShowSettings(true);
-        }} />
+        <Action label={overview?.settings.notify_webhook_url ? 'Edit webhook URL' : 'Set webhook URL'} quiet disabled={savingWebhook} onPress={openNotifications} />
       </View>
     </ScrollView>}
 
@@ -786,18 +826,21 @@ export function Zots({
           accessibilityLabel="Unattended push webhook URL"
           style={styles.input}
           value={webhookDraft}
-          onChangeText={setWebhookDraft}
+          onChangeText={text => { setWebhookDraft(text); setWebhookError(''); }}
           placeholder="https://ntfy.sh/your-topic"
           autoCapitalize="none"
           autoCorrect={false}
           keyboardType="url"
           editable={!savingWebhook}
+          returnKeyType="done"
+          onSubmitEditing={() => { if (webhookDraft.trim()) void saveWebhook(webhookDraft.trim()); }}
         />
+        {webhookError ? <ErrorText message={webhookError} /> : null}
         <View style={styles.row}>
           <Action
             label={savingWebhook ? 'Saving…' : 'Save'}
-            disabled={savingWebhook}
-            onPress={() => void saveWebhook(webhookDraft.trim() || null)}
+            disabled={savingWebhook || !webhookDraft.trim()}
+            onPress={() => void saveWebhook(webhookDraft.trim())}
           />
           {overview?.settings.notify_webhook_url ? <Action
             label="Clear"

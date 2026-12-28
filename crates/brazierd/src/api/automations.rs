@@ -1161,11 +1161,27 @@ async fn stream_agent_message(
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
+#[derive(Deserialize)]
+struct MessageReadQuery {
+    through: Option<String>,
+}
+
 async fn mark_agent_messages_read(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path(agent_id): Path<String>,
+    Query(query): Query<MessageReadQuery>,
 ) -> ApiResult<Json<Value>> {
+    if let Some(through) = query.through {
+        let (marked, remaining) = state
+            .db
+            .mark_zot_messages_read_through(&auth.user_id, &agent_id, &through)
+            .await
+            .map_err(map_store_error)?;
+        return Ok(Json(
+            json!({ "marked_read": marked, "remaining_unread": remaining }),
+        ));
+    }
     let updated = state
         .db
         .mark_zot_messages_read(&auth.user_id, &agent_id)

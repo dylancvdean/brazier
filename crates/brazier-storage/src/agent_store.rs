@@ -402,14 +402,43 @@ impl Database {
         &self,
         user_id: &str,
     ) -> anyhow::Result<Vec<AgentSessionRecord>> {
+        self.load_agent_sessions_of(user_id, -1, false).await
+    }
+
+    /// The original list API returns at most 100 full records. The sidebar
+    /// requests compact records so it can search the user's entire history.
+    pub async fn agent_history_of(
+        &self,
+        user_id: &str,
+        summary: bool,
+    ) -> anyhow::Result<Vec<AgentSessionRecord>> {
+        self.load_agent_sessions_of(user_id, if summary { -1 } else { 100 }, summary)
+            .await
+    }
+
+    async fn load_agent_sessions_of(
+        &self,
+        user_id: &str,
+        limit: i64,
+        summary: bool,
+    ) -> anyhow::Result<Vec<AgentSessionRecord>> {
+        // Omit turn snapshots and compaction text before decoding into Rust.
+        // Keep worktree and parent metadata for grouping and subagent filtering.
         let rows = sqlx::query_as::<_, SessionRow>(
             r#"SELECT id, owner_client_id, user_id, title, workspace_path, model, runtime_id,
                       permission_mode, permission_settings_json, enabled_tools_json,
-                      last_run_status, compaction_json, runtime_metadata_json, created_at,
-                      updated_at
-               FROM agent_sessions WHERE user_id = ? ORDER BY updated_at DESC"#,
+                      last_run_status,
+                      CASE WHEN ? THEN NULL ELSE compaction_json END AS compaction_json,
+                      CASE WHEN ? THEN json_remove(runtime_metadata_json, '$.undo', '$.redo')
+                           ELSE runtime_metadata_json END AS runtime_metadata_json,
+                      created_at, updated_at
+               FROM agent_sessions WHERE user_id = ?
+               ORDER BY updated_at DESC, rowid DESC LIMIT ?"#,
         )
+        .bind(summary)
+        .bind(summary)
         .bind(user_id)
+        .bind(limit)
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(TryInto::try_into).collect()

@@ -855,6 +855,94 @@ async fn agent_is_off_for_a_member_until_the_owner_allows_it_with_a_warning() {
 }
 
 #[tokio::test]
+async fn zot_read_receipts_leave_later_replies_unread() -> anyhow::Result<()> {
+    use brazier_protocol::automations::UpdateAutomationSettings;
+
+    let host = host().await;
+    let db = &host.state.db;
+    db.update_automation_settings(
+        ADMIN,
+        UpdateAutomationSettings {
+            enabled: Some(true),
+            persistent_agent_enabled: Some(true),
+            ..Default::default()
+        },
+    ).await?;
+    let id = &db.list_persistent_agents(ADMIN).await?[0].id;
+    let route = format!("/api/v1/automations/agents/{id}/messages/read");
+    let mut messages = Vec::new();
+    for text in ["first", "last shown", "arrived later"] {
+        messages.push(db.append_zot_message(
+            ADMIN, id, "assistant", "proactive", text, None, None, &[], None, false,
+        ).await?);
+    }
+    let through = &messages[1].id;
+    let scoped = format!("{route}?through={through}");
+    let (status, receipt) = call(&host, "owner-key", "POST", &scoped, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt, json!({"marked_read":2, "remaining_unread":1}));
+    assert_eq!(db.zot_unread_counts(ADMIN).await?.get(id), Some(&1));
+    assert_eq!(db.mark_zot_messages_read_through("other", id, &messages[2].id).await?, (0, 0));
+    for path in [scoped, format!("{route}?through=deleted")] {
+        let (_, receipt) = call(&host, "owner-key", "POST", &path, Value::Null).await;
+        assert_eq!(receipt, json!({"marked_read":0, "remaining_unread":1}));
+    }
+    let (_, receipt) = call(&host, "owner-key", "POST", &route, Value::Null).await;
+    assert_eq!(receipt, json!({"marked_read":1}));
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_history_limits_each_user_separately_and_summaries_skip_turn_snapshots() {
+    let host = host().await;
+    let scopes = [ClientScope::Inference, ClientScope::Agent];
+    let ana = person(&host, "Ana", &scopes, true).await;
+    let request: crate::agent_types::CreateAgentSession =
+        serde_json::from_value(json!({"model":"gguf:test"})).unwrap();
+    let db = &host.state.db;
+    let mine = db.create_agent_session_owned(request.clone(), "ana-device", &ana.id).await.unwrap();
+    db.update_agent_session(&mine.id, crate::agent_types::UpdateAgentSession {
+        compaction: Some(json!({"summary":"stored context"})),
+        runtime_metadata: Some(json!({
+            "worktree":{"source_path":"/src"},
+            "undo":[{"before":"file contents"}],
+            "redo":[{"after":"file contents"}]
+        })),
+        ..Default::default()
+    }).await.unwrap();
+    // A busy user must not push another user's tasks out of the list.
+    let mut oldest = None;
+    for _ in 0..102 {
+        let task = db.create_agent_session(request.clone()).await.unwrap();
+        oldest.get_or_insert(task.id);
+    }
+    let history = "/api/v1/agent/sessions";
+    let summaries = "/api/v1/agent/sessions?summary=true";
+    let (status, recent) = call(&host, &ana.key, "GET", history, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{recent}");
+    assert_eq!(recent["data"].as_array().unwrap().len(), 1);
+    assert_eq!(recent["data"][0]["id"], mine.id);
+    assert_eq!(recent["data"][0]["compaction"]["summary"], "stored context");
+    assert!(recent["data"][0]["runtime_metadata"]["undo"].is_array());
+    let (status, brief) = call(&host, &ana.key, "GET", summaries, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{brief}");
+    assert_eq!(brief["data"].as_array().unwrap().len(), 1);
+    let row = &brief["data"][0];
+    assert_eq!(row["id"], mine.id);
+    assert!(row.get("compaction").is_none());
+    assert!(row.get("user_id").is_none() && row.get("owner_client_id").is_none());
+    assert_eq!(row["runtime_metadata"], json!({"worktree":{"source_path":"/src"}}));
+
+    let (_, recent) = call(&host, "owner-key", "GET", history, Value::Null).await;
+    assert_eq!(recent["data"].as_array().unwrap().len(), 100);
+    let (_, all) = call(&host, "owner-key", "GET", summaries, Value::Null).await;
+    let rows = all["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 102);
+    assert_eq!(rows.last().unwrap()["id"], oldest.unwrap());
+    assert!(rows.iter().all(|row| row["id"] != mine.id));
+}
+
+#[tokio::test]
 async fn a_users_agent_sessions_approvals_and_artifacts_are_out_of_reach_of_others() {
     let host = host().await;
     let scopes = [ClientScope::Inference, ClientScope::Agent];
@@ -1017,6 +1105,26 @@ async fn a_users_agent_sessions_approvals_and_artifacts_are_out_of_reach_of_othe
         .await;
         assert_eq!(status, StatusCode::OK, "{computer}");
         let at = format!("/api/v1/computer/sessions/{}", computer["id"].as_str().unwrap());
+        // Another device belonging to the same user sees both records from
+        // the first device, even when ownership is reused during the listing.
+        let second_device = pair(&host, "owner-key", &ana.id, &scopes).await;
+        let (status, other) = call(
+            &host,
+            &ana.key,
+            "POST",
+            "/api/v1/computer/sessions",
+            json!({ "target": "desktop" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{other}");
+        let (status, listed) =
+            call(&host, &second_device, "GET", "/api/v1/computer/sessions", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        let sessions = listed["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2);
+        for expected in [&computer, &other] {
+            assert!(sessions.iter().any(|row| row["id"] == expected["id"]));
+        }
         for key in [ben.key.as_str(), "owner-key"] {
             let (_, listed) =
                 call(&host, key, "GET", "/api/v1/computer/sessions", Value::Null).await;

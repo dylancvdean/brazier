@@ -29,6 +29,9 @@ pub(crate) struct Controls {
     pub(crate) agent_config: chat_hook::AgentComputerConfig,
     pub(crate) auto_approved: std::collections::HashSet<String>,
     pub(crate) auto_loop: bool,
+    // Captured when the user submits. A late acknowledgement after navigating
+    // away, even to the same task again, must never resume automation.
+    pub(crate) pending_task_auto: Option<bool>,
     pub(crate) auto_session: Option<String>,
     pub(crate) auto_armed: bool,
     last_scroll: Option<(String, Instant)>,
@@ -61,6 +64,7 @@ impl Controls {
             agent_config,
             auto_approved: Default::default(),
             auto_loop: true,
+            pending_task_auto: None,
             auto_session: None,
             auto_armed: false,
             last_scroll: None,
@@ -74,6 +78,23 @@ impl Controls {
             viewport_focus: cx.focus_handle(),
             pending_desktop: None,
             live: sidebar::LiveSidebar::new(window, cx),
+        }
+    }
+
+    pub(crate) fn leave_task(&mut self) {
+        self.pending_task_auto = None;
+        self.auto_session = None;
+        self.auto_armed = false;
+    }
+
+    fn set_auto_loop(&mut self, on: bool) {
+        self.auto_loop = on;
+        if !on {
+            if let Some(auto) = &mut self.pending_task_auto {
+                *auto = false;
+            }
+            self.auto_session = None;
+            self.auto_armed = false;
         }
     }
 
@@ -560,7 +581,12 @@ impl Desktop {
             self.computer.auto_armed = false;
             return;
         };
-        if !is_interactive_target(&self.panel["session"]["target"]) {
+        if self.computer.auto_session.as_deref() != Some(id.as_str())
+            || self.panel["session"]["id"].as_str() != Some(id.as_str())
+            || !is_interactive_target(&self.panel["session"]["target"])
+            || self.opening_chat.is_some()
+            || self.loading_page.is_some()
+        {
             self.computer.auto_session = None;
             self.computer.auto_armed = false;
             return;
@@ -578,16 +604,6 @@ impl Desktop {
             return;
         }
         let last = steps.last();
-        if self.computer.auto_session.as_deref() != Some(id.as_str()) {
-            if last.is_some_and(|step| step["role"] == "user")
-                || self.panel["proposal"].is_object()
-            {
-                self.computer.auto_session = Some(id.clone());
-            } else {
-                self.computer.auto_armed = false;
-                return;
-            }
-        }
         let action_steps = browser_task_steps_used(steps);
         if let Some(last) = last {
             let action_kind = text(&last["action"]["type"]);
@@ -598,9 +614,7 @@ impl Desktop {
                     "refused" | "denied" | "failed" | "error" | "waiting_for_user"
                 )
             {
-                if status != "waiting_for_user" {
-                    self.computer.auto_session = None;
-                }
+                self.computer.auto_session = None;
                 self.computer.auto_armed = false;
                 return;
             }
@@ -1329,22 +1343,13 @@ impl Desktop {
                         .label("Run automatically")
                         .checked(self.computer.auto_loop)
                         .on_change(cx.listener(|v, on, _, cx| {
-                            v.computer.auto_loop = *on;
-                            if !*on {
-                                v.computer.auto_session = None;
-                                v.computer.auto_armed = false;
-                            } else {
-                                v.computer.auto_armed = true;
-                                if !v.busy {
-                                    v.advance_computer_auto(cx);
-                                }
-                            }
+                            v.computer.set_auto_loop(*on);
                             cx.notify();
                         })),
                 )
                 .child(caption(
                     format!(
-                        "Keeps going for up to {} steps, and stops to ask whenever the permission above says so.",
+                        "New tasks run for up to {} steps and pause when permission is required.",
                         browser::MAX_BROWSER_STEPS
                     ),
                     cx,
@@ -1623,9 +1628,20 @@ impl Desktop {
                     ),
             );
         }
-        let mut sessions = section_card(cx).child(section_title("Saved sessions"));
+        const RECENT_LIMIT: usize = 5;
         let session_items = entries(&data["sessions"]);
-        for (i, item) in session_items.iter().enumerate() {
+        let mut sessions = section_card(cx).child(
+            toolbar().justify_between()
+                .child(section_title("Recent sessions"))
+                .when(session_items.len() > RECENT_LIMIT, |header| {
+                    header.child(
+                        control("all-computer-sessions", format!("Search all {} sessions", session_items.len()), false, cx)
+                            .icon(Glyph::Search)
+                            .on_click(cx.listener(|v, _, window, cx| v.execute(&crate::shell::Entry::Search, window, cx))),
+                    )
+                }),
+        );
+        for (i, item) in session_items.iter().take(RECENT_LIMIT).enumerate() {
             let id = text(&item["id"]);
             let (label, icon) = target_label(&item["target"]);
             let resume_id = id.clone();
@@ -1714,12 +1730,14 @@ impl Desktop {
                         )
                         .child(
                             toolbar()
-                                .child(task(
-                                    ("open", i),
-                                    "Open",
-                                    A::Visit(Page::Steps(id.clone())),
-                                    cx,
-                                ))
+                                .child(
+                                    control(("open", i), "Open", false, cx)
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener({
+                                            let id = id.clone();
+                                            move |v, _, window, cx| v.open_computer_history(id.clone(), window, cx)
+                                        })),
+                                )
                                 .when(desktop_session, |t| t.child(
                                     control(("resume", i), "Continue", false, cx)
                                         .disabled(self.busy || resume_blocker.is_some())
@@ -2225,16 +2243,7 @@ impl Desktop {
                                         .label("Run automatically")
                                         .checked(self.computer.auto_loop)
                                         .on_change(cx.listener(|v, on, _, cx| {
-                                            v.computer.auto_loop = *on;
-                                            if !*on {
-                                                v.computer.auto_session = None;
-                                                v.computer.auto_armed = false;
-                                            } else {
-                                                v.computer.auto_armed = true;
-                                                if !v.busy {
-                                                    v.advance_computer_auto(cx);
-                                                }
-                                            }
+                                            v.computer.set_auto_loop(*on);
                                             cx.notify();
                                         })),
                                 ),

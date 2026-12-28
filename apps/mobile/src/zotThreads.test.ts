@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { ZotMessage } from './api.ts';
-import { promptWasSaved, type ZotThreads, updateZotThread } from './zotThreads.ts';
+import { formatCadence, promptWasSaved, type ZotThreads, updateZotThread } from './zotThreads.ts';
+
+test('Zot review intervals keep partial hours and days exact', () => {
+  assert.deepEqual([0, 30, 60, 90, 1440, 2160, 2880].map(formatCadence),
+    ['Manual', 'Every 30m', 'Every 1h', 'Every 90m', 'Every 1d', 'Every 36h', 'Every 2d']);
+});
 
 const message = (agent_id: string, id: string): ZotMessage => ({
   agent_id, id, role: 'assistant', content: id, kind: 'chat', tool_events: [], user_id: 'u',
@@ -38,6 +43,9 @@ test('failed Zot sends restore only unsaved input, ahead of the next draft', () 
   assert.equal(threads.get(id)?.draft, '');
   threads = updateZotThread(threads, { id, type: 'edit', text: 'Next' });
   threads = updateZotThread(threads, { id, type: 'failed', error: 'Lost connection', unsent: 'Question' });
+  assert.equal(threads.get(id)?.draft, 'Question\n\nNext');
+  threads = updateZotThread(threads, { id, type: 'dismissSendError' });
+  assert.equal(threads.get(id)?.sendError, '');
   assert.equal(threads.get(id)?.draft, 'Question\n\nNext');
   threads = updateZotThread(threads, { id, type: 'sending', keepDraft: true });
   assert.equal(threads.get(id)?.draft, 'Question\n\nNext');

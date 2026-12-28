@@ -1,4 +1,4 @@
-import { Ellipsis, Pencil, Trash2, X } from 'lucide-react-native';
+import { Ellipsis, Pencil, Trash2 } from 'lucide-react-native';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, FlatList, Pressable, Text, View } from 'react-native';
 import type { Conversation } from './api.ts';
@@ -6,6 +6,7 @@ import { conversationMatches, scheduleConversationSearch } from './search.ts';
 import { conversationDay } from './conversationDates.ts';
 import type { ChatBackend } from './local/engine.ts';
 import { useTheme } from './theme.ts';
+import { DrawerSearch } from './WorkspaceDrawer.tsx';
 import { Action, dragDismiss, errorText, ErrorText, Group, IconButton, Row, Sheet, TextInput, useStyles } from './ui.tsx';
 
 /**
@@ -128,12 +129,7 @@ export function Conversations({ open, task, api, conversations, selectedId, disa
   const issue = words ? current?.error : refreshError;
 
   return <View style={styles.flex}>
-    {conversations.length || query ? <View style={[styles.inline, { paddingHorizontal: 12, paddingTop: 8, paddingBottom: 4 }]}>
-      <TextInput accessibilityLabel={`Search ${noun}s`} style={[styles.input, styles.flex, { minHeight: 40, paddingVertical: 8 }]}
-        value={query} onChangeText={setQuery} placeholder={`Search ${noun}s`} autoCapitalize="none"
-        autoCorrect={false} returnKeyType="search" onSubmitEditing={submitSearch} />
-      {query ? <IconButton icon={X} size={17} label="Clear search" onPress={() => setQuery('')} /> : null}
-    </View> : null}
+    {conversations.length || query ? <DrawerSearch label={`Search ${noun}s`} query={query} onChange={setQuery} onSubmit={submitSearch} /> : null}
     <FlatList ref={list} data={listed} keyExtractor={({ id }) => id}
       style={styles.flex} contentContainerStyle={{ paddingHorizontal: 12, paddingBottom: 12 }}
       keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}

@@ -11,8 +11,20 @@ fn schedule_defaults() -> Value {
     })
 }
 
-fn system_offset_minutes() -> i32 {
-    crate::zots::local_timezone().1 as i32
+/// The scheduler uses the saved offset, which can differ from both the host
+/// system clock and the client editing a remote host.
+pub(super) fn schedule_offset(data: &Value) -> i32 {
+    data["settings"]["utc_offset_minutes"]
+        .as_i64()
+        .or_else(|| data["system_utc_offset_minutes"].as_i64())
+        .unwrap_or_else(|| crate::zots::local_timezone().1)
+        .clamp(-720, 840) as i32
+}
+
+fn offset_label(minutes: i32) -> String {
+    let sign = if minutes < 0 { '-' } else { '+' };
+    let abs = minutes.unsigned_abs();
+    format!("UTC{sign}{:02}:{:02}", abs / 60, abs % 60)
 }
 
 fn parse_local_datetime_ms(raw: &str, offset_minutes: i32) -> Result<i64> {
@@ -24,8 +36,8 @@ fn parse_local_datetime_ms(raw: &str, offset_minutes: i32) -> Result<i64> {
 }
 
 fn format_local_datetime_input(ms: i64, offset_minutes: i32) -> String {
-    let local_ms = ms + i64::from(offset_minutes) * 60_000;
-    chrono::DateTime::from_timestamp_millis(local_ms)
+    ms.checked_add(i64::from(offset_minutes) * 60_000)
+        .and_then(chrono::DateTime::from_timestamp_millis)
         .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_default()
 }
@@ -51,7 +63,7 @@ pub(super) fn normalize_job_patch(
         return Ok(());
     }
     if raw.is_empty() {
-        if patch.get("run_at_ms").is_none() && original["run_at_ms"].is_null() {
+        if patch["run_at_ms"].as_i64().is_none() {
             anyhow::bail!("Choose a date and time for the one-time task.");
         }
         return Ok(());
@@ -78,34 +90,7 @@ fn mib_to_gib_label(mib: i64) -> String {
     }
 }
 
-fn preview_job_summary(
-    kind: &str,
-    interval_minutes: Option<i64>,
-    hour: Option<u8>,
-    minute: Option<u8>,
-    run_at_ms: Option<i64>,
-) -> String {
-    match kind {
-        "once" => run_at_ms
-            .map(|ms| format!("Once at {}", crate::ember::format_datetime_millis(ms)))
-            .unwrap_or_else(|| "Once (choose a date and time)".into()),
-        "interval" => format!(
-            "Every {}",
-            crate::zots::format_cadence(
-                interval_minutes
-                    .filter(|minutes| *minutes > 0)
-                    .unwrap_or(DEFAULT_CADENCE_MINUTES as i64) as u64
-            )
-        ),
-        _ => format!(
-            "Daily at {:02}:{:02}",
-            hour.unwrap_or(9),
-            minute.unwrap_or(0)
-        ),
-    }
-}
-
-fn preview_next_run(
+fn schedule_preview(
     kind: &str,
     interval_minutes: Option<i64>,
     hour: Option<u8>,
@@ -113,255 +98,46 @@ fn preview_next_run(
     run_at_ms: Option<i64>,
     now_ms: i64,
     offset_minutes: i32,
-) -> Option<i64> {
-    match kind {
-        "once" => run_at_ms.filter(|ms| *ms > now_ms),
+) -> Result<String> {
+    let (summary, next) = match kind {
+        "once" => {
+            let at = run_at_ms.filter(|ms| *ms > now_ms).ok_or_else(|| {
+                anyhow::anyhow!("Choose a future date and time for the one-time task.")
+            })?;
+            ("Once".into(), at)
+        }
         "interval" => {
             let minutes = interval_minutes
-                .filter(|minutes| *minutes > 0)
-                .unwrap_or(DEFAULT_CADENCE_MINUTES as i64);
-            Some(now_ms + minutes * 60_000)
+                .filter(|m| (1..=i64::from(i32::MAX)).contains(m))
+                .ok_or_else(|| anyhow::anyhow!("Enter a valid interval in whole minutes."))?;
+            let next = now_ms
+                .checked_add(minutes * 60_000)
+                .ok_or_else(|| anyhow::anyhow!("This interval is too long."))?;
+            (
+                format!("Every {}", crate::zots::format_cadence(minutes as u64)),
+                next,
+            )
         }
         _ => {
-            let hour = hour.unwrap_or(9);
-            let minute = minute.unwrap_or(0);
-            let local_now = now_ms + i64::from(offset_minutes) * 60_000;
+            let (Some(hour @ 0..=23), Some(minute @ 0..=59)) = (hour, minute) else {
+                anyhow::bail!("Enter an hour from 0 to 23 and a minute from 0 to 59.");
+            };
             let day_ms = 24 * 60 * 60_000;
-            let mut local_midnight = local_now.div_euclid(day_ms) * day_ms;
-            let mut candidate =
-                local_midnight + i64::from(hour) * 60 * 60_000 + i64::from(minute) * 60_000;
-            if candidate <= local_now {
-                local_midnight += day_ms;
-                candidate =
-                    local_midnight + i64::from(hour) * 60 * 60_000 + i64::from(minute) * 60_000;
-            }
-            Some(candidate - i64::from(offset_minutes) * 60_000)
+            let local_now = now_ms + i64::from(offset_minutes) * 60_000;
+            let at = (i64::from(hour) * 60 + i64::from(minute)) * 60_000;
+            let remaining = (at - local_now.rem_euclid(day_ms)).rem_euclid(day_ms);
+            let next = now_ms + if remaining == 0 { day_ms } else { remaining };
+            (format!("Daily at {hour:02}:{minute:02}"), next)
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[::core::prelude::v1::test]
-    fn schedule_defaults_to_nine_am_and_has_a_twelve_hour_interval_option() -> Result<()> {
-        let source = schedule_defaults();
-        for (kind, hour, minute, interval) in [
-            ("daily", json!(9), json!(0), Value::Null),
-            ("interval", Value::Null, Value::Null, json!(720)),
-        ] {
-            let change = Record::Job.command(
-                &source,
-                json!({"name":"Briefing","prompt":"Summarize.","schedule_kind":kind}),
-            )?;
-            let Some(Change::Automation(Method::POST, path, body)) = change else {
-                panic!("Expected a new job");
-            };
-            assert_eq!(path, "jobs");
-            assert_eq!(body["enabled"], true);
-            assert_eq!(body["daily_hour"], hour);
-            assert_eq!(body["daily_minute"], minute);
-            assert_eq!(body["interval_minutes"], interval);
-        }
-        Ok(())
-    }
-
-    #[::core::prelude::v1::test]
-    fn new_schedules_inherit_zot_tools() -> Result<()> {
-        for agent_id in [Some("restricted-zot"), None] {
-            let Some(Change::Automation(Method::POST, _, body)) = Record::Job.command(
-                &schedule_defaults(),
-                json!({"name":"Briefing","prompt":"Summarize.","agent_id":agent_id}),
-            )?
-            else {
-                panic!("Expected a new job");
-            };
-            let job: brazier_protocol::automations::CreateScheduledJob =
-                serde_json::from_value(body)?;
-            assert_eq!(job.agent_id.as_deref(), agent_id);
-            assert_eq!(
-                job.allowed_tools,
-                if agent_id.is_some() {
-                    vec![]
-                } else {
-                    brazier_protocol::automations::default_zot_tools()
-                }
-            );
-        }
-        Ok(())
-    }
-
-    #[::core::prelude::v1::test]
-    fn reassigning_a_standalone_schedule_clears_its_tool_override() -> Result<()> {
-        let mut source = schedule_defaults();
-        source["id"] = json!("job");
-        source["prompt"] = json!("Summarize.");
-        source["allowed_tools"] = json!(brazier_protocol::automations::default_zot_tools());
-        let Some(Change::Automation(Method::PATCH, path, body)) =
-            Record::Job.command(&source, json!({"agent_id":"restricted-zot"}))?
-        else {
-            panic!("Expected a schedule update");
-        };
-        assert_eq!(path, "jobs/job");
-        let patch: brazier_protocol::automations::UpdateScheduledJob =
-            serde_json::from_value(body)?;
-        assert_eq!(patch.agent_id, Some(Some("restricted-zot".into())));
-        assert_eq!(patch.allowed_tools, Some(Vec::new()));
-        Ok(())
-    }
-
-    #[::core::prelude::v1::test]
-    fn making_a_zot_schedule_standalone_restores_default_tools() -> Result<()> {
-        let mut source = schedule_defaults();
-        source["id"] = json!("job");
-        source["prompt"] = json!("Summarize.");
-        source["agent_id"] = json!("restricted-zot");
-        source["allowed_tools"] = json!([]);
-        let Some(Change::Automation(Method::PATCH, _, body)) =
-            Record::Job.command(&source, json!({"agent_id":null}))?
-        else {
-            panic!("Expected a schedule update");
-        };
-        let patch: brazier_protocol::automations::UpdateScheduledJob =
-            serde_json::from_value(body)?;
-        assert_eq!(patch.agent_id, Some(None));
-        assert_eq!(
-            patch.allowed_tools,
-            Some(brazier_protocol::automations::default_zot_tools())
-        );
-
-        let Some(Change::Automation(Method::PATCH, _, body)) =
-            Record::Job.command(&source, json!({"name":"Renamed"}))?
-        else {
-            panic!("Expected a schedule update");
-        };
-        assert!(body.get("allowed_tools").is_none());
-        Ok(())
-    }
-
-    #[::core::prelude::v1::test]
-    fn once_cadence_requires_a_future_local_time_and_clears_repeating_fields() -> Result<()> {
-        let offset = -420;
-        let future_ms = chrono::Utc::now().timestamp_millis() + 2 * 60 * 60_000;
-        let future_local = super::format_local_datetime_input(future_ms, offset);
-        let expected_ms = future_ms - future_ms.rem_euclid(60_000);
-        assert_eq!(
-            super::parse_local_datetime_ms(&future_local, offset)?,
-            expected_ms
-        );
-
-        let mut patch = json!({"schedule_kind":"once","run_at_local":future_local});
-        super::normalize_job_patch(&mut patch, &json!({}), offset)?;
-        assert_eq!(patch["run_at_ms"], expected_ms);
-        assert!(patch.get("run_at_local").is_none());
-
-        let past_local = super::format_local_datetime_input(
-            chrono::Utc::now().timestamp_millis() - 60_000,
-            offset,
-        );
-        let mut past = json!({"schedule_kind":"once","run_at_local":past_local});
-        assert!(super::normalize_job_patch(&mut past, &json!({}), offset).is_err());
-
-        let future = chrono::Utc::now().timestamp_millis() + 3_600_000;
-        let Some(Change::Automation(Method::POST, path, body)) = Record::Job.command(
-            &schedule_defaults(),
-            json!({
-                "name":"One shot",
-                "prompt":"Run once",
-                "schedule_kind":"once",
-                "run_at_ms":future
-            }),
-        )?
-        else {
-            panic!("Expected one-time task create");
-        };
-        assert_eq!(path, "jobs");
-        assert_eq!(body["schedule_kind"], "once");
-        assert_eq!(body["run_at_ms"], future);
-        assert!(body["interval_minutes"].is_null());
-        assert!(body["daily_hour"].is_null());
-
-        let Some(Change::Automation(Method::PATCH, _, body)) = Record::Job.command(
-            &json!({
-                "id":"job","kind":"agent_prompt","prompt":"Run once",
-                "schedule_kind":"daily","daily_hour":9,"daily_minute":0,
-                "enabled":true,"allowed_tools":[]
-            }),
-            json!({"schedule_kind":"once","run_at_ms":future}),
-        )?
-        else {
-            panic!("Expected one-time task update");
-        };
-        assert!(body["interval_minutes"].is_null());
-        assert!(body["daily_hour"].is_null());
-        assert_eq!(body["run_at_ms"], future);
-
-        assert!(
-            Record::Job
-                .command(
-                    &schedule_defaults(),
-                    json!({
-                        "name":"Missing time","prompt":"Run once","schedule_kind":"once"
-                    })
-                )
-                .is_err()
-        );
-        assert!(
-            Record::Job
-                .command(
-                    &schedule_defaults(),
-                    json!({
-                        "name":"Past","prompt":"Run once","schedule_kind":"once","run_at_ms":1
-                    })
-                )
-                .is_err()
-        );
-        Ok(())
-    }
-
-    #[::core::prelude::v1::test]
-    fn resource_limits_and_interval_previews_use_the_expected_units() {
-        assert_eq!(super::gib_to_mib(1.0), 1024);
-        assert_eq!(super::gib_to_mib(2.5), 2560);
-        let now = 1_800_000_000_000i64;
-        let next = super::preview_next_run("interval", Some(60), None, None, None, now, 0);
-        assert_eq!(next, Some(now + 3_600_000));
-    }
-
-    #[::core::prelude::v1::test]
-    fn webhook_changes_stay_in_host_automation_settings() -> Result<()> {
-        for invalid in ["ftp://example.com", "https://", "not a URL"] {
-            assert!(settings_change(&Value::Null, json!({"notify_webhook_url":invalid})).is_err());
-        }
-        assert!(
-            settings_change(
-                &Value::Null,
-                json!({"notify_webhook_url":"https://api.pushover.net/1/messages.json"})
-            )
-            .is_err()
-        );
-        let pushover = format!(
-            "https://api.pushover.net/1/messages.json#{}:{}",
-            "a".repeat(30),
-            "b".repeat(30)
-        );
-        for valid in [
-            json!("https://ntfy.sh/my-topic"),
-            json!(pushover),
-            Value::Null,
-        ] {
-            let changes = json!({"notify_webhook_url":valid});
-            let Change::Settings(Section::Automations, original, patch) =
-                settings_change(&Value::Null, changes.clone())?
-            else {
-                panic!("Expected host Automation settings");
-            };
-            assert_eq!(original, Value::Null);
-            assert_eq!(patch, changes);
-        }
-        Ok(())
-    }
+    };
+    let next = format_local_datetime_input(next, offset_minutes);
+    ensure!(!next.is_empty(), "Choose an earlier date.");
+    let offset = offset_label(offset_minutes);
+    Ok(if kind == "once" {
+        format!("Once at {next} ({offset})")
+    } else {
+        format!("{summary} · Next run {next} ({offset})")
+    })
 }
 
 fn schedule_summary(job: &Value) -> String {
@@ -516,8 +292,8 @@ impl Record {
                 ),
                 Input(
                     "run_at_local",
-                    "One-time run (local time, YYYY-MM-DD HH:MM)",
-                    Text("2026-12-16 09:00"),
+                    "One-time run (host schedule time)",
+                    Text("YYYY-MM-DD HH:MM"),
                 ),
                 Input(
                     "interval_minutes",
@@ -696,11 +472,7 @@ impl Desktop {
                         source["dream_prompt"] = default;
                     }
                 }
-                let offset = v.panel["system_utc_offset_minutes"]
-                    .as_i64()
-                    .or_else(|| v.panel["settings"]["utc_offset_minutes"].as_i64())
-                    .unwrap_or_else(|| i64::from(system_offset_minutes()))
-                    as i32;
+                let offset = schedule_offset(&v.panel);
                 if matches!(kind, Record::Job)
                     && source["run_at_local"].is_null()
                     && let Some(ms) = source["run_at_ms"].as_i64()
@@ -773,10 +545,7 @@ impl Desktop {
         let run_raw = read("run_at_local");
         let run_at_ms = parse_local_datetime_ms(&run_raw, offset).ok();
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let summary = preview_job_summary(&kind, interval, hour, minute, run_at_ms);
-        let next = preview_next_run(&kind, interval, hour, minute, run_at_ms, now_ms, offset);
-        let once_error = kind == "once"
-            && (run_raw.trim().is_empty() || run_at_ms.is_none_or(|ms| ms <= now_ms));
+        let preview = schedule_preview(&kind, interval, hour, minute, run_at_ms, now_ms, offset);
         let default_once = format_local_datetime_input(now_ms + 60 * 60_000, offset);
 
         let time_presets = row().gap(px(space::XS)).flex_wrap().children(
@@ -922,30 +691,12 @@ impl Desktop {
             .when(kind == "once", |d| {
                 d.child(caption("One-time presets", cx)).child(once_presets)
             })
-            .child(caption(format!("Schedule preview: {summary}"), cx))
-            .when_some(next, |d, next| {
-                d.child(caption(
-                    format!(
-                        "Next run preview: {}",
-                        crate::ember::format_datetime_millis(next)
-                    ),
-                    cx,
-                ))
+            .child(match preview {
+                Ok(summary) => caption(summary, cx),
+                Err(error) => caption(error.to_string(), cx).text_color(cx.theme().danger),
             })
             .when_some(existing_next, |d, next| {
-                d.child(caption(format!("Host scheduled next run: {next}"), cx))
-            })
-            .when(once_error, |d| {
-                d.child(
-                    caption("Choose a future date and time for the one-time task.", cx)
-                        .text_color(cx.theme().danger),
-                )
-            })
-            .when_some(interval.filter(|minutes| *minutes > 0), |d, minutes| {
-                d.child(caption(
-                    format!("Interval: {}", crate::zots::format_cadence(minutes as u64)),
-                    cx,
-                ))
+                d.child(caption(format!("Currently scheduled for {next}"), cx))
             })
     }
 
@@ -1008,29 +759,11 @@ impl Desktop {
             .map(|input| input.read(cx).value().to_string())
             .unwrap_or_default();
         let enabled = !start_value.trim().is_empty() || !end_value.trim().is_empty();
-        let timezone = self.panel["system_timezone"]
-            .as_str()
-            .filter(|zone| !zone.is_empty())
-            .or_else(|| self.panel["settings"]["timezone"].as_str())
-            .unwrap_or("UTC")
-            .to_owned();
-        let offset_label = self.panel["system_utc_offset"]
-            .as_str()
-            .filter(|offset| !offset.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                let minutes = self.panel["system_utc_offset_minutes"]
-                    .as_i64()
-                    .or_else(|| self.panel["settings"]["utc_offset_minutes"].as_i64())
-                    .unwrap_or_default();
-                let sign = if minutes < 0 { '-' } else { '+' };
-                let abs = minutes.abs();
-                format!("UTC{sign}{:02}:{:02}", abs / 60, abs % 60)
-            });
+        let offset = offset_label(schedule_offset(&self.panel));
         settings_card(cx)
             .child(card_heading("When to run"))
             .child(caption(
-                format!("Times use this host's time zone, {timezone} ({offset_label})."),
+                format!("Scheduled times use {offset} on this host."),
                 cx,
             ))
             .child(
@@ -1792,9 +1525,20 @@ impl Desktop {
                             )
                             .child(caption(
                                 format!(
-                                    "Review every {} · {}",
-                                    crate::zots::format_cadence(cadence),
-                                    text(&goal["progress_summary"])
+                                    "{}{}",
+                                    if cadence == 0 {
+                                        "Manual review".to_owned()
+                                    } else {
+                                        format!(
+                                            "Review every {}",
+                                            crate::zots::format_cadence(cadence)
+                                        )
+                                    },
+                                    goal["progress_summary"]
+                                        .as_str()
+                                        .filter(|s| !s.is_empty())
+                                        .map(|s| format!(" · {s}"))
+                                        .unwrap_or_default()
                                 ),
                                 cx,
                             ))
@@ -2410,5 +2154,278 @@ impl Desktop {
                 Change::Automation(Method::DELETE, path, json!({})),
                 cx,
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    #[test]
+    fn schedule_defaults_to_nine_am_and_has_a_twelve_hour_interval_option() -> Result<()> {
+        let source = schedule_defaults();
+        for (kind, hour, minute, interval) in [
+            ("daily", json!(9), json!(0), Value::Null),
+            ("interval", Value::Null, Value::Null, json!(720)),
+        ] {
+            let change = Record::Job.command(
+                &source,
+                json!({"name":"Briefing","prompt":"Summarize.","schedule_kind":kind}),
+            )?;
+            let Some(Change::Automation(Method::POST, path, body)) = change else {
+                panic!("Expected a new job");
+            };
+            assert_eq!(path, "jobs");
+            assert_eq!(body["enabled"], true);
+            assert_eq!(body["daily_hour"], hour);
+            assert_eq!(body["daily_minute"], minute);
+            assert_eq!(body["interval_minutes"], interval);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn new_schedules_inherit_zot_tools() -> Result<()> {
+        for agent_id in [Some("restricted-zot"), None] {
+            let Some(Change::Automation(Method::POST, _, body)) = Record::Job.command(
+                &schedule_defaults(),
+                json!({"name":"Briefing","prompt":"Summarize.","agent_id":agent_id}),
+            )?
+            else {
+                panic!("Expected a new job");
+            };
+            let job: brazier_protocol::automations::CreateScheduledJob =
+                serde_json::from_value(body)?;
+            assert_eq!(job.agent_id.as_deref(), agent_id);
+            assert_eq!(
+                job.allowed_tools,
+                if agent_id.is_some() {
+                    vec![]
+                } else {
+                    brazier_protocol::automations::default_zot_tools()
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reassigning_a_standalone_schedule_clears_its_tool_override() -> Result<()> {
+        let mut source = schedule_defaults();
+        source["id"] = json!("job");
+        source["prompt"] = json!("Summarize.");
+        source["allowed_tools"] = json!(brazier_protocol::automations::default_zot_tools());
+        let Some(Change::Automation(Method::PATCH, path, body)) =
+            Record::Job.command(&source, json!({"agent_id":"restricted-zot"}))?
+        else {
+            panic!("Expected a schedule update");
+        };
+        assert_eq!(path, "jobs/job");
+        let patch: brazier_protocol::automations::UpdateScheduledJob =
+            serde_json::from_value(body)?;
+        assert_eq!(patch.agent_id, Some(Some("restricted-zot".into())));
+        assert_eq!(patch.allowed_tools, Some(Vec::new()));
+        Ok(())
+    }
+
+    #[test]
+    fn making_a_zot_schedule_standalone_restores_default_tools() -> Result<()> {
+        let mut source = schedule_defaults();
+        source["id"] = json!("job");
+        source["prompt"] = json!("Summarize.");
+        source["agent_id"] = json!("restricted-zot");
+        source["allowed_tools"] = json!([]);
+        let Some(Change::Automation(Method::PATCH, _, body)) =
+            Record::Job.command(&source, json!({"agent_id":null}))?
+        else {
+            panic!("Expected a schedule update");
+        };
+        let patch: brazier_protocol::automations::UpdateScheduledJob =
+            serde_json::from_value(body)?;
+        assert_eq!(patch.agent_id, Some(None));
+        assert_eq!(
+            patch.allowed_tools,
+            Some(brazier_protocol::automations::default_zot_tools())
+        );
+
+        let Some(Change::Automation(Method::PATCH, _, body)) =
+            Record::Job.command(&source, json!({"name":"Renamed"}))?
+        else {
+            panic!("Expected a schedule update");
+        };
+        assert!(body.get("allowed_tools").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn once_cadence_requires_a_future_local_time_and_clears_repeating_fields() -> Result<()> {
+        let offset = -420;
+        let future_ms = chrono::Utc::now().timestamp_millis() + 2 * 60 * 60_000;
+        let future_local = super::format_local_datetime_input(future_ms, offset);
+        let expected_ms = future_ms - future_ms.rem_euclid(60_000);
+        assert_eq!(
+            super::parse_local_datetime_ms(&future_local, offset)?,
+            expected_ms
+        );
+
+        let mut patch = json!({"schedule_kind":"once","run_at_local":future_local});
+        super::normalize_job_patch(&mut patch, &json!({}), offset)?;
+        assert_eq!(patch["run_at_ms"], expected_ms);
+        assert!(patch.get("run_at_local").is_none());
+
+        let past_local = super::format_local_datetime_input(
+            chrono::Utc::now().timestamp_millis() - 60_000,
+            offset,
+        );
+        let mut past = json!({"schedule_kind":"once","run_at_local":past_local});
+        assert!(super::normalize_job_patch(&mut past, &json!({}), offset).is_err());
+
+        let future = chrono::Utc::now().timestamp_millis() + 3_600_000;
+        let Some(Change::Automation(Method::POST, path, body)) = Record::Job.command(
+            &schedule_defaults(),
+            json!({
+                "name":"One shot",
+                "prompt":"Run once",
+                "schedule_kind":"once",
+                "run_at_ms":future
+            }),
+        )?
+        else {
+            panic!("Expected one-time task create");
+        };
+        assert_eq!(path, "jobs");
+        assert_eq!(body["schedule_kind"], "once");
+        assert_eq!(body["run_at_ms"], future);
+        assert!(body["interval_minutes"].is_null());
+        assert!(body["daily_hour"].is_null());
+
+        let Some(Change::Automation(Method::PATCH, _, body)) = Record::Job.command(
+            &json!({
+                "id":"job","kind":"agent_prompt","prompt":"Run once",
+                "schedule_kind":"daily","daily_hour":9,"daily_minute":0,
+                "enabled":true,"allowed_tools":[]
+            }),
+            json!({"schedule_kind":"once","run_at_ms":future}),
+        )?
+        else {
+            panic!("Expected one-time task update");
+        };
+        assert!(body["interval_minutes"].is_null());
+        assert!(body["daily_hour"].is_null());
+        assert_eq!(body["run_at_ms"], future);
+
+        assert!(
+            Record::Job
+                .command(
+                    &schedule_defaults(),
+                    json!({
+                        "name":"Missing time","prompt":"Run once","schedule_kind":"once"
+                    })
+                )
+                .is_err()
+        );
+        assert!(
+            Record::Job
+                .command(
+                    &schedule_defaults(),
+                    json!({
+                        "name":"Past","prompt":"Run once","schedule_kind":"once","run_at_ms":1
+                    })
+                )
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resource_limits_and_interval_previews_use_the_expected_units() {
+        assert_eq!(super::gib_to_mib(1.0), 1024);
+        assert_eq!(super::gib_to_mib(2.5), 2560);
+        let next = schedule_preview("interval", Some(60), None, None, None, 0, 0).unwrap();
+        assert_eq!(next, "Every hour · Next run 1970-01-01 01:00 (UTC+00:00)");
+    }
+
+    #[test]
+    fn webhook_changes_stay_in_host_automation_settings() -> Result<()> {
+        for invalid in ["ftp://example.com", "https://", "not a URL"] {
+            assert!(settings_change(&Value::Null, json!({"notify_webhook_url":invalid})).is_err());
+        }
+        assert!(
+            settings_change(
+                &Value::Null,
+                json!({"notify_webhook_url":"https://api.pushover.net/1/messages.json"})
+            )
+            .is_err()
+        );
+        let pushover = format!(
+            "https://api.pushover.net/1/messages.json#{}:{}",
+            "a".repeat(30),
+            "b".repeat(30)
+        );
+        for valid in [
+            json!("https://ntfy.sh/my-topic"),
+            json!(pushover),
+            Value::Null,
+        ] {
+            let changes = json!({"notify_webhook_url":valid});
+            let Change::Settings(Section::Automations, original, patch) =
+                settings_change(&Value::Null, changes.clone())?
+            else {
+                panic!("Expected host Automation settings");
+            };
+            assert_eq!(original, Value::Null);
+            assert_eq!(patch, changes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn schedule_previews_use_the_saved_offset_and_skip_invalid_values() {
+        let offset = schedule_offset(
+            &json!({"system_utc_offset_minutes":0,"settings":{"utc_offset_minutes":-210}}),
+        );
+        assert_eq!(offset, -210);
+        let next = schedule_preview("daily", None, Some(20), Some(30), None, 0, offset).unwrap();
+        assert_eq!(
+            next,
+            "Daily at 20:30 · Next run 1970-01-01 20:30 (UTC-03:30)"
+        );
+        assert_eq!(
+            schedule_preview("once", None, None, None, Some(60_000), 0, 345).unwrap(),
+            "Once at 1970-01-01 05:46 (UTC+05:45)"
+        );
+        for interval in [None, Some(0), Some(i64::MAX)] {
+            assert!(schedule_preview("interval", interval, None, None, None, 0, 0).is_err());
+        }
+        assert!(schedule_preview("daily", None, Some(25), Some(61), None, 0, 0).is_err());
+        assert!(
+            normalize_job_patch(
+                &mut json!({"run_at_local":null}),
+                &json!({"schedule_kind":"once","run_at_ms":i64::MAX}),
+                0
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(not(sparkle))]
+    #[gpui_kit::test]
+    async fn schedule_hidden_fields_cannot_prevent_saving_a_valid_daily_job(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        crate::interactions::in_workspace(cx, |view, _, w, cx| {
+            view.update(cx, |_, cx| {
+                let source = json!({"id":"one","name":"Daily","prompt":"Run","schedule_kind":"daily","daily_hour":9,"daily_minute":0});
+                let mut form = Form::new(Record::Job.fields(),&source,w,cx);
+                form.record = Some(Record::Job);
+                form.inputs["interval_minutes"].update(cx, |input,cx| input.set_value("not valid",w,cx));
+                form.inputs["daily_hour"].update(cx, |input,cx| input.set_value("12",w,cx));
+                let Some(Change::Automation(Method::PATCH,_,patch)) = form.command(Automations,cx).unwrap() else { panic!("expected a schedule edit") };
+                assert_eq!(patch,json!({"daily_hour":12}));
+                form.draft["schedule_kind"]=json!("interval");
+                assert!(form.command(Automations,cx).is_err());
+            });
+        }).await;
     }
 }

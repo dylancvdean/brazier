@@ -1,11 +1,10 @@
-import { subagentName } from './agent/state.ts';
 import { turnReasoning } from './turnReasoning.ts';
 import { Ban, Bot, Check, ChevronLeft, ChevronRight, Clock, Folder, GitFork, LockKeyhole, Menu, Play, Redo2, RotateCw, ScanSearch, ShieldCheck, ShieldQuestion, SquarePen, Trash2, TriangleAlert, Undo2, Users, Wrench, X } from 'lucide-react-native';
 import { VoiceButton, type VoiceHost } from './Voice.tsx';
 import { fetch } from 'expo/fetch';
 import { allowCompletionNotice, cancelCompletionNotice, noticeWhenDone } from './backgroundWait.ts';
 import { createBottomFollower } from './bottomFollower.ts';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator, Alert, AppState, FlatList, Keyboard, Platform, Pressable, ScrollView, Text, View,
 } from 'react-native';
@@ -13,7 +12,7 @@ import { AgentController } from './agent/controller.ts';
 import { agentApi } from './agent/rest.ts';
 import {
   createTaskDrafts, queuedTask, stillQueued, type QueuedTask, agentErrorText, applyEvent, argsPreview, followupState, emptyView, locationLine, PERMISSION_LABELS, permissionModesFor,
-  CONTINUE_PROMPT, runIsActive, runWasInterrupted, selectableTools, summaryLine, unsentPrompt, transcriptRows, viewFromDetail,
+  CONTINUE_PROMPT, assistantText, filterTasks, runIsActive, runWasInterrupted, selectableTools, subagentName, summaryLine, taskFolder, unsentPrompt, transcriptRows, viewFromDetail,
   type AgentApproval, type AgentCapabilities, type AgentPermissionMode, type AgentSessionSummary, type AgentTool,
   type Delegation, type AgentSessionDetail, type AgentView, type TimelineEntry,
 } from './agent/state.ts';
@@ -25,7 +24,7 @@ import { chatModelDetail, isRemoteModel } from './hostModels.ts';
 import { friendlyName } from './modelNames.ts';
 import { SettingSwitch } from './SettingsUI.tsx';
 import type { ItemRequest } from './navigation.ts';
-import { WorkspaceDrawer, type Navigation } from './WorkspaceDrawer.tsx';
+import { DrawerSearch, WorkspaceDrawer, type Navigation } from './WorkspaceDrawer.tsx';
 import { Glyph, Action, Badge, barTextScale, Busy, Composer, dragDismiss, EmptyState, ErrorText, errorText, Group, Header, IconButton, JumpToLatest, Reasoning, Row, Segmented, SendButton, StopButton, ToolBar, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
 import { runStatusLabel } from './errors.ts';
 
@@ -92,6 +91,50 @@ function ToolRow({ entry }: { entry: TimelineEntry }) {
     </> : null}
   </Pressable>;
 }
+
+/** Draft edits and streamed tokens leave the saved transcript untouched. */
+const TaskTranscript = memo(function TaskTranscript({ rows }: { rows: ReturnType<typeof transcriptRows> }) {
+  const styles = useStyles();
+  const thoughts = turnReasoning(rows, row => row.kind === 'message' ? {
+    key: row.key, role: row.message.role,
+    reasoning: row.message.role === 'assistant' ? row.message.reasoning : undefined,
+  } : undefined);
+  const groups = new Map<string, TimelineEntry[]>();
+  let group: TimelineEntry[] | undefined;
+  for (const row of rows) {
+    if (row.kind === 'message') {
+      if (row.message.role === 'user') group = undefined;
+    } else {
+      if (!group) groups.set(row.key, group = []);
+      group.push(row.entry);
+    }
+  }
+  return <>{rows.map((row) => {
+    if (row.kind === 'tool') {
+      const group = groups.get(row.key);
+      if (!group) return null;
+      const latest = group.at(-1)!;
+      return <ToolBar key={row.key} failed={latest.status === 'failed' || latest.status === 'denied'}
+        label={latest.status === 'completed' ? latest.tool : `${latest.tool}  ·  ${latest.status.replace('-', ' ')}`} count={group.length}>
+        {group.map((entry, idx) => <ToolRow key={`${row.key}-${idx}-${entry.toolCallId}`} entry={entry} />)}
+      </ToolBar>;
+    }
+    const message = row.message;
+    if (message.role === 'user') {
+      return <View key={row.key} style={styles.userBubble}><Text selectable style={styles.body}>{message.text}</Text></View>;
+    }
+    if (message.role === 'system') return <Text key={row.key} style={styles.listMeta}>{message.text}</Text>;
+    if (message.role !== 'assistant') return null;
+    const reasoning = thoughts.get(row.key);
+    const text = assistantText(message.text);
+    if (!reasoning && !text && !message.error) return null;
+    return <View key={row.key} style={styles.assistant}>
+      {reasoning ? <Reasoning text={reasoning} /> : null}
+      {text ? <Markdown text={text} /> : null}
+      {message.error ? <Text selectable style={styles.error}>{message.error}</Text> : null}
+    </View>;
+  })}</>;
+});
 
 function ApprovalCard({ approval, busy, reviewNote, onDecide }: {
   approval: AgentApproval; busy: boolean; reviewNote?: string;
@@ -267,7 +310,7 @@ function ChildDetail({ child, api, parent, controls, live, onBack }: {
       if (msg.role === 'system') return <Text key={row.key} style={styles.listMeta}>{msg.text}</Text>;
       if (msg.role !== 'assistant') return null;
       const reasoning = msg.reasoning?.trim();
-      const text = msg.text?.trim();
+      const text = assistantText(msg.text);
       if (!reasoning && !text && !msg.error) return null;
       return <View key={row.key} style={styles.assistant}>
         {reasoning ? <Reasoning text={reasoning} /> : null}
@@ -309,6 +352,11 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
   const [showTeam, setShowTeam] = useState(false);
   const [selectedChildId, setSelectedChildId] = useState<string | null>(null);
   const [showDrawer, setShowDrawer] = useState(false);
+  const [taskQuery, setTaskQuery] = useState('');
+  const taskList = useRef<FlatList<AgentSessionSummary>>(null);
+  useEffect(() => {
+    if (showDrawer) taskList.current?.scrollToOffset({ offset: 0, animated: false });
+  }, [showDrawer, taskQuery]);
   const [listError, setListError] = useState('');
   const [listLoading, setListLoading] = useState(false);
   const drawerRead = useRef<AbortController | null>(null);
@@ -321,6 +369,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
   function closeDrawer() {
     cancelDrawerRead();
     setShowDrawer(false);
+    setTaskQuery('');
   }
   useEffect(() => {
     if (!visible && showDrawer) closeDrawer();
@@ -365,6 +414,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
   const [watch, setWatch] = useState<{ session: string; run: string; after: number; stopping?: boolean } | null>(null);
   const watchRef = useRef(watch);
   watchRef.current = watch;
+  const starting = useRef<{ session: string; stopping: boolean } | null>(null);
   const suspended = useRef(false);
   const inactiveAt = useRef<number | null>(null);
   const resyncGeneration = useRef(0);
@@ -373,13 +423,14 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     resyncGeneration.current += 1;
     resyncController.current?.abort();
   };
-  const followRun = (session: string, run: string) => {
+  const followRun = (session: string, run: string, stopping = false) => {
     allowCompletionNotice();
     setRunningElsewhere(false);
     cutShort.current.delete(session);
-    setView(current => ({ ...current, running: true, error: '', summary: null }));
+    setView(current => ({ ...current, running: true, progress: '', error: '', summary: null }));
     setSessions(current => current.map(item => item.id === session ? { ...item, last_run_status: 'running' } : item));
-    setWatch({ session, run, after: 0 });
+    watchRef.current = { session, run, after: 0, stopping };
+    setWatch(watchRef.current);
   };
   useEffect(() => {
     if (!watch) {
@@ -501,21 +552,21 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     const id = activeId.current;
     if (!id) return;
     const priorWatch = watchRef.current;
+    // A start awaiting its first acknowledgement or a legacy run still has
+    // a local owner. A foreground read must not unlock its composer early.
+    if (!priorWatch && view.running) return;
     if (priorWatch?.session === id) {
       setView(current => ({ ...current, progress: 'Reconnecting to task…' }));
     }
     void withReconnect({
-      attempt: async () => {
-        const [detail, allRuns] = await Promise.all([api.session(id, signal), api.runs(id, signal)]);
-        return { detail, allRuns };
-      },
+      attempt: () => api.snapshot(id, signal),
       transient: retryable,
       wanted: () => wanted() && activeId.current === id,
-    }).then(({ detail, allRuns }) => {
+    }).then(({ detail, runs: allRuns, liveRun: live }) => {
       if (!wanted() || activeId.current !== id) return;
       replace(detail.session);
       settleQueue(detail.messages.map(record => record.payload));
-      const live = allRuns.find(item => runIsActive(item.status));
+      checkStart(detail, allRuns);
       if (live) {
         setRunningElsewhere(false);
         cutShort.current.delete(id);
@@ -529,7 +580,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
         });
         return;
       }
-      setRunningElsewhere(false);
+      setRunningElsewhere(runIsActive(detail.session.last_run_status));
       const watchedRecord = priorWatch?.session === id
         ? allRuns.find(item => item.id === priorWatch.run)
         : undefined;
@@ -587,10 +638,11 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
   const cutShort = useRef(new Set<string>());
 
   const model = active?.model ?? draft.model;
-  const workspace = active?.workspace_path ?? draft.workspace;
+  const worktree = active?.runtime_metadata?.worktree;
+  const workspace = active ? active.workspace_path ?? '' : draft.workspace;
   const mode = active?.permission_mode ?? draft.mode;
   const runtime = active?.runtime_id ?? draft.runtime ?? capabilities?.default_runtime_id;
-  const offered = selectableTools(catalog, active?.enabled_tools, runtime);
+  const offered = useMemo(() => selectableTools(catalog, active?.enabled_tools, runtime), [catalog, active?.enabled_tools, runtime]);
   const enabled = active ? active.enabled_tools ?? null : draft.tools;
   const isOn = (name: string) => enabled ? enabled.includes(name) : true;
   const enabledCount = offered.filter((tool) => isOn(tool.name)).length;
@@ -624,6 +676,23 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     const saved = taskDrafts.take(next?.session.id ?? null, next?.messages.map(record => record.payload), run);
     setQueue(saved.queued);
     setText(saved.text);
+  }
+
+  /** Reconcile a start with fresh host data. Never submit work from a status check. */
+  function checkStart(detail: AgentSessionDetail, runs: readonly { id: string; status: string; error?: string | null }[]) {
+    const { id } = detail.session;
+    if (!taskDrafts.needsCheck(id)) return false;
+    const checked = taskDrafts.checkStart(id, detail.messages.map(message => message.payload), runs);
+    if (!checked) return false;
+    cutShort.current.delete(id);
+    if (!checked.accepted) {
+      setText(current => [checked.text, current].filter(Boolean).join('\n\n'));
+      setError('The host has no record of that task. Your message is back in the draft.');
+    } else {
+      const last = runs[0];
+      setError(last?.status === 'failed' && last.error ? agentErrorText(last.error) : '');
+    }
+    return true;
   }
 
   function report(cause: unknown) {
@@ -668,11 +737,12 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     setSessions(stored);
     setCatalog(tools);
     setCapabilities(limits);
-    // A new task starts where the last one was, like the desktop's remembered folder.
+    // A new task edits its folder directly. Never silently reuse another task's
+    // isolated checkout or switch from that checkout to its source repository.
     setDraft((current) => ({
       ...current, model: current.model || [chatModel, loaded, stored[0]?.model].find(
         candidate => available.some(({ id }) => id === candidate)) || '',
-      workspace: current.workspace || stored[0]?.workspace_path || '',
+      workspace: current.workspace || (stored[0]?.runtime_metadata?.worktree ? '' : stored[0]?.workspace_path || ''),
     }));
   });
 
@@ -743,6 +813,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
       // Only detach the previous session's watch and queue once the target session actually loaded.
       if (!mounted.current) return;
       switchInput(detail, liveRun?.id);
+      const checked = checkStart(detail, runs);
       setWatch(null);
       followBottom();
       if (interrupted) cutShort.current.add(id);
@@ -751,7 +822,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
         : [detail.session, ...current]);
       select(detail.session, elsewhere && !liveRun);
       setView(viewFromDetail(detail));
-      if (!elsewhere && detail.session.last_run_status === 'failed') {
+      if (!checked && !elsewhere && detail.session.last_run_status === 'failed') {
         const latest = runs[0];
         if (latest?.status === 'failed' && latest.error) setError(agentErrorText(latest.error));
       }
@@ -843,11 +914,12 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
   // paired device learns whether a folder is allowed by using it.
   async function chooseWorkspace(path: string) {
     const wanted = path.trim();
-    if (!wanted) return;
+    if (busy || worktree) return;
     if (!active) {
       setDraft((current) => ({ ...current, workspace: wanted }));
       return setSheet(null);
     }
+    if (!wanted) return;
     const applied = await attempt('Checking folder…', async () => {
       replace(await api.setWorkspace(active.id, wanted));
       // Only drop a legacy controller session if it was actually running; never fail after PATCH succeeded.
@@ -865,13 +937,14 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     void setTools(current.includes(name) ? current.filter((other) => other !== name) : [...current, name]);
   };
 
-  const canSubmit = !busy && !runningElsewhere && !deciding;
+  const needsCheck = !!active && taskDrafts.needsCheck(active.id);
+  const stopping = !!(watch?.stopping || starting.current?.stopping);
+  const canSubmit = !busy && !runningElsewhere && !deciding && !needsCheck && !stopping;
   function submit() {
     if (!canSubmit) return;
     const prompt = text.trim();
     if (!prompt) return;
     if (!model) return setError('Choose a model before starting a task.');
-    if (!workspace) return setError('Choose a folder on the host first. The agent works inside it.');
     setText('');
     if (active && view.question) return void answer(prompt);
     if (locked) {
@@ -888,7 +961,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
   // Failures and external stops return queued work to the composer.
   useEffect(() => {
     if (locked || runningElsewhere || !queued.length) return;
-    if (view.error || error) return unsend();
+    if (view.error || error || needsCheck) return unsend();
     setQueue(queued.slice(1));
     void send(queued[0].text, queued[0].id);
   }, [locked, runningElsewhere, queued]);
@@ -915,7 +988,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     if (!session) {
       const created = await attempt('Starting task…', async () => {
         session = await api.createSession({
-          title: Array.from(prompt).slice(0, 60).join(''), workspace_path: workspace, model, permission_mode: mode,
+          title: Array.from(prompt).slice(0, 60).join(''), workspace_path: workspace || null, model, permission_mode: mode,
           ...(draft.runtime ? { runtime_id: draft.runtime } : {}),
           ...(draft.tools ? { enabled_tools: draft.tools } : {}),
         });
@@ -927,51 +1000,90 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
       if (!created || !session) return unsend([prompt]);
     }
     const id = session.id;
+    const task = runId ? { id: runId, text: prompt } : queuedTask(prompt);
+    const optimistic = { role: 'user' as const, text: prompt, timestamp: new Date().toISOString() };
     setError('');
     setView((current) => ({
       ...current, running: true, summary: null, error: '',
-      messages: [...current.messages, { role: 'user', text: prompt, timestamp: new Date().toISOString() }],
+      messages: [...current.messages, optimistic],
     }));
     cutShort.current.delete(id);
-    let hosted = false;
+    const start = { session: id, stopping: false };
+    starting.current = start;
+    let legacy = false;
     try {
       try {
-        const run = await api.start(id, prompt, runId);
-        hosted = true;
-        followRun(id, run.id);
+        const run = await api.start(id, prompt, task.id);
+        if (mounted.current && activeId.current === id) followRun(id, run.id, start.stopping);
+        if (start.stopping) void stopHosted(id, run.id);
         return;
       } catch (cause) {
         // Only hosts without the runs endpoint need the phone's legacy loop.
-        if (!(cause instanceof DaemonError && (cause.status === 404 || cause.status === 405))) throw cause;
+        const unsupported = cause instanceof DaemonError && (cause.status === 404 || cause.status === 405);
+        if (start.stopping) {
+          if (unsupported) {
+            // Nothing has started. Do not launch the legacy loop after Stop.
+            if (mounted.current && activeId.current === id) {
+              unsend([prompt]);
+              setView(current => ({ ...current, running: false, progress: '', messages: current.messages.filter(item => item !== optimistic) }));
+            }
+            return;
+          }
+          // A lost response can still mean the host started this exact run.
+          if (cause instanceof UnreachableError) {
+            const stopped = await api.stop(id, task.id).catch(() => null);
+            if (stopped) {
+              if (mounted.current && activeId.current === id) followRun(id, stopped.id, true);
+              return;
+            }
+          }
+        }
+        if (!unsupported) throw cause;
+        starting.current = null;
+        legacy = true;
         await controller.run(id, prompt);
       }
     } catch (cause) {
-      cutShort.current.add(id);
-      if (activeId.current === id) {
-        setView((current) => ({ ...current, running: false }));
-        report(cause);
+      if (!mounted.current) return;
+      cancelResync();
+      const refused = cause instanceof DaemonError && [400, 401, 403, 413, 422].includes(cause.status ?? 0);
+      if (activeId.current === id && refused) {
+        unsend([prompt]);
+        setView(current => ({ ...current, running: false, progress: '', messages: current.messages.filter(item => item !== optimistic) }));
+      } else {
+        taskDrafts.unconfirmed(id, task, view.messages);
+        cutShort.current.add(id);
+        if (activeId.current === id) setView(current => ({ ...current, running: false, progress: '' }));
       }
+      if (activeId.current === id) report(cause);
     } finally {
-      if (!hosted) void api.session(id).then(({ session: stored }) => {
+      if (starting.current === start) starting.current = null;
+      if (legacy && mounted.current) void api.session(id).then(({ session: stored }) => {
+        if (!mounted.current) return;
         setSessions((current) => current.map((entry) => entry.id === id ? stored : entry));
         if (activeId.current === id) setActive(stored);
       }).catch(() => undefined);
     }
   }
 
-  /** Carries on a run that did not finish. A task the host never received is sent again rather than "continued". */
+  /** Check delivery first. Only a separate Continue request can resume work. */
   async function resume() {
     if (!active) return;
     cancelResync();
     const id = active.id;
     let prompt = CONTINUE_PROMPT;
     const read = await attempt('Loading task…', async () => {
-      const detail = await api.session(id);
-      const runs = await api.runs(id).catch(cause => {
-        if (cause instanceof DaemonError && (cause.status === 404 || cause.status === 405)) return [];
-        throw cause;
-      });
-      const existing = runs.find(run => runIsActive(run.status) || run.status === 'interrupted');
+      const { detail, runs, liveRun } = await api.snapshot(id);
+      if (!mounted.current || activeId.current !== id) { prompt = ''; return; }
+      replace(detail.session);
+      if (checkStart(detail, runs) || liveRun || runIsActive(detail.session.last_run_status)) {
+        prompt = '';
+        setView(viewFromDetail(detail));
+        if (liveRun) followRun(id, liveRun.id);
+        else setRunningElsewhere(runIsActive(detail.session.last_run_status));
+        return;
+      }
+      const existing = runs.find(run => run.status === 'interrupted');
       if (existing?.status === 'interrupted' && existing.canResume === false) {
         prompt = '';
         setView(viewFromDetail(detail));
@@ -990,13 +1102,13 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
         return;
       }
       if (existing) {
-        if (existing.status === 'interrupted') await api.resume(id, existing.id);
+        await api.resume(id, existing.id);
         prompt = '';
         setView(viewFromDetail(detail));
         followRun(id, existing.id);
         return;
       }
-      const asked = unsentPrompt(view.messages, detail.messages.map((record) => record.payload));
+      const asked = unsentPrompt(view.messages, viewFromDetail(detail).messages);
       if (asked === null) return;
       prompt = asked;
       // The loaded session may hold the task though the host does not: load it afresh so it is not sent twice over.
@@ -1006,8 +1118,19 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     if (read && prompt && activeId.current === id) void send(prompt);
   }
 
+  async function stopHosted(id: string, run: string) {
+    try {
+      await api.stop(id, run);
+    } catch (cause) {
+      if (!mounted.current || activeId.current !== id || watchRef.current?.run !== run) return;
+      setWatch(current => current?.run === run ? { ...current, stopping: false } : current);
+      unsend();
+      report(cause);
+    }
+  }
+
   async function stop(interrupt = false, index?: number) {
-    if (!active || watch?.stopping) return;
+    if (!active || stopping) return;
     if (interrupt) {
       const typed = text.trim();
       const prompt = index === undefined ? typed && queuedTask(typed) : queue.current[index];
@@ -1017,22 +1140,17 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
       if (index === undefined) setText('');
       Keyboard.dismiss();
     } else unsend();
-    try {
-      if (watch) {
-        // Acknowledging cancellation doesn't release the session. The stream
-        // unlocks the queue only after the host confirms a terminal status.
-        const currentWatch = watch;
-        setWatch(current => current && current.session === currentWatch.session && current.run === currentWatch.run
-          ? { ...current, stopping: true } : current);
-        await api.stop(active.id, currentWatch.run);
-      } else await controller.cancel(active.id);
-    } catch (cause) {
-      if (watch) {
-        if (watch.session !== activeId.current || watchRef.current?.run !== watch.run) return;
-        setWatch(current => current ? { ...current, stopping: false } : current);
-        unsend();
-      }
-      report(cause);
+    if (starting.current?.session === active.id) {
+      // The host can assign a different ID, e.g. when it already consumed a steer.
+      starting.current.stopping = true;
+      setView(current => ({ ...current, progress: 'Stopping task…' }));
+    } else if (watch) {
+      // Keep the queue locked until the stream confirms a terminal status.
+      setWatch(current => current?.session === watch.session && current.run === watch.run
+        ? { ...current, stopping: true } : current);
+      await stopHosted(active.id, watch.run);
+    } else {
+      try { await controller.cancel(active.id); } catch (cause) { report(cause); }
     }
   }
 
@@ -1052,30 +1170,21 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
   const unfinished = !!active && !view.running && !runningElsewhere && !busy && !queued.length &&
     (!!view.error || active.last_run_status === 'failed' || runWasInterrupted(active.last_run_status) || cutShort.current.has(active.id));
   const rows = useMemo(() => transcriptRows(view), [view.messages, view.timeline]);
-  const thoughts = useMemo(() => turnReasoning(rows, row => row.kind === 'message' ? {
-    key: row.key, role: row.message.role,
-    reasoning: row.message.role === 'assistant' ? row.message.reasoning : undefined,
-  } : undefined), [rows]);
-  const groups = useMemo(() => {
-    const grouped = new Map<string, TimelineEntry[]>();
-    let group: TimelineEntry[] | undefined;
-    for (const row of rows) {
-      if (row.kind === 'message') {
-        if (row.message.role === 'user') group = undefined;
-      } else {
-        if (!group) grouped.set(row.key, group = []);
-        group.push(row.entry);
-      }
-    }
-    return grouped;
-  }, [rows]);
   const modes = permissionModesFor(capabilities);
-  const folders = [...new Set(sessions.flatMap((session) => session.workspace_path ? [session.workspace_path] : []))];
+  const folders = useMemo(() => [...new Set(sessions.map(taskFolder).filter(Boolean))], [sessions]);
   const childApproval = watch && view.delegations.some(child => child.parentRunId === watch.run &&
     (child.status === 'awaiting-approval' || child.approvalId || child.approvals?.length));
-  const status = busy || (childApproval && 'A subagent needs approval…') || view.progress || (runningElsewhere ? 'Running elsewhere. Reopen this task to refresh.'
+  const activeStatus = view.running ? (view.approvals.length || childApproval ? 'Needs approval' : view.question ? 'Needs input' : 'Running')
+    : runningElsewhere ? 'Running elsewhere' : view.summary ? 'Completed' : '';
+  const taskStatus = useCallback((session: AgentSessionSummary) => {
+    if (taskDrafts.needsCheck(session.id)) return 'Check delivery';
+    if (session.id === active?.id && activeStatus) return activeStatus;
+    return cutShort.current.has(session.id) ? 'Interrupted' : runStatusLabel(session.last_run_status);
+  }, [active?.id, activeStatus, taskDrafts]);
+  const listed = useMemo(() => filterTasks(sessions, taskQuery, taskStatus), [sessions, taskQuery, taskStatus]);
+  const status = busy || (stopping && 'Stopping task…') || (childApproval && 'A subagent needs approval…') || view.progress || (runningElsewhere ? 'Running elsewhere. Reopen this task to refresh.'
     : view.running ? view.approvals.length ? 'Waiting for your approval…' : view.question ? 'Waiting for your answer…' : 'Working…' : '');
-  const blank = !view.delegations.length && rows.length === 0 && !view.running && !queued.length;
+  const blank = !needsCheck && !view.delegations.length && rows.length === 0 && !view.running && !queued.length;
   const activeModel = useMemo(() => models.find(entry => entry.id === model), [model, models]);
   const remote = isRemoteModel(activeModel ?? { id: model });
   const modelLabel = (remote ? 'Remote · ' : '') + friendlyName(model, activeModel?.name);
@@ -1083,7 +1192,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     const match = capabilities?.runtimes?.find(r => r.available && (id === 'light' ? r.id === 'light' || r.id === 'simple' : r.id === 'heavy' || r.id === 'powerful'));
     return match ? [{ id: match.id as NonNullable<Draft['runtime']>, label: id === 'light' ? 'Light' : 'Heavy' }] : [];
   });
-  const settled = locked || runningElsewhere;
+  const settled = locked || runningElsewhere || needsCheck;
   const chip = (label: string, hint: string, target: NonNullable<typeof sheet>) =>
     <Pressable accessibilityRole="button" accessibilityLabel={hint} accessibilityState={{ disabled: settled }} disabled={settled} hitSlop={4}
       style={({ pressed }) => [styles.chip, { maxWidth: 170 }, pressed && { opacity: 0.6 }, settled && styles.disabled]}
@@ -1133,7 +1242,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     {error || view.error ? <ErrorText message={error || view.error || ''} style={{ marginHorizontal: 16, marginVertical: 6 }} /> : null}
     {blank ? <EmptyState icon={Bot} title="What should I work on?">
       <Text style={styles.emptyText}>{!model ? 'Choose a model to start.' : !workspace
-        ? `Choose a folder on ${hostName} for the agent to work in.`
+        ? `Describe a task on ${hostName}. Choose a folder to work with files or run commands.`
         : `Describe a task. It runs on ${hostName}, in ${folderName(workspace)}.`}</Text>
       {!model && !busy ? <View style={{ marginTop: 6 }}>
         {error && !models.length ? <Action label="Retry" onPress={() => void refresh()} />
@@ -1149,30 +1258,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
           const nextBottom = follower.following();
           setAtBottom(prev => prev === nextBottom ? prev : nextBottom);
         }} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
-        {rows.map((row) => {
-          if (row.kind === 'tool') {
-            const group = groups.get(row.key);
-            if (!group) return null;
-            const latest = group.at(-1)!;
-            return <ToolBar key={row.key} failed={latest.status === 'failed' || latest.status === 'denied'}
-              label={latest.status === 'completed' ? latest.tool : `${latest.tool}  ·  ${latest.status.replace('-', ' ')}`} count={group.length}>
-              {group.map((entry, idx) => <ToolRow key={`${row.key}-${idx}-${entry.toolCallId}`} entry={entry} />)}
-            </ToolBar>;
-          }
-          const message = row.message;
-          if (message.role === 'user') {
-            return <View key={row.key} style={styles.userBubble}><Text selectable style={styles.body}>{message.text}</Text></View>;
-          }
-          if (message.role === 'system') return <Text key={row.key} style={styles.listMeta}>{message.text}</Text>;
-          if (message.role !== 'assistant') return null;
-          const reasoning = thoughts.get(row.key);
-          if (!reasoning && !message.text.trim() && !message.error) return null;
-          return <View key={row.key} style={styles.assistant}>
-            {reasoning ? <Reasoning text={reasoning} /> : null}
-            {message.text.trim() ? <Markdown text={message.text} /> : null}
-            {message.error ? <Text selectable style={styles.error}>{message.error}</Text> : null}
-          </View>;
-        })}
+        <TaskTranscript key={active?.id} rows={rows} />
         <Reasoning live text={view.reasoning} />
         {view.streaming ? <View style={styles.assistant}><Markdown text={view.streaming} /></View> : null}
         {view.approvals.map((approval) =>
@@ -1191,11 +1277,12 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
         </View> : null}
         {view.summary && !view.running ? <Text style={styles.listMeta}>Done · {summaryLine(view.summary)}</Text> : null}
         {unfinished ? <View style={{ gap: 6, alignItems: 'flex-start' }}>
-          <Text style={styles.listMeta}>{view.error ? 'This task stopped before it finished.'
-            : 'This task was interrupted before it finished.'}</Text>
-          <Action small icon={Play} label="Continue" quiet onPress={() => void resume()} />
+          <Text style={styles.listMeta}>{needsCheck ? 'Check whether the host received your message before sending more.'
+            : view.error ? 'This task stopped before it finished.' : 'This task was interrupted before it finished.'}</Text>
+          <Action small icon={needsCheck ? RotateCw : Play} label={needsCheck ? 'Check delivery' : 'Continue'}
+            quiet onPress={() => void resume()} />
         </View> : null}
-        {active && rows.length && !locked && !runningElsewhere ? <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+        {active && rows.length && !settled ? <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
           {active.runtime_metadata?.undo?.length ?
             <Action small icon={Undo2} label="Undo changes" quiet onPress={() => void changeFiles('undo')} /> : null}
           {active.runtime_metadata?.redo?.length ?
@@ -1212,13 +1299,14 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     <Composer input={<TextInput accessibilityLabel="Task" placeholder={view.question ? 'Your answer' : active ? 'Give it more to do' : 'Describe a task'}
       style={styles.composeInput} value={text} editable={busy !== 'Loading task…'} onChangeText={setText} multiline />}
       tools={<>
-        {chip(workspace ? folderName(workspace) : 'Folder', workspace ? `Folder, ${workspace}` : 'Choose folder', 'workspace')}
+        {worktree ? chip(`Isolated · ${folderName(worktree.source_path || workspace)}`, `Git worktree, ${workspace}`, 'workspace')
+          : chip(workspace ? folderName(workspace) : 'No folder', workspace ? `Folder, ${workspace}` : 'Choose folder', 'workspace')}
         {chip(PERMISSION_LABELS[mode].title, `Permissions, ${PERMISSION_LABELS[mode].title}`, 'mode')}
         {chip(`${enabledCount}`, `Tools, ${enabledCount} of ${offered.length} on`, 'tools')}
       </>}
       actions={<>
         {voiceHost ? <VoiceButton host={voiceHost} mode="dictate" insert={words => setText(old => [old, words].filter(Boolean).join(' '))} /> : null}
-        {view.running && !busy ? <StopButton onPress={() => void stop()} /> : null}
+        {view.running && !busy && !stopping ? <StopButton onPress={() => void stop()} /> : null}
         {!view.running || text.trim() ? <SendButton label={view.question ? 'Answer' : locked ? 'Steer task' : 'Send'} disabled={!canSubmit || !text.trim()} onPress={submit} /> : null}
       </>} />
 
@@ -1277,24 +1365,29 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
       </ScrollView>
     </Sheet>
 
-    <Sheet title="Folder on the host" visible={sheet === 'workspace'} onClose={() => setSheet(null)}>
-      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.sheetBody}>
-        <Text style={styles.listMeta}>
-          The agent reads, writes and runs commands inside this folder on {hostName}. A paired device can only use a
-          folder that was already opened in Agent mode on the host.</Text>
-        {folders.length ? <Group title="Used before">
-          {folders.map((path) => <Row key={path} icon={Folder} title={folderName(path)} detail={path} checked={path === workspace}
-            onPress={() => void chooseWorkspace(path)} />)}
-        </Group> : null}
-        <View style={styles.field}>
-          <Text style={[styles.section, { marginTop: 4 }]}>{folders.length ? 'Another folder' : 'Folder path'}</Text>
+    <Sheet title={worktree ? 'Isolated Git worktree' : 'Folder on the host'} visible={sheet === 'workspace'} onClose={() => setSheet(null)}>
+      {worktree ? <ScrollView contentContainerStyle={styles.sheetBody}>
+        <Text style={styles.listMeta}>This task works in a separate checkout on {hostName}. Manage its changes and isolation on the desktop.</Text>
+        <Group>
+          {worktree.branch ? <Row title="Branch" detail={worktree.branch} /> : null}
+          <Row title="Working folder" detail={workspace} />
+          {worktree.source_path ? <Row title="Source folder" detail={worktree.source_path} /> : null}
+        </Group>
+      </ScrollView> : <FlatList data={folders} keyExtractor={path => path} keyboardShouldPersistTaps="handled"
+        keyboardDismissMode={dragDismiss} contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 4 }}
+        ListHeaderComponent={<View style={{ gap: 12, paddingBottom: 6 }}>
+          <Text style={styles.listMeta}>The agent can edit files and run commands directly in this folder on {hostName}.
+            Choose a folder already opened in Agent on the host.</Text>
           <TextInput accessibilityLabel="Folder path" placeholder="/Users/you/project"
-            autoCapitalize="none" autoCorrect={false} style={[styles.input, { fontSize: 15 }]}
-            value={folder} onChangeText={setFolder} onSubmitEditing={() => void chooseWorkspace(folder)} />
-        </View>
-        {error ? <ErrorText message={error} /> : null}
-        <Action label={busy || 'Use this folder'} disabled={!folder.trim() || !!busy} onPress={() => void chooseWorkspace(folder)} />
-      </ScrollView>
+            autoCapitalize="none" autoCorrect={false} style={[styles.input, { fontSize: 15 }]} editable={!busy}
+            value={folder} onChangeText={setFolder} onSubmitEditing={() => { if (folder.trim()) void chooseWorkspace(folder); }} />
+          {error ? <ErrorText message={error} /> : null}
+          <Action label={busy || 'Use this folder'} disabled={!folder.trim() || !!busy} onPress={() => void chooseWorkspace(folder)} />
+          {!active && workspace ? <Action label="Use no folder" quiet disabled={!!busy} onPress={() => void chooseWorkspace('')} /> : null}
+          {folders.length ? <Text accessibilityRole="header" style={styles.section}>Used before</Text> : null}
+        </View>}
+        renderItem={({ item: path }) => <Row icon={Folder} title={folderName(path)} detail={path} checked={path === workspace}
+          disabled={!!busy} onPress={() => void chooseWorkspace(path)} />} />}
     </Sheet>
 
     <Sheet title="Permissions" visible={sheet === 'mode'} onClose={() => setSheet(null)}>
@@ -1334,7 +1427,10 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
 
     <WorkspaceDrawer open={showDrawer} onClose={closeDrawer} navigation={navigation} current="agent" busy={false}
       title="Tasks" newLabel="New task" newDisabled={navLocked} onNew={newTask}>
-      <FlatList data={sessions} keyExtractor={({ id }) => id} style={styles.flex}
+      {sessions.length || taskQuery ? <DrawerSearch label="Search tasks" query={taskQuery} onChange={setTaskQuery}
+        onSubmit={() => { if (taskQuery.trim() && listed.length === 1 && !navLocked) void openSession(listed[0].id); }} /> : null}
+      <FlatList ref={taskList} data={listed} keyExtractor={({ id }) => id} style={styles.flex}
+        keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}
         contentContainerStyle={{ paddingHorizontal: 12, paddingTop: 6, paddingBottom: 12 }}
         ListHeaderComponent={busy === 'Refreshing…' || listLoading ? <ActivityIndicator color={palette.accent} />
           : listError ? <View style={{ gap: 6, paddingBottom: 8 }}>
@@ -1342,21 +1438,22 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
             <Action label="Retry" small quiet icon={RotateCw} onPress={openDrawer} />
           </View> : null}
         ListEmptyComponent={!busy && !listLoading && !listError
-          ? <Text style={[styles.listMeta, { paddingHorizontal: 12, paddingVertical: 14 }]}>Your tasks on {hostName} will appear here.</Text>
+          ? <Text style={[styles.listMeta, { paddingHorizontal: 12, paddingVertical: 14 }]}>
+            {taskQuery.trim() ? 'No matching tasks. Try a title, folder, model or status.' : `Your tasks on ${hostName} will appear here.`}</Text>
           : null}
         renderItem={({ item: session }) => {
           const here = session.id === active?.id;
-          const state = here && !view.running && view.summary ? 'Completed' : here && runningElsewhere ? 'Running elsewhere'
-            : cutShort.current.has(session.id) ? 'Interrupted' : session.last_run_status === 'awaiting-approval' ? 'Needs approval' : runStatusLabel(session.last_run_status);
+          const state = taskStatus(session);
+          const path = taskFolder(session);
           return <Pressable key={session.id} accessibilityRole="button" accessibilityState={{ selected: here, disabled: navLocked }} disabled={navLocked}
             style={({ pressed }) => [{ flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 54, paddingLeft: 12, borderRadius: 13 },
               (here || pressed) && styles.raisedCard, navLocked && styles.disabled]}
             onPress={() => void openSession(session.id)}>
-            <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: /^(Running|Needs approval)/.test(state) ? palette.accent
-              : /Failed|Interrupted/.test(state) ? palette.danger : state === 'Completed' ? palette.success : palette.thumb }} />
+            <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: /^(Running|Needs )/.test(state) ? palette.accent
+              : /Failed|Interrupted|Check delivery/.test(state) ? palette.danger : state === 'Completed' ? palette.success : palette.thumb }} />
             <View style={styles.flex}>
               <Text numberOfLines={1} style={[styles.listText, { flex: 0 }, here && { fontWeight: '600' }]}>{session.title}</Text>
-              <Text numberOfLines={1} style={styles.listMeta}>{state}  ·  {session.workspace_path ? folderName(session.workspace_path) : 'No folder'}</Text>
+              <Text numberOfLines={1} style={styles.listMeta}>{state}  ·  {path ? folderName(path) : 'No folder'}</Text>
             </View>
             <IconButton icon={Trash2} size={16} color={palette.muted} label={`Delete ${session.title}`} disabled={navLocked || (here && view.running)} onPress={() => removeSession(session)} />
           </Pressable>;

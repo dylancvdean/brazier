@@ -32,7 +32,7 @@ Choose **Tools** in the composer to toggle tools and memory recall.
 | Quit Brazier | ⌘Q | Ctrl+Q |
 | Find a command, model or conversation | ⌘K | Ctrl+K |
 | New chat, task or generation | ⌘N | Ctrl+N |
-| Search conversations | ⌘F | Ctrl+F |
+| Search the current history | ⌘F | Ctrl+F |
 | Toggle sidebar | ⌘B | Ctrl+B |
 | Choose model | ⇧⌘M | Ctrl+Shift+M |
 | Send or queue a chat message | Return | Enter |
@@ -46,7 +46,19 @@ Choose **Tools** in the composer to toggle tools and memory recall.
 | Manage | ⌘, | Ctrl+, |
 | Refresh | ⌘R | Ctrl+R |
 
-Search filters titles immediately and searches messages on the host after a
+In Agent, search matches titles, folders, models and task status. Matching
+folders open temporarily. Use the arrow keys and Enter to open a task.
+Escape restores your folder layout and returns to the task composer.
+In Computer and Generate, use the same keys to search and open a session or
+preview a result. Generate searches loaded prompts, models, file names, types
+and seeds. Use **Load more** to include older results. **Restore draft** brings
+back both prompt fields after browsing previews.
+
+Opening a saved Computer session lets you inspect its steps without running
+them. **Run automatically** applies when you start a session or send a new
+task. **Suggest next step** lets you review a proposal before running it.
+
+In Chat, search filters titles immediately and searches messages on the host after a
 short pause. Press Enter to search immediately. Use the up and down arrows
 to select a result, then press Enter to open it. Clicking a snippet jumps
 to the matching message, including on an earlier branch. Escape clears

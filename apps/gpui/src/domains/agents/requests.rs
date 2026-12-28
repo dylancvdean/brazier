@@ -15,11 +15,16 @@ use std::time::Duration;
 pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
     Ok(match page {
         Page::Agents => {
-            let mut data = get(api, AGENTS).await?;
-            if let Ok(pref) = get(api, preferences::AGENT).await {
+            let (history, preferences, capabilities) = tokio::join!(
+                get(api, crate::workspace::AGENT_HISTORY),
+                get(api, preferences::AGENT),
+                get(api, "/api/v1/agent/capabilities")
+            );
+            let mut data = history?;
+            if let Ok(pref) = preferences {
                 data["default_runtime_id"] = pref["default_runtime_id"].clone();
             }
-            if let Ok(caps) = get(api, "/api/v1/agent/capabilities").await {
+            if let Ok(caps) = capabilities {
                 data["sandbox"] = caps["sandbox"].clone();
             }
             data

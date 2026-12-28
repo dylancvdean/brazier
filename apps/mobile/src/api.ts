@@ -804,8 +804,11 @@ export function daemonClient(fetch: Request, credential: Credential) {
     async zotMessages(agentId: string, limit = 120, signal?: AbortSignal): Promise<ZotMessage[]> {
       return (await zotMessagePage(agentId, limit, 0, signal)).data;
     },
-    markZotMessagesRead: (agentId: string) =>
-      json<{ marked_read: number }>(`/api/v1/automations/agents/${encodeURIComponent(agentId)}/messages/read`, { method: 'POST' }),
+    markZotMessagesRead: (agentId: string, through?: string) => {
+      const path = `/api/v1/automations/agents/${encodeURIComponent(agentId)}/messages/read`;
+      return json<{ marked_read: number; remaining_unread?: number }>(
+        through ? `${path}?through=${encodeURIComponent(through)}` : path, { method: 'POST' });
+    },
     async streamZotMessage(
       agentId: string,
       content: string,
@@ -818,7 +821,7 @@ export function daemonClient(fetch: Request, credential: Credential) {
         headers: { accept: 'text/event-stream' },
       }, credential.apiKey);
       if (!response.body) throw new DaemonError('The host did not return a Zot stream.');
-      await consumeZotStream(response.body, signal, onEvent, CHAT_STALL_MS);
+      await consumeZotStream(response.body, signal, onEvent, CHAT_STALL_MS, agentId);
     },
     zotTurnWatch(agentId: string): ZotTurnWatch {
       return {
@@ -1160,12 +1163,21 @@ export async function consumeZotStream(
   signal: AbortSignal,
   onEvent: (event: ZotChatStreamEvent) => void,
   stallMs?: number,
+  agentId?: string,
 ): Promise<void> {
-  return consumeEventStream<ZotChatStreamEvent>(body, signal, parsed => {
+  let replied = false;
+  await consumeEventStream<ZotChatStreamEvent>(body, signal, parsed => {
+    if (parsed.type === 'assistant_message' || parsed.type === 'user_message') {
+      if (!parsed.message?.id || (agentId && parsed.message.agent_id !== agentId)) return false;
+      if (parsed.type === 'assistant_message') replied = true;
+    }
     onEvent(parsed);
     if (parsed.type === 'error') throw new DaemonError(parsed.message || 'Zot reply failed.');
     return parsed.type === 'done';
   }, stallMs, 'Zot reply stopped.');
+  // The host persists the assistant message before sending it. A clean socket
+  // close by itself doesn't acknowledge a turn.
+  if (!replied) throw new DaemonError('The connection closed before the reply was confirmed. Check messages before sending again.');
 }
 
 export async function consumeEventStream<T>(

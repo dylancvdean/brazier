@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, Square, Wrench, X, type LucideIcon } from 'lucide-react-native';
-import { Children, Fragment, useEffect, useMemo, useRef, useState, type ComponentPropsWithRef, type ReactNode } from 'react';
+import { Children, createContext, Fragment, useContext, useEffect, useMemo, useRef, useState, type ComponentPropsWithRef, type ReactNode } from 'react';
 import {
   AccessibilityInfo, ActivityIndicator, Animated, BackHandler, Dimensions, Easing, Image, Keyboard, KeyboardAvoidingView, LayoutAnimation, Modal, PanResponder, Platform,
   Pressable, SafeAreaView, ScrollView, StatusBar, StyleSheet, Text,
@@ -16,6 +16,9 @@ export const dragDismiss = Platform.OS === 'ios' ? 'interactive' : 'on-drag';
 const androidTop = Platform.OS === 'android' ? (StatusBar.currentHeight ?? 24) : 0;
 // Android draws edge to edge; this clears the gesture bar at the bottom of the screen.
 const androidBottom = Platform.OS === 'android' ? 26 : 0;
+// Absolute overlays do not inherit their screen's keyboard padding.
+const ScreenInset = createContext(androidBottom);
+export const useKeyboardRaised = () => useContext(ScreenInset) > androidBottom;
 /** Top-bar text stops growing here, so a large system font cannot push the bar's buttons off screen. */
 export const barTextScale = 1.3;
 
@@ -100,7 +103,7 @@ const makeStyles = (p: Palette) => StyleSheet.create({
     backgroundColor: p.card,
   },
   busy: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10, paddingVertical: 6 },
-  drawer: { position: 'absolute', top: 0, bottom: 0, left: 0, paddingBottom: androidBottom },
+  drawer: { position: 'absolute', top: 0, bottom: 0, left: 0 },
   sheetBackdrop: { flex: 1, justifyContent: 'flex-end' },
   sheet: {
     maxHeight: '86%', width: '100%', maxWidth: 640, alignSelf: 'center', backgroundColor: p.dark ? '#111113' : p.bg,
@@ -303,7 +306,10 @@ export function KeyboardScreen({ children, onEdgeSwipe }: { children: ReactNode;
     return () => moved.remove();
   }, []);
   const swipe = useEdgeSwipe(onEdgeSwipe);
-  return <View ref={view} {...swipe} style={[styles.container, { paddingBottom: Platform.OS === 'ios' ? ios : android }]}>{children}</View>;
+  const inset = Platform.OS === 'ios' ? ios : android;
+  return <View ref={view} {...swipe} style={[styles.container, { paddingBottom: inset }]}>
+    <ScreenInset.Provider value={inset}>{children}</ScreenInset.Provider>
+  </View>;
 }
 
 /** A spinner with the words for what is happening, announced to screen readers. */
@@ -404,6 +410,7 @@ export function Sheet({ title, visible, onClose, onDismiss, children }: {
 export function Drawer({ open, label, onClose, children }: { open: boolean; label: string; onClose: () => void; children: ReactNode }) {
   const styles = useStyles();
   const palette = useTheme();
+  const inset = useContext(ScreenInset);
   const { width: screen } = useWindowDimensions();
   const width = Math.min(Math.round(screen * 0.86), 380);
   const { shown, progress } = useReveal(open);
@@ -432,7 +439,7 @@ export function Drawer({ open, label, onClose, children }: { open: boolean; labe
     <Animated.View style={{ position: 'absolute', top: -120, bottom: -120, left: 0, right: 0, backgroundColor: palette.overlay, opacity: progress }}>
       <Pressable style={styles.flex} accessibilityLabel={`Close ${label}`} onPress={onClose} />
     </Animated.View>
-    <Animated.View style={[styles.drawer, { width, transform: [{ translateX: Animated.add(drag,
+    <Animated.View style={[styles.drawer, { width, paddingBottom: inset, transform: [{ translateX: Animated.add(drag,
       progress.interpolate({ inputRange: [0, 1], outputRange: [-width, 0] })) }] }]}>
       <View style={{ position: 'absolute', top: -120, bottom: -120, left: 0, right: 0, backgroundColor: palette.dark ? '#0d0d0f' : palette.bg }} />
       {children}

@@ -1792,10 +1792,12 @@ mod tests {
         let catalog = definitions();
         let entries = catalog["data"].as_array().expect("array");
         for name in POWER_TOOLS {
-            let entry = entries
-                .iter()
-                .find(|entry| entry["name"] == *name)
-                .unwrap_or_else(|| panic!("missing power tool {name}"));
+            let entry = entries.iter().find(|entry| entry["name"] == *name);
+            if cfg!(windows) && *name == crate::agent_computer::TOOL_NAME {
+                assert!(entry.is_none(), "Computer Use is unavailable on Windows");
+                continue;
+            }
+            let entry = entry.unwrap_or_else(|| panic!("missing power tool {name}"));
             assert_eq!(entry["power_tool"], true, "{name}");
             assert_eq!(entry["default_environment"], "host", "{name}");
         }

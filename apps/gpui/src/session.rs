@@ -292,6 +292,9 @@ fn action_key(action: &crate::workspace::Action) -> String {
         A::Voice(_) => "voice".into(),
         A::Dictate(_) | A::Transcribe(_) => "dictate".into(),
         A::Desktop(..) | A::ResumeDesktop(..) => "desktop".into(),
+        A::StartBrowser(..) | A::StartComputerTarget { .. } | A::BrowserTask(..) => {
+            "computer-task".into()
+        }
         A::ComputerSetupInstall(..) => "computer-setup-install".into(),
         A::ComputerSetupCancel(_) => "computer-setup-cancel".into(),
         A::ComputerTransfer(..) => "computer-setup-transfer".into(),
@@ -345,6 +348,14 @@ pub enum Event {
     Voice(crate::domains::voice::types::VoiceEvent),
     Transcript(String, TranscriptTarget),
     Preview(String, std::sync::Arc<gpui_kit::Image>),
+    GenerationPreview(String, std::sync::Arc<gpui_kit::Image>),
+    /// Returned only after a user explicitly started a new interactive task.
+    ComputerTaskPanel {
+        id: String,
+        goal: String,
+        created: bool,
+        data: Value,
+    },
     Video(String, crate::workspace::video::VideoSource),
     Panel(crate::workspace::Page, Value, String),
     Library(
@@ -2534,8 +2545,12 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                     }
                     Poll::Chat(id) => sync(host, &events, &id).await,
                     Poll::Computer => {
-                        let data = crate::workspace::get(host, COMPUTER).await?;
-                        let sessions = data["sessions"].as_array().cloned().unwrap_or_default();
+                        let mut data = crate::workspace::get(host, COMPUTER).await?;
+                        let sessions = data
+                            .get_mut("sessions")
+                            .and_then(Value::as_array_mut)
+                            .map(std::mem::take)
+                            .context("Missing computer sessions")?;
                         events.unbounded_send(Event::ComputerSessions(sessions))?;
                         Ok(())
                     }
@@ -2546,7 +2561,7 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                         Ok(())
                     }
                     Poll::Agents => {
-                        let sessions = host.list(crate::workspace::AGENTS).await?;
+                        let sessions = host.list(crate::workspace::AGENT_HISTORY).await?;
                         events.unbounded_send(Event::AgentList(sessions))?;
                         Ok(())
                     }
@@ -3691,6 +3706,7 @@ mod tests {
         )
         .await?;
         if !cfg!(windows) && std::env::var_os("BRAZIER_CHROMIUM_PATH").is_some() {
+            let (started, mut tasks) = futures::channel::mpsc::unbounded();
             crate::workspace::execute(
                 &api,
                 Action::StartBrowser(
@@ -3698,7 +3714,7 @@ mod tests {
                     "test-vision".into(),
                     Default::default(),
                 ),
-                &tx,
+                &started,
                 &mut jobs,
             )
             .await?;
@@ -3710,6 +3726,18 @@ mod tests {
             assert_eq!(session["permission_mode"], "ask");
             assert_eq!(session["target"], "browser");
             let id = text(&session["id"]);
+            let Event::ComputerTaskPanel {
+                id: created_id,
+                goal,
+                created: true,
+                data,
+            } = tasks.try_recv()?
+            else {
+                panic!("Expected new browser task")
+            };
+            assert_eq!(created_id, id);
+            assert_eq!(goal, "Read a page");
+            assert_eq!(data["steps"][0]["content"], goal);
             use brazier_protocol::computer_types::ComputerPermissionMode as Mode;
             for (mode, proposal) in [
                 (
@@ -3789,11 +3817,14 @@ mod tests {
             assert!(checked(api.request(Method::POST, &path)).await.is_err());
             crate::workspace::execute(
                 &api,
-                Action::BrowserTask(id, "Resume".into()),
-                &tx,
+                Action::BrowserTask(id.clone(), "Resume".into()),
+                &started,
                 &mut jobs,
             )
             .await?;
+            assert!(matches!(tasks.try_recv()?, Event::ComputerTaskPanel {
+                id: updated_id, goal, created: false, ..
+            } if updated_id == id && goal == "Resume"));
             checked(api.request(Method::POST, &path)).await?;
             // Leave Chromium open to exercise daemon shutdown.
         }

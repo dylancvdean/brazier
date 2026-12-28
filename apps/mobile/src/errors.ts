@@ -18,7 +18,7 @@ function sentence(message: string): string {
 
 const RUN_STATUS: Record<string, string> = {
   idle: 'Not started', running: 'Running', completed: 'Completed', cancelled: 'Stopped', stopped: 'Stopped',
-  failed: 'Failed', error: 'Failed',
+  failed: 'Failed', error: 'Failed', 'awaiting-approval': 'Needs approval', 'awaiting-input': 'Needs input',
 };
 
 /** The host's status word for an agent task's last run, as the user reads it. */

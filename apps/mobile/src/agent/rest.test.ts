@@ -41,6 +41,7 @@ test('decides an approval for the host that showed it', async () => {
 test('unwraps lists and sends no body on reads and deletes', async () => {
   const calls: Call[] = [];
   assert.deepEqual(await agentApi(host(200, { data: [{ id: 's' }] }, calls), credential).sessions(), [{ id: 's' }]);
+  assert.equal(calls[0]?.url, credential.origin + '/api/v1/agent/sessions?summary=true');
   assert.equal(await agentApi(host(204, null, calls), credential).deleteSession('s'), undefined);
   assert.deepEqual(calls.map(({ init }) => [init.method, init.body]), [['GET', undefined], ['DELETE', undefined]]);
 });
@@ -56,7 +57,7 @@ test('opening a live daemon task only reads it', async () => {
       runs: [{ status: 'completed' }, { status }], liveRun: { status },
     });
     assert.deepEqual(calls.map(({ url, init }) => [new URL(url).pathname, init.method]), [
-      ['/api/v1/agent/sessions/s', 'GET'], ['/api/v1/agent/sessions/s/runs', 'GET'],
+      ['/api/v1/agent/sessions/s/runs', 'GET'], ['/api/v1/agent/sessions/s', 'GET'],
     ]);
   }
 });
@@ -65,8 +66,8 @@ test('opening a stale mobile task cleans up the legacy run and offers Continue',
   const calls: Call[] = [];
   const detail = { session: { last_run_status: 'cancelled' } };
   const fetch: AgentFetch = (url, init) => {
-    if (calls.length === 0) return host(200, { session: { last_run_status: 'running' } }, calls)(url, init);
     if (url.endsWith('/runs')) return host(200, { data: [{ status: 'completed' }] }, calls)(url, init);
+    if (calls.length === 1) return host(200, { session: { last_run_status: 'running' } }, calls)(url, init);
     if (init.method === 'POST') return host(200, {}, calls)(url, init);
     return host(200, detail, calls)(url, init);
   };
@@ -76,6 +77,56 @@ test('opening a stale mobile task cleans up the legacy run and offers Continue',
   });
   assert.deepEqual(calls.map(({ init }) => init.method), ['GET', 'GET', 'POST', 'GET']);
   assert.match(calls[2]!.url, /\/cancel\?legacy_only=true$/);
+});
+
+test('task snapshots see the last committed message when the host finishes during a refresh', async () => {
+  let completed = false;
+  const api = agentApi(async (url, init) => {
+    assert.equal(init.method, 'GET');
+    if (url.endsWith('/runs')) {
+      await Promise.resolve();
+      completed = true;
+      return Response.json({ data: [{ id: 'r', status: 'completed' }] });
+    }
+    return Response.json({
+      session: { last_run_status: completed ? 'completed' : 'running' },
+      messages: completed ? [{ payload: { role: 'assistant', text: 'done' } }] : [],
+    });
+  }, credential);
+  const snapshot = await api.snapshot('s');
+  assert.equal(snapshot.detail.messages.length, 1);
+  assert.equal(snapshot.detail.session.last_run_status, 'completed');
+  assert.equal(snapshot.liveRun, undefined);
+});
+
+test('a live run started during a legacy check takes over without losing the new watch', async () => {
+  let started = false;
+  const api = agentApi(async (url, init) => {
+    if (url.endsWith('/runs')) return Response.json({ data: started ? [{ id: 'new', status: 'running' }] : [] });
+    if (init.method === 'POST') {
+      assert.ok(url.endsWith('/cancel?legacy_only=true'));
+      started = true;
+      return Response.json({}, { status: 409 });
+    }
+    return Response.json({ session: { last_run_status: 'running' } });
+  }, credential);
+  const result = await api.openSession('s', () => false);
+  assert.equal(result.liveRun?.id, 'new');
+  assert.equal(result.interrupted, false);
+});
+
+test('closing the drawer still cancels after headers arrive and before the task list is parsed', async () => {
+  const parent = new AbortController();
+  let cancelled = false;
+  const api = agentApi(async (_url, init) => ({
+    ok: true, status: 200, json: async () => {
+      parent.abort();
+      cancelled = init.signal?.aborted === true;
+      throw Error('Aborted');
+    },
+  }), credential);
+  await assert.rejects(api.sessions(parent.signal), /Aborted/);
+  assert.equal(cancelled, true);
 });
 
 test('forks a task and undoes or restores its file changes', async () => {

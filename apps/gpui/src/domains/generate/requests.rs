@@ -150,7 +150,7 @@ pub(crate) async fn execute(
                         result = video::preview(response, ext) => result?,
                         _ = jobs.recv() => return Ok(None),
                     };
-                    events.unbounded_send(Event::Preview(
+                    events.unbounded_send(Event::GenerationPreview(
                         hash,
                         std::sync::Arc::new(Image::from_bytes(ImageFormat::Gif, bytes)),
                     ))?;
@@ -163,15 +163,8 @@ pub(crate) async fn execute(
                     "gif" => ImageFormat::Gif,
                     _ => anyhow::bail!("Unsupported image format"),
                 };
-                let mut bytes = Vec::new();
-                while let Some(chunk) = response.chunk().await? {
-                    ensure!(
-                        bytes.len() + chunk.len() <= 32 * 1024 * 1024,
-                        "Preview exceeds 32 MB"
-                    );
-                    bytes.extend_from_slice(&chunk);
-                }
-                events.unbounded_send(Event::Preview(
+                let bytes = super::previews::read_image(response).await?;
+                events.unbounded_send(Event::GenerationPreview(
                     hash,
                     std::sync::Arc::new(Image::from_bytes(format, bytes)),
                 ))?;

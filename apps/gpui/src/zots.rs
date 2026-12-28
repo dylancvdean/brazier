@@ -985,6 +985,8 @@ impl Desktop {
             && self.zots.tab == ZotTab::Chat
             && self.panel["settings"]["persistent_agent_enabled"] == true
             && !self.zots.creating
+            && !self.sidebar_overlay_open
+            && self.picker.is_none()
             && self.zots.scroll.is_following_tail()
     }
 
@@ -1004,6 +1006,17 @@ impl Desktop {
     }
 
     fn zot_apply_detail(&mut self, id: &str, detail: ZotDetail) -> bool {
+        // Only acknowledge the visible page. Older cached rows may carry
+        // stale read flags, and a newer reply can arrive during this request.
+        let through = detail
+            .messages
+            .data
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "assistant" && message["read_at_ms"].is_null())
+            .and_then(|message| message["id"].as_str())
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
         let mut changed = self
             .zots
             .update_page(Timeline::Messages, detail.messages, false);
@@ -1018,18 +1031,16 @@ impl Desktop {
             self.zots.history_error = error;
             changed = true;
         }
-        if self.zot_chat_visible(id)
-            && self
-                .zots
-                .messages
-                .iter()
-                .any(|message| message["role"] == "assistant" && message["read_at_ms"].is_null())
+        if self.window_active
+            && self.zot_chat_visible(id)
+            && let Some(through) = through
             && let Some(client) = self.queue_client.as_ref().map(|q| q.api())
         {
             let path = format!("/api/v1/automations/agents/{id}/messages/read");
             self.runtime.spawn(async move {
                 let _ = client
                     .request(Method::POST, &path)
+                    .query(&[("through", through)])
                     .json(&json!({}))
                     .send()
                     .await;
@@ -3776,12 +3787,16 @@ pub(crate) fn format_cadence(minutes: u64) -> String {
     }
     if minutes.is_multiple_of(60) {
         let hours = minutes / 60;
-        if hours == 24 {
-            return "day".into();
+        if hours == 1 {
+            return "hour".into();
         }
         return format!("{hours} hours");
     }
-    format!("{minutes} minutes")
+    if minutes == 1 {
+        "minute".into()
+    } else {
+        format!("{minutes} minutes")
+    }
 }
 
 fn format_count(value: u64) -> String {

@@ -40,6 +40,20 @@ with the button at the top left or a drag from the left edge. On the screens
 under Settings the same drag goes back. In Chat, Agent and Generate the title
 is also the model picker.
 
+On a paired host, open **Agent → Menu → Search tasks** to filter saved tasks
+by title, folder, Git branch, model or status. Combine words to narrow the
+list. Press Search to open a single match. A draft stays with its task while
+you switch tasks in the app. Unsent drafts live in memory only.
+
+You can start a task without a folder. Choose a folder on the host to work
+with files or run commands. New tasks on the phone edit that folder directly.
+Open a desktop task's **Isolated** folder chip to see its Git branch and
+working folder. Manage isolation on the desktop.
+
+If the phone loses the host's response when starting a task, tap **Check
+delivery**. The phone checks for the run and returns a missing message to
+the draft. You can review it before sending again.
+
 `src/ui.tsx` holds the shared parts: `Header`, `Group` and `Row` for lists,
 `Segmented`, `Sheet`, `Drawer`, `Composer` and the buttons. Build screens from
 these rather than styling a new bar or card. Colours come from

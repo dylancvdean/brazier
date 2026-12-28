@@ -5,7 +5,7 @@ use super::{
 use crate::{
     Desktop,
     ember::{NumericCommit, NumericField},
-    panels::{entries, supports_media},
+    panels::{HistoryList, entries, supports_media},
     workspace::video::VideoTools,
 };
 use anyhow::{Result, ensure};
@@ -27,6 +27,13 @@ pub(crate) struct GenerationRequest {
     pub(crate) references: References,
 }
 
+/// Prompt and negative prompt are one draft. Keep the preview text even if a
+/// refresh drops the selected history row, so we can distinguish later edits.
+pub(super) struct PromptPreview {
+    pub(super) draft: (String, String),
+    pub(super) shown: (String, String),
+}
+
 pub(crate) struct State {
     pub(crate) model: String,
     pub(super) video: bool,
@@ -36,7 +43,10 @@ pub(crate) struct State {
     pub(super) revision: u64,
     pub(crate) scroll: gpui_kit::ScrollHandle,
     pub(crate) history_id: Option<String>,
+    pub(super) prompt_preview: Option<PromptPreview>,
     pub(crate) history_search: Entity<InputState>,
+    pub(crate) history_list: HistoryList,
+    pub(super) history_request: u64,
     pub(crate) awaiting_result: bool,
     pub(crate) fullscreen_image: bool,
     pub(crate) active: Value,
@@ -53,7 +63,7 @@ pub(crate) struct State {
     pub(crate) pending_save: Option<String>,
     pub(super) next_attachment_id: u64,
     pub(super) history_loading_more: bool,
-    pub(crate) preview_requested: HashSet<String>,
+    pub(crate) previews: super::previews::Previews,
     pub(crate) tools: VideoTools,
     pub(crate) inspector_focus: FocusHandle,
     pub(crate) inspector_zoom: f32,
@@ -134,8 +144,11 @@ impl State {
         .collect();
         let history_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search generations…"));
-        cx.subscribe(&history_search, |_, _, _: &InputEvent, cx| cx.notify())
-            .detach();
+        cx.subscribe(&history_search, |view, _, event: &InputEvent, cx| {
+            view.generation.history_list.input(event);
+            cx.notify();
+        })
+        .detach();
         Self {
             model: String::new(),
             video: false,
@@ -145,7 +158,10 @@ impl State {
             revision: 0,
             scroll: Default::default(),
             history_id: None,
+            prompt_preview: None,
             history_search,
+            history_list: HistoryList::default(),
+            history_request: 0,
             awaiting_result: false,
             fullscreen_image: false,
             active: Value::Null,
@@ -162,7 +178,7 @@ impl State {
             pending_save: None,
             next_attachment_id: 1,
             history_loading_more: false,
-            preview_requested: HashSet::new(),
+            previews: Default::default(),
             tools: crate::workspace::video::detect_tools(),
             inspector_focus: cx.focus_handle(),
             inspector_zoom: 1.,

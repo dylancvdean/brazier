@@ -3007,6 +3007,44 @@ impl Database {
         Ok(res.rows_affected())
     }
 
+    /// A receipt covers only the page the client saw. Use the same ordering as
+    /// list_zot_messages_page, even for replies saved in the same millisecond.
+    pub async fn mark_zot_messages_read_through(
+        &self,
+        user_id: &str,
+        agent_id: &str,
+        through: &str,
+    ) -> anyhow::Result<(u64, i64)> {
+        let mut tx = self.pool.begin().await?;
+        let marked = sqlx::query(
+            "UPDATE persistent_agent_messages SET read_at_ms = ?
+             WHERE user_id = ? AND agent_id = ? AND read_at_ms IS NULL
+               AND (created_at_ms, rowid) <= (
+                   SELECT created_at_ms, rowid FROM persistent_agent_messages
+                   WHERE user_id = ? AND agent_id = ? AND id = ?
+               )",
+        )
+        .bind(now_ms())
+        .bind(user_id)
+        .bind(agent_id)
+        .bind(user_id)
+        .bind(agent_id)
+        .bind(through)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let remaining = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM persistent_agent_messages
+             WHERE user_id = ? AND agent_id = ? AND role = 'assistant' AND read_at_ms IS NULL",
+        )
+        .bind(user_id)
+        .bind(agent_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok((marked, remaining))
+    }
+
     pub async fn clear_zot_messages(&self, user_id: &str, agent_id: &str) -> anyhow::Result<u64> {
         let _ = self.get_persistent_agent(user_id, agent_id).await?;
         let res =

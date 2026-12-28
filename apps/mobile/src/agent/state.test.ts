@@ -2,8 +2,28 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   subagentName, agentErrorText, applyEvent, argsPreview, canSendFollowup, followupState, emptyView, permissionModesFor, runWasInterrupted, selectableTools, unsentPrompt, summaryLine,
-  createTaskDrafts, queuedTask, stillQueued, transcriptRows, viewFromDetail, type AgentApproval, type AgentEvent, type AgentView,
+  createTaskDrafts, filterTasks, queuedTask, stillQueued, taskFolder, transcriptRows, viewFromDetail,
+  type AgentApproval, type AgentEvent, type AgentSessionSummary, type AgentView,
 } from './state.ts';
+
+test('task search matches every word across title, workspace, branch, runtime, model and status', () => {
+  const first = {
+    id: 'a', title: 'Fix sidebar', workspace_path: '/tmp/checkout', model: 'remote:office/demo',
+    runtime_id: 'heavy', last_run_status: 'awaiting-approval',
+    runtime_metadata: { worktree: { source_path: '/home/me/Client', branch: 'ui/layout' } },
+  } as AgentSessionSummary;
+  const last = { ...first, id: 'b', title: 'Fix menu', last_run_status: 'idle', workspace_path: null, runtime_metadata: null };
+  const tasks = [first, last];
+  assert.equal(filterTasks(tasks, '   '), tasks);
+  assert.deepEqual(filterTasks(tasks, '  FIX\tOffice  '), tasks);
+  assert.deepEqual(filterTasks(tasks, 'sidebar client LAYOUT heavy needs approval checkout'), [first]);
+  assert.deepEqual(filterTasks(tasks, 'No folder not started'), [last]);
+  assert.deepEqual(filterTasks(tasks, 'menu approval'), []);
+  assert.deepEqual(filterTasks(tasks, 'check delivery', task => task === last ? 'Check delivery' : 'Completed'), [last]);
+  assert.equal(taskFolder(first), '/home/me/Client');
+  assert.equal(taskFolder({ ...first, runtime_metadata: null }), '/tmp/checkout');
+  assert.equal(taskFolder(last), '');
+});
 
 test('interrupt waits for cancellation and never drains the queue after an external stop or failure', () => {
   for (const status of ['running', 'awaiting-approval', 'interrupted', 'failed']) {
@@ -262,6 +282,11 @@ test('a task the host never stored is sent again instead of continued', () => {
   assert.equal(unsentPrompt([user('one', 1), reply, user('two', 3)], [user('one', 1), reply, user('two', 4)]), null);
   // The same words as an earlier task that the host does hold.
   assert.equal(unsentPrompt([user('again', 1), reply, user('again', 3)], [user('again', 1), reply]), 'again');
+  assert.equal(unsentPrompt([user('phone clock ahead', 5)], [user('phone clock ahead', 2)]), null);
+  const old = { role: 'user' as const, text: 'again', timestamp: '' };
+  assert.equal(unsentPrompt([old], [old]), null);
+  assert.equal(unsentPrompt([old, old], [old]), 'again');
+  assert.equal(unsentPrompt([old, user('again', 3)], [user('again', 3)]), null);
   // A screen loaded from the host shows what the host holds.
   assert.equal(unsentPrompt([user('one', 1), reply], [user('one', 1), reply]), null);
   assert.equal(unsentPrompt([], []), null);
@@ -392,4 +417,24 @@ test('a steered message is shown once and leaves the queue when the run reads it
   const read = { ...base(), type: 'message-committed', message } satisfies AgentEvent;
   assert.deepEqual(reduce([read, read]).messages, [message]);
   assert.deepEqual(stillQueued([first, second], [message]), [second]);
+});
+
+test('a missed task acknowledgement survives navigation and is resolved exactly once', () => {
+  const drafts = createTaskDrafts();
+  const task = queuedTask('Again');
+  const previous = { role: 'user', text: 'Again', timestamp: '2020-01-01' } as const;
+  drafts.unconfirmed('session', task, [previous]);
+  drafts.save('session', 'Next', []);
+  assert.equal(drafts.needsCheck('session'), true);
+  assert.equal(drafts.checkStart('other', [previous], [{ id: task.id }]), undefined);
+  assert.equal(drafts.take('session').text, 'Next');
+  assert.deepEqual(drafts.checkStart('session', [previous], [{ id: 'older' }]), { text: 'Again', accepted: false });
+  assert.equal(drafts.checkStart('session', [previous], []), undefined);
+  drafts.unconfirmed('session', task, [previous]);
+  assert.equal(drafts.checkStart('session', [], [{ id: task.id }])?.accepted, true);
+  drafts.unconfirmed('session', task, [previous]);
+  assert.equal(drafts.checkStart('session', [previous, previous], [])?.accepted, true);
+  drafts.unconfirmed('session', task, []);
+  drafts.remove('session');
+  assert.equal(drafts.needsCheck('session'), false);
 });

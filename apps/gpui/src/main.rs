@@ -273,6 +273,7 @@ pub(crate) struct ModelLoad {
 
 struct Desktop {
     tray: Option<background::TrayIcon>,
+    window_active: bool,
     updater: updates::Updater,
     runtime: tokio::runtime::Handle,
     hosts: hosts::Hosts,
@@ -306,7 +307,6 @@ struct Desktop {
     agent_rename_id: Option<String>,
     agent_collapsed_folders: std::collections::HashSet<String>,
     agent_search_collapsed: std::collections::HashSet<String>,
-    agent_history_scroll: ListState,
     last_agent_session: Option<String>,
     agent_background_outcome: Option<String>,
     agent_outcomes: std::collections::HashMap<String, String>,
@@ -453,8 +453,6 @@ struct Desktop {
     generation: domains::generate::State,
     preview: Option<(String, std::sync::Arc<Image>)>,
     video_player: Option<(String, Entity<workspace::video::VideoPlayer>)>,
-    image_cache: std::collections::HashMap<String, std::sync::Arc<Image>>,
-    image_loading: std::collections::HashSet<String>,
     chat_media: domains::chat::media::ChatMedia,
     residency: Value,
     chat_load: Option<String>,
@@ -480,6 +478,7 @@ struct Desktop {
     pending_confirm: Option<ConfirmAction>,
     after_save_nav: Option<PendingNav>,
     sidebar_resize_focus: FocusHandle,
+    workspace_root: FocusHandle,
     workspace_focus: FocusHandle,
     window_save_generation: u64,
     window_title_applied: String,
@@ -1188,11 +1187,7 @@ impl Desktop {
                                             .as_str()
                                             .is_some_and(|parent_id| {
                                                 view.agent_sessions.iter().any(|s| {
-                                                    s["id"] == parent_id
-                                                        && matches!(
-                                                            text(&s["last_run_status"]).as_str(),
-                                                            "running" | "awaiting-approval"
-                                                        )
+                                                    s["id"] == parent_id && panels::agent_session_running(s)
                                                 }) || view.agent_subagents.iter().any(|c| {
                                                     matches!(
                                                         text(&c["status"]).as_str(),
@@ -1218,14 +1213,9 @@ impl Desktop {
                             }
                             Page::Generate => Poll::Generation,
                             Page::Computer | Page::Steps(_) | Page::Control => Poll::Computer,
-                            _ if (view.agent_stream.is_some()
-                                || view.agent_sessions.iter().any(|session| {
-                                    matches!(
-                                        text(&session["last_run_status"]).as_str(),
-                                        "running" | "awaiting-approval"
-                                    )
-                                }))
-                                && tick.is_multiple_of(3) =>
+                            _ if tick.is_multiple_of(3)
+                                && (view.agent_stream.is_some()
+                                    || view.agent_sessions.iter().any(panels::agent_session_running)) =>
                             {
                                 Poll::Agents
                             }
@@ -1275,8 +1265,21 @@ impl Desktop {
         } else {
             Some(gpui_kit::component::menu::AppMenuBar::new(cx))
         };
+        cx.observe_window_activation(window, |view, window, cx| {
+            view.window_active = window.is_window_active();
+            if view.window_active
+                && !view.zots.loading
+                && !view.zots.messages_loading_more
+                && let Some(id) = view.zots.selected_id.clone()
+                && view.zot_chat_visible(&id)
+            {
+                view.zot_load_detail(&id, cx);
+            }
+        })
+        .detach();
         let mut view = Self {
             tray: None,
+            window_active: window.is_window_active(),
             updater: updates::Updater::new(runtime.clone(), cx),
             runtime,
             hosts: hosts::Hosts::default(),
@@ -1310,7 +1313,6 @@ impl Desktop {
             agent_rename_id: None,
             agent_collapsed_folders: Default::default(),
             agent_search_collapsed: Default::default(),
-            agent_history_scroll: ListState::new(0, ListAlignment::Top, px(96.)),
             last_agent_session: None,
             agent_background_outcome: None,
             agent_outcomes: Default::default(),
@@ -1421,8 +1423,6 @@ impl Desktop {
             preview: None,
             video_player: None,
             chat_media: Default::default(),
-            image_cache: Default::default(),
-            image_loading: Default::default(),
             residency: Value::Null,
             chat_load: None,
             chat_prefill: None,
@@ -1446,6 +1446,7 @@ impl Desktop {
             pending_confirm: None,
             after_save_nav: None,
             sidebar_resize_focus: cx.focus_handle(),
+            workspace_root: cx.focus_handle(),
             workspace_focus: cx.focus_handle(),
             window_save_generation: 0,
             window_title_applied: String::new(),
@@ -3730,6 +3731,28 @@ impl Desktop {
             // not leak into Manage, Export, or other workspaces.
             self.options.private = false;
         }
+        let submitting_task = matches!(
+            job,
+            Job::Work(
+                Command::StartBrowser(..)
+                    | Command::StartComputerTarget { .. }
+                    | Command::BrowserTask(..)
+            )
+        );
+        if submitting_task && self.desktop_busy() {
+            return;
+        }
+        if switching
+            || submitting_task
+            || matches!(
+                &job,
+                Job::Work(
+                    Command::Visit(_) | Command::StopComputer(_) | Command::DeleteComputer(_)
+                ) | Job::Open(_)
+            )
+        {
+            self.computer.leave_task();
+        }
         if let Job::Open(id) = &job {
             self.opening_chat = Some(id.clone());
             self.loading_page = None;
@@ -3897,6 +3920,9 @@ impl Desktop {
             other => other,
         };
         let sent = self.jobs.send(job).is_ok();
+        if sent && submitting_task {
+            self.computer.pending_task_auto = Some(self.computer.auto_loop);
+        }
         if sent && model_operation.is_some() {
             self.model_load_page =
                 matches!(model_operation, Some(Command::Load(_))).then(|| self.page.clone());
@@ -4237,6 +4263,9 @@ impl Desktop {
             JobKind::Desktop => {
                 self.desktop_in_flight = self.desktop_in_flight.saturating_sub(1);
                 // Work on a browser session can end while the desktop is in use.
+                if key == "computer-task" {
+                    self.computer.pending_task_auto = None;
+                }
                 let desktop_ended = key == "desktop";
                 let was_control = desktop_ended && self.page == Page::Control;
                 if desktop_ended {
@@ -4255,6 +4284,7 @@ impl Desktop {
                 }
                 if failed || was_control {
                     self.computer.auto_session = None;
+                    self.computer.auto_armed = false;
                 }
             }
             JobKind::Agent => {
@@ -4850,24 +4880,23 @@ impl Desktop {
                 cx.notify();
             }
             Event::AgentList(sessions) => {
+                if sessions == self.agent_sessions {
+                    return;
+                }
+                let previously_active: std::collections::HashSet<_> = self
+                    .agent_sessions
+                    .iter()
+                    .filter(|s| panels::agent_session_running(s))
+                    .filter_map(|s| s["id"].as_str())
+                    .collect();
                 for session in &sessions {
-                    let id = text(&session["id"]);
-                    let new_status = text(&session["last_run_status"]);
-                    let was_active = self
-                        .agent_sessions
-                        .iter()
-                        .find(|previous| previous["id"] == id)
-                        .is_some_and(|previous| {
-                            matches!(
-                                text(&previous["last_run_status"]).as_str(),
-                                "running" | "awaiting-approval"
-                            )
-                        });
-                    if was_active
-                        && matches!(
-                            new_status.as_str(),
-                            "completed" | "failed" | "cancelled" | "interrupted"
-                        )
+                    let Some(id) = session["id"].as_str() else {
+                        continue;
+                    };
+                    if previously_active.contains(id)
+                        && let Some(
+                            new_status @ ("completed" | "failed" | "cancelled" | "interrupted"),
+                        ) = session["last_run_status"].as_str()
                     {
                         let title = text(&session["title"]);
                         let title = if title.trim().is_empty() {
@@ -4877,15 +4906,15 @@ impl Desktop {
                         };
                         let detail = self
                             .agent_outcomes
-                            .get(&id)
+                            .get(id)
                             .cloned()
-                            .unwrap_or_else(|| crate::panels::agent_status_label(&new_status));
-                        self.agent_outcomes.insert(id.clone(), detail.clone());
-                        if self.page != Page::Agent(id.clone()) {
+                            .unwrap_or_else(|| crate::panels::agent_status_label(new_status));
+                        self.agent_outcomes.insert(id.to_owned(), detail.clone());
+                        if !matches!(&self.page, Page::Agent(current) if current == id) {
                             let capped: String = detail.chars().take(320).collect();
                             self.agent_background_outcome = Some(format!(
                                 "Background task “{title}” {}: {capped}",
-                                crate::panels::agent_status_label(&new_status).to_lowercase()
+                                crate::panels::agent_status_label(new_status).to_lowercase()
                             ));
                         }
                     }
@@ -4939,22 +4968,30 @@ impl Desktop {
                 if !matches!(self.page, Page::Computer | Page::Steps(_) | Page::Control) {
                     return;
                 }
-                if self.panel.is_null() {
-                    self.panel = json!({"sessions": sessions});
-                } else if self.panel.is_object() {
-                    self.panel["sessions"] = json!(sessions);
+                if self.panel["sessions"].as_array() == Some(&sessions) {
+                    return;
                 }
-                cx.notify();
+                if self.panel.is_null() || self.panel.is_object() {
+                    self.panel["sessions"] = Value::Array(sessions);
+                    cx.notify();
+                }
             }
             Event::GenerationActivity(data) => {
+                let waiting = data["waiting_for_other_user"] == true;
+                if self.generation.active == data["active"]
+                    && self.generation.waiting_for_other_user == waiting
+                    && !self.generation.stopping
+                {
+                    return;
+                }
                 let was_active = self.generation.active.is_object();
                 self.generation.active = data["active"].clone();
-                self.generation.waiting_for_other_user = data["waiting_for_other_user"] == true;
+                self.generation.waiting_for_other_user = waiting;
                 if self.generation.active.is_null() {
                     self.generation.stopping = false;
                 }
                 if self.page == Page::Generate {
-                    self.load_generation_thumbnails(cx);
+                    self.load_generation_inputs(cx);
                 }
                 if was_active && self.generation.active.is_null() && self.page == Page::Generate {
                     self.generation.active = Value::Null;
@@ -5155,6 +5192,44 @@ impl Desktop {
                 cx.notify();
             }
             Event::ZotCreated(id) => self.zot_created(id, window, cx),
+            Event::ComputerTaskPanel {
+                id,
+                goal,
+                created,
+                data,
+            } => {
+                // A delayed acknowledgement must not take the user away from
+                // another session or resume a task they have since left.
+                let Some(auto) = self.computer.pending_task_auto.take() else {
+                    return;
+                };
+                let expected = if created {
+                    Page::Computer
+                } else {
+                    Page::Steps(id.clone())
+                };
+                if self.page != expected
+                    || self.loading_page.is_some()
+                    || self.opening_chat.is_some()
+                    || data["session"]["id"].as_str() != Some(id.as_str())
+                {
+                    return;
+                }
+                if self.fields.browser.read(cx).value().trim() == goal.trim() {
+                    self.fields
+                        .browser
+                        .update(cx, |field, cx| field.set_value("", window, cx));
+                }
+                let accepted = panels::entries(&data["steps"]).last().is_some_and(|step| {
+                    step["role"] == "user" && text(&step["content"]).trim() == goal.trim()
+                });
+                self.computer.auto_session =
+                    (auto && self.computer.auto_loop && accepted && !goal.trim().is_empty())
+                        .then(|| id.clone());
+                let page = Page::Steps(id);
+                self.loading_page = Some(page.clone());
+                self.receive(Event::Panel(page, data, String::new()), window, cx);
+            }
             Event::AgentRunPanel(id, data, notice) => {
                 let page = Page::Agent(id);
                 // The user may have moved to another task while the host
@@ -5260,12 +5335,12 @@ impl Desktop {
                 }
                 self.apply_coordinator_effects(effects);
             }
-            Event::Preview(hash, image) => {
-                self.image_loading.remove(&hash);
-                self.generation.preview_requested.remove(&hash);
+            Event::Preview(id, image) => {
+                self.preview = Some((id, image));
+            }
+            Event::GenerationPreview(hash, image) => {
                 self.generation.preview_error = None;
-                self.image_cache.insert(hash.clone(), image.clone());
-                self.preview = Some((hash, image));
+                self.generation.previews.full.insert(hash, image);
             }
             Event::Video(hash, source) if self.page == Page::Generate => {
                 let selected = self.generation.history_id.as_deref().and_then(|id| {
@@ -5406,8 +5481,6 @@ impl Desktop {
                 for note in &self.fields.agent_notes {
                     note.update(cx, |input, cx| input.set_value("", window, cx));
                 }
-                self.image_cache.clear();
-                self.image_loading.clear();
                 self.manage.integration_status.clear();
                 self.manage.pirate = crate::domains::models::pirate::Form::new(window, cx);
                 self.sdcpp = domains::models::sdcpp::State::new(window, cx);
@@ -5524,8 +5597,7 @@ impl Desktop {
                 self.agent_audio.clear();
                 self.agent_rename_id = None;
                 self.agent_collapsed_folders.clear();
-                self.agent_search_collapsed.clear();
-                self.agent_history_scroll.reset(0);
+                self.reset_agent_search();
                 self.last_agent_session = None;
                 self.agent_background_outcome = None;
                 self.agent_outcomes.clear();
@@ -5662,6 +5734,17 @@ impl Desktop {
                     return;
                 }
                 if let Page::Steps(id) = &page {
+                    // Responses from a previous session can outlive its window.
+                    // Only a requested visit or a completed desktop run may
+                    // switch to another session.
+                    if self.opening_chat.is_some()
+                        || (self.loading_page.as_ref().unwrap_or(&self.page) != &page
+                            && !(self.page == Page::Control
+                                && self.loading_page.is_none()
+                                && data["session"]["target"] == "desktop"))
+                    {
+                        return;
+                    }
                     if data.get("pending_browser_approval").is_some() {
                         self.pending_browser.remove(id);
                     } else if data["pending"].is_object() {
@@ -5802,6 +5885,18 @@ impl Desktop {
                     Page::Agent(id) => self.select_agent_draft(id, window, cx),
                     _ => {}
                 }
+                if matches!(page, Page::Agents | Page::Agent(_))
+                    && self.loading_page.as_ref() == Some(&page)
+                    && self.workspace_focus.is_focused(window)
+                    && self.picker.is_none()
+                    && !self.has_blocking_modal()
+                {
+                    self.fields
+                        .agent
+                        .read(cx)
+                        .focus_handle(cx)
+                        .focus(window, cx);
+                }
                 if let Page::Agent(id) = &page {
                     self.last_agent_session = Some(id.clone());
                     if previous_page != page {
@@ -5938,19 +6033,6 @@ impl Desktop {
                         .ensure_model(&data, &self.models, window, cx);
                     self.release_attachments(removed);
                 }
-                if self.page == Page::Generate
-                    && let Some(items) = data["data"].as_array()
-                {
-                    for item in items.iter().take(12) {
-                        let blob = &item["blob"];
-                        if matches!(
-                            blob["mime_type"].as_str(),
-                            Some("image/png" | "image/jpeg" | "image/webp" | "image/gif")
-                        ) {
-                            self.ensure_inline_image(blob, cx);
-                        }
-                    }
-                }
                 if !preserve_discover_panel {
                     let mut data = data;
                     if matches!(self.page, Page::Control | Page::Steps(_)) {
@@ -6031,8 +6113,10 @@ impl Desktop {
                             self.manage.discover_source =
                                 manage_extras::DiscoverSource::HuggingFace;
                             self.discover_set_engine("stable-diffusion.cpp", cx);
-                        } else if previous_page == Page::Chat
-                            && self.model.is_empty()
+                        } else if matches!(
+                            previous_page,
+                            Page::Chat | Page::Agents | Page::Agent(_)
+                        ) && self.model.is_empty()
                             && !self.models.iter().any(panels::chat_model)
                             && self.manage.discover_source
                                 == manage_extras::DiscoverSource::HuggingFace
@@ -6044,7 +6128,7 @@ impl Desktop {
                                     | "fish-mlx"
                             )
                         {
-                            // The empty Chat setup button should not leave people
+                            // The empty Chat and Agent setup buttons should not leave people
                             // browsing the last image, video or speech catalog.
                             self.discover_set_engine("llama.cpp", cx);
                         } else if self.manage.discover_source
@@ -6115,22 +6199,13 @@ impl Desktop {
                     }
                 }
                 if let Some(id) = computer_page {
-                    // The task just sent is on the page now, so its box is
-                    // free for the next one.
-                    let sent = crate::panels::entries(&self.panel["steps"])
-                        .iter()
-                        .rev()
-                        .find(|step| step["role"] == "user")
-                        .map(|step| text(&step["content"]));
-                    if sent.is_some_and(|sent| {
-                        self.fields.browser.read(cx).value().trim() == sent.trim()
-                    }) {
-                        self.fields
-                            .browser
-                            .update(cx, |field, cx| field.set_value("", window, cx));
-                    }
                     self.follow_computer_preview(&id, cx);
-                    self.computer.auto_armed = true;
+                    // History may end in a pending prompt or proposal. Only
+                    // continue a loop started here by ComputerTaskPanel.
+                    if self.computer.auto_session.as_deref() != Some(&id) {
+                        self.computer.auto_session = None;
+                    }
+                    self.computer.auto_armed = self.computer.auto_session.is_some();
                     if !self.busy {
                         self.advance_computer_auto(cx);
                     }
@@ -6193,7 +6268,7 @@ impl Desktop {
                 self.session = client.session.clone();
                 self.queue_client = Some(client);
                 if self.page == Page::Generate {
-                    self.load_generation_thumbnails(cx);
+                    self.load_generation_previews(cx);
                 }
                 if self.preference_scope != scope {
                     self.preference_scope = scope;
@@ -6744,7 +6819,7 @@ impl Desktop {
                     self.hosts.error = Some(std::mem::take(&mut self.status));
                 }
                 if self.page == Page::Control {
-                    self.computer.auto_session = None;
+                    self.computer.leave_task();
                 }
                 self.advance_computer_auto(cx);
                 if let Some(nav) = pending_nav {
@@ -7165,6 +7240,9 @@ impl Render for Desktop {
                 }
                 self.page = page.clone();
             }
+        }
+        if self.page != Page::Generate {
+            self.stop_video_preview();
         }
         self.update_agent_window(window, cx);
         let draft_value = self.draft.read(cx).value();
@@ -7611,7 +7689,9 @@ impl Render for Desktop {
                 );
         }
         let mut root = column()
-            .track_focus(&self.workspace_focus)
+            // Preserve an ancestor for focus_lost_restore_target when a
+            // focused editor is removed by navigation.
+            .track_focus(&self.workspace_root)
             .size_full()
             .relative()
             .overflow_hidden()
@@ -7625,6 +7705,14 @@ impl Render for Desktop {
                 }
             }))
             .on_action(cx.listener(Self::execute))
+            // Keep fallback keyboard focus on a leaf. Focusing the common
+            // ancestor made every control request a scroll into view.
+            .child(
+                div()
+                    .absolute()
+                    .size(px(1.))
+                    .track_focus(&self.workspace_focus),
+            )
             .child(backdrop(cx));
         #[cfg(target_os = "macos")]
         {

@@ -5711,8 +5711,20 @@ async fn list_computer_sessions(
     Extension(auth): Extension<AuthContext>,
 ) -> Json<Value> {
     let mut sessions = Vec::new();
+    // The desktop polls this list. Resolve each device once per request
+    // even when it owns hundreds of sessions.
+    let mut devices = HashMap::new();
     for session in state.computer_broker.list_sessions().await {
-        if owns_principal(&state, &auth, &session.owner_client_id).await {
+        let owner = &session.owner_client_id;
+        let allowed = match devices.get(owner) {
+            Some(&allowed) => allowed,
+            None => {
+                let allowed = owns_principal(&state, &auth, owner).await;
+                devices.insert(owner.clone(), allowed);
+                allowed
+            }
+        };
+        if allowed {
             sessions.push(session);
         }
     }
@@ -14152,16 +14164,22 @@ async fn authorized_agent_session(
     Ok(present_agent_session(session))
 }
 
+#[derive(Deserialize)]
+struct AgentHistoryQuery {
+    #[serde(default)]
+    summary: bool,
+}
+
 async fn list_agent_sessions(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    Query(query): Query<AgentHistoryQuery>,
 ) -> ApiResult<Json<Value>> {
-    let mut sessions = state
+    let sessions = state
         .db
-        .list_agent_sessions()
+        .agent_history_of(&auth.user_id, query.summary)
         .await
         .map_err(ApiError::internal)?;
-    sessions.retain(|session| session.user_id == auth.user_id);
     let sessions: Vec<_> = sessions.into_iter().map(present_agent_session).collect();
     Ok(Json(json!({ "data": sessions })))
 }
@@ -14472,6 +14490,30 @@ async fn patch_agent_session(
         return Err(ApiError::bad_request(
             "discard_unapplied is only valid when turning worktree confinement off",
         ));
+    }
+    // A folder picker on another device can be stale. Only the confinement
+    // operation below may detach a managed checkout after checking its changes.
+    if let Some(tree) = authorized
+        .runtime_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("worktree"))
+        .filter(|tree| tree.is_object())
+    {
+        let moving = update
+            .workspace_path
+            .as_ref()
+            .is_some_and(|path| path.is_none() || path != &authorized.workspace_path);
+        let replacing = update
+            .runtime_metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.get("worktree") != Some(tree));
+        if moving || replacing {
+            return Err(ApiError::conflict(
+                "This task uses a Git worktree. Turn off isolation on the host before changing folders.",
+            ));
+        }
+        // Repeating the path should neither authorize another workspace nor reset grants.
+        update.workspace_path = None;
     }
     if let Some(Some(workspace)) = update.workspace_path.as_ref() {
         let resolved = authorize_agent_workspace(&state, &auth, workspace)
@@ -19857,6 +19899,65 @@ mod tests {
         let (_, reloaded) =
             get_request(&app, &format!("/api/v1/agent/sessions/{session_id}")).await;
         assert_eq!(reloaded["session"]["title"], "Agent task");
+    }
+
+    #[tokio::test]
+    async fn a_folder_change_cannot_detach_a_managed_worktree() {
+        let dir = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let folder = workspace.path().join("repo");
+        std::fs::create_dir(&folder).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .current_dir(&folder)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "--allow-empty", "--no-gpg-sign", "-qm", "initial"]);
+        let app = router(test_state(dir.path()).await);
+        let (status, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({"workspace_path": folder, "model": "gguf:test", "confine_to_worktree": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        let route = format!("/api/v1/agent/sessions/{}", session["id"].as_str().unwrap());
+        let tree = &session["runtime_metadata"]["worktree"];
+        assert_eq!(session["workspace_path"], tree["path"]);
+        for patch in [
+            json!({"workspace_path": folder}),
+            json!({"workspace_path": null}),
+            json!({"runtime_metadata": {}}),
+        ] {
+            let (status, error) = json_request(&app, "PATCH", &route, patch).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        }
+        let (status, edited) = json_request(
+            &app,
+            "PATCH",
+            &route,
+            json!({"title": "Retitled", "workspace_path": tree["path"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{edited}");
+        assert_eq!(edited["workspace_path"], tree["path"]);
+        assert_eq!(edited["runtime_metadata"]["worktree"], *tree);
+        let (status, direct) =
+            json_request(&app, "PATCH", &route, json!({"confine_to_worktree": false})).await;
+        assert_eq!(status, StatusCode::OK, "{direct}");
+        assert_eq!(direct["workspace_path"], tree["source_path"]);
+        assert!(direct["runtime_metadata"]["worktree"].is_null());
     }
 
     #[tokio::test]

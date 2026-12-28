@@ -1,6 +1,7 @@
 use super::{
     draft::{self, Attachment, Input as Slot, UploadStatus},
-    state::{GenerationRequest, field_help},
+    previews::media_hash,
+    state::{GenerationRequest, PromptPreview, field_help},
 };
 use crate::{
     daemon::checked,
@@ -49,7 +50,9 @@ impl Desktop {
         match result {
             Ok(body) => {
                 self.video_player = None;
+                self.stop_video_preview();
                 self.generation.history_id = None;
+                self.generation.prompt_preview = None;
                 self.generation.awaiting_result = true;
                 self.generation.fullscreen_image = false;
                 self.generation.reset_inspector();
@@ -104,6 +107,7 @@ impl Desktop {
         self.generation.stopping = false;
         self.generation.awaiting_result = true;
         self.generation.history_id = None;
+        self.generation.prompt_preview = None;
         self.video_player = None;
         self.start(Job::Work(A::Generate(
             request.kind,
@@ -139,22 +143,58 @@ impl Desktop {
         cx.notify();
     }
 
+    fn generation_prompts(&self, cx: &App) -> (String, String) {
+        (
+            self.fields.generate.read(cx).value().to_string(),
+            self.generation.field("negative_prompt").read(cx).value().to_string(),
+        )
+    }
+
+    fn set_generation_prompts(
+        &self,
+        (prompt, negative): (String, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.fields.generate.update(cx, |field, cx| field.set_value(prompt, window, cx));
+        self.generation.field("negative_prompt").update(cx, |field, cx| {
+            field.set_value(negative, window, cx);
+        });
+    }
+
+    fn restore_generation_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.generation_locked() {
+            return;
+        }
+        let Some(preview) = self.generation.prompt_preview.take() else {
+            return;
+        };
+        self.set_generation_prompts(preview.draft, window, cx);
+        self.generation.history_id = None;
+        self.generation.preview_error = None;
+        self.stop_video_preview();
+        self.video_player = None;
+        self.generation.scroll.set_offset(Default::default());
+        self.fields.generate.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
     pub(crate) fn enter_generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.generation_running() {
             return;
         }
-        // Clear a history preview without discarding edits to an unsent draft.
-        if let Some(id) = self.generation.history_id.take()
+        let id = self.generation.history_id.take();
+        if let Some(preview) = self.generation.prompt_preview.take() {
+            // Both fields belong together. If either changed, preserve the edited pair.
+            if self.generation_prompts(cx) == preview.shown {
+                self.set_generation_prompts(preview.draft, window, cx);
+            }
+        } else if let Some(id) = id
             && let Some((_, panel)) = self.page_cache.iter().find(|(page, _)| *page == Page::Generate)
             && let Some(item) = entries(&panel["data"]).iter().find(|item| item["id"] == id)
+            && self.generation_prompts(cx) == (history_text(item, "prompt"), history_text(item, "negative_prompt"))
         {
-            if self.fields.generate.read(cx).value().as_ref() == history_text(item, "prompt") {
-                self.fields.generate.update(cx, |field, cx| field.set_value("", window, cx));
-            }
-            let negative = self.generation.field("negative_prompt");
-            if negative.read(cx).value().as_ref() == history_text(item, "negative_prompt") {
-                negative.update(cx, |field, cx| field.set_value("", window, cx));
-            }
+            self.set_generation_prompts(Default::default(), window, cx);
         }
         self.generation.awaiting_result = false;
         self.generation.fullscreen_image = false;
@@ -176,6 +216,7 @@ impl Desktop {
         let state = &mut self.generation;
         state.field("negative_prompt").update(cx, |field, cx| field.set_value("", window, cx));
         state.history_id = None;
+        state.prompt_preview = None;
         state.session_results.clear();
         state.awaiting_result = false;
         state.fullscreen_image = false;
@@ -186,10 +227,11 @@ impl Desktop {
         state.preview_error = None;
         state.revision += 1;
         self.video_player = None;
+        self.stop_video_preview();
         self.preview = None;
     }
 
-    pub(crate) fn generation_history(&self, cx: &Context<Self>) -> Stateful<Div> {
+    pub(crate) fn generation_history(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let rows = entries(&self.panel["data"]);
         let query = self
             .generation
@@ -201,7 +243,6 @@ impl Desktop {
         let locked = self.generation_locked();
         let mut list = column()
             .id("generation-history")
-            .overflow_y_scroll()
             .flex_1()
             .min_h_0()
             .px(px(ember::space::SM))
@@ -223,8 +264,11 @@ impl Desktop {
                         cx,
                     )),
             )
-            .child(ember::sidebar_label("Recent", cx));
+            .child(ember::sidebar_label(
+                if query.is_empty() { "Recent" } else { "Search results" }, cx,
+            ));
         if rows.is_empty() {
+            self.generation.history_list.scroll.reset(0);
             if self.loading_page == Some(Page::Generate) {
                 return area.child(list.child(div().px(px(ember::space::SM)).child(crate::ember::loading("Loading generations…", cx))));
             }
@@ -234,167 +278,45 @@ impl Desktop {
                 cx,
             )));
         }
-        let mut found = false;
-        for (i, item) in rows.iter().enumerate() {
-            if !history_matches(item, &query) {
-                continue;
-            }
-            found = true;
-            let prompt = if history_text(item, "prompt").trim().is_empty() {
-                "Untitled generation".to_owned()
-            } else {
-                history_text(item, "prompt")
-            };
-            let negative = history_text(item, "negative_prompt");
-            let item = item.clone();
-            let date = history_date(&item);
-            let tooltip = history_tooltip(&item);
-            let delete_item = item.clone();
-            let active = self.generation.history_id.as_deref() == item["id"].as_str();
-            let hover = format!("generation-history-hover-{i}");
-            let shade = crate::ember::sidebar_row_shade(active, cx);
-            list = list.child(
-                row()
-                    .id(("generation-history-row", i))
-                    .group(hover.clone())
-                    .relative()
-                    .gap(px(ember::space::XS))
-                    .w_full()
-                    .items_start()
-                    .child(
-                        crate::ember::button(("generation-history", i))
-                            .ghost()
-                            .h_auto()
-                            .flex_1()
-                            .min_w_0()
-                            .px(px(ember::space::SM))
-                            .py(px(ember::space::XS))
-                            .tooltip(tooltip)
-                            .accessibility_label(prompt.clone())
-                            .disabled(locked)
-                            .when(active, |b| {
-                                b.bg(cx.theme().accent)
-                                    .text_color(cx.theme().primary)
-                                    .toggled(true)
-                            })
-                            .child(
-                                row()
-                                    .gap(px(ember::space::SM))
-                                    .w_full()
-                                    .items_start()
-                                    .child(self.generation_preview(&item).map_or_else(
-                                        || {
-                                            Icon::new(media_icon(&item))
-                                                .small()
-                                                .text_color(cx.theme().primary)
-                                                .into_any_element()
-                                        },
-                                        |image| {
-                                            img(image)
-                                                .size(px(ember::space::LG * 2.))
-                                                .rounded(px(ember::radius::CONTROL))
-                                                .object_fit(ObjectFit::Cover)
-                                                .into_any_element()
-                                        },
-                                    ))
-                                    .child(
-                                        column()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .items_start()
-                                            .child(
-                                                div()
-                                                    .text_size(px(ember::type_scale::BODY))
-                                                    .truncate()
-                                                    .w_full()
-                                                    .child(prompt),
-                                            )
-                                            .child(caption(
-                                                if date.is_empty() {
-                                                    history_kind(&item).to_owned()
-                                                } else {
-                                                    format!("{} · {date}", history_kind(&item))
-                                                },
-                                                cx,
-                                            ))
-                                            .child(
-                                                caption(
-                                                    history_card_summary(&item),
-                                                    cx,
-                                                )
-                                                .truncate()
-                                                .w_full(),
-                                            )
-                                            .when(!negative.trim().is_empty(), |detail| {
-                                                detail.child(
-                                                    caption(
-                                                        format!("Avoid: {negative}"),
-                                                        cx,
-                                                    )
-                                                    .truncate()
-                                                    .w_full(),
-                                                )
-                                            }),
-                                    ),
-                            )
-                            .on_click(cx.listener(move |v, _, window, cx| {
-                                if v.generation_locked() {
-                                    return;
-                                }
-                                v.select_generation(&item, window, cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .occlude()
-                            .top_0()
-                            .bottom_0()
-                            .right_0()
-                            .flex()
-                            .items_center()
-                            .pl(px(18.))
-                            .pr(px(2.))
-                            .rounded_r(px(ember::radius::CONTROL))
-                            .bg(linear_gradient(
-                                90.,
-                                linear_color_stop(shade.opacity(0.), 0.),
-                                linear_color_stop(shade, 0.28),
-                            ))
-                            .opacity(0.0)
-                            .group_hover(hover, |style| style.opacity(1.))
-                            .child(
-                                icon_button(("generation-delete", i), Glyph::Trash, "Delete from history")
-                                    .ghost()
-                                    .size(px(ember::size::ICON_TARGET))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .disabled(locked)
-                                    .on_click(cx.listener(move |v, _, window, cx| {
-                                        if v.generation_locked() {
-                                            return;
-                                        }
-                                        v.request_delete_generation(&delete_item, window, cx);
-                                    })),
-                            ),
-                    ),
-            );
-        }
-        if !found {
+        let has_more = history_has_more(&self.panel, rows.len());
+        let sources = (!query.is_empty()).then(|| self.generation_history_sources(&query));
+        let count = sources.as_ref().map_or(rows.len(), Vec::len);
+        if count == 0 {
+            self.generation.history_list.scroll.reset(0);
             list = list
-                .child(caption("No generations match.", cx))
+                .child(ember::sidebar_empty(
+                    if has_more { "No matches in loaded history" } else { "No matches" },
+                    "Search by prompt, model, file name, type or seed.",
+                    cx,
+                ))
                 .child(
                     control("clear-history-search", "Clear search", false, cx).on_click(
                         cx.listener(|v, _, window, cx| {
+                            v.generation.history_list.reset();
                             v.generation.history_search.update(cx, |input, cx| {
-                                input.set_value("", window, cx)
+                                input.set_value("", window, cx);
+                                input.focus(window, cx);
                             });
                             cx.notify();
                         }),
                     ),
                 );
+        } else {
+            list = list.child(self.generation.history_list.rows(count, move |view, index, cx| {
+                let source = sources.as_ref().map_or(index, |indices| indices[index]);
+                view.request_history_thumbnail(source, cx);
+                let Some(item) = entries(&view.panel["data"]).get(source) else {
+                    return div().into_any_element();
+                };
+                view.generation_history_row(source, item, cx)
+            }, cx));
+            if !query.is_empty() {
+                list = list.child(crate::panels::history_hint(
+                    &self.generation.history_search, count, window, cx,
+                ));
+            }
         }
-        if history_has_more(&self.panel, rows.len()) {
+        if has_more {
             let label = if self.generation.history_loading_more {
                 "Loading history…".to_owned()
             } else if let Some(total) = history_total(&self.panel) {
@@ -411,6 +333,172 @@ impl Desktop {
         area.child(list)
     }
 
+    pub(crate) fn generation_history_sources(&self, query: &str) -> Vec<usize> {
+        entries(&self.panel["data"]).iter().enumerate()
+            .filter_map(|(i, item)| history_matches(item, query).then_some(i))
+            .collect()
+    }
+
+    fn generation_history_item(&self, id: &str) -> Option<&Value> {
+        entries(&self.panel["data"]).iter().find(|item| item["id"] == id)
+    }
+
+    pub(crate) fn open_generation_history(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.generation_locked() {
+            return;
+        }
+        if let Some(item) = self.generation_history_item(id).cloned() {
+            self.select_generation(&item, window, cx);
+            cx.notify();
+        }
+    }
+
+    fn generation_history_row(&self, i: usize, item: &Value, cx: &Context<Self>) -> AnyElement {
+        let locked = self.generation_locked();
+        let prompt = if history_text(item, "prompt").trim().is_empty() {
+            "Untitled generation".to_owned()
+        } else {
+            history_text(item, "prompt")
+        };
+        let negative = history_text(item, "negative_prompt");
+        let date = history_date(item);
+        let tooltip = history_tooltip(item);
+        let id = text(&item["id"]);
+        let open = id.clone();
+        let current = self.generation.history_list.selected.as_ref().or(self.generation.history_id.as_ref());
+        let active = current == Some(&id);
+        let hover = format!("generation-history-hover-{i}");
+        let shade = crate::ember::sidebar_row_shade(active, cx);
+        row()
+                .id(("generation-history-row", i))
+                .group(hover.clone())
+                .relative()
+                .gap(px(ember::space::XS))
+                .w_full()
+                .items_start()
+                .child(
+                    crate::ember::button(("generation-history", i))
+                        .ghost()
+                        .h_auto()
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(ember::space::SM))
+                        .py(px(ember::space::XS))
+                        .tooltip(tooltip)
+                        .accessibility_label(prompt.clone())
+                        .disabled(locked)
+                        .when(active, |b| {
+                            b.bg(cx.theme().accent)
+                                .text_color(cx.theme().primary)
+                                .toggled(true)
+                        })
+                        .child(
+                            row()
+                                .gap(px(ember::space::SM))
+                                .w_full()
+                                .items_start()
+                                .child(self.generation_thumbnail(item).map_or_else(
+                                    || {
+                                        Icon::new(media_icon(item))
+                                            .small()
+                                            .text_color(cx.theme().primary)
+                                            .into_any_element()
+                                    },
+                                    |image| {
+                                        img(image)
+                                            .size(px(ember::space::LG * 2.))
+                                            .rounded(px(ember::radius::CONTROL))
+                                            .object_fit(ObjectFit::Cover)
+                                            .into_any_element()
+                                    },
+                                ))
+                                .child(
+                                    column()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_start()
+                                        .child(
+                                            div()
+                                                .text_size(px(ember::type_scale::BODY))
+                                                .truncate()
+                                                .w_full()
+                                                .child(prompt),
+                                        )
+                                        .child(caption(
+                                            if date.is_empty() {
+                                                history_kind(item).to_owned()
+                                            } else {
+                                                format!("{} · {date}", history_kind(item))
+                                            },
+                                            cx,
+                                        ))
+                                        .child(
+                                            caption(
+                                                history_card_summary(item),
+                                                cx,
+                                            )
+                                            .truncate()
+                                            .w_full(),
+                                        )
+                                        .when(!negative.trim().is_empty(), |detail| {
+                                            detail.child(
+                                                caption(
+                                                    format!("Avoid: {negative}"),
+                                                    cx,
+                                                )
+                                                .truncate()
+                                                .w_full(),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            v.open_generation_history(&open, window, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .occlude()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .flex()
+                        .items_center()
+                        .pl(px(18.))
+                        .pr(px(2.))
+                        .rounded_r(px(ember::radius::CONTROL))
+                        .bg(linear_gradient(
+                            90.,
+                            linear_color_stop(shade.opacity(0.), 0.),
+                            linear_color_stop(shade, 0.28),
+                        ))
+                        .opacity(0.0)
+                        .group_hover(hover, |style| style.opacity(1.))
+                        .child(
+                            icon_button(("generation-delete", i), Glyph::Trash, "Delete from history")
+                                .ghost()
+                                .size(px(ember::size::ICON_TARGET))
+                                .text_color(cx.theme().muted_foreground)
+                                .disabled(locked)
+                                .on_click(cx.listener(move |v, _, window, cx| {
+                                    if v.generation_locked() {
+                                        return;
+                                    }
+                                    if let Some(item) = v.generation_history_item(&id).cloned() {
+                                        v.request_delete_generation(&item, window, cx);
+                                    }
+                                })),
+                        ),
+                )
+                .into_any_element()
+    }
+
     pub(crate) fn load_more_generation_history(&mut self, cx: &mut Context<Self>) {
         if self.generation.history_loading_more {
             return;
@@ -424,6 +512,8 @@ impl Desktop {
         let host = self.host.clone();
         let generation = self.connection_generation;
         self.generation.history_loading_more = true;
+        self.generation.history_request = self.generation.history_request.wrapping_add(1);
+        let request = self.generation.history_request;
         let task = self.runtime.spawn(async move {
             get(
                 &api,
@@ -434,13 +524,15 @@ impl Desktop {
         cx.spawn(async move |view, cx| {
             let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = view.update(cx, |v, cx| {
-                if v.page != Page::Generate
-                    || v.host != host
-                    || v.connection_generation != generation
+                if v.host != host || v.connection_generation != generation
+                    || v.generation.history_request != request
                 {
                     return;
                 }
                 v.generation.history_loading_more = false;
+                if v.page != Page::Generate {
+                    return;
+                }
                 match result {
                     Ok(page) => {
                         let existing: std::collections::HashSet<String> = entries(&v.panel["data"])
@@ -467,7 +559,6 @@ impl Desktop {
                                 v.panel[key] = page[key].clone();
                             }
                         }
-                        v.load_generation_thumbnails(cx);
                     }
                     Err(error) => {
                         v.notice = format!("Could not load more history: {error:#}");
@@ -645,6 +736,17 @@ impl Desktop {
         });
         body.child(header)
             .when_some(self.generation_activity_banner(cx), |body, banner| body.child(banner))
+            .when(state.prompt_preview.as_ref().is_some_and(|preview| {
+                preview.draft != preview.shown && (!preview.draft.0.is_empty() || !preview.draft.1.is_empty())
+            }), |body| {
+                body.child(
+                    row().gap_2().flex_wrap().justify_between()
+                        .child(caption("Your previous prompt is saved for this preview.", cx))
+                        .child(control("restore-generation-draft", "Restore draft", false, cx)
+                            .disabled(locked)
+                            .on_click(cx.listener(|v, _, window, cx| v.restore_generation_draft(window, cx)))),
+                )
+            })
             .when_some(output, |body, item| {
                 body.child(self.generation_output(item, cx))
                     .when_some(self.generation_gallery(cx), |body, gallery| body.child(gallery))
@@ -771,7 +873,7 @@ impl Desktop {
                 history_kind(&item),
                 history_text(&item, "prompt")
             );
-            let preview = self.generation_preview(&item);
+            let preview = self.generation_thumbnail(&item);
             strip = strip.child(
                 crate::ember::button(("result-thumb", index))
                     .ghost()
@@ -1283,6 +1385,7 @@ impl Desktop {
                 .size(px(56.)).rounded_full().bg(cx.theme().background)
                 .disabled(self.busy)
                 .on_click(cx.listener(move |v, _, _, cx| {
+                    v.stop_video_preview();
                     v.start(Job::Work(A::PlayVideo(blob.clone())));
                     cx.notify();
                 })))
@@ -1429,8 +1532,10 @@ impl Desktop {
                         )
                     })
                     .when(!is_video_item && !has_preview, |row| {
-                        row.child(task("preview-gen", "Load preview", A::Preview(save_blob(item)), cx)
-                            .disabled(locked || self.busy))
+                        let loading = hash.is_some_and(|hash| self.generation.previews.loading.contains(hash));
+                        let label = if loading { "Loading preview…" } else { "Load preview" };
+                        row.child(task("preview-gen", label, A::Preview(save_blob(item)), cx)
+                            .disabled(locked || loading))
                     })
                     .when(is_video_item, |row| {
                         row.child(
@@ -1640,33 +1745,28 @@ impl Desktop {
         }) {
             self.video_player = None;
         }
+        self.sidebar_overlay_open = false;
+        self.generation.history_list.selected = None;
+        self.workspace_focus.focus(window, cx);
         self.generation.scroll.set_offset(Default::default());
         // Selecting history previews the result and fills prompt/negative only.
         // Numeric parameters, model, modality and seed lock stay untouched.
-        let prompt = history_text(item, "prompt");
-        let negative = history_text(item, "negative_prompt");
-        self.fields.generate.update(cx, |field, cx| {
-            field.set_value(prompt, window, cx);
-        });
-        self.generation.field("negative_prompt").update(cx, |field, cx| {
-            field.set_value(negative, window, cx);
-        });
+        let current = self.generation_prompts(cx);
+        let draft = match self.generation.prompt_preview.take() {
+            Some(preview) if preview.shown == current => preview.draft,
+            _ => current,
+        };
+        let shown = (history_text(item, "prompt"), history_text(item, "negative_prompt"));
+        self.set_generation_prompts(shown.clone(), window, cx);
+        self.generation.prompt_preview = Some(PromptPreview { draft, shown });
+        self.generation.last_request = None;
+        self.generation.error = None;
+        self.generation.preview_error = None;
         self.generation.history_id = item["id"].as_str().map(str::to_owned);
         self.generation.awaiting_result = false;
         self.generation.fullscreen_image = false;
         self.generation.reset_inspector();
-        if let Some(hash) = item["blob"]["sha256"]
-            .as_str()
-            .or_else(|| item["media_id"].as_str())
-        {
-            let mime = item["blob"]["mime_type"]
-                .as_str()
-                .or_else(|| item["mime_type"].as_str())
-                .or_else(|| item["media_type"].as_str());
-            if !is_video(item) {
-                self.ensure_generation_thumbnail(hash, mime, cx);
-            }
-        }
+        self.load_generation_previews(cx);
     }
 
     fn reuse_generation(&mut self, item: &Value, window: &mut Window, cx: &mut Context<Self>) {
@@ -1697,6 +1797,7 @@ impl Desktop {
         state.fullscreen_image = false;
         state.reset_inspector();
         state.history_id = item["id"].as_str().map(str::to_owned);
+        state.prompt_preview = None;
         state.awaiting_result = false;
         let seed = history_seed(item);
         state.locked_seed = seed;
@@ -1729,130 +1830,33 @@ impl Desktop {
     }
 
     fn generation_preview(&self, item: &Value) -> Option<std::sync::Arc<Image>> {
-        let hash = item["blob"]["sha256"]
-            .as_str()
-            .or_else(|| item["media_id"].as_str())
-            .or_else(|| item["sha256"].as_str())?;
-        self.generation_preview_by_hash(hash)
+        self.generation_preview_by_hash(media_hash(item)?)
     }
 
     fn generation_preview_by_hash(&self, hash: &str) -> Option<std::sync::Arc<Image>> {
-        self.image_cache.get(hash).cloned().or_else(|| {
-            self.preview
-                .as_ref()
-                .filter(|(key, _)| key == hash)
-                .map(|(_, image)| image.clone())
-        })
+        self.generation.previews.full.get(hash).cloned()
     }
 
-    pub(crate) fn ensure_generation_thumbnail(
-        &mut self,
-        hash: &str,
-        mime: Option<&str>,
-        cx: &mut Context<Self>,
-    ) {
-        if hash.len() != 64
-            || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-            || self.image_cache.contains_key(hash)
-            || self.image_loading.contains(hash)
-        {
-            return;
-        }
-        let Some(api) = self.queue_client.as_ref().map(|q| q.api()) else {
-            return;
-        };
-        self.image_loading.insert(hash.to_owned());
-        let generation = self.connection_generation;
-        let hash_owned = hash.to_owned();
-        let loading_hash = hash.to_owned();
-        let requested_mime = mime.map(str::to_owned);
-        let task = self.runtime.spawn(async move {
-            let response = checked(
-                api.request(Method::GET, &format!("/api/v1/blobs/{hash_owned}")),
-            )
-            .await?;
-            let header_mime = response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned);
-            let bytes = response.bytes().await?;
-            anyhow::ensure!(!bytes.is_empty() && bytes.len() <= 32 * 1024 * 1024, "Image too large");
-            let mime = requested_mime
-                .or(header_mime)
-                .unwrap_or_default()
-                .split(';')
-                .next()
-                .unwrap_or_default()
-                .to_owned();
-            let format = match mime.as_str() {
-                "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
-                "image/webp" => ImageFormat::Webp,
-                "image/gif" => ImageFormat::Gif,
-                "image/png" => ImageFormat::Png,
-                _ if bytes.starts_with(b"\x89PNG") => ImageFormat::Png,
-                _ if bytes.starts_with(b"\xff\xd8") => ImageFormat::Jpeg,
-                _ if bytes.starts_with(b"GIF8") => ImageFormat::Gif,
-                _ => ImageFormat::Webp,
-            };
-            anyhow::Ok((
-                hash_owned,
-                std::sync::Arc::new(Image::from_bytes(format, bytes.to_vec())),
-            ))
-        });
-        cx.spawn(async move |view, cx| {
-            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
-            let _ = view.update(cx, |v, cx| {
-                if v.connection_generation != generation {
-                    return;
-                }
-                match result {
-                    Ok((hash, image)) => {
-                        v.image_loading.remove(&hash);
-                        v.image_cache.insert(hash, image);
-                    }
-                    Err(_) => {
-                        v.image_loading.remove(&loading_hash);
-                    }
-                }
-                cx.notify();
+    pub(crate) fn load_generation_previews(&mut self, cx: &mut Context<Self>) {
+        let selected = self.generation.history_id.as_deref()
+            .and_then(|id| self.generation_history_item(id))
+            .and_then(|item| {
+                let hash = media_hash(item)?.to_owned();
+                let mime = is_video(item).then(|| text(&save_blob(item)["mime_type"]));
+                Some((hash, mime))
             });
-        })
-        .detach();
+        match selected {
+            Some((hash, Some(mime))) => self.load_video_preview(&hash, &mime, cx),
+            Some((hash, None)) => {
+                self.stop_video_preview();
+                self.load_generation_image(&hash, cx);
+            }
+            None => self.stop_video_preview(),
+        }
+        self.load_generation_inputs(cx);
     }
 
-    pub(crate) fn load_generation_thumbnails(&mut self, cx: &mut Context<Self>) {
-        if self.page != Page::Generate {
-            return;
-        }
-        let rows: Vec<Value> = entries(&self.panel["data"]).to_vec();
-        for item in &rows {
-            let Some(hash) = item["blob"]["sha256"]
-                .as_str()
-                .or_else(|| item["media_id"].as_str())
-            else {
-                continue;
-            };
-            let mime = item["blob"]["mime_type"]
-                .as_str()
-                .or_else(|| item["mime_type"].as_str())
-                .or_else(|| item["media_type"].as_str());
-            if is_video(item) {
-                if self.generation.tools.preview_ready()
-                    && !self.image_cache.contains_key(hash)
-                    && !self.image_loading.contains(hash)
-                    && !self.generation.preview_requested.contains(hash)
-                    && !self.busy
-                {
-                    self.generation.preview_requested.insert(hash.to_owned());
-                    let blob = save_blob(item);
-                    let _ = self.jobs.send(Job::Work(A::Preview(blob)));
-                }
-            } else if mime.is_some_and(|mime| mime.starts_with("image/")) {
-                let blob = save_blob(item);
-                self.ensure_inline_image(&blob, cx);
-            }
-        }
+    pub(crate) fn load_generation_inputs(&mut self, cx: &mut Context<Self>) {
         if let Some(active) = self.generation.active.as_object() {
             let mut hashes: Vec<String> = Vec::new();
             for key in ["init_image_blob", "end_image_blob"] {
@@ -1866,7 +1870,7 @@ impl Desktop {
                 }
             }
             for hash in hashes {
-                self.ensure_generation_thumbnail(&hash, None, cx);
+                self.load_generation_image(&hash, cx);
             }
         }
     }
@@ -1888,6 +1892,9 @@ impl Desktop {
         previous_ids: Option<Vec<String>>,
         cx: &mut Context<Self>,
     ) {
+        // A refreshed first page invalidates any outstanding offset request.
+        self.generation.history_request = self.generation.history_request.wrapping_add(1);
+        self.generation.history_loading_more = false;
         self.generation.refresh_video_tools();
         let rows = entries(&self.panel["data"]);
         let current_ids: Vec<String> = rows
@@ -1895,10 +1902,11 @@ impl Desktop {
             .filter_map(|item| item["id"].as_str().map(str::to_owned))
             .collect();
         if self.generation.awaiting_result {
-            let previous = previous_ids.unwrap_or_default();
+            let previous: std::collections::HashSet<_> =
+                previous_ids.unwrap_or_default().into_iter().collect();
             let new_ids: Vec<String> = current_ids
                 .iter()
-                .filter(|id| !previous.contains(id))
+                .filter(|id| !previous.contains(*id))
                 .cloned()
                 .collect();
             if !new_ids.is_empty() {
@@ -1924,7 +1932,8 @@ impl Desktop {
             self.generation.reset_inspector();
             self.video_player = None;
         }
-        self.load_generation_thumbnails(cx);
+        self.generation.previews.unavailable.clear();
+        self.load_generation_previews(cx);
     }
 
     pub(crate) fn generation_activity_banner(&self, cx: &Context<Self>) -> Option<Div> {
@@ -2550,7 +2559,7 @@ fn history_date(item: &Value) -> String {
     secs.map(ember::format_datetime_secs).unwrap_or_default()
 }
 
-fn is_video(item: &Value) -> bool {
+pub(super) fn is_video(item: &Value) -> bool {
     item["modality"] == "video"
         || item["blob"]["mime_type"]
             .as_str()
@@ -2753,9 +2762,17 @@ fn history_matches(item: &Value, query: &str) -> bool {
     if query.is_empty() {
         return true;
     }
-    ["prompt", "negative_prompt"].into_iter().any(|key| {
-        history_text(item, key).to_lowercase().contains(query)
-    })
+    let mut haystack = history_kind(item).to_owned();
+    for key in ["prompt", "negative_prompt", "model_id", "model", "original_filename", "seed"] {
+        haystack.push(' ');
+        haystack.push_str(&history_text(item, key));
+    }
+    if let Some(name) = item["blob"]["original_name"].as_str() {
+        haystack.push(' ');
+        haystack.push_str(name);
+    }
+    let haystack = haystack.to_lowercase();
+    query.split_whitespace().all(|term| haystack.contains(term))
 }
 
 fn save_blob(item: &Value) -> Value {
@@ -2831,10 +2848,13 @@ mod tests {
             "prompt": "Ocean waves",
             "negative_prompt": "blur",
             "original_filename": "ocean.mp4",
-            "metadata": {"seed":9007199254740993_i64}
+            "metadata": {"seed":9007199254740993_i64,"model_id":"example/FilmMaker"}
         });
         assert!(history_matches(&item, "waves"));
         assert!(history_matches(&item, "blur"));
+        assert!(history_matches(&item, "waves video filmmaker"));
+        assert!(history_matches(&item, "ocean.mp4 clip.mp4 9007199254740993"));
+        assert!(!history_matches(&item, "waves image"));
         assert!(!history_matches(&item, "city"));
         assert_eq!(history_seed(&item), Some(9007199254740993));
         let blob = save_blob(&item);

@@ -489,12 +489,7 @@ impl Desktop {
         self.agent_sessions
             .iter()
             .find(|session| session["id"] == id)
-            .is_some_and(|session| {
-                matches!(
-                    text(&session["last_run_status"]).as_str(),
-                    "running" | "awaiting-approval"
-                )
-            })
+            .is_some_and(crate::panels::agent_session_running)
     }
 
     pub(super) fn agent_is_subagent(&self) -> bool {
@@ -3320,6 +3315,11 @@ impl Desktop {
                 cx.stop_propagation();
                 v.attach_agent_paths(paths.paths().iter().cloned(), cx);
             }));
+        if self.picker_model().starts_with("remote:") {
+            box_div = box_div.child(crate::observed(caption(
+                "Task messages and tool results go to the remote model server.", cx,
+            ).id("agent-remote-notice")));
+        }
         if matches!(self.page, Page::Agent(_)) && !self.agent_is_subagent()
             && let Some(goal) = entries(&self.panel["data"]).iter().rev()
                 .find_map(|message| message["payload"].get("activeGoal")).and_then(Value::as_str)
@@ -3390,6 +3390,16 @@ impl Desktop {
             images,
         ), window, cx);
         cx.notify()
+    }
+
+    pub(crate) fn set_agent_folder(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fields.folder.read(cx).value().as_ref() != path {
+            // Programmatic changes bypass the input's Change event. A source
+            // checkout choice belongs to the previous workspace only.
+            self.fields.agent_settings.worktree = None;
+            self.fields.folder.update(cx, |field, cx| field.set_value(path, window, cx));
+            cx.notify();
+        }
     }
 
     fn new_agent(&self, window: &Window, cx: &Context<Self>) -> Div {
@@ -3468,8 +3478,7 @@ impl Desktop {
                         .checked(selected == path)
                         .on_click(move |_, window, cx| {
                             let _ = weak.update(cx, |v, cx| {
-                                v.fields.folder.update(cx, |field, cx| field.set_value(path.clone(), window, cx));
-                                cx.notify();
+                                v.set_agent_folder(path.clone(), window, cx);
                             });
                         }));
                 }
@@ -3477,7 +3486,8 @@ impl Desktop {
             });
         let local_host = self.hosts.current.is_none();
         let browse = control("browse-folder", "Browse…", false, cx).on_click(cx.listener(
-            |_v, _, window, cx| {
+            |v, _, window, cx| {
+                let generation = v.connection_generation;
                 let picker = cx.prompt_for_paths(PathPromptOptions {
                     files: false,
                     directories: true,
@@ -3489,10 +3499,9 @@ impl Desktop {
                         && let Some(dir) = paths.into_iter().next()
                     {
                         let _ = this.update_in(cx, |v, window, cx| {
-                            v.fields.folder.update(cx, |s, cx| {
-                                s.set_value(dir.display().to_string(), window, cx)
-                            });
-                            cx.notify();
+                            if v.connection_generation == generation && v.page == Page::Agents && v.hosts.current.is_none() {
+                                v.set_agent_folder(dir.display().to_string(), window, cx);
+                            }
                         });
                     }
                 })
@@ -3501,6 +3510,7 @@ impl Desktop {
         ));
         let sandbox = &self.panel["sandbox"];
         let unsandboxed = sandbox["isolated"] == false && sandbox["sandboxed_execution"] != true;
+        let needs_setup = self.models_loaded && !self.models.iter().any(chat_model);
         let settings = section_card(cx)
             .w_full()
             .max_w(px(WORKSPACE_WIDTH))
@@ -3508,23 +3518,25 @@ impl Desktop {
             .flex_shrink_0()
             .child(row().gap(px(space::SM))
                 .child(Icon::new(Glyph::Bot).small().text_color(cx.theme().primary))
-                .child(heading("New task")))
+                .child(heading("New task"))
+                .child(div().flex_1())
+                .when(needs_setup && self.can_manage(), |r| r.child(
+                    control("agent-recommended", "Recommended Models", true, cx)
+                        .disabled(options_locked)
+                        .on_click(cx.listener(|v, _, window, cx| {
+                            v.execute(&shell::Entry::Visit(Page::Recommendations), window, cx);
+                        })),
+                )))
+            .when(needs_setup, |d| d.child(caption(if self.can_manage() {
+                "Install a chat model to run tasks on this host."
+            } else {
+                "Ask the host administrator to install a chat model, or choose another host."
+            }, cx)))
             .child(option_row("Runs on", crate::ember::button("agent-execution")
                 .label(format!("{} ▾", self.host_name()))
                 .disabled(options_locked)
                 .tooltip("Choose the host that owns the workspace and runs tools. Switching hosts resets the folder and attachments.")
                 .on_click(cx.listener(|v, _, w, cx| v.open_hosts(w, cx)))
-                .into_any_element()))
-            .child(option_row("Model", crate::ember::button("agent-inference")
-                .label(format!("{} ▾", self.models.iter().find(|m| m["id"] == self.model)
-                    // A remote model runs on its own server, so naming this host would mislead.
-                    .map(|_| if self.model.starts_with("remote:") {
-                        Self::composer_model_name(&self.model)
-                    } else { format!("{} · {}", self.host_name(), Self::composer_model_name(&self.model)) })
-                    .unwrap_or_else(|| "Choose a model".to_owned())))
-                .disabled(options_locked || !self.can_manage())
-                .tooltip("Use a model on the execution host or one of its configured remote connections.")
-                .on_click(cx.listener(|v, _, w, cx| v.show_picker(Picker::Models, w, cx)))
                 .into_any_element()))
             .when(unsandboxed, |d| {
                 d.child(
@@ -3591,12 +3603,25 @@ impl Desktop {
         {
             prompts = prompts.child(control(("agent-suggestion", i), title, false, cx).on_click(
                 cx.listener(move |v, _, w, cx| {
-                    if needs_source && v.fields.agent_settings.worktree.is_none() {
-                        v.fields.agent_settings.worktree = Some(false);
+                    if needs_source {
+                        match v.fields.agent_settings.worktree {
+                            None => {
+                                v.fields.agent_settings.worktree = Some(false);
+                                v.notice = "Source checkout selected so the agent can see uncommitted changes.".into();
+                            }
+                            Some(true) => v.notice = "Choose Source to review changes in your original checkout.".into(),
+                            Some(false) => {}
+                        }
                     }
-                    v.fields
-                        .agent
-                        .update(cx, |s, cx| s.set_value(prompt, w, cx));
+                    v.fields.agent.update(cx, |s, cx| {
+                        let current = s.value();
+                        let current = current.trim_end();
+                        if current.is_empty() {
+                            s.set_value(prompt, w, cx);
+                        } else if !current.ends_with(prompt) {
+                            s.set_value(format!("{current}\n\n{prompt}"), w, cx);
+                        }
+                    });
                     v.fields.agent.read(cx).focus_handle(cx).focus(w, cx);
                 }),
             ));
@@ -3614,6 +3639,11 @@ impl Desktop {
             || (self.fields.agent.read(cx).value().trim().is_empty()
                 && self.agent_images.is_empty());
         let run = control("run-agent", "Run", false, cx)
+            .tooltip(if needs_setup { "Install a chat model to run tasks" }
+                else if self.model_operation.is_some() { "Wait for the model to finish loading" }
+                else if self.model.is_empty() { "Choose a chat model first" }
+                else if disabled { "Enter a task or attach an image" }
+                else { "Run task" })
             .primary()
             .icon(Glyph::ArrowUp)
             .disabled(disabled)
@@ -3664,13 +3694,6 @@ impl Desktop {
                                 "It can read, edit, and run commands in {location}."
                             )),
                     )
-                    .when(self.model.is_empty(), |d| {
-                        d.child(row().justify_center().child(
-                            control("agent-choose-model", "Choose a model", true, cx).on_click(
-                                cx.listener(|v, _, w, cx| v.show_picker(Picker::Models, w, cx)),
-                            ),
-                        ))
-                    })
                     .child(prompts),
             ))
             .child(

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { encodePairingInvite, parsePairingInvite } from '../../../packages/pairing/src/invite.ts';
 import {
-  attachmentsOf, branchPoints, branchSiblings, indexBranchSiblings, chatBranch, chatContext, latestBranchTip, toolCallsOf, userContent, viewedBranch, claimInvite, consumeChatStream, daemonClient, DaemonError,
+  attachmentsOf, branchPoints, branchSiblings, indexBranchSiblings, chatBranch, chatContext, latestBranchTip, toolCallsOf, userContent, viewedBranch, claimInvite, consumeChatStream, consumeZotStream, daemonClient, DaemonError,
   hostUser, interruptsRunningWork, pairingOrigin, parseCredential, previewInvite, reasoningOf, regenerationPoint, UnreachableError,
 } from './api.ts';
 
@@ -791,6 +791,9 @@ test('Zots API methods hit the automations endpoints, stream SSE events, and bui
     if (path === '/api/v1/automations/agents/zot-1/messages/read') {
       return Response.json({ marked_read: 2 });
     }
+    if (path === '/api/v1/automations/agents/zot-1/messages/read?through=last%2Fseen') {
+      return Response.json({ marked_read: 1, remaining_unread: 1 });
+    }
     if (path === '/api/v1/automations/agents/zot-1/messages/stream') {
       const encoder = new TextEncoder();
       const stream = new ReadableStream<Uint8Array>({
@@ -829,6 +832,7 @@ test('Zots API methods hit the automations endpoints, stream SSE events, and bui
   const older = await client.zotMessagePage('zot-1', 50, 100);
   assert.deepEqual(older.data, msgs);
   assert.deepEqual(await client.markZotMessagesRead('zot-1'), { marked_read: 2 });
+  assert.deepEqual(await client.markZotMessagesRead('zot-1', 'last/seen'), { marked_read: 1, remaining_unread: 1 });
 
   const events: string[] = [];
   await client.streamZotMessage('zot-1', 'Ping', (ev) => events.push(ev.type));
@@ -852,6 +856,7 @@ test('Zots API methods hit the automations endpoints, stream SSE events, and bui
     ['GET', '/api/v1/automations/agents/zot-1/messages?limit=50'],
     ['GET', '/api/v1/automations/agents/zot-1/messages?limit=50&offset=100'],
     ['POST', '/api/v1/automations/agents/zot-1/messages/read'],
+    ['POST', '/api/v1/automations/agents/zot-1/messages/read?through=last%2Fseen'],
     ['POST', '/api/v1/automations/agents/zot-1/messages/stream'],
     ['GET', '/api/v1/automations/agents/zot-1/turn?wait=20'],
     ['GET', '/api/v1/automations/agents/old-zot/turn'],
@@ -899,4 +904,22 @@ test('only an explicit model refresh asks the host to rescan', async () => {
   await client.models();
   assert.deepEqual((await client.models(true)).map(({ id }) => id), ['remote:desk/demo']);
   assert.deepEqual(urls, ['http://host:1/v1/models', 'http://host:1/v1/models?refresh=true']);
+});
+
+test('a Zot stream needs a saved reply from the requested Zot, even on a clean close', async () => {
+  const events: string[] = [];
+  const read = (frames: unknown[]) => consumeZotStream(
+    new Response(frames.map(frame => 'data: ' + JSON.stringify(frame) + '\n\n').join('')).body!,
+    new AbortController().signal, event => events.push(event.type), undefined, 'selected',
+  );
+  const reply = { type: 'assistant_message', message: { id: 'saved', agent_id: 'selected' } };
+  await assert.rejects(read([]), /before the reply was confirmed/);
+  await assert.rejects(read([{ type: 'delta', content: 'partial' }]), /before the reply was confirmed/);
+  await assert.rejects(read([
+    { ...reply, message: { id: 'other', agent_id: 'other' } }, { type: 'done' },
+  ]), /before the reply was confirmed/);
+  assert.deepEqual(events, ['delta', 'done']);
+  await read([reply]);
+  assert.equal(events.at(-1), 'assistant_message');
+  await assert.rejects(read([{ type: 'error', message: 'Quota exhausted' }]), /Quota exhausted/);
 });

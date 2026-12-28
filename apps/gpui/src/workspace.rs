@@ -234,6 +234,7 @@ pub enum Action {
 }
 
 pub(crate) const AGENTS: &str = "/api/v1/agent/sessions";
+pub(crate) const AGENT_HISTORY: &str = "/api/v1/agent/sessions?summary=true";
 pub(crate) const COMPUTER: &str = "/api/v1/computer/sessions";
 pub(crate) const PROFILES: &str = "/api/v1/models/settings";
 pub(crate) const MODES: &str = "/api/v1/preferences/workspace";
@@ -362,6 +363,13 @@ pub async fn execute(
     jobs: &mut UnboundedReceiver<Job>,
 ) -> Result<()> {
     let agent_submission = matches!(&action, Action::CreateAgent(..) | Action::Run(..));
+    let computer_task = match &action {
+        Action::StartBrowser(goal, ..) | Action::StartComputerTarget { goal, .. } => {
+            Some((goal.clone(), true))
+        }
+        Action::BrowserTask(_, goal) => Some((goal.clone(), false)),
+        _ => None,
+    };
     let mut notice = String::new();
     let Some(page) = crate::domains::execute(api, action, events, jobs, &mut notice).await? else {
         return Ok(());
@@ -372,6 +380,15 @@ pub async fn execute(
     }
     let event = match page {
         Page::Agent(id) if agent_submission => Event::AgentRunPanel(id, data, notice),
+        Page::Steps(id) => match computer_task {
+            Some((goal, created)) => Event::ComputerTaskPanel {
+                id,
+                goal,
+                created,
+                data,
+            },
+            None => Event::Panel(Page::Steps(id), data, notice),
+        },
         _ => Event::Panel(page, data, notice),
     };
     events.unbounded_send(event)?;

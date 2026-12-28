@@ -113,10 +113,7 @@ impl Form {
         };
         let mut form = Self::new(schema::fields(section), source, w, cx);
         if section == Automations {
-            form.utc_offset = data["system_utc_offset_minutes"]
-                .as_i64()
-                .or_else(|| data["settings"]["utc_offset_minutes"].as_i64())
-                .unwrap_or_default() as i32;
+            form.utc_offset = automations::schedule_offset(data);
         }
         form
     }
@@ -340,11 +337,27 @@ impl Form {
         false
     }
 
+    fn schedule_input_visible(&self, key: &str) -> bool {
+        if self.record != Some(automations::Record::Job) {
+            return true;
+        }
+        let kind = self.draft["schedule_kind"].as_str().unwrap_or("daily");
+        match key {
+            "interval_minutes" => kind == "interval",
+            "daily_hour" | "daily_minute" => kind == "daily",
+            "run_at_local" => kind == "once",
+            _ => true,
+        }
+    }
+
     pub(crate) fn patch(&self, fields: &[Field], cx: &App) -> Result<Value> {
         let mut changes = json!({});
         for &field in fields {
             let key = match field {
                 Field::Input(key, label, kind) => {
+                    if !self.schedule_input_visible(key) {
+                        continue;
+                    }
                     let raw = self.inputs[key].read(cx).value();
                     let value = if matches!(kind, Kind::Password) {
                         if self.clear_key {
@@ -829,14 +842,8 @@ impl Desktop {
                         ));
                         continue;
                     }
-                    if form.record == Some(automations::Record::Job) {
-                        let kind = form.draft["schedule_kind"].as_str().unwrap_or("daily");
-                        if (key == "interval_minutes" && kind != "interval")
-                            || (matches!(key, "daily_hour" | "daily_minute") && kind != "daily")
-                            || (key == "run_at_local" && kind != "once")
-                        {
-                            continue;
-                        }
+                    if !form.schedule_input_visible(key) {
+                        continue;
                     }
                     let gated = match key {
                         "gpu_layers" => form.draft["target"] == "cpu",

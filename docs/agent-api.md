@@ -37,6 +37,17 @@ HTTP request. Omission retains an existing pin; an empty string clears it.
 
 ## Routes
 
+`GET /api/v1/agent/sessions` returns the current user's 100 most recent sessions
+in `data`. Add `?summary=true` to search the user's entire history on the client.
+Each summary includes workspace, model, status and worktree metadata. It omits
+compaction text and file undo and redo records. Open a session with
+`GET /api/v1/agent/sessions/{session_id}` to load its full details.
+
+While a session uses a managed Git worktree, changing its folder or removing
+its worktree metadata with a regular `PATCH` returns `409`. Use a separate
+`PATCH` with `{"confine_to_worktree":false}` to return to the source folder.
+The host checks for unapplied changes before removing the worktree.
+
 Create a session first with `POST /api/v1/agent/sessions`. For example:
 `{"model":"gguf:my-model","title":"Example","workspace_path":"/path/on/daemon"}`.
 The response includes its `id`. In the table, `R` =
