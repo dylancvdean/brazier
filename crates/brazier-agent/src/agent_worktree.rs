@@ -111,6 +111,29 @@ fn branch_name(session_id: &str, title: &str) -> String {
     format!("brazier/{slug}-{short}")
 }
 
+/// Keep canonical paths for filesystem operations and ownership checks. Git
+/// for Windows turns a verbatim prefix into `//?/` when parsing a worktree
+/// destination, so pass ordinary drive or UNC paths on the command line.
+fn git_path_argument(path: &Path) -> anyhow::Result<String> {
+    let text = path.to_str().context("non-UTF8 Git path")?;
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            match prefix.kind() {
+                Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(_, _) => {
+                    return Ok(crate::agent_sandbox_windows::win32_process_path(path)
+                        .display()
+                        .to_string());
+                }
+                Prefix::Verbatim(_) | Prefix::DeviceNS(_) => bail!("unsupported Git device path"),
+                _ => {}
+            }
+        }
+    }
+    Ok(text.to_owned())
+}
+
 async fn git_output(cwd: &Path, args: &[&str]) -> anyhow::Result<std::process::Output> {
     let output = Command::new("git")
         .args(args)
@@ -206,7 +229,7 @@ pub async fn create_worktree(
             .with_context(|| format!("could not create {}", parent.display()))?;
     }
     let branch = branch_name(session_id, title);
-    let path_arg = path.display().to_string();
+    let path_arg = git_path_argument(&path)?;
     let output = if local_branch_exists(source, &branch).await? {
         // Re-attach after unconfine/delete cleanup that preserved the branch.
         git_output(source, &["worktree", "add", &path_arg, &branch]).await?
@@ -545,10 +568,11 @@ pub async fn remove_worktree(info: &WorktreeInfo, discard_unapplied: bool) -> an
         );
     }
     if source.is_dir() {
+        let path_arg = git_path_argument(&path)?;
         let output = if status.dirty || discard_unapplied {
-            git_output(&source, &["worktree", "remove", "--force", &info.path]).await?
+            git_output(&source, &["worktree", "remove", "--force", &path_arg]).await?
         } else {
-            git_output(&source, &["worktree", "remove", &info.path]).await?
+            git_output(&source, &["worktree", "remove", &path_arg]).await?
         };
         if !output.status.success() && path.exists() {
             bail!("could not remove worktree: {}", git_stderr(&output));
@@ -644,6 +668,19 @@ mod tests {
         assert!(has_git_metadata(&nested));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn git_accepts_canonical_drive_and_share_paths_as_arguments() {
+        for (canonical, expected) in [
+            (r"\\?\C:\a b\repo", r"C:\a b\repo"),
+            (r"\\?\UNC\host\share\repo", r"\\host\share\repo"),
+            (r"C:\repo", r"C:\repo"),
+        ] {
+            assert_eq!(git_path_argument(Path::new(canonical)).unwrap(), expected);
+        }
+        assert!(git_path_argument(Path::new(r"\\?\GLOBALROOT\Device\disk")).is_err());
+    }
+
     #[tokio::test]
     async fn creates_and_removes_a_worktree() {
         let root = tempdir().unwrap();
@@ -674,6 +711,9 @@ mod tests {
             assert!(status.success(), "git {args:?}");
         }
 
+        // Workspace authorization returns a canonical path, including the
+        // verbatim namespace prefix on Windows.
+        let repo = repo.canonicalize().unwrap();
         let info = create_worktree(&repo, "abcdef01-task", "Fix the frobnicator")
             .await
             .expect("create");

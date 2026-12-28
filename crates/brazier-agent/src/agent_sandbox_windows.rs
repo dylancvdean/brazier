@@ -1149,7 +1149,7 @@ fn wide_os(value: &OsStr) -> Vec<u16> {
 
 /// `CreateProcessW` accepts `\\?\` paths, but `cmd.exe` treats a verbatim
 /// `lpCurrentDirectory` as UNC and a verbatim argv0 `?` as a wildcard.
-fn win32_process_path(path: &Path) -> PathBuf {
+pub(crate) fn win32_process_path(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         PathBuf::from(format!(r"\\{rest}"))

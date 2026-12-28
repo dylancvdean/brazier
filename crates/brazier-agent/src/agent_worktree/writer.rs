@@ -90,7 +90,7 @@ pub async fn create_writer(source: &Path) -> anyhow::Result<WorktreeInfo> {
         )
         .await?;
         let head_tree = git(&source, &["rev-parse", &format!("{start}^{{tree}}")]).await?;
-        let pack = path.join(".git/objects/pack/pack");
+        let pack = git_path_argument(&path.join(".git/objects/pack/pack"))?;
         let packed = git_with_input(
             &source,
             &[
@@ -98,7 +98,7 @@ pub async fn create_writer(source: &Path) -> anyhow::Result<WorktreeInfo> {
                 "--revs",
                 "--window=0",
                 "--compression=1",
-                pack.to_str().context("invalid pack path")?,
+                &pack,
             ],
             format!("{head_tree}\n{base}\n").as_bytes(),
         )
