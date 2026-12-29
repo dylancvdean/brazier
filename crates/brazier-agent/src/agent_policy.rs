@@ -68,6 +68,7 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec { name: "git_worktree", risk: ToolRiskLevel::Read, executes: true, needs_workspace: true },
     ToolSpec { name: "git_diff_check", risk: ToolRiskLevel::Read, executes: true, needs_workspace: true },
     ToolSpec { name: "git_remote", risk: ToolRiskLevel::Read, executes: true, needs_workspace: true },
+    ToolSpec { name: "git_config", risk: ToolRiskLevel::Write, executes: false, needs_workspace: true },
     ToolSpec { name: "project_test", risk: ToolRiskLevel::Execute, executes: true, needs_workspace: true },
     ToolSpec { name: "project_build", risk: ToolRiskLevel::Execute, executes: true, needs_workspace: true },
     ToolSpec { name: "project_lint", risk: ToolRiskLevel::Execute, executes: true, needs_workspace: true },
@@ -190,6 +191,7 @@ pub fn is_host_tool(name: &str) -> bool {
             | "git_worktree"
             | "git_diff_check"
             | "git_remote"
+            | "git_config"
             | "project_test"
             | "project_build"
             | "project_lint"
@@ -292,6 +294,21 @@ pub fn decide(request: &PolicyRequest<'_>) -> PolicyDecision {
     if request.tool == crate::agent_computer::TOOL_NAME {
         return decide_computer_use(request);
     }
+
+    // A Git config change is checked before anyone is asked: a key or value
+    // that could make Git run a program is refused, not offered for approval.
+    let git_config = if request.tool == "git_config" {
+        match crate::agent_git_config::parse(request.arguments) {
+            Ok(change) => Some(change),
+            Err(error) => {
+                return PolicyDecision::Deny {
+                    reason: error.to_string(),
+                };
+            }
+        }
+    } else {
+        None
+    };
 
     // Configured MCP servers run as host processes and may make outbound
     // connections. Treat that capability as requested even if a particular
@@ -461,6 +478,27 @@ pub fn decide(request: &PolicyRequest<'_>) -> PolicyDecision {
         };
     }
 
+    // Repository config is read-only in the sandbox because Git runs commands
+    // it names. Each change is shown and approved on its own, in every mode
+    // that allows host actions: no standing grant, rule or auto-approval.
+    if git_config.is_some() {
+        if request.permission_mode == AgentPermissionMode::SandboxOnly {
+            return PolicyDecision::Deny {
+                reason: "Sandbox-only mode refuses Git config changes: they are made on the \
+                         host."
+                    .to_owned(),
+            };
+        }
+        return PolicyDecision::RequireApproval {
+            environment: AgentEnvironment::Host,
+            profile,
+            elevation,
+            scope_key,
+            allow_session_scope: false,
+            summary,
+        };
+    }
+
     match request.permission_mode {
         AgentPermissionMode::Ask => {
             if !needs_prompt_by_risk && !host_action {
@@ -618,6 +656,11 @@ fn scope_key(
 }
 
 fn proposed_command(tool: &str, arguments: &serde_json::Value) -> Option<String> {
+    if tool == "git_config" {
+        return crate::agent_git_config::parse(arguments)
+            .ok()
+            .map(|change| change.command_line());
+    }
     if !tool_spec(tool).is_some_and(|spec| spec.executes) {
         return None;
     }
@@ -663,6 +706,16 @@ fn summarize(
             summary.push_str(" · commands outside the sandbox");
         }
         return summary;
+    }
+
+    if tool == "git_config" {
+        return match crate::agent_git_config::parse(arguments) {
+            Ok(change) => format!(
+                "Change this repository's Git config on the host: `{}`",
+                change.command_line()
+            ),
+            Err(error) => format!("Refused Git config change: {error}"),
+        };
     }
 
     let mut summary = match tool {
@@ -794,8 +847,8 @@ pub fn requested_paths(
         "fs_copy" => &[("from", false), ("to", true)],
         "shell_run" | "shell_start" | "git_status" | "git_diff" | "git_log" | "git_show"
         | "git_blame" | "git_grep" | "git_branch" | "git_tags" | "git_worktree"
-        | "git_diff_check" | "git_remote" | "project_test" | "project_build" | "project_lint"
-        | "project_typecheck" | "project_format" | "env_info" => &[("cwd", false)],
+        | "git_diff_check" | "git_remote" | "git_config" | "project_test" | "project_build"
+        | "project_lint" | "project_typecheck" | "project_format" | "env_info" => &[("cwd", false)],
         _ => &[],
     };
     let secrets = credential_paths(Some(data_dir));
@@ -1748,6 +1801,60 @@ mod tests {
 
         request.permission_settings.auto_approve_host_actions = true;
         assert!(matches!(decide(&request), PolicyDecision::Allow { .. }));
+    }
+
+    #[test]
+    fn git_config_changes_are_approved_one_at_a_time_and_unsafe_ones_never_asked() {
+        let backend = backend();
+        let arguments = json!({ "action": "set", "key": "remote.origin.url", "value": "https://example.com/r.git" });
+        let key = grant_key(AgentEnvironment::Host, "git_config");
+        let grants = vec![key];
+        let mut request = base(
+            "git_config",
+            &arguments,
+            Path::new("/ws"),
+            &backend,
+            Path::new("/data"),
+            &grants,
+        );
+        // Even with every auto-approval on, the user sees the exact change.
+        request.permission_mode = AgentPermissionMode::SkipPermissions;
+        request.permission_settings = AgentPermissionSettings {
+            auto_approve_sandboxed_actions: true,
+            auto_approve_host_actions: true,
+            approve_for_me: true,
+        };
+        match decide(&request) {
+            PolicyDecision::RequireApproval {
+                environment,
+                elevation,
+                allow_session_scope,
+                summary,
+                ..
+            } => {
+                assert_eq!(environment, AgentEnvironment::Host);
+                assert!(!allow_session_scope);
+                assert_eq!(
+                    elevation.proposed_command.as_deref(),
+                    Some("git config --local remote.origin.url https://example.com/r.git")
+                );
+                assert!(summary.contains("remote.origin.url"), "{summary}");
+            }
+            other => panic!("expected an approval, got {other:?}"),
+        }
+        request.permission_mode = AgentPermissionMode::SandboxOnly;
+        assert!(matches!(decide(&request), PolicyDecision::Deny { .. }));
+
+        // A change that could run a program is refused before anyone is asked.
+        let unsafe_change = json!({ "action": "set", "key": "core.fsmonitor", "value": "touch x" });
+        request.arguments = &unsafe_change;
+        request.permission_mode = AgentPermissionMode::Ask;
+        match decide(&request) {
+            PolicyDecision::Deny { reason } => {
+                assert!(reason.contains("core.fsmonitor"), "{reason}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 
     #[test]

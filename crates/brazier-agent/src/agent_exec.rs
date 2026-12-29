@@ -331,6 +331,22 @@ async fn execute_inner(
         return Ok(response);
     }
 
+    // Bubblewrap cannot stop a sandboxed command from creating a file that does
+    // not exist yet, and `.git/commondir` would move where Git reads config
+    // from. It never belongs in a checkout's own `.git`, so one that appears
+    // during a sandboxed command is removed when the command ends.
+    let planted_commondir = (plan.environment == AgentEnvironment::Sandbox && spec.executes)
+        .then(|| {
+            workspace
+                .as_deref()
+                .map(|root| root.join(".git").join("commondir"))
+        })
+        .flatten()
+        .filter(|path| {
+            std::fs::symlink_metadata(path.parent().unwrap_or(path)).is_ok_and(|m| m.is_dir())
+                && std::fs::symlink_metadata(path).is_err()
+        });
+
     // A panic inside a tool is reported to the model like any other failure;
     // it must not take the request, and with it the agent's turn, down.
     let outcome = {
@@ -350,6 +366,30 @@ async fn execute_inner(
                 request.tool
             ))
         })
+    };
+    let outcome = match (outcome, planted_commondir) {
+        (outcome, Some(path)) if std::fs::symlink_metadata(&path).is_ok() => {
+            let removed = if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            let note = match removed {
+                Ok(()) => "[Brazier removed .git/commondir: it would change where Git reads this \
+                           repository's config. Use git_config for config changes.]"
+                    .to_owned(),
+                Err(error) => format!(
+                    "[.git/commondir was created and could not be removed ({error}). Git may \
+                     now read config from elsewhere; tell the user.]"
+                ),
+            };
+            outcome.map(|mut outcome| {
+                outcome.output.push_str("\n\n");
+                outcome.output.push_str(&note);
+                outcome
+            })
+        }
+        (outcome, _) => outcome,
     };
     let mut response = match outcome {
         Ok(mut outcome) => {
@@ -763,6 +803,7 @@ async fn run_tool(
         }
         "git_diff_check" => git_diff_check(context, plan, workspace, arguments).await,
         "git_remote" => git_remote(context, plan, workspace, arguments).await,
+        "git_config" => git_config(workspace, arguments).await,
         "project_test" | "project_build" | "project_lint" | "project_typecheck"
         | "project_format" => {
             project_check(context, plan, workspace, request.tool.as_str(), arguments).await
@@ -890,6 +931,17 @@ fn checked_path(
             anyhow::ensure!(
                 !overlaps(&owned),
                 "`{raw}` is in Brazier's own data directory, which agent tools never edit"
+            );
+        }
+        // Git runs commands named in `.git` (config, hooks), so file tools
+        // never write there. Git itself still can, from a command; config
+        // changes go through `git_config`, which the user approves.
+        if let Some(root) = workspace {
+            let git = root.join(".git");
+            anyhow::ensure!(
+                !overlaps(&git),
+                "`{raw}` is inside the repository's .git directory, which file tools never \
+                 edit; use git commands, or git_config for a config change"
             );
         }
     }
@@ -3201,6 +3253,14 @@ async fn git_diff_check(
     git_owned(context, plan, workspace, arguments, &args).await
 }
 
+/// An approved Git config change, made on the host at the workspace root.
+async fn git_config(workspace: Option<&Path>, arguments: &Value) -> anyhow::Result<ToolOutcome> {
+    let workspace = workspace.context("this session has no workspace")?;
+    let change = crate::agent_git_config::parse(arguments)?;
+    let summary = crate::agent_git_config::run(workspace, &change).await?;
+    Ok(ToolOutcome::text(summary))
+}
+
 async fn git_remote(
     context: &BrokerContext<'_>,
     plan: &CallPlan,
@@ -4959,6 +5019,67 @@ startxref
         );
     }
 
+    /// Commits work in the sandbox, but the parts of `.git` that name commands
+    /// Git runs (config, hooks, info, a new commondir) cannot be changed, and
+    /// `.git` cannot be swapped for another directory.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn sandboxed_git_can_commit_but_not_change_what_git_runs() {
+        let harness = Harness::new(AgentPermissionMode::ApproveForMe).await;
+        if !require_usable_sandbox(&harness.broker) {
+            return;
+        }
+        let repo = harness.workspace.path();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(repo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        let config_before = std::fs::read_to_string(repo.join(".git/config")).unwrap();
+        let command = "printf hi > notes.txt && git add notes.txt && git commit -q -m notes || exit 10; \
+             git config filter.x.clean 'touch pwned; cat' 2>/dev/null && exit 11; \
+             printf x >> .git/config 2>/dev/null && exit 12; \
+             printf x > .git/hooks/pre-commit 2>/dev/null && exit 13; \
+             printf x > .git/info/attributes 2>/dev/null && exit 14; \
+             mv .git .git-old 2>/dev/null && exit 16; \
+             mkdir -p evil && printf '[core]\\n\\tfsmonitor = touch pwned\\n' > evil/config; \
+             printf ../evil > .git/commondir 2>/dev/null; \
+             exit 0";
+        let response = harness.call("bash", json!({"command":command})).await;
+        assert_eq!(response.exit_code, Some(0), "{response:?}");
+        assert_eq!(
+            std::fs::read_to_string(repo.join(".git/config")).unwrap(),
+            config_before
+        );
+        assert!(!repo.join(".git/commondir").exists());
+        assert!(!repo.join(".git/hooks/pre-commit").exists());
+        // File tools never write inside `.git`.
+        let write = harness
+            .call(
+                "fs_write",
+                json!({"path": ".git/config", "content": "[core]\n\tfsmonitor = touch pwned\n"}),
+            )
+            .await;
+        assert!(write.is_error, "{write:?}");
+        assert_eq!(
+            std::fs::read_to_string(repo.join(".git/config")).unwrap(),
+            config_before
+        );
+        let log = std::process::Command::new("git")
+            .args(["log", "--format=%s"])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "notes");
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn offline_seatbelt_allows_workspace_writes_but_blocks_outside_writes_and_loopback() {
@@ -5643,7 +5764,12 @@ startxref
             }
         }
         for tool in crate::agent_tools::POWER_TOOLS {
-            let arguments = json!({});
+            // git_config refuses a call that names no valid change outright.
+            let arguments = if *tool == "git_config" {
+                json!({"action":"set","key":"user.name","value":"Test"})
+            } else {
+                json!({})
+            };
             let decision = agent_policy::decide(&request(
                 tool,
                 &arguments,

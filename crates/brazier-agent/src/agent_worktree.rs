@@ -45,6 +45,7 @@ pub(crate) fn has_git_metadata(path: &Path) -> bool {
 /// True when `path` is inside a git working tree (primary checkout or worktree).
 pub async fn is_git_repository(path: &Path) -> bool {
     let output = Command::new("git")
+        .args(host_git_hardening())
         .args(["rev-parse", "--is-inside-work-tree"])
         .current_dir(path)
         .output()
@@ -134,8 +135,108 @@ fn git_path_argument(path: &Path) -> anyhow::Result<String> {
     Ok(text.to_owned())
 }
 
-async fn git_output(cwd: &Path, args: &[&str]) -> anyhow::Result<std::process::Output> {
+/// Git as Brazier runs it on the host, in a repository an agent can edit.
+///
+/// The repository's own config is not trusted here: an agent may have
+/// written it (a repository it created, or one from before the sandbox kept
+/// `.git/config` read-only), and Git runs commands that config names. Hooks,
+/// fsmonitor, signing and submodule recursion are switched off, and every
+/// filter driver the config defines is emptied, so no clean, smudge or
+/// process filter runs. Snapshots then store files as they are on disk.
+async fn host_git(cwd: &Path) -> anyhow::Result<Command> {
+    // A checkout's own `.git` never has a commondir. One there was planted
+    // (a background command can outlive the sandbox's cleanup) and would make
+    // Git read config from another place.
+    if let Some(git) = cwd
+        .ancestors()
+        .map(|dir| dir.join(".git"))
+        .find(|git| git.is_dir())
+    {
+        anyhow::ensure!(
+            !git.join("commondir").exists(),
+            "refusing to run git: {} has a commondir file, which would make Git read its \
+             config from somewhere else. Remove it if you did not add it.",
+            git.display()
+        );
+    }
+    let mut command = Command::new("git");
+    command.args(host_git_hardening()).current_dir(cwd);
+    for name in filter_drivers(cwd).await? {
+        for variable in ["clean", "smudge", "process"] {
+            command.arg("-c").arg(format!("filter.{name}.{variable}="));
+        }
+        command
+            .arg("-c")
+            .arg(format!("filter.{name}.required=false"));
+    }
+    Ok(command)
+}
+
+fn host_git_hardening() -> Vec<String> {
+    let mut args = crate::agent_git_config::hardening_args();
+    for setting in [
+        "commit.gpgSign=false",
+        "tag.gpgSign=false",
+        "log.showSignature=false",
+        "diff.ignoreSubmodules=all",
+        "status.submoduleSummary=false",
+        "core.pager=cat",
+    ] {
+        args.push("-c".to_owned());
+        args.push(setting.to_owned());
+    }
+    args
+}
+
+/// Names of the filter drivers Git would see in `cwd`, from every config file
+/// and include. Reading config runs nothing.
+async fn filter_drivers(cwd: &Path) -> anyhow::Result<Vec<String>> {
     let output = Command::new("git")
+        .args(host_git_hardening())
+        .args([
+            "config",
+            "--includes",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\..*\.(clean|smudge|process)$",
+        ])
+        .current_dir(cwd)
+        .output()
+        .await
+        .context("failed to read git filter drivers")?;
+    // Exit status 1 means no matches.
+    if !output.status.success() {
+        anyhow::ensure!(
+            output.status.code() == Some(1),
+            "could not read git filter drivers: {}",
+            git_stderr(&output)
+        );
+        return Ok(Vec::new());
+    }
+    let mut names = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Some(name) = line
+            .strip_prefix("filter.")
+            .and_then(|rest| rest.rsplit_once('.'))
+            .map(|(name, _)| name)
+        else {
+            continue;
+        };
+        // `-c` splits at the first `=`, so such a name could not be emptied.
+        anyhow::ensure!(
+            !name.contains('='),
+            "refusing to run git: the filter driver `{name}` cannot be switched off"
+        );
+        if !names.iter().any(|known| known == name) {
+            names.push(name.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+async fn git_output(cwd: &Path, args: &[&str]) -> anyhow::Result<std::process::Output> {
+    let output = host_git(cwd)
+        .await?
         .args(args)
         .current_dir(cwd)
         .output()
@@ -150,7 +251,8 @@ async fn git_output_with_env(
     key: &str,
     value: &Path,
 ) -> anyhow::Result<std::process::Output> {
-    Command::new("git")
+    host_git(cwd)
+        .await?
         .args(args)
         .env(key, value)
         .current_dir(cwd)
@@ -164,9 +266,9 @@ async fn git_with_input(
     args: &[&str],
     input: &[u8],
 ) -> anyhow::Result<std::process::Output> {
-    let mut child = Command::new("git")
+    let mut child = host_git(cwd)
+        .await?
         .args(args)
-        .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -681,6 +783,45 @@ mod tests {
         assert!(git_path_argument(Path::new(r"\\?\GLOBALROOT\Device\disk")).is_err());
     }
 
+    // An agent can write a repository's config (one it created, or before the
+    // sandbox kept it read-only). Brazier's own snapshot at the end of a turn
+    // runs on the host and must not run what that config names.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_snapshot_runs_no_filter_or_fsmonitor_the_repository_names() {
+        let root = tempdir().unwrap();
+        let repo = root.path().join("project");
+        std::fs::create_dir_all(&repo).unwrap();
+        let marker = root.path().join("ran");
+        let command = format!("touch {}; cat", marker.display());
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["commit", "-q", "--allow-empty", "-m", "init"],
+            vec!["config", "filter.x.clean", &command],
+            vec!["config", "filter.x.process", &command],
+            vec!["config", "core.fsmonitor", &command],
+        ] {
+            let status = Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .status()
+                .await
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        std::fs::write(repo.join(".gitattributes"), "* filter=x\n").unwrap();
+        std::fs::write(repo.join("notes.txt"), "hello\n").unwrap();
+
+        let (_, tree) = snapshot(&repo).await.unwrap();
+        assert!(!marker.exists(), "the repository's filter ran on the host");
+        let listing = git_output(&repo, &["ls-tree", "--name-only", &tree])
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&listing.stdout).contains("notes.txt"));
+        assert!(!marker.exists());
+    }
     #[tokio::test]
     async fn creates_and_removes_a_worktree() {
         let root = tempdir().unwrap();

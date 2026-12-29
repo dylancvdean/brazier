@@ -5,6 +5,7 @@ mod agent_checks;
 pub mod agent_computer;
 #[cfg(feature = "execution")]
 pub mod agent_exec;
+pub mod agent_git_config;
 pub mod agent_hooks;
 pub mod agent_policy;
 pub mod agent_rules;
