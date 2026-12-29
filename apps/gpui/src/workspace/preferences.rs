@@ -641,13 +641,15 @@ mod daemon_tests {
                 .status(),
             reqwest::StatusCode::UNAUTHORIZED
         );
-        assert!(
+        // Without a key, only the model endpoints are served: the management
+        // API would otherwise answer any local page as the owner.
+        assert_eq!(
             client
                 .get(format!("http://127.0.0.1:{port}/api/v1/daemon/info"))
                 .send()
                 .await?
-                .status()
-                .is_success()
+                .status(),
+            reqwest::StatusCode::NOT_FOUND
         );
         drop(api);
         let api = Daemon::connect(dir.path(), &bin).await?;

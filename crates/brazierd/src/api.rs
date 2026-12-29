@@ -288,8 +288,13 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Legacy browser origins kept for compatibility with earlier desktop clients.
-const DEFAULT_ORIGINS: [&str; 3] = ["null", "http://localhost:5173", "http://127.0.0.1:5173"];
+/// Browser origins allowed without being named: the local dev UI.
+///
+/// `null` used to be here for the retired file:// desktop renderer. Every
+/// sandboxed iframe and data: page sends `Origin: null` too, so with it any
+/// website could read this daemon's responses. It is still accepted when an
+/// operator names it.
+const DEFAULT_ORIGINS: [&str; 2] = ["http://localhost:5173", "http://127.0.0.1:5173"];
 
 /// Turn configured origin strings into header values, refusing what cannot work.
 ///
@@ -15977,8 +15982,8 @@ mod tests {
             .iter()
             .map(|value| value.to_str().unwrap())
             .collect();
-        // The packaged renderer is a file:// page, whose origin is `null`.
-        assert!(rendered.contains(&"null"));
+        // Any sandboxed page sends `Origin: null`, so it is not allowed unless named.
+        assert!(!rendered.contains(&"null"));
         assert!(rendered.contains(&"http://localhost:5173"));
         assert!(rendered.contains(&"https://studio.example.com"));
 
@@ -15987,10 +15992,17 @@ mod tests {
         assert_eq!(from_env.len(), DEFAULT_ORIGINS.len() + 2);
         // Naming an origin twice does not repeat it in the header.
         assert_eq!(
-            parse_origins(&["null".into(), "http://localhost:5173".into()])
+            parse_origins(&["http://localhost:5173".into()])
                 .unwrap()
                 .len(),
             DEFAULT_ORIGINS.len()
+        );
+        // Naming `null` still allows it.
+        assert!(
+            parse_origins(&["null".into()])
+                .unwrap()
+                .iter()
+                .any(|value| value == "null")
         );
     }
 
