@@ -160,6 +160,58 @@ pub struct OpenAiServer {
 #[derive(Clone)]
 pub(crate) struct NoKeyLoopback;
 
+/// What the local OpenAI-compatible listener does with a request.
+#[derive(Debug, PartialEq, Eq)]
+enum LoopbackGate {
+    /// Served as the owner without a key.
+    Keyless,
+    /// Served, with the usual key check.
+    Keyed,
+    Refuse(axum::http::StatusCode),
+}
+
+/// The local listener serves the OpenAI-compatible `/v1/*` endpoints and
+/// nothing else, keyless or not: a keyless request is served as the owner, so
+/// it must not reach conversations, memories, users or agent approvals.
+///
+/// A keyless request must also name a loopback host. A web page that points
+/// its own domain at 127.0.0.1 (DNS rebinding) is same-origin to the browser,
+/// so CORS does not stop it, but its requests still carry that domain as Host.
+fn loopback_gate(no_key: bool, req: &axum::extract::Request) -> LoopbackGate {
+    if !req.uri().path().starts_with("/v1/") {
+        return LoopbackGate::Refuse(axum::http::StatusCode::NOT_FOUND);
+    }
+    if !no_key {
+        return LoopbackGate::Keyed;
+    }
+    let host = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .or_else(|| req.uri().host());
+    if host.is_some_and(is_loopback_host) {
+        LoopbackGate::Keyless
+    } else {
+        LoopbackGate::Refuse(axum::http::StatusCode::MISDIRECTED_REQUEST)
+    }
+}
+
+/// `localhost`, or a loopback address, with or without a port.
+fn is_loopback_host(host: &str) -> bool {
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        // [::1] or [::1]:port
+        rest.split(']').next().unwrap_or_default()
+    } else {
+        host.rsplit_once(':')
+            .filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit()))
+            .map_or(host, |(name, _)| name)
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
 struct Loopback {
     port: u16,
     require_key: Arc<AtomicBool>,
@@ -292,13 +344,13 @@ impl RemoteAccess {
                     let no_key = !auth.load(Ordering::SeqCst) && !network.load(Ordering::SeqCst);
                     async move {
                         use axum::response::IntoResponse;
-                        if no_key {
-                            req.extensions_mut().insert(NoKeyLoopback);
-                            next.run(req).await
-                        } else if req.uri().path().starts_with("/v1/") {
-                            next.run(req).await
-                        } else {
-                            axum::http::StatusCode::NOT_FOUND.into_response()
+                        match loopback_gate(no_key, &req) {
+                            LoopbackGate::Keyless => {
+                                req.extensions_mut().insert(NoKeyLoopback);
+                                next.run(req).await
+                            }
+                            LoopbackGate::Keyed => next.run(req).await,
+                            LoopbackGate::Refuse(status) => status.into_response(),
                         }
                     }
                 },
@@ -725,6 +777,60 @@ impl RemoteAccess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gate(no_key: bool, path: &str, host: Option<&str>) -> LoopbackGate {
+        let mut request = axum::http::Request::builder().uri(path);
+        if let Some(host) = host {
+            request = request.header("host", host);
+        }
+        loopback_gate(no_key, &request.body(axum::body::Body::empty()).unwrap())
+    }
+
+    #[test]
+    fn keyless_local_access_is_limited_to_the_model_endpoints() {
+        use axum::http::StatusCode;
+        assert_eq!(
+            gate(true, "/v1/models", Some("127.0.0.1:7614")),
+            LoopbackGate::Keyless
+        );
+        assert_eq!(
+            gate(true, "/v1/chat/completions", Some("localhost:7614")),
+            LoopbackGate::Keyless
+        );
+        assert_eq!(
+            gate(true, "/v1/models", Some("[::1]:7614")),
+            LoopbackGate::Keyless
+        );
+        // The management API is not served without a key.
+        for path in ["/api/v1/conversations", "/api/v1/daemon/info", "/health"] {
+            assert_eq!(
+                gate(true, path, Some("127.0.0.1:7614")),
+                LoopbackGate::Refuse(StatusCode::NOT_FOUND)
+            );
+        }
+        // A rebinding page names its own domain as the host.
+        assert_eq!(
+            gate(true, "/v1/models", Some("evil.example:7614")),
+            LoopbackGate::Refuse(StatusCode::MISDIRECTED_REQUEST)
+        );
+        assert_eq!(
+            gate(true, "/v1/models", Some("127.0.0.1.evil.example")),
+            LoopbackGate::Refuse(StatusCode::MISDIRECTED_REQUEST)
+        );
+        assert_eq!(
+            gate(true, "/v1/models", None),
+            LoopbackGate::Refuse(StatusCode::MISDIRECTED_REQUEST)
+        );
+        // With a key required, the key check decides and the host does not.
+        assert_eq!(
+            gate(false, "/v1/models", Some("evil.example")),
+            LoopbackGate::Keyed
+        );
+        assert_eq!(
+            gate(false, "/api/v1/conversations", Some("127.0.0.1")),
+            LoopbackGate::Refuse(StatusCode::NOT_FOUND)
+        );
+    }
 
     #[test]
     fn saved_choice_round_trips_and_defaults_to_closed() {

@@ -672,14 +672,20 @@ impl QueueClient {
 
 // HTTP chunks can split a UTF-8 code point. Decode only complete SSE lines.
 #[derive(Default)]
-struct StreamLines(Vec<u8>);
+pub(crate) struct StreamLines(Vec<u8>);
 
 impl StreamLines {
-    fn push(&mut self, chunk: &[u8]) {
+    pub(crate) fn push(&mut self, chunk: &[u8]) {
         self.0.extend_from_slice(chunk);
     }
 
-    fn next_line(&mut self) -> Option<String> {
+    /// What is left after the last complete line, such as a final event the
+    /// host sent without a newline.
+    pub(crate) fn remainder(&self) -> String {
+        String::from_utf8_lossy(&self.0).into_owned()
+    }
+
+    pub(crate) fn next_line(&mut self) -> Option<String> {
         let end = self.0.iter().position(|byte| *byte == b'\n')?;
         let line = String::from_utf8_lossy(&self.0[..end])
             .trim_end_matches('\r')

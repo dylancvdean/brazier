@@ -331,6 +331,22 @@ async fn execute_inner(
         return Ok(response);
     }
 
+    // Bubblewrap cannot stop a sandboxed command from creating a file that does
+    // not exist yet, and `.git/commondir` would move where Git reads config
+    // from. It never belongs in a checkout's own `.git`, so one that appears
+    // during a sandboxed command is removed when the command ends.
+    let planted_commondir = (plan.environment == AgentEnvironment::Sandbox && spec.executes)
+        .then(|| {
+            workspace
+                .as_deref()
+                .map(|root| root.join(".git").join("commondir"))
+        })
+        .flatten()
+        .filter(|path| {
+            std::fs::symlink_metadata(path.parent().unwrap_or(path)).is_ok_and(|m| m.is_dir())
+                && std::fs::symlink_metadata(path).is_err()
+        });
+
     // A panic inside a tool is reported to the model like any other failure;
     // it must not take the request, and with it the agent's turn, down.
     let outcome = {
@@ -350,6 +366,30 @@ async fn execute_inner(
                 request.tool
             ))
         })
+    };
+    let outcome = match (outcome, planted_commondir) {
+        (outcome, Some(path)) if std::fs::symlink_metadata(&path).is_ok() => {
+            let removed = if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            let note = match removed {
+                Ok(()) => "[Brazier removed .git/commondir: it would change where Git reads this \
+                           repository's config. Use git_config for config changes.]"
+                    .to_owned(),
+                Err(error) => format!(
+                    "[.git/commondir was created and could not be removed ({error}). Git may \
+                     now read config from elsewhere; tell the user.]"
+                ),
+            };
+            outcome.map(|mut outcome| {
+                outcome.output.push_str("\n\n");
+                outcome.output.push_str(&note);
+                outcome
+            })
+        }
+        (outcome, _) => outcome,
     };
     let mut response = match outcome {
         Ok(mut outcome) => {
@@ -763,6 +803,7 @@ async fn run_tool(
         }
         "git_diff_check" => git_diff_check(context, plan, workspace, arguments).await,
         "git_remote" => git_remote(context, plan, workspace, arguments).await,
+        "git_config" => git_config(workspace, arguments).await,
         "project_test" | "project_build" | "project_lint" | "project_typecheck"
         | "project_format" => {
             project_check(context, plan, workspace, request.tool.as_str(), arguments).await
@@ -890,6 +931,17 @@ fn checked_path(
             anyhow::ensure!(
                 !overlaps(&owned),
                 "`{raw}` is in Brazier's own data directory, which agent tools never edit"
+            );
+        }
+        // Git runs commands named in `.git` (config, hooks), so file tools
+        // never write there. Git itself still can, from a command; config
+        // changes go through `git_config`, which the user approves.
+        if let Some(root) = workspace {
+            let git = root.join(".git");
+            anyhow::ensure!(
+                !overlaps(&git),
+                "`{raw}` is inside the repository's .git directory, which file tools never \
+                 edit; use git commands, or git_config for a config change"
             );
         }
     }
@@ -2763,26 +2815,65 @@ enum StreamKind {
 
 /// Copy a child pipe into the shared buffer, trimming the front when it grows
 /// past the retention limit.
+///
+/// The pipe is read as bytes rather than lines: a process that prints one
+/// byte that is not UTF-8 must not end the copy, because the pipe would then
+/// close and the next write would kill the process with SIGPIPE. A line that
+/// never ends, such as a `\r` progress bar, is flushed once it is large.
 async fn pump<R>(pipe: R, buffer: Arc<Mutex<String>>, prefix: &str)
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let mut reader = BufReader::new(pipe).lines();
-    while let Ok(Some(line)) = reader.next_line().await {
-        let mut guard = buffer.lock().await;
+    const MAX_PENDING_LINE_BYTES: usize = 64 * 1024;
+    let mut pipe = pipe;
+    let mut chunk = vec![0_u8; 8 * 1024];
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        let read = match pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        pending.extend_from_slice(&chunk[..read]);
+        let complete = match pending.iter().rposition(|byte| *byte == b'\n') {
+            Some(index) => index + 1,
+            None if pending.len() >= MAX_PENDING_LINE_BYTES => utf8_prefix_len(&pending),
+            None => continue,
+        };
+        let text: Vec<u8> = pending.drain(..complete).collect();
+        append_process_output(&buffer, prefix, &text).await;
+    }
+    if !pending.is_empty() {
+        pending.push(b'\n');
+        append_process_output(&buffer, prefix, &pending).await;
+    }
+}
+
+/// The length of the longest prefix that does not end inside a UTF-8
+/// sequence, so a flush never splits a character in two.
+fn utf8_prefix_len(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes.len(),
+        Err(error) if error.error_len().is_none() => error.valid_up_to().max(1),
+        Err(_) => bytes.len(),
+    }
+}
+
+async fn append_process_output(buffer: &Mutex<String>, prefix: &str, bytes: &[u8]) {
+    let text = String::from_utf8_lossy(bytes);
+    let mut guard = buffer.lock().await;
+    for line in text.split_inclusive('\n') {
         guard.push_str(prefix);
-        guard.push_str(&line);
-        guard.push('\n');
-        if guard.len() > MAX_PROCESS_BUFFER_BYTES {
-            let excess = guard.len() - MAX_PROCESS_BUFFER_BYTES;
-            // Cut on a char boundary so the buffer stays valid UTF-8.
-            let cut = guard
-                .char_indices()
-                .map(|(index, _)| index)
-                .find(|index| *index >= excess)
-                .unwrap_or(0);
-            guard.replace_range(..cut, "");
-        }
+        guard.push_str(line);
+    }
+    if guard.len() > MAX_PROCESS_BUFFER_BYTES {
+        let excess = guard.len() - MAX_PROCESS_BUFFER_BYTES;
+        // Cut on a char boundary so the buffer stays valid UTF-8.
+        let cut = guard
+            .char_indices()
+            .map(|(index, _)| index)
+            .find(|index| *index >= excess)
+            .unwrap_or(0);
+        guard.replace_range(..cut, "");
     }
 }
 
@@ -3160,6 +3251,14 @@ async fn git_diff_check(
         args.push("--cached".to_owned());
     }
     git_owned(context, plan, workspace, arguments, &args).await
+}
+
+/// An approved Git config change, made on the host at the workspace root.
+async fn git_config(workspace: Option<&Path>, arguments: &Value) -> anyhow::Result<ToolOutcome> {
+    let workspace = workspace.context("this session has no workspace")?;
+    let change = crate::agent_git_config::parse(arguments)?;
+    let summary = crate::agent_git_config::run(workspace, &change).await?;
+    Ok(ToolOutcome::text(summary))
 }
 
 async fn git_remote(
@@ -4060,6 +4159,28 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn background_output_survives_bytes_that_are_not_utf8() {
+        let buffer = Arc::new(Mutex::new(String::new()));
+        pump(&b"a\xff\nafter\nno newline"[..], Arc::clone(&buffer), "").await;
+        let output = buffer.lock().await.clone();
+        assert_eq!(output, "a\u{FFFD}\nafter\nno newline\n");
+    }
+
+    #[tokio::test]
+    async fn background_output_keeps_a_character_split_across_reads() {
+        let (mut writer, reader) = tokio::io::duplex(4);
+        let buffer = Arc::new(Mutex::new(String::new()));
+        let task = tokio::spawn(pump(reader, Arc::clone(&buffer), "[stderr] "));
+        writer.write_all(b"caf\xC3").await.unwrap();
+        writer.flush().await.unwrap();
+        tokio::task::yield_now().await;
+        writer.write_all(b"\xA9\n").await.unwrap();
+        drop(writer);
+        task.await.unwrap();
+        assert_eq!(buffer.lock().await.as_str(), "[stderr] caf\u{e9}\n");
+    }
     use brazier_protocol::agent_types::{
         AgentPermissionMode, AgentPermissionSettings, CreateAgentSession,
     };
@@ -4860,6 +4981,12 @@ startxref
         if broker.backend().enforces(SandboxProfile::Workspace) {
             return true;
         }
+        // A skipped sandbox test reports ok, so CI must never skip one.
+        assert!(
+            std::env::var_os("CI").is_none() && std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "CI must exercise the sandbox: {}",
+            broker.backend().capabilities().detail
+        );
         eprintln!(
             "skipping no-network sandbox test: {}",
             broker.backend().capabilities().detail
@@ -4890,6 +5017,67 @@ startxref
             std::fs::read_to_string(harness.workspace.path().join("marker")).unwrap(),
             "ok"
         );
+    }
+
+    /// Commits work in the sandbox, but the parts of `.git` that name commands
+    /// Git runs (config, hooks, info, a new commondir) cannot be changed, and
+    /// `.git` cannot be swapped for another directory.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn sandboxed_git_can_commit_but_not_change_what_git_runs() {
+        let harness = Harness::new(AgentPermissionMode::ApproveForMe).await;
+        if !require_usable_sandbox(&harness.broker) {
+            return;
+        }
+        let repo = harness.workspace.path();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(repo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        let config_before = std::fs::read_to_string(repo.join(".git/config")).unwrap();
+        let command = "printf hi > notes.txt && git add notes.txt && git commit -q -m notes || exit 10; \
+             git config filter.x.clean 'touch pwned; cat' 2>/dev/null && exit 11; \
+             printf x >> .git/config 2>/dev/null && exit 12; \
+             printf x > .git/hooks/pre-commit 2>/dev/null && exit 13; \
+             printf x > .git/info/attributes 2>/dev/null && exit 14; \
+             mv .git .git-old 2>/dev/null && exit 16; \
+             mkdir -p evil && printf '[core]\\n\\tfsmonitor = touch pwned\\n' > evil/config; \
+             printf ../evil > .git/commondir 2>/dev/null; \
+             exit 0";
+        let response = harness.call("bash", json!({"command":command})).await;
+        assert_eq!(response.exit_code, Some(0), "{response:?}");
+        assert_eq!(
+            std::fs::read_to_string(repo.join(".git/config")).unwrap(),
+            config_before
+        );
+        assert!(!repo.join(".git/commondir").exists());
+        assert!(!repo.join(".git/hooks/pre-commit").exists());
+        // File tools never write inside `.git`.
+        let write = harness
+            .call(
+                "fs_write",
+                json!({"path": ".git/config", "content": "[core]\n\tfsmonitor = touch pwned\n"}),
+            )
+            .await;
+        assert!(write.is_error, "{write:?}");
+        assert_eq!(
+            std::fs::read_to_string(repo.join(".git/config")).unwrap(),
+            config_before
+        );
+        let log = std::process::Command::new("git")
+            .args(["log", "--format=%s"])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "notes");
     }
 
     #[cfg(target_os = "macos")]
@@ -5576,7 +5764,12 @@ startxref
             }
         }
         for tool in crate::agent_tools::POWER_TOOLS {
-            let arguments = json!({});
+            // git_config refuses a call that names no valid change outright.
+            let arguments = if *tool == "git_config" {
+                json!({"action":"set","key":"user.name","value":"Test"})
+            } else {
+                json!({})
+            };
             let decision = agent_policy::decide(&request(
                 tool,
                 &arguments,

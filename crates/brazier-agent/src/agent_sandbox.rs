@@ -977,6 +977,30 @@ pub fn seatbelt_profile(request: &SandboxRequest<'_>) -> String {
             "(allow file-write* (subpath {}))\n",
             sbpl_quote(request.workspace)
         ));
+        // Except the parts of `.git` that name commands Git runs, which come
+        // after the grant so they win. `.git` itself may not be removed or
+        // replaced; files inside it (objects, refs, index) stay writable.
+        // Seatbelt can deny paths that do not exist yet, so `commondir`
+        // cannot be created either.
+        let git = request.workspace.join(".git");
+        if std::fs::symlink_metadata(&git).is_ok_and(|metadata| metadata.is_dir()) {
+            profile.push_str(&format!(
+                "(deny file-write-create file-write-unlink (literal {}))\n",
+                sbpl_quote(&git)
+            ));
+            for name in ["config", "commondir", "config.worktree"] {
+                profile.push_str(&format!(
+                    "(deny file-write* (literal {}))\n",
+                    sbpl_quote(&git.join(name))
+                ));
+            }
+            for name in ["hooks", "info"] {
+                profile.push_str(&format!(
+                    "(deny file-write* (subpath {}))\n",
+                    sbpl_quote(&git.join(name))
+                ));
+            }
+        }
     }
     profile.push_str(&format!(
         "(allow file-read* file-write* (subpath {}))\n",
@@ -1277,6 +1301,10 @@ fn bubblewrap_args_with_git(
     args.push("3".into());
     args.push("/tmp/brazier-workspace".into());
 
+    if request.profile.allows_workspace_writes() {
+        args.extend(git_metadata_binds(request.workspace));
+    }
+
     if !request.profile.allows_network() && unshare_net {
         args.push("--unshare-net".into());
     }
@@ -1286,12 +1314,84 @@ fn bubblewrap_args_with_git(
     args
 }
 
+/// The parts of a checkout's `.git` that name commands Git runs: config
+/// (filters, fsmonitor, sshCommand), hooks, info (attributes) and commondir
+/// (which moves where config is read from). They are read-only in the
+/// sandbox, and `.git` is bound onto itself so it cannot be renamed and
+/// replaced. Objects, refs, the index and logs stay writable, so commits work.
+///
+/// Only a `.git` directory at the workspace root is covered: a linked
+/// worktree's metadata is outside the workspace and already read-only.
+pub(crate) fn protected_git_metadata(workspace: &Path) -> Vec<(&'static str, bool)> {
+    let git = workspace.join(".git");
+    if !std::fs::symlink_metadata(&git).is_ok_and(|metadata| metadata.is_dir()) {
+        return Vec::new();
+    }
+    let mut parts = vec![(".git", false)];
+    for (name, directory) in [
+        ("config", false),
+        ("hooks", true),
+        ("info", true),
+        ("commondir", false),
+        ("config.worktree", false),
+    ] {
+        let path = git.join(name);
+        // Git creates hooks and info itself; an empty one changes nothing and
+        // gives the read-only bind a place to go.
+        if directory && !path.exists() {
+            let _ = std::fs::create_dir(&path);
+        }
+        // A symlink would make the bind follow it somewhere else.
+        if std::fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.file_type().is_symlink())
+        {
+            parts.push((name, true));
+        }
+    }
+    parts
+}
+
+fn git_metadata_binds(workspace: &Path) -> Vec<String> {
+    let mut args = Vec::new();
+    for (name, read_only) in protected_git_metadata(workspace) {
+        // The jailed side is always a Linux path, whatever this host is.
+        let (host, jailed) = if name == ".git" {
+            (
+                workspace.join(".git"),
+                "/tmp/brazier-workspace/.git".to_owned(),
+            )
+        } else {
+            (
+                workspace.join(".git").join(name),
+                format!("/tmp/brazier-workspace/.git/{name}"),
+            )
+        };
+        args.push(if read_only { "--ro-bind" } else { "--bind" }.into());
+        args.push(host.display().to_string());
+        args.push(jailed);
+    }
+    args
+}
+
 fn sandbox_workspace_path(request: &SandboxRequest<'_>) -> PathBuf {
     let root = PathBuf::from("/tmp/brazier-workspace");
-    match request.cwd.strip_prefix(request.workspace) {
-        Ok(relative) if relative.as_os_str().is_empty() => root,
-        Ok(relative) => root.join(relative),
-        Err(_) => root,
+    // The workspace is canonical, but a working directory the agent named can
+    // reach it through a symlink (`/home` linked to another disk). Compared as
+    // written it is not inside the workspace, and the command would quietly
+    // run at the workspace root instead of where it was asked to.
+    let relative = request
+        .cwd
+        .strip_prefix(request.workspace)
+        .map(Path::to_path_buf)
+        .ok()
+        .or_else(|| {
+            let cwd = std::fs::canonicalize(request.cwd).ok()?;
+            cwd.strip_prefix(request.workspace)
+                .ok()
+                .map(Path::to_path_buf)
+        });
+    match relative {
+        Some(relative) if !relative.as_os_str().is_empty() => root.join(relative),
+        _ => root,
     }
 }
 
@@ -1334,6 +1434,104 @@ mod tests {
             sandbox_workspace_path(&request).to_str(),
             Some("/tmp/brazier-workspace")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_working_directory_reached_through_a_symlink_keeps_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = std::fs::canonicalize(dir.path()).unwrap().join("workspace");
+        std::fs::create_dir_all(workspace.join("sub")).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&workspace, &link).unwrap();
+        let cwd = link.join("sub");
+        let mut request = request(SandboxProfile::Workspace, &workspace, &workspace);
+        request.cwd = &cwd;
+        assert_eq!(
+            sandbox_workspace_path(&request),
+            Path::new("/tmp/brazier-workspace/sub")
+        );
+    }
+
+    #[test]
+    fn git_metadata_that_runs_commands_is_read_only_in_the_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(workspace.join(".git/objects")).unwrap();
+        std::fs::write(workspace.join(".git/config"), "[core]\n").unwrap();
+        let scratch = workspace.join("scratch");
+
+        let args = bubblewrap_args_with_git(
+            &request(SandboxProfile::Workspace, &workspace, &scratch),
+            true,
+            &[],
+        );
+        let has = |kind: &str, host: &Path, jailed: &str| {
+            args.windows(3).any(|window| {
+                window[0] == kind && window[1] == host.display().to_string() && window[2] == jailed
+            })
+        };
+        let git = workspace.join(".git");
+        assert!(has("--bind", &git, "/tmp/brazier-workspace/.git"));
+        assert!(has(
+            "--ro-bind",
+            &git.join("config"),
+            "/tmp/brazier-workspace/.git/config"
+        ));
+        assert!(has(
+            "--ro-bind",
+            &git.join("hooks"),
+            "/tmp/brazier-workspace/.git/hooks"
+        ));
+        assert!(has(
+            "--ro-bind",
+            &git.join("info"),
+            "/tmp/brazier-workspace/.git/info"
+        ));
+        // The read-only binds come after the workspace and .git binds they cover.
+        let workspace_bind = args
+            .iter()
+            .position(|arg| arg == "/tmp/brazier-workspace")
+            .unwrap();
+        let config_bind = args
+            .iter()
+            .position(|arg| arg == "/tmp/brazier-workspace/.git/config")
+            .unwrap();
+        assert!(config_bind > workspace_bind);
+
+        // A read-only session needs no extra binds.
+        let read_only = bubblewrap_args_with_git(
+            &request(SandboxProfile::ReadOnly, &workspace, &scratch),
+            true,
+            &[],
+        );
+        assert!(!read_only.iter().any(|arg| arg.ends_with("/.git/config")));
+
+        let profile = seatbelt_profile(&request(SandboxProfile::Workspace, &workspace, &scratch));
+        let grant = profile
+            .find(&format!(
+                "(allow file-write* (subpath {}))",
+                sbpl_quote(&workspace)
+            ))
+            .unwrap();
+        let deny = profile
+            .find(&format!(
+                "(deny file-write* (literal {}))",
+                sbpl_quote(&git.join("config"))
+            ))
+            .expect("config is denied");
+        assert!(
+            deny > grant,
+            "the denial must follow the workspace grant to win"
+        );
+        assert!(profile.contains(&format!(
+            "(deny file-write* (literal {}))",
+            sbpl_quote(&git.join("commondir"))
+        )));
+        assert!(profile.contains(&format!(
+            "(deny file-write* (subpath {}))",
+            sbpl_quote(&git.join("hooks"))
+        )));
     }
 
     #[test]

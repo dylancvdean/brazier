@@ -112,6 +112,7 @@ fn label(name: &str) -> &'static str {
         "git_worktree" => "Git worktrees",
         "git_diff_check" => "Git diff check",
         "git_remote" => "Git remotes",
+        "git_config" => "Git config",
         "project_test" => "Run tests",
         "project_build" => "Build project",
         "project_lint" => "Lint project",
@@ -240,6 +241,7 @@ pub fn prompt_snippet(name: &str) -> Option<&'static str> {
         "git_worktree" => "List worktrees",
         "git_diff_check" => "Check a diff for whitespace errors",
         "git_remote" => "List git remotes",
+        "git_config" => "Change repository Git config, with approval",
         "project_test" => "Run the project's tests",
         "project_build" => "Run the project's build",
         "project_lint" => "Run the project's linter",
@@ -793,6 +795,25 @@ fn brazier_definitions() -> Vec<RawDefinition> {
             ),
         ),
         (
+            "git_config",
+            "Change this repository's own Git config, which is read-only inside the sandbox. \
+             The user approves each change. action=set changes a key (user.name, user.email, \
+             pull.rebase, push.default, init.defaultBranch, remote.<name>.url/pushurl/fetch/push, \
+             branch.<name>.remote/merge/rebase); action=unset removes one; action=add_remote \
+             adds a remote. Keys that run programs (filters, hooks, fsmonitor, sshCommand, \
+             aliases) are refused.",
+            object_with_reason(
+                json!({
+                    "action": { "type": "string", "enum": ["set", "unset", "add_remote"] },
+                    "key": { "type": "string", "description": "Config key, for set and unset." },
+                    "value": { "type": "string", "description": "New value, for set." },
+                    "name": { "type": "string", "description": "Remote name, for add_remote." },
+                    "url": { "type": "string", "description": "Remote URL, for add_remote." }
+                }),
+                vec!["action"],
+            ),
+        ),
+        (
             "git_remote",
             "List configured Git remotes and their fetch/push URLs without exposing credentials \
              embedded in URLs.",
@@ -1188,6 +1209,7 @@ pub const POWER_TOOLS: &[&str] = &[
     "git_worktree",
     "git_diff_check",
     "git_remote",
+    "git_config",
     "project_test",
     "project_build",
     "project_lint",

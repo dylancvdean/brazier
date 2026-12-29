@@ -262,17 +262,29 @@ where
             })),
     )
     .await?;
+    read_transcription_stream(response, &mut on_event).await
+}
+
+/// Read a streaming transcription response until its `transcription.done`
+/// event. A stream that closes before it is an error, not a transcript: the
+/// daemon ends the stream without an event when its worker fails, and the
+/// partial text it sent so far is not what the person said.
+async fn read_transcription_stream<F>(
+    response: reqwest::Response,
+    on_event: &mut F,
+) -> Result<String>
+where
+    F: FnMut(TranscriptionStreamEvent),
+{
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
-    let mut partial = String::new();
+    // Decoded a whole line at a time: a chunk can end inside a character.
+    let mut buffer = crate::session::StreamLines::default();
     let mut done_text: Option<String> = None;
     let mut current_event: Option<String> = None;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("Streaming transcription interrupted")?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(pos) = buffer.find('\n') {
-            let line = buffer[..pos].trim_end_matches('\r').to_owned();
-            buffer.drain(..=pos);
+        buffer.push(&chunk);
+        while let Some(line) = buffer.next_line() {
             if line.is_empty() {
                 current_event = None;
                 continue;
@@ -307,7 +319,6 @@ where
                     if let Some(delta) = payload["text"].as_str()
                         && !delta.is_empty()
                     {
-                        partial.push_str(delta);
                         on_event(TranscriptionStreamEvent::Delta(delta.to_owned()));
                     }
                 }
@@ -331,7 +342,7 @@ where
             }
         }
     }
-    Ok(done_text.unwrap_or(partial))
+    done_text.context("The transcription stopped before it finished. Try again.")
 }
 
 /// Stream a finalized dictation clip through the resident Nemotron worker and
@@ -359,4 +370,67 @@ async fn transcribe_streaming_wav(
         TranscriptionStreamEvent::Done { .. } => {}
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    /// Serve one SSE response, written in the given pieces with a pause
+    /// between them so each arrives as its own chunk.
+    async fn serve(parts: Vec<Vec<u8>>) -> anyhow::Result<reqwest::Response> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await?;
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            while socket.read_line(&mut line).await? != 0 && line != "\r\n" {
+                line.clear();
+            }
+            let socket = socket.get_mut();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+                .await?;
+            for part in parts {
+                socket.write_all(&part).await?;
+                socket.flush().await?;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            anyhow::Ok(())
+        });
+        Ok(reqwest::get(url).await?)
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_ends_before_done_is_an_error() -> anyhow::Result<()> {
+        let response = serve(vec![
+            b"event: transcription.delta\ndata: {\"type\":\"transcription.delta\",\"text\":\"hel\"}\n\n"
+                .to_vec(),
+        ])
+        .await?;
+        let mut deltas = Vec::new();
+        let result = read_transcription_stream(response, &mut |event| {
+            if let TranscriptionStreamEvent::Delta(text) = event {
+                deltas.push(text);
+            }
+        })
+        .await;
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(deltas, ["hel"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_character_split_between_chunks_is_kept() -> anyhow::Result<()> {
+        let response = serve(vec![
+            b"event: transcription.done\ndata: {\"type\":\"transcription.done\",\"text\":\"caf\xC3".to_vec(),
+            b"\xA9\"}\n\n".to_vec(),
+        ])
+        .await?;
+        let text = read_transcription_stream(response, &mut |_| {}).await?;
+        assert_eq!(text, "caf\u{e9}");
+        Ok(())
+    }
 }

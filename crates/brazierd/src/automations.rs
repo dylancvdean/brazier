@@ -213,6 +213,63 @@ async fn tick_all_users(state: &AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether interactive inference holds the GPU queue. Another user's chat
+/// counts too: the queue reports it as `busy_with_other_user`, not `running`,
+/// and background work started then competes with it for the same GPU.
+fn foreground_inference_active(status: &crate::fair_queue::QueueStatus) -> bool {
+    status.running > 0 || status.busy_with_other_user
+}
+
+/// Take a due job's occurrence. True when this tick should start it.
+///
+/// The occurrence key keeps two ticks from starting the same run. The job's
+/// next run moves past it here, before the run starts, because the run only
+/// records its outcome when it gets that far: a daemon that stops mid-run, or
+/// a run that fails early, would otherwise leave the job due at a key that is
+/// already taken, and it would never run again. A job already stuck that way
+/// is moved on to its next occurrence.
+pub(crate) async fn dispatch_due_job(
+    state: &AppState,
+    user_id: &str,
+    job: &ScheduledJob,
+    due: i64,
+    now: i64,
+    utc_offset_minutes: i32,
+) -> anyhow::Result<bool> {
+    let occurrence_key = format!("job:{}:{}:{due}", job.id, job.revision);
+    let created = matches!(
+        state
+            .db
+            .enqueue_automation_task(
+                user_id,
+                &occurrence_key,
+                "scheduled_job",
+                job.agent_id.as_deref(),
+                None,
+                Some(&job.id),
+            )
+            .await?,
+        EnqueueOutcome::Created(_)
+    );
+    // A one-off job has no later occurrence to move to.
+    if job.schedule_kind != "once" {
+        let next = compute_next_run_ms(
+            &job.schedule_kind,
+            job.interval_minutes,
+            job.daily_hour,
+            job.daily_minute,
+            job.run_at_ms,
+            utc_offset_minutes,
+            now,
+        );
+        state
+            .db
+            .reserve_scheduled_job_run(user_id, &job.id, due, next)
+            .await?;
+    }
+    Ok(created)
+}
+
 async fn tick_user(state: &AppState, user_id: &str) -> anyhow::Result<()> {
     let settings = state.db.automation_settings(user_id).await?;
     if !settings.enabled || settings.paused || settings.stopped_at.is_some() {
@@ -225,7 +282,7 @@ async fn tick_user(state: &AppState, user_id: &str) -> anyhow::Result<()> {
     }
 
     // Foreground chat/voice takes priority over background inference.
-    if settings.idle_only && state.gpu_queue.status(user_id).running > 0 {
+    if settings.idle_only && foreground_inference_active(&state.gpu_queue.status(user_id)) {
         return Ok(());
     }
 
@@ -263,21 +320,7 @@ async fn tick_user(state: &AppState, user_id: &str) -> anyhow::Result<()> {
         if due > now {
             continue;
         }
-        let occurrence_key = format!("job:{}:{}:{due}", job.id, job.revision);
-        if matches!(
-            state
-                .db
-                .enqueue_automation_task(
-                    user_id,
-                    &occurrence_key,
-                    "scheduled_job",
-                    job.agent_id.as_deref(),
-                    None,
-                    Some(&job.id),
-                )
-                .await?,
-            EnqueueOutcome::Created(_)
-        ) {
+        if dispatch_due_job(state, user_id, &job, due, now, settings.utc_offset_minutes).await? {
             let state = state.clone();
             let user_id = user_id.to_owned();
             let job_id = job.id.clone();
@@ -2957,6 +3000,17 @@ mod tests {
     use brazier_protocol::types::{CreateMemory, UpdateMemory};
     use brazier_storage::{db::Database, users::ADMIN_USER_ID};
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn waiting_for_idle_counts_another_users_chat() {
+        let queue = std::sync::Arc::new(crate::fair_queue::FairQueue::default());
+        assert!(!foreground_inference_active(&queue.status("ben")));
+        let permit = queue.enter("ana").await;
+        assert!(foreground_inference_active(&queue.status("ana")));
+        assert!(foreground_inference_active(&queue.status("ben")));
+        drop(permit);
+        assert!(!foreground_inference_active(&queue.status("ben")));
+    }
 
     #[test]
     fn pushover_sends_credentials_in_the_form_not_the_url() -> anyhow::Result<()> {

@@ -2163,6 +2163,30 @@ impl Database {
         Ok(())
     }
 
+    /// Move a due job's next run past the occurrence being started, so a run
+    /// that never records an outcome (the daemon stopped, or the run failed
+    /// early) cannot leave the job due at an occurrence that has already been
+    /// taken. False when the job is no longer due at `due`.
+    pub async fn reserve_scheduled_job_run(
+        &self,
+        user_id: &str,
+        job_id: &str,
+        due: i64,
+        next_run_at_ms: Option<i64>,
+    ) -> anyhow::Result<bool> {
+        let result = sqlx::query(
+            "UPDATE scheduled_jobs SET next_run_at_ms = ?
+             WHERE id = ? AND user_id = ? AND next_run_at_ms = ?",
+        )
+        .bind(next_run_at_ms)
+        .bind(job_id)
+        .bind(user_id)
+        .bind(due)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     pub async fn delete_scheduled_job(&self, user_id: &str, job_id: &str) -> anyhow::Result<bool> {
         let res = sqlx::query("DELETE FROM scheduled_jobs WHERE id = ? AND user_id = ?")
             .bind(job_id)

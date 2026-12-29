@@ -1295,14 +1295,12 @@ async fn read_progress_events(
     )
     .await?;
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
+    let mut buffer = crate::session::StreamLines::default();
     let terminal = false;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(pos) = buffer.find('\n') {
-            let line = buffer[..pos].trim_end_matches('\r').to_owned();
-            buffer.drain(..=pos);
+        buffer.push(&chunk);
+        while let Some(line) = buffer.next_line() {
             let Some(data) = line.strip_prefix("data:") else {
                 continue;
             };

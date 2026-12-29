@@ -1293,28 +1293,6 @@ impl Database {
             tx.commit().await?;
         }
 
-        if version < 20 {
-            let mut tx = self.pool.begin().await?;
-            sqlx::query(
-                "CREATE TABLE IF NOT EXISTS attachment_draft_leases (
-                    user_id TEXT NOT NULL,
-                    draft_id TEXT NOT NULL,
-                    sha256 TEXT NOT NULL,
-                    preserve INTEGER NOT NULL,
-                    PRIMARY KEY (user_id, draft_id, sha256)
-                 )",
-            )
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query("CREATE INDEX IF NOT EXISTS attachment_draft_leases_sha ON attachment_draft_leases(sha256)")
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("INSERT OR IGNORE INTO schema_migrations(version) VALUES (20)")
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-        }
-
         if version < 21 {
             let mut tx = self.pool.begin().await?;
             crate::automation_store::migrate(&mut tx).await?;
@@ -1476,6 +1454,33 @@ impl Database {
             tx.commit().await?;
         }
 
+        // The draft lease table used to come from a second version-20
+        // migration in its own transaction, after the agent-run one had
+        // already recorded version 20. A process stopped between the two left
+        // a database without it that no migration would fix, so it is ensured
+        // on every open instead.
+        Self::create_draft_lease_table(&self.pool).await?;
+
+        Ok(())
+    }
+
+    async fn create_draft_lease_table(pool: &SqlitePool) -> anyhow::Result<()> {
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS attachment_draft_leases (
+                user_id TEXT NOT NULL,
+                draft_id TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                preserve INTEGER NOT NULL,
+                PRIMARY KEY (user_id, draft_id, sha256)
+             )",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS attachment_draft_leases_sha ON attachment_draft_leases(sha256)")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -2778,6 +2783,30 @@ mod tests {
             db.application_preference("welcome").await.unwrap(),
             Some(json!({ "completed": true }))
         );
+    }
+
+    // Version 20 is written by two migrations in separate transactions. A
+    // process that stops between them leaves version 20 recorded without the
+    // draft lease table, and nothing used to create it again.
+    #[tokio::test]
+    async fn a_missing_draft_lease_table_is_created_on_the_next_open() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("partial.sqlite");
+        let db = Database::open(&path).await.unwrap();
+        sqlx::query("DROP TABLE attachment_draft_leases")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.pool.close().await;
+
+        let db = Database::open(&path).await.unwrap();
+        let tables: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'attachment_draft_leases'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(tables, 1);
     }
 
     #[tokio::test]

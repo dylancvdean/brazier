@@ -829,19 +829,24 @@ pub async fn transcribe_with_context(
         .arg(&output_base)
         .arg("-np");
     apply_transcription_profile(&mut command, request.profile);
-    let mut child = command
+    // Both pipes are read while the process runs: whisper-cli prints every
+    // segment to stdout even with -np, and a long transcript would otherwise
+    // fill the pipe and stall the process until the timeout.
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("spawn whisper-cli")?;
-
-    let status = tokio::time::timeout(Duration::from_secs(600), child.wait())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(600), command.output())
         .await
         .context("whisper-cli timed out")?
-        .context("wait for whisper-cli")?;
-    anyhow::ensure!(status.success(), "whisper-cli failed with {status}");
+        .context("run whisper-cli")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "whisper-cli failed with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
 
     if output_txt.is_file() {
         let text = tokio::fs::read_to_string(&output_txt)
@@ -888,6 +893,40 @@ mod tests {
         );
         assert!(download_destination(dir, "ggerganov/whisper.cpp", "../ggml-tiny.bin").is_err());
         assert!(download_destination(dir, "ggerganov/whisper.cpp", "README.md").is_err());
+    }
+
+    // whisper-cli prints every segment to stdout even with -np. A transcript
+    // longer than the pipe buffer must not stall the process.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_transcript_larger_than_the_pipe_buffer_does_not_hang() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("whisper-cli");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = -of ]; then out=$2; fi\n  shift\ndone\nhead -c 524288 /dev/zero | tr '\\0' a\nprintf 'hello world\\n' > \"$out.txt\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let model = dir.path().join("ggml-tiny.bin");
+        std::fs::write(&model, b"model").unwrap();
+        let audio = dir.path().join("clip.wav");
+        std::fs::write(&audio, b"audio").unwrap();
+
+        let text = tokio::time::timeout(
+            Duration::from_secs(20),
+            transcribe(TranscribeRequest {
+                binary: &binary,
+                model: &model,
+                audio: &audio,
+                profile: None,
+            }),
+        )
+        .await
+        .expect("whisper-cli blocked on a full stdout pipe")
+        .unwrap();
+        assert_eq!(text, "hello world");
     }
 
     #[test]
