@@ -12,6 +12,8 @@ members = [
     "crates/brazierd",
 ]
 resolver = "2"
+# Patched copies of third-party crates; see each directory's BRAZIER_PATCH.md.
+exclude = ["vendor"]
 
 [profile.dev]
 # `pnpm dev` spawns the daemon via `cargo run`, and the desktop UI stays blank
@@ -50,3 +52,8 @@ uuid = { version = "1.17", features = ["v4", "serde"] }
 zbus = { version = "5.18", default-features = false, features = ["tokio"] }
 x11rb = { version = "0.13", features = ["randr", "shape", "xinput", "xtest"] }
 png = "0.17"
+
+[patch.crates-io]
+# Upstream binds its UDP tracker socket to [::]:0 only, so Pirate Face could
+# not start on hosts with IPv6 turned off.
+librqbit-tracker-comms = { path = "vendor/librqbit-tracker-comms" }

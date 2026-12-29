@@ -144,19 +144,18 @@ pub struct Client {
 type Clients = Mutex<HashMap<PathBuf, Arc<Client>>>;
 static CLIENTS: OnceLock<Clients> = OnceLock::new();
 
-pub async fn client(data_dir: &Path) -> anyhow::Result<Arc<Client>> {
-    let mut clients = CLIENTS.get_or_init(Mutex::default).lock().await;
-    if let Some(client) = clients.get(data_dir) {
-        return Ok(client.clone());
-    }
-    let root = data_dir.join("pirateface");
-    tokio::fs::create_dir_all(&root).await?;
-    let saved: Saved = read_json(&root.join("state.json")).await?;
-    let catalogue = read_json(&root.join("catalogue.json")).await?;
+/// librqbit binds its DHT and listener to `[::]` unless told otherwise, which
+/// fails on a host with IPv6 turned off.
+fn ipv6_available() -> bool {
+    std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)).is_ok()
+}
+
+fn session_options(settings: &Settings, ipv6: bool) -> SessionOptions {
     let mut options = SessionOptions {
         persistence: None,
         peer_limit: Some(80),
-        ratelimits: limits(&saved.settings),
+        ratelimits: limits(settings),
+        ipv4_only: !ipv6,
         ..Default::default()
     };
     // No router/firewall changes. Keep every session file inside Brazier's data directory.
@@ -166,6 +165,18 @@ pub async fn client(data_dir: &Path) -> anyhow::Result<Arc<Client>> {
     if let Some(listen) = options.listen.as_mut() {
         listen.enable_upnp_port_forwarding = false;
     }
+    options
+}
+pub async fn client(data_dir: &Path) -> anyhow::Result<Arc<Client>> {
+    let mut clients = CLIENTS.get_or_init(Mutex::default).lock().await;
+    if let Some(client) = clients.get(data_dir) {
+        return Ok(client.clone());
+    }
+    let root = data_dir.join("pirateface");
+    tokio::fs::create_dir_all(&root).await?;
+    let saved: Saved = read_json(&root.join("state.json")).await?;
+    let catalogue = read_json(&root.join("catalogue.json")).await?;
+    let options = session_options(&saved.settings, ipv6_available());
     let session = Session::new_with_opts(root.join("data"), options).await?;
     let client = Arc::new(Client {
         root,
@@ -1678,6 +1689,19 @@ fn repo_path(name: &str, listing: &Listing) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The session Pirate Face really starts, with its DHT and listener, must
+    // come up on a host whatever its IPv6 support.
+    #[tokio::test]
+    async fn the_production_session_starts_with_or_without_ipv6() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = session_options(&Settings::default(), ipv6_available());
+        assert_eq!(options.ipv4_only, !ipv6_available());
+        let session = Session::new_with_opts(dir.path().join("data"), options)
+            .await
+            .unwrap();
+        session.stop().await;
+    }
 
     async fn test_client(data_dir: &Path) -> Arc<Client> {
         let root = data_dir.join("pirateface");
