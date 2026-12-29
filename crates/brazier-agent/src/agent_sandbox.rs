@@ -1353,20 +1353,21 @@ pub(crate) fn protected_git_metadata(workspace: &Path) -> Vec<(&'static str, boo
 fn git_metadata_binds(workspace: &Path) -> Vec<String> {
     let mut args = Vec::new();
     for (name, read_only) in protected_git_metadata(workspace) {
+        // The jailed side is always a Linux path, whatever this host is.
         let (host, jailed) = if name == ".git" {
             (
                 workspace.join(".git"),
-                PathBuf::from("/tmp/brazier-workspace/.git"),
+                "/tmp/brazier-workspace/.git".to_owned(),
             )
         } else {
             (
                 workspace.join(".git").join(name),
-                Path::new("/tmp/brazier-workspace/.git").join(name),
+                format!("/tmp/brazier-workspace/.git/{name}"),
             )
         };
         args.push(if read_only { "--ro-bind" } else { "--bind" }.into());
         args.push(host.display().to_string());
-        args.push(jailed.display().to_string());
+        args.push(jailed);
     }
     args
 }
