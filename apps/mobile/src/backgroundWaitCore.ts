@@ -99,17 +99,39 @@ export function createBackgroundWait(
   subscribeTap: TapSubscriber,
 ) {
   let enabled = true;
+  let permission: Promise<boolean | undefined> | undefined;
+  let onDenied: (() => void) | undefined;
 
   return {
-    setCompletionNotificationsEnabled(next: boolean): void {
+    setCompletionNotificationsEnabled(next: boolean, denied?: () => void): void {
+      if (next !== enabled) permission = undefined;
       enabled = next;
+      onDenied = denied;
     },
     isCompletionNotificationsEnabled(): boolean {
       return enabled;
     },
-    allowCompletionNotice(): void {
-      if (!enabled) return;
-      void getNative()?.prepare().catch(() => undefined);
+    allowCompletionNotice(): Promise<boolean | undefined> {
+      if (!enabled) return Promise.resolve(undefined);
+      if (permission) return permission;
+      const native = getNative();
+      if (!native) return Promise.resolve(undefined);
+      // Concurrent jobs share one prompt. A late result must not override
+      // a newer choice in Settings.
+      const check: Promise<boolean | undefined> = native.prepare().then(granted => {
+        if (permission !== check) return undefined;
+        if (!granted) {
+          enabled = false;
+          void native.cancelAll().catch(() => undefined);
+          onDenied?.();
+        }
+        return granted;
+      }, () => {
+        if (permission === check) permission = undefined;
+        return undefined;
+      });
+      permission = check;
+      return check;
     },
     noticeWhenDone(
       jobId: string,

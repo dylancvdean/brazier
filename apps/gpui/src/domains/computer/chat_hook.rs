@@ -132,6 +132,8 @@ pub(crate) struct AgentComputerConfig {
     pub heavy_enabled: Option<bool>,
     /// Explicit user override for Light mode. `None` defaults OFF.
     pub light_enabled: Option<bool>,
+    /// False until a target is selected here. Unmodified clients follow the host defaults.
+    pub targets_explicit: bool,
     /// Enabled subcategories from [`AGENT_TARGETS`]; never empty.
     pub targets: BTreeSet<String>,
 }
@@ -142,6 +144,7 @@ impl Default for AgentComputerConfig {
             without_asking: false,
             heavy_enabled: None,
             light_enabled: None,
+            targets_explicit: false,
             targets: DEFAULT_AGENT_TARGETS.into_iter().map(str::to_owned).collect(),
         }
     }
@@ -182,6 +185,7 @@ impl AgentComputerConfig {
         if !AGENT_TARGETS.contains(&target) {
             return (next, true);
         }
+        next.targets_explicit = true;
         if on {
             next.targets.insert(target.to_owned());
             (next, true)
@@ -236,6 +240,8 @@ impl AgentComputerConfig {
                         .map(str::to_owned)
                         .collect();
                     if !targets.is_empty() {
+                        config.targets_explicit = fields.get("targets_explicit").and_then(Value::as_bool)
+                            .unwrap_or(targets != config.targets);
                         config.targets = targets;
                     }
                 }
@@ -256,6 +262,7 @@ impl AgentComputerConfig {
                 "without_asking": self.without_asking,
                 "heavy_enabled": self.heavy_enabled,
                 "light_enabled": self.light_enabled,
+                "targets_explicit": self.targets_explicit,
                 "targets": self.ordered_targets(),
             }),
         )?;

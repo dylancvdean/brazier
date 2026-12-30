@@ -6,7 +6,7 @@
 //! Works identically on Linux, macOS, and Windows.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Mutex, OnceLock},
@@ -18,16 +18,20 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use brazier_protocol::computer_types::{
     ComputerAction, ComputerActionResult, ComputerActionStatus, ComputerViewport,
 };
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use tokio::{process::Command, time::sleep};
+use tokio::{
+    process::{Child, Command},
+    time::sleep,
+};
 
 use crate::computer_browser::ActionCancel;
 
-/// Emulators started by this Brazier daemon process; Brazier only shuts down
-/// emulators it owns unless the user explicitly asks to shut one down.
-fn booted_emulators() -> &'static Mutex<HashSet<String>> {
-    static BOOTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    BOOTED.get_or_init(|| Mutex::new(HashSet::new()))
+/// Retain the actual process while the daemon owns it. ADB can reassign a
+/// serial after an emulator exits, including to one started outside Brazier.
+fn booted_emulators() -> &'static Mutex<HashMap<String, Child>> {
+    static BOOTED: OnceLock<Mutex<HashMap<String, Child>>> = OnceLock::new();
+    BOOTED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -36,6 +40,9 @@ pub struct AndroidDevice {
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// An AVD can share its generic SDK model name with many other emulators.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avd_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub product: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,7 +53,9 @@ pub struct AndroidDevice {
 
 impl AndroidDevice {
     pub fn display_name(&self) -> String {
-        if let Some(model) = self.model.as_deref().filter(|m| !m.is_empty()) {
+        if let Some(avd) = self.avd_name.as_deref() {
+            format!("{avd} ({})", self.serial)
+        } else if let Some(model) = self.model.as_deref().filter(|m| !m.is_empty()) {
             format!("{} ({})", model.replace('_', " "), self.serial)
         } else {
             self.serial.clone()
@@ -65,6 +74,8 @@ pub struct AndroidSetupStatus {
     pub avds: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requirement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emulator_hint: Option<String>,
     pub env: &'static str,
 }
 
@@ -197,6 +208,7 @@ pub fn parse_adb_devices(stdout: &str) -> Vec<AndroidDevice> {
             serial: serial.to_owned(),
             state: state.to_owned(),
             model,
+            avd_name: None,
             product,
             device,
         });
@@ -242,13 +254,26 @@ pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 async fn run_command(program: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
     let mut cmd = Command::new(program);
     cmd.args(args)
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let output = tokio::time::timeout(timeout, cmd.output())
         .await
-        .with_context(|| format!("timed out running {}", program.display()))?
+        .with_context(|| match args.get(2) {
+            Some(&"shell") => {
+                "Android did not confirm the input in time. Check the screen before trying again."
+                    .to_owned()
+            }
+            Some(&"exec-out") => "Android timed out capturing the screen.".to_owned(),
+            _ => format!("timed out running {}", program.display()),
+        })?
         .with_context(|| format!("failed to run {}", program.display()))?;
+    if matches!(args.get(2..4), Some(["shell", "am" | "monkey"]))
+        && let Some(error) = launch_error(&output.stderr).or_else(|| launch_error(&output.stdout))
+    {
+        bail!("Android could not open this app or URL. {error}");
+    }
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -277,48 +302,65 @@ pub async fn discover() -> AndroidSetupStatus {
                 "Android devices require Android Platform Tools (`adb`). Install Android Studio or platform-tools and ensure `adb` is on PATH or set BRAZIER_ADB_PATH."
                     .to_owned(),
             ),
+            emulator_hint: None,
             env: "BRAZIER_ADB_PATH",
         };
     };
 
-    let devices = match run_command(&adb_path, &["devices", "-l"], Duration::from_secs(5)).await {
-        Ok(stdout) => parse_adb_devices(&String::from_utf8_lossy(&stdout)),
-        Err(_) => Vec::new(),
-    };
-    let avds = match &emulator {
-        Some(emu_path) => {
-            match run_command(emu_path, &["-list-avds"], Duration::from_secs(5)).await {
-                Ok(stdout) => parse_avd_list(&String::from_utf8_lossy(&stdout)),
-                Err(_) => Vec::new(),
-            }
-        }
-        None => Vec::new(),
-    };
-
+    let (devices, avds) = tokio::join!(named_devices(&adb_path), async {
+        let path = emulator.as_deref().context(
+            "To boot a virtual device, install Android Emulator on the host or set BRAZIER_ANDROID_EMULATOR_PATH.",
+        )?;
+        list_avds(path).await
+    });
     AndroidSetupStatus {
-        available: true,
+        available: devices.is_ok(),
         adb_path: Some(adb_path.display().to_string()),
         emulator_path: emulator.map(|p| p.display().to_string()),
-        devices,
-        avds,
-        requirement: None,
+        requirement: devices
+            .as_ref()
+            .err()
+            .map(|e| format!("Could not list Android devices on the host. {e:#}")),
+        emulator_hint: avds.as_ref().err().map(|e| format!("{e:#}")),
+        devices: devices.unwrap_or_default(),
+        avds: avds.unwrap_or_default(),
         env: "BRAZIER_ADB_PATH",
     }
 }
 
+async fn list_avds(emulator: &Path) -> Result<Vec<String>> {
+    let out = run_command(emulator, &["-list-avds"], Duration::from_secs(8)).await?;
+    Ok(parse_avd_list(&String::from_utf8_lossy(&out)))
+}
+
+async fn connected_devices(adb: &Path) -> Result<Vec<AndroidDevice>> {
+    let out = run_command(adb, &["devices", "-l"], Duration::from_secs(5)).await?;
+    Ok(parse_adb_devices(&String::from_utf8_lossy(&out)))
+}
+
+async fn named_devices(adb: &Path) -> Result<Vec<AndroidDevice>> {
+    let mut devices = connected_devices(adb).await?;
+    let online = devices.iter_mut().filter(|d| d.is_emulator && d.online);
+    futures::stream::iter(online)
+        .for_each_concurrent(4, |device| async move {
+            device.avd_name = running_avd(adb, &device.serial).await;
+        })
+        .await;
+    Ok(devices)
+}
+
 pub async fn resolve_device(requested: Option<&str>) -> Result<AndroidDevice> {
-    let status = discover().await;
-    if !status.available {
-        bail!(
-            "{}",
-            status
-                .requirement
-                .unwrap_or_else(|| "Android `adb` was not found on this host.".to_owned())
-        );
+    let adb = find_adb().context("Android Platform Tools (adb) not found on the host. Install platform-tools or set BRAZIER_ADB_PATH.")?;
+    let mut device = select_device(connected_devices(&adb).await?, requested)?;
+    if device.is_emulator {
+        device.avd_name = running_avd(&adb, &device.serial).await;
     }
+    Ok(device)
+}
+
+fn select_device(devices: Vec<AndroidDevice>, requested: Option<&str>) -> Result<AndroidDevice> {
     if let Some(serial) = requested.map(str::trim).filter(|s| !s.is_empty()) {
-        let device = status
-            .devices
+        let device = devices
             .into_iter()
             .find(|d| d.serial == serial)
             .with_context(|| format!("Android device `{serial}` is not connected."))?;
@@ -330,13 +372,33 @@ pub async fn resolve_device(requested: Option<&str>) -> Result<AndroidDevice> {
         );
         return Ok(device);
     }
-    status
-        .devices
-        .into_iter()
-        .find(|d| d.online)
-        .context(
-            "No online Android device or emulator found. Connect a device with USB debugging enabled or boot an Android Virtual Device.",
-        )
+    let mut online = devices.into_iter().filter(|d| d.online);
+    let device = online.next().context(
+        "No online Android device or emulator found. Connect a device with USB debugging enabled or boot an Android Virtual Device.",
+    )?;
+    ensure!(
+        online.next().is_none(),
+        "Multiple Android devices are online. Use list_devices and specify the ADB serial as device_id."
+    );
+    Ok(device)
+}
+
+async fn running_avd(adb: &Path, serial: &str) -> Option<String> {
+    // The emulator console prints the AVD name, then OK. Do not claim a
+    // different emulator just because it came online during this boot.
+    let bytes = run_command(
+        adb,
+        &["-s", serial, "emu", "avd", "name"],
+        Duration::from_secs(4),
+    )
+    .await
+    .ok()?;
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != "OK" && !name.starts_with("KO:"))
+        .map(str::to_owned)
 }
 
 pub async fn boot_avd(avd_name: &str, headless: bool) -> Result<AndroidDevice> {
@@ -347,25 +409,37 @@ pub async fn boot_avd(avd_name: &str, headless: bool) -> Result<AndroidDevice> {
         "Android SDK `emulator` binary not found. Install the Android Emulator package.",
     )?;
 
-    let avds = parse_avd_list(&String::from_utf8_lossy(
-        &run_command(&emu_path, &["-list-avds"], Duration::from_secs(10)).await?,
-    ));
+    boot_with_tools(avd, headless, &adb_path, &emu_path).await
+}
+
+async fn boot_with_tools(
+    avd: &str,
+    headless: bool,
+    adb_path: &Path,
+    emu_path: &Path,
+) -> Result<AndroidDevice> {
+    let avds = list_avds(emu_path).await?;
     ensure!(
         avds.iter().any(|name| name == avd),
         "Unknown Android Virtual Device `{avd}`."
     );
 
-    let before_serials: HashSet<String> = parse_adb_devices(&String::from_utf8_lossy(
-        &run_command(&adb_path, &["devices", "-l"], Duration::from_secs(5))
-            .await
-            .unwrap_or_default(),
-    ))
-    .into_iter()
-    .map(|d| d.serial)
-    .collect();
+    let before = named_devices(adb_path).await?;
+    for device in &before {
+        if device.avd_name.as_deref() == Some(avd) {
+            bail!(
+                "Android emulator `{avd}` is already running. Connect using device_id `{}`.",
+                device.serial
+            );
+        }
+    }
+    let before_serials: HashSet<_> = before.into_iter().map(|d| d.serial).collect();
 
-    let mut cmd = Command::new(&emu_path);
-    cmd.arg("-avd").arg(avd).arg("-no-boot-anim");
+    let mut cmd = Command::new(emu_path);
+    cmd.kill_on_drop(true)
+        .arg("-avd")
+        .arg(avd)
+        .arg("-no-boot-anim");
     if headless {
         cmd.arg("-no-window").arg("-no-audio");
     }
@@ -376,50 +450,43 @@ pub async fn boot_avd(avd_name: &str, headless: bool) -> Result<AndroidDevice> {
         .spawn()
         .with_context(|| format!("failed to launch Android emulator for AVD `{avd}`"))?;
 
-    // Wait up to 90 seconds for the new emulator serial to appear and finish booting.
-    for _ in 0..90 {
-        if let Ok(Some(exit)) = child.try_wait() {
-            bail!("Android emulator `{avd}` exited early with status {exit}");
-        }
-        sleep(Duration::from_secs(1)).await;
-        let Ok(out) = run_command(&adb_path, &["devices", "-l"], Duration::from_secs(4)).await
-        else {
-            continue;
-        };
-        let devices = parse_adb_devices(&String::from_utf8_lossy(&out));
-        let candidate = devices
-            .into_iter()
-            .find(|d| d.is_emulator && d.online && !before_serials.contains(&d.serial));
-        if let Some(device) = candidate {
-            let boot = run_command(
-                &adb_path,
-                &[
-                    "-s",
-                    &device.serial,
-                    "shell",
-                    "getprop",
-                    "sys.boot_completed",
-                ],
-                Duration::from_secs(4),
-            )
-            .await
-            .ok()
-            .map(|b| String::from_utf8_lossy(&b).trim().to_owned());
-            if boot.as_deref() == Some("1") {
-                if let Ok(mut set) = booted_emulators().lock() {
-                    set.insert(device.serial.clone());
+    // Include time spent in adb in the deadline. Cancelling a boot or
+    // timing out drops only the child we launched, never an existing device.
+    let device = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            if let Some(exit) = child.try_wait()? {
+                bail!("Android emulator `{avd}` exited early with status {exit}. Check the host's system image and hardware acceleration.");
+            }
+            sleep(Duration::from_secs(1)).await;
+            let Ok(devices) = connected_devices(adb_path).await else { continue };
+            for mut device in devices.into_iter().filter(|d| d.is_emulator && d.online && !before_serials.contains(&d.serial)) {
+                if running_avd(adb_path, &device.serial).await.as_deref() != Some(avd) {
+                    continue;
                 }
-                return Ok(device);
+                let boot = run_command(
+                    adb_path,
+                    &["-s", &device.serial, "shell", "getprop", "sys.boot_completed"],
+                    Duration::from_secs(4),
+                ).await;
+                if boot.is_ok_and(|bytes| String::from_utf8_lossy(&bytes).trim() == "1") {
+                    device.avd_name = Some(avd.to_owned());
+                    return Ok(device);
+                }
             }
         }
-    }
-    bail!("Timed out waiting for Android emulator `{avd}` to finish booting.")
+    }).await.with_context(|| format!("Timed out waiting for Android emulator `{avd}` to finish booting."))??;
+    let mut children = booted_emulators().lock().unwrap_or_else(|e| e.into_inner());
+    children.retain(|_, child| matches!(child.try_wait(), Ok(None)));
+    children.insert(device.serial.clone(), child);
+    Ok(device)
 }
 
 pub async fn shutdown_emulator(serial: &str) -> Result<()> {
     let serial = serial.trim();
     ensure!(
-        serial.starts_with("emulator-"),
+        serial
+            .strip_prefix("emulator-")
+            .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())),
         "Only Android emulators (`emulator-*`) can be shut down remotely."
     );
     let adb_path = find_adb().context("Android `adb` not found on this computer.")?;
@@ -429,20 +496,27 @@ pub async fn shutdown_emulator(serial: &str) -> Result<()> {
         Duration::from_secs(10),
     )
     .await?;
-    if let Ok(mut set) = booted_emulators().lock() {
-        set.remove(serial);
+    let child = booted_emulators()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(serial);
+    if let Some(mut child) = child {
+        // Give the emulator a chance to flush its snapshot before cleanup.
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
     }
     Ok(())
 }
 
 pub async fn shutdown_owned_emulators() {
-    let serials: Vec<String> = booted_emulators()
-        .lock()
-        .map(|mut set| set.drain().collect())
-        .unwrap_or_default();
-    for serial in serials {
-        let _ = shutdown_emulator(&serial).await;
-    }
+    let children =
+        std::mem::take(&mut *booted_emulators().lock().unwrap_or_else(|e| e.into_inner()));
+    futures::future::join_all(children.into_iter().map(|(serial, mut child)| async move {
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = shutdown_emulator(&serial).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+        }
+    }))
+    .await;
 }
 
 pub async fn capture_png(serial: &str) -> Result<(Vec<u8>, ComputerViewport)> {
@@ -552,6 +626,47 @@ pub fn escape_adb_input_text(segment: &str) -> String {
     out
 }
 
+/// Keep Android's "%s" substitution for spaces from changing a literal "%s".
+/// Each command gets a bounded segment, split on real keyboard events and
+/// immediately before a literal 's' or space that follows '%'.
+fn next_input(text: &str) -> (&'static str, String, &str) {
+    if let Some(rest) = text
+        .strip_prefix("\r\n")
+        .or_else(|| text.strip_prefix(['\n', '\r']))
+    {
+        return ("keyevent", "KEYCODE_ENTER".into(), rest);
+    }
+    if let Some(rest) = text.strip_prefix('\t') {
+        return ("keyevent", "KEYCODE_TAB".into(), rest);
+    }
+    let mut end = 0;
+    for (start, ch) in text.char_indices().take(40) {
+        if matches!(ch, '\r' | '\n' | '\t')
+            || (matches!(ch, 's' | ' ') && text[..start].ends_with('%'))
+        {
+            break;
+        }
+        end = start + ch.len_utf8();
+    }
+    ("text", escape_adb_input_text(&text[..end]), &text[end..])
+}
+
+/// Android's activity manager can report a missing activity on stderr
+/// while returning a successful exit code to adb.
+fn launch_error(output: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(output)
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            line.starts_with("Error:")
+                || line.starts_with("Error type ")
+                || line.starts_with("Exception occurred while executing")
+                || line.starts_with("** No activities found")
+                || line.starts_with("** Error:")
+        })
+        .map(str::to_owned)
+}
+
 /// Compute swipe start/end pixel endpoints for a scroll delta anchored at (x, y).
 pub fn scroll_swipe_endpoints(
     x: f64,
@@ -596,6 +711,10 @@ async fn cancellable_wait(ms: u64, cancel: Option<&ActionCancel>) -> Result<()> 
     Ok(())
 }
 
+// On a cold AVD, input can wait several seconds for the launcher and
+// input service even after sys.boot_completed. Never retry these commands.
+const INPUT_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub async fn execute_android_action(
     serial: &str,
     action: &ComputerAction,
@@ -623,7 +742,7 @@ pub async fn execute_android_action(
                     &xs.to_string(),
                     &ys.to_string(),
                 ],
-                Duration::from_secs(8),
+                INPUT_TIMEOUT,
             )
             .await?;
         }
@@ -636,7 +755,7 @@ pub async fn execute_android_action(
                 &[
                     "-s", serial, "shell", "input", "swipe", &xs, &ys, &xs, &ys, "650",
                 ],
-                Duration::from_secs(8),
+                INPUT_TIMEOUT,
             )
             .await?;
         }
@@ -650,7 +769,7 @@ pub async fn execute_android_action(
                 run_command(
                     &adb,
                     &["-s", serial, "shell", "input", "tap", &xs, &ys],
-                    Duration::from_secs(8),
+                    INPUT_TIMEOUT,
                 )
                 .await?;
             }
@@ -665,7 +784,7 @@ pub async fn execute_android_action(
                 run_command(
                     &adb,
                     &["-s", serial, "shell", "input", "tap", &xs, &ys],
-                    Duration::from_secs(8),
+                    INPUT_TIMEOUT,
                 )
                 .await?;
             }
@@ -688,7 +807,7 @@ pub async fn execute_android_action(
                 &[
                     "-s", serial, "shell", "input", "swipe", &sx, &sy, &ex, &ey, "350",
                 ],
-                Duration::from_secs(8),
+                INPUT_TIMEOUT,
             )
             .await?;
         }
@@ -708,40 +827,35 @@ pub async fn execute_android_action(
                 &[
                     "-s", serial, "shell", "input", "swipe", &sx, &sy, &ex, &ey, "280",
                 ],
-                Duration::from_secs(8),
+                INPUT_TIMEOUT,
             )
             .await?;
         }
         ComputerAction::Type { text } => {
-            for (line_idx, line) in text.split('\n').enumerate() {
+            ensure!(
+                !text
+                    .chars()
+                    .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')),
+                "Android cannot type this control character."
+            );
+            let mut remaining = text.as_str();
+            while !remaining.is_empty() {
                 if cancel.is_some_and(|c| c.is_cancelled()) {
                     bail!("Computer Use was stopped.");
                 }
-                if line_idx > 0 {
-                    run_command(
-                        &adb,
-                        &["-s", serial, "shell", "input", "keyevent", "KEYCODE_ENTER"],
-                        Duration::from_secs(8),
-                    )
-                    .await?;
-                }
-                let chars: Vec<char> = line.chars().collect();
-                for chunk in chars.chunks(40) {
-                    let piece: String = chunk.iter().collect();
-                    let escaped = escape_adb_input_text(&piece);
-                    if !escaped.is_empty() {
-                        run_command(
-                            &adb,
-                            &["-s", serial, "shell", "input", "text", &escaped],
-                            Duration::from_secs(8),
-                        )
-                        .await?;
-                    }
-                }
+                let (kind, arg, rest) = next_input(remaining);
+                run_command(
+                    &adb,
+                    &["-s", serial, "shell", "input", kind, &arg],
+                    INPUT_TIMEOUT,
+                )
+                .await?;
+                remaining = rest;
             }
         }
         ComputerAction::Keypress { keys } => {
-            let primary = keys.last().map(String::as_str).unwrap_or_default();
+            ensure!(keys.len() == 1, "Android accepts one key at a time.");
+            let primary = &keys[0];
             let code = if let Some(mapped) = android_keycode(primary) {
                 mapped.to_owned()
             } else if primary.trim().to_ascii_uppercase().starts_with("KEYCODE_")
@@ -757,7 +871,7 @@ pub async fn execute_android_action(
             run_command(
                 &adb,
                 &["-s", serial, "shell", "input", "keyevent", &code],
-                Duration::from_secs(8),
+                INPUT_TIMEOUT,
             )
             .await?;
         }
@@ -765,7 +879,7 @@ pub async fn execute_android_action(
             run_command(
                 &adb,
                 &["-s", serial, "shell", "input", "keyevent", "KEYCODE_BACK"],
-                Duration::from_secs(8),
+                INPUT_TIMEOUT,
             )
             .await?;
         }
@@ -793,7 +907,7 @@ pub async fn execute_android_action(
                     "-d",
                     &quoted,
                 ],
-                Duration::from_secs(10),
+                INPUT_TIMEOUT,
             )
             .await?;
         }
@@ -807,11 +921,21 @@ pub async fn execute_android_action(
                             || matches!(c, '.' | '_' | '-' | '/' | '$')),
                 "Enter an Android package name (e.g. com.android.settings) or package/activity."
             );
+            ensure!(
+                target.as_bytes()[0].is_ascii_alphanumeric()
+                    && target
+                        .split('/')
+                        .next()
+                        .is_some_and(|name| !name.contains('$')),
+                "Enter an Android package name or package/activity."
+            );
             if target.contains('/') {
+                // Preserve nested activity names containing a literal '$'.
+                let component = format!("'{target}'");
                 run_command(
                     &adb,
-                    &["-s", serial, "shell", "am", "start", "-n", target],
-                    Duration::from_secs(10),
+                    &["-s", serial, "shell", "am", "start", "-n", &component],
+                    INPUT_TIMEOUT,
                 )
                 .await?;
             } else {
@@ -828,7 +952,7 @@ pub async fn execute_android_action(
                         "android.intent.category.LAUNCHER",
                         "1",
                     ],
-                    Duration::from_secs(10),
+                    INPUT_TIMEOUT,
                 )
                 .await?;
             }
@@ -843,15 +967,34 @@ pub async fn execute_android_action(
     if should_settle {
         cancellable_wait(settle_delay_ms, cancel).await?;
     }
-    let (png, actual_viewport) = capture_png(serial).await?;
+    mobile_action_result("Android", serial, action, capture_png(serial).await)
+}
+
+/// A missing post-action image must never prompt the user or the agent to
+/// replay input. Only the image can be fetched again without side effects.
+pub(crate) fn mobile_action_result(
+    platform: &str,
+    device: &str,
+    action: &ComputerAction,
+    capture: Result<(Vec<u8>, ComputerViewport)>,
+) -> Result<ComputerActionResult> {
+    let mut message = format!("{platform} ({device}): {}", action.kind());
+    let (screenshot_base64, viewport) = match capture {
+        Ok((png, viewport)) => (Some(STANDARD.encode(png)), Some(viewport)),
+        Err(error) if matches!(action, ComputerAction::Screenshot) => return Err(error),
+        Err(error) => {
+            message.push_str(&format!(" completed. Screen capture failed ({error}). Refresh the screen before sending more input."));
+            (None, None)
+        }
+    };
     Ok(ComputerActionResult {
         status: ComputerActionStatus::Ok,
-        message: Some(format!("Android ({serial}): {}", action.kind())),
-        screenshot_base64: Some(STANDARD.encode(&png)),
-        mime_type: Some("image/png".to_owned()),
-        viewport: Some(actual_viewport),
+        message: Some(message),
+        mime_type: screenshot_base64.as_ref().map(|_| "image/png".to_owned()),
+        screenshot_base64,
+        viewport,
         url: None,
-        title: Some(serial.to_owned()),
+        title: Some(device.to_owned()),
         needs_approval: false,
         approval_id: None,
         execution_location: None,
@@ -862,6 +1005,22 @@ pub async fn execute_android_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_capture_does_not_turn_completed_input_into_a_failed_action() {
+        let capture = || Err(anyhow::anyhow!("display unavailable"));
+        let result =
+            mobile_action_result("Android", "device", &ComputerAction::HistoryBack, capture())
+                .unwrap();
+        assert_eq!(result.status, ComputerActionStatus::Ok);
+        assert!(result.message.unwrap().contains("Screen capture failed"));
+        assert!(result.screenshot_base64.is_none());
+        assert!(result.viewport.is_none());
+        assert!(
+            mobile_action_result("Android", "device", &ComputerAction::Screenshot, capture())
+                .is_err()
+        );
+    }
 
     #[test]
     fn parses_adb_devices_list_with_emulators_and_usb_devices() {
@@ -891,6 +1050,96 @@ R5CT123456A            unauthorized usb:1-2 transport_id:2
     }
 
     #[test]
+    fn an_ambiguous_default_never_picks_a_connected_phone() {
+        let devices = parse_adb_devices("USB device\nemulator-5556 device\nlocked unauthorized");
+        assert!(
+            select_device(devices.clone(), None)
+                .unwrap_err()
+                .to_string()
+                .contains("device_id")
+        );
+        assert!(select_device(devices.clone(), Some("locked")).is_err());
+        assert!(select_device(devices.clone(), Some("missing")).is_err());
+        assert_eq!(
+            select_device(devices, Some("emulator-5556"))
+                .unwrap()
+                .serial,
+            "emulator-5556"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_concurrent_boot_cannot_claim_an_unrelated_emulator() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = |file: &str, source: &str| {
+            let path = temp.path().join(file);
+            crate::write_test_driver(&path, &format!("cd \"$(dirname \"$0\")\"\n{source}"))
+                .unwrap();
+            path
+        };
+        let adb = script(
+            "adb",
+            r#"
+            case "$*" in
+            "devices -l")
+                echo "USB device"
+                if test -f started; then
+                    echo "emulator-5554 device"
+                    echo "emulator-5556 device"
+                fi ;;
+            "-s emulator-5554 emu avd name") echo Other ;;
+            "-s emulator-5556 emu avd name") echo Pixel; echo OK ;;
+            *sys.boot_completed) echo 1 ;;
+            *) exit 1 ;;
+            esac
+        "#,
+        );
+        let emulator = script(
+            "emulator",
+            r#"
+            if test "$1" = -list-avds; then echo Pixel; exit 0; fi
+            test "$*" = "-avd Pixel -no-boot-anim -no-window -no-audio" || exit 1
+            touch started
+            exec sleep 20
+        "#,
+        );
+        let dev = tokio::time::timeout(
+            Duration::from_secs(6),
+            boot_with_tools("Pixel", true, &adb, &emulator),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(dev.serial, "emulator-5556");
+        assert_eq!(dev.display_name(), "Pixel (emulator-5556)");
+        let devices = named_devices(&adb).await.unwrap();
+        assert_eq!(
+            devices
+                .iter()
+                .find(|d| d.serial == "emulator-5554")
+                .unwrap()
+                .avd_name
+                .as_deref(),
+            Some("Other")
+        );
+        assert!(
+            devices
+                .iter()
+                .find(|d| d.serial == "USB")
+                .unwrap()
+                .avd_name
+                .is_none()
+        );
+        let mut child = booted_emulators()
+            .lock()
+            .unwrap()
+            .remove(&dev.serial)
+            .unwrap();
+        child.kill().await.unwrap();
+    }
+
+    #[test]
     fn parses_avd_names_ignoring_emulator_log_lines() {
         let sample = "\
 INFO    | Storing crashdata in: /tmp/android
@@ -913,6 +1162,40 @@ WARNING | Deprecated flag
         fake_png.extend_from_slice(&2400u32.to_be_bytes());
         assert_eq!(png_dimensions(&fake_png), Some((1080, 2400)));
         assert_eq!(png_dimensions(b"not a png"), None);
+    }
+
+    #[test]
+    fn preserves_literal_percent_sequences_and_multiline_input() {
+        let mut rest = "write %s at 80% \r\n\tthen 再";
+        let mut steps = Vec::new();
+        while !rest.is_empty() {
+            let (kind, arg, next) = next_input(rest);
+            assert!(next.len() < rest.len());
+            steps.push((kind, arg));
+            rest = next;
+        }
+        assert_eq!(
+            steps,
+            vec![
+                ("text", "write%s%".into()),
+                ("text", "s%sat%s80%".into()),
+                ("text", "%s".into()),
+                ("keyevent", "KEYCODE_ENTER".into()),
+                ("keyevent", "KEYCODE_TAB".into()),
+                ("text", "then%s再".into())
+            ]
+        );
+        assert_eq!(next_input(&"❤".repeat(41)).2, "❤");
+    }
+
+    #[test]
+    fn detects_android_launch_errors_even_on_successful_adb_exit() {
+        assert!(
+            launch_error(b"Starting: Intent { cmp=com.example/.Main }\nError type 3\n").is_some()
+        );
+        assert!(launch_error(b"Error: Activity not started, unable to resolve Intent").is_some());
+        assert!(launch_error(b"** No activities found to run, monkey aborted.").is_some());
+        assert!(launch_error(b"Warning: Activity not started, intent has been delivered to currently running top-most instance.").is_none());
     }
 
     #[test]

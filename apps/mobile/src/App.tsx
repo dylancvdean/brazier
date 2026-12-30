@@ -5,10 +5,10 @@ import { fetch } from 'expo/fetch';
 import { Agent, AgentUnavailable } from './Agent.tsx';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { withReconnect } from './reconnect.ts';
-import { Alert, Appearance, AppState, BackHandler, Image, Pressable, ScrollView, Share, Text, useColorScheme, View } from 'react-native';
+import { Alert, Appearance, AppState, BackHandler, Image, Linking, Pressable, ScrollView, Share, Text, useColorScheme, View } from 'react-native';
 import { daemonClient, DaemonError, UnreachableError, type AutomationsOverview, type Credential, type Host } from './api.ts';
 import {
-  cancelAllCompletionNotices, consumePendingNotificationTap, onNotificationTap,
+  allowCompletionNotice, cancelAllCompletionNotices, consumePendingNotificationTap, onNotificationTap,
   setCompletionNotificationsEnabled, type NotificationTarget,
 } from './backgroundWait.ts';
 import { notificationDestination, type NotificationScreen } from './backgroundWaitCore.ts';
@@ -18,7 +18,7 @@ import { Generate } from './Generate.tsx';
 import { Zots } from './Zots.tsx';
 import { HostModels } from './HostModels.tsx';
 import { HostSwitch } from './HostSwitch.tsx';
-import { defaultPreferences, DEVICE_ID, hostId, followHostName, identifyHost, renameHost, unnameHost, userKey, selectHost, type Preferences } from './hosts.ts';
+import { conflictingTrust, defaultPreferences, DEVICE_ID, hostId, followHostName, identifyHost, renameHost, unnameHost, userKey, selectHost, type Preferences } from './hosts.ts';
 import { WEB_TOOLS } from './local/agent.ts';
 import { agentBackend, deviceBackend, deviceEngine, deviceGenerator, interruptedLoadReport, setToolRoundLimit } from './local/device.ts';
 import { Knowledge } from './Knowledge.tsx';
@@ -38,7 +38,7 @@ import { pinCertificate } from './tlsPinning';
 import type { Mode, Navigation } from './WorkspaceDrawer.tsx';
 import { Glyph, Action, Busy, ErrorText, errorText, KeyboardScreen, Screen, useStyles } from './ui.tsx';
 
-type Access = { message: string; pairAgain: boolean };
+type Access = { message: string; pairAgain: boolean; revoked?: boolean };
 
 /** How long after a failed round of attempts an unreachable host is tried again while the app is open. */
 const RETRY_UNREACHABLE_MS = 5_000;
@@ -51,9 +51,6 @@ export function App() {
     Appearance.setColorScheme(preferences.theme === 'system' ? null : preferences.theme);
   }, [preferences.theme]);
   useEffect(() => { setToolRoundLimit(preferences.toolRounds ?? null); }, [preferences.toolRounds]);
-  useEffect(() => {
-    setCompletionNotificationsEnabled(preferences.completionNotificationsEnabled !== false);
-  }, [preferences.completionNotificationsEnabled]);
   // A model load that closed the app last time left a note; offer it once as a report.
   useEffect(() => {
     void interruptedLoadReport().then((report) => {
@@ -83,6 +80,10 @@ function Shell({ preferences, onPreferences }: {
 }) {
   const styles = useStyles();
   const palette = useTheme();
+  useEffect(() => {
+    setCompletionNotificationsEnabled(preferences.completionNotificationsEnabled !== false,
+      () => onPreferences({ completionNotificationsEnabled: false }));
+  }, [preferences.completionNotificationsEnabled, onPreferences]);
   const [saved, setSaved] = useState<SavedHosts>({ index: emptyIndex, credentials: {} });
   const [starting, setStarting] = useState(true);
   const [view, setView] = useState<AppView>('chat');
@@ -112,6 +113,7 @@ function Shell({ preferences, onPreferences }: {
   const activeId = saved.index.active;
   const onDevice = activeId === DEVICE_ID;
   const credential: Credential | null = activeId ? saved.credentials[activeId] ?? null : null;
+  const trustConflict = !!credential && conflictingTrust(credential, saved.credentials);
   const hostBackend = useMemo(() => credential ? daemonClient(fetch, credential) : null, [credential]);
   const generator = useMemo(() => credential ? hostGenerator(credential) : null, [credential]);
   const [modelsRevision, setModelsRevision] = useState(0);
@@ -127,7 +129,7 @@ function Shell({ preferences, onPreferences }: {
     if (!onDevice && !starting) void deviceEngine.unload().catch(() => undefined);
   }, [onDevice, starting]);
 
-  const readyHost = credential && verified?.credential === credential ? verified.host : null;
+  const readyHost = !trustConflict && credential && verified?.credential === credential ? verified.host : null;
   const hostReady = !!(readyHost && hostBackend);
   const identity = readyHost?.user ?? saved.index.hosts.find(({ id }) => id === activeId)?.user;
   const account = credential ? hostId(credential) + userKey(identity) : activeId ?? '';
@@ -326,6 +328,7 @@ function Shell({ preferences, onPreferences }: {
     let active = true;
     void loadHosts().then(async (loaded) => {
       await Promise.all(Object.values(loaded.credentials)
+        .filter(stored => !conflictingTrust(stored, loaded.credentials))
         .map((stored) => pinCertificate(stored.origin, stored.certificateSha256)));
       if (active) setSaved(loaded);
     }).catch(() => {
@@ -342,7 +345,7 @@ function Shell({ preferences, onPreferences }: {
     // The owner can change what this phone's user may do while the app is open; ask the host again.
     if (error instanceof DaemonError && error.status === 403) { setRevision((value) => value + 1); return; }
     const pairAgain = error instanceof DaemonError && [401, 409].includes(error.status ?? 0);
-    setAccess({ message: errorText(error), pairAgain });
+    setAccess({ message: errorText(error), pairAgain, revoked: error instanceof DaemonError && error.status === 401 });
     // A host that cannot be reached for now keeps its screens: a draft, an open conversation or a running
     // task must not be lost to a change of network.
     if (pairAgain) setVerified(null);
@@ -351,6 +354,10 @@ function Shell({ preferences, onPreferences }: {
   useEffect(() => {
     setAccess(null);
     if (!credential) return;
+    if (trustConflict) {
+      setAccess({ message: 'Saved hosts at this address have different certificates. Check with the owner, then remove the old entry in Hosts and settings.', pairAgain: false });
+      return;
+    }
     let active = true;
     let retry: ReturnType<typeof setTimeout> | undefined;
     let checking = false;
@@ -360,6 +367,9 @@ function Shell({ preferences, onPreferences }: {
       if (checking) { again = true; return; }
       checking = true;
       try {
+        // Only confirmed, saved credentials can update the shared network client.
+        await pinCertificate(credential.origin, credential.certificateSha256);
+        if (!active) return;
         // The first request after returning to the foreground often fails before the network is back.
         const result = await withReconnect({
           attempt: async () => {
@@ -419,7 +429,7 @@ function Shell({ preferences, onPreferences }: {
     void verify();
     const listener = AppState.addEventListener('change', (state) => { if (state === 'active') void verify(); });
     return () => { active = false; clearTimeout(retry); listener.remove(); };
-  }, [credential, revision]);
+  }, [credential, revision, trustConflict]);
 
   // Android's back button and gesture follow the on-screen back buttons instead of closing the app.
   const agentShown = agent === 'shown';
@@ -461,7 +471,7 @@ function Shell({ preferences, onPreferences }: {
   const first = !credential && !onDevice;
   const pairing = view === 'pairing' || first
     ? <KeyboardScreen onEdgeSwipe={first ? undefined : () => setView('settings')}>
-      <Pairing header={first || storageError ? <>
+      <Pairing saved={saved.credentials} header={first || storageError ? <>
         {first ? <View style={{ alignItems: 'center', gap: 4, paddingTop: 36, paddingBottom: 22 }}>
           <Image accessible={false} source={require('../../../assets/brazier-icon.png')} style={{ width: 84, height: 84, borderRadius: 21, marginBottom: 12 }} />
           <Text accessibilityRole="header" style={[styles.brand, { fontSize: 32 }]}>Brazier</Text>
@@ -494,7 +504,19 @@ function Shell({ preferences, onPreferences }: {
       completionNotifications={preferences.completionNotificationsEnabled !== false}
       onCompletionNotifications={(completionNotificationsEnabled) => {
         onPreferences({ completionNotificationsEnabled });
-        if (!completionNotificationsEnabled) cancelAllCompletionNotices();
+        setCompletionNotificationsEnabled(completionNotificationsEnabled,
+          () => onPreferences({ completionNotificationsEnabled: false }));
+        if (!completionNotificationsEnabled) {
+          cancelAllCompletionNotices();
+          return;
+        }
+        void allowCompletionNotice().then(granted => {
+          if (granted === false) Alert.alert('Completion alerts are off',
+            'Allow notifications for Brazier in your device settings, then turn on Completion alerts here.', [
+              { text: 'Cancel', style: 'cancel' },
+              { text: 'Open settings', onPress: () => void Linking.openSettings().catch(() => undefined) },
+            ]);
+        });
       }}
       onSelect={(id) => { void applyIndex(selectHost(saved.index, id)); setView('chat'); }}
       onRename={(id, next) => void applyIndex(next.trim() ? renameHost(saved.index, id, next) : unnameHost(saved.index, id))}
@@ -590,7 +612,7 @@ function Shell({ preferences, onPreferences }: {
     return <ScrollView contentContainerStyle={[styles.panel, styles.accessPanel]}>
       <Text accessibilityRole="header" style={styles.brand}>
         {access.pairAgain ? `Pair with ${name} again` : `Can’t reach ${name}`}</Text>
-      <Text accessibilityRole="alert" style={styles.body}>{access.pairAgain && identity?.role === 'member'
+      <Text accessibilityRole="alert" style={styles.body}>{access.revoked && identity?.role === 'member'
         ? `This phone no longer has access to ${name} as ${identity.name}. The host’s owner removed this device or ${identity.name}’s account. Ask them for a new invitation, then pair again.`
         : access.message}</Text>
       {storageError ? <ErrorText message={storageError} /> : null}

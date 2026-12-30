@@ -113,7 +113,7 @@ export function Settings({
       </Group>
 
       <Group title="This phone">
-        <Row icon={Bell} title="Completion alerts" detail="When a reply, generation or Zot turn finishes in the background"
+        <Row icon={Bell} title="Completion alerts" detail="When a reply, agent task, generation or Zot turn finishes in the background"
           trailing={<SettingSwitch accessibilityLabel="Completion alerts" value={completionNotifications}
             onValueChange={(next) => onCompletionNotifications?.(next)} />} />
         <Row icon={Wrench} title="Tool rounds" detail="Limit per reply for models on this phone" trailing={<TextInput accessibilityLabel="Tool round limit"

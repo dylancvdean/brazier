@@ -3,8 +3,9 @@ import { Children, createContext, Fragment, useContext, useEffect, useMemo, useR
 import {
   AccessibilityInfo, ActivityIndicator, Animated, BackHandler, Dimensions, Easing, Image, Keyboard, KeyboardAvoidingView, LayoutAnimation, Modal, PanResponder, Platform,
   Pressable, SafeAreaView, ScrollView, StatusBar, StyleSheet, Text,
-  TextInput as NativeTextInput, useWindowDimensions, View,
+  TextInput as NativeTextInput, useWindowDimensions, View, type ScrollViewProps,
 } from 'react-native';
+import { createBottomFollower } from './bottomFollower.ts';
 import { keyboardInset } from './navigation.ts';
 import { lifted, ThemeContext, useTheme, type Palette } from './theme.ts';
 
@@ -13,6 +14,8 @@ export { errorText } from './errors.ts';
 /** Dragging a list puts the keyboard away; on iOS it follows the finger. */
 export const dragDismiss = Platform.OS === 'ios' ? 'interactive' : 'on-drag';
 
+// Android insets are already handled here, including on edge-to-edge screens.
+const SafeContainer = Platform.OS === 'ios' ? SafeAreaView : View;
 const androidTop = Platform.OS === 'android' ? (StatusBar.currentHeight ?? 24) : 0;
 // Android draws edge to edge; this clears the gesture bar at the bottom of the screen.
 const androidBottom = Platform.OS === 'android' ? 26 : 0;
@@ -86,7 +89,7 @@ const makeStyles = (p: Palette) => StyleSheet.create({
   },
   assistant: { gap: 10 },
   accessPanel: { flexGrow: 1, justifyContent: 'center', paddingBottom: 18 + androidBottom },
-  empty: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 10, padding: 32 },
+  empty: { flexGrow: 1, alignItems: 'center', justifyContent: 'center', gap: 10, padding: 32 },
   emptyText: { fontSize: 15, lineHeight: 21, color: p.muted, textAlign: 'center' },
   composer: {
     marginHorizontal: 10, marginTop: 6, marginBottom: 8, borderRadius: 26, maxWidth: 820,
@@ -185,11 +188,11 @@ export function Queued({ messages, onRemove, onSendNow }: { onSendNow?: (index: 
 export function Reasoning({ text, live = false }: { text: string; live?: boolean }) {
   const styles = useStyles();
   const palette = useTheme();
-  const [open, setOpen] = useState(false);
+  const [open, toggle] = useTranscriptDetails();
   const trimmed = text.trim();
   if (!trimmed) return null;
   return <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} hitSlop={6}
-    accessibilityLabel={live ? 'Reasoning, in progress' : 'Reasoning'} style={{ gap: 6 }} onPress={() => setOpen(!open)}>
+    accessibilityLabel={live ? 'Reasoning, in progress' : 'Reasoning'} style={{ gap: 6 }} onPress={toggle}>
     <View style={styles.inline}>
       <Text style={[styles.listMeta, { fontSize: 14, fontWeight: '500' }]}>{live ? 'Thinking…' : 'Thought process'}</Text>
       <Glyph icon={open ? ChevronDown : ChevronRight} size={15} color={palette.muted} />
@@ -201,17 +204,20 @@ export function Reasoning({ text, live = false }: { text: string; live?: boolean
 }
 
 /** The tools a reply used, one line until it is opened. */
-export function ToolBar({ label, count, failed = false, children }: { label: string; count: number; failed?: boolean; children: ReactNode }) {
-  const [open, setOpen] = useState(false);
+export function ToolBar({ label, count, failed = false, shortcut, children }: {
+  label: string; count: number; failed?: boolean; shortcut?: ReactNode; children: ReactNode;
+}) {
+  const [open, toggle] = useTranscriptDetails();
   const styles = useStyles();
   const palette = useTheme();
-  return <View style={{ gap: 8 }}>
-    <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} onPress={() => setOpen(!open)} hitSlop={4}
+  const chip = <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} onPress={toggle} hitSlop={4}
       style={({ pressed }) => [styles.chip, { alignSelf: 'flex-start', maxWidth: '100%', backgroundColor: palette.card }, pressed && styles.raisedCard]}>
       <Glyph icon={Wrench} size={14} color={failed ? palette.danger : palette.muted} />
       <Text numberOfLines={1} style={[styles.chipText, { fontSize: 13 }]}>{label}{count > 1 ? `  ·  ${count} calls` : ''}</Text>
       <Glyph icon={open ? ChevronDown : ChevronRight} size={15} color={palette.muted} />
-    </Pressable>
+    </Pressable>;
+  return <View style={{ gap: 8 }}>
+    {shortcut ? <View style={styles.row}>{chip}{shortcut}</View> : chip}
     {open ? children : null}
   </View>;
 }
@@ -351,8 +357,10 @@ function useReveal(open: boolean) {
 }
 
 /** Bottom sheet for pickers, the mobile stand-in for the desktop's popovers. Dragging its head down closes it. */
-export function Sheet({ title, visible, onClose, onDismiss, children }: {
+export function Sheet({ title, visible, onClose, onDismiss, expanded = false, children }: {
   title: string; visible: boolean; onClose: () => void; onDismiss?: () => void; children: ReactNode;
+  /** A full-size viewer provides its own toolbar. Keep it mounted when it changes size. */
+  expanded?: boolean;
 }) {
   const styles = useStyles();
   const palette = useTheme();
@@ -384,18 +392,20 @@ export function Sheet({ title, visible, onClose, onDismiss, children }: {
         <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: palette.overlay, opacity: progress }]}>
           <Pressable style={styles.flex} onPress={onClose} accessibilityLabel={`Close ${last.current.title}`} />
         </Animated.View>
-        <Animated.View accessibilityViewIsModal style={[styles.sheet, {
+        <Animated.View accessibilityViewIsModal style={[styles.sheet, expanded && {
+          flex: 1, maxWidth: '100%', maxHeight: '100%', borderTopLeftRadius: 0, borderTopRightRadius: 0,
+        }, {
           transform: [{ translateY: Animated.add(drag, progress.interpolate({ inputRange: [0, 1], outputRange: [height, 0] })) }],
         }]}>
-          <View {...pan.panHandlers}>
+          {expanded ? <SafeContainer style={{ paddingTop: androidTop }} /> : <View {...pan.panHandlers}>
             <View style={styles.grabber} />
             <View style={styles.sheetHead}>
               <Text accessibilityRole="header" numberOfLines={2} style={[styles.heading, styles.flex]}>{last.current.title}</Text>
               <IconButton filled icon={X} size={18} label="Close" onPress={onClose} />
             </View>
-          </View>
+          </View>}
           {last.current.children}
-          <SafeAreaView><View style={{ height: 12 }} /></SafeAreaView>
+          <SafeContainer><View style={{ height: 12 }} /></SafeContainer>
         </Animated.View>
       </View>
     </KeyboardAvoidingView>
@@ -450,10 +460,10 @@ export function Drawer({ open, label, onClose, children }: { open: boolean; labe
 export function Screen({ children }: { children: ReactNode }) {
   const styles = useStyles();
   const palette = useTheme();
-  return <SafeAreaView style={styles.safe}>
+  return <SafeContainer style={styles.safe}>
     <StatusBar barStyle={palette.dark ? 'light-content' : 'dark-content'} backgroundColor={palette.bg} />
     {children}
-  </SafeAreaView>;
+  </SafeContainer>;
 }
 
 /** The bar at the top of every screen: one button on the left, the title in the middle, up to two buttons on the right. */
@@ -546,23 +556,32 @@ export function Badge({ label, tone = 'plain' }: { label: string; tone?: 'plain'
 export function EmptyState({ icon, title, children, onPress }: { icon?: LucideIcon; title: string; children?: ReactNode; onPress?: () => void }) {
   const styles = useStyles();
   const palette = useTheme();
-  return <Pressable accessible={false} style={styles.empty} onPress={onPress ?? Keyboard.dismiss}>
-    {icon ? <View style={{ width: 60, height: 60, borderRadius: 30, alignItems: 'center', justifyContent: 'center', backgroundColor: palette.accentSoft, marginBottom: 6 }}>
-      <Glyph icon={icon} size={27} color={palette.accent} /></View>
-      : <Image accessible={false} source={require('../../../assets/brazier-icon.png')} style={{ width: 60, height: 60, borderRadius: 16, marginBottom: 6 }} />}
-    <Text accessibilityRole="header" style={[styles.brand, { fontSize: 24, textAlign: 'center' }]}>{title}</Text>
-    {children}
-  </Pressable>;
+  const compact = useKeyboardRaised();
+  return <ScrollView style={styles.flex} contentContainerStyle={{ flexGrow: 1 }} keyboardShouldPersistTaps="handled"
+    keyboardDismissMode={dragDismiss}>
+    <Pressable accessible={false} style={[styles.empty, compact && { paddingVertical: 6, paddingHorizontal: 16, gap: 6 }]}
+      onPress={onPress ?? Keyboard.dismiss}>
+      {!compact && (icon ? <View style={{ width: 60, height: 60, borderRadius: 30, alignItems: 'center', justifyContent: 'center', backgroundColor: palette.accentSoft, marginBottom: 6 }}>
+        <Glyph icon={icon} size={27} color={palette.accent} /></View>
+        : <Image accessible={false} source={require('../../../assets/brazier-icon.png')} style={{ width: 60, height: 60, borderRadius: 16, marginBottom: 6 }} />)}
+      <Text accessibilityRole="header" style={[styles.brand, { fontSize: compact ? 19 : 24, textAlign: 'center' }]}>{title}</Text>
+      {children}
+    </Pressable>
+  </ScrollView>;
 }
 
 /** The field a message is written in, with its tools on a row of their own so the words get the full width. */
-export function Composer({ input, tools, actions }: { input: ReactNode; tools?: ReactNode; actions: ReactNode }) {
+export function Composer({ input, tools, actions, onToolsWidth }: {
+  input: ReactNode; tools?: ReactNode; actions: ReactNode; onToolsWidth?: (width: number) => void;
+}) {
   const styles = useStyles();
   return <View style={styles.composer}>
     {input}
     <View style={styles.composerBar}>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled" style={styles.flex}
-        contentContainerStyle={{ alignItems: 'center', gap: 6 }}>{tools}</ScrollView>
+      {onToolsWidth ? <View style={[styles.flex, { flexDirection: 'row', alignItems: 'center', gap: 4, flexWrap: 'wrap' }]}
+        onLayout={event => onToolsWidth(event.nativeEvent.layout.width)}>{tools}</View>
+        : <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled" style={styles.flex}
+          contentContainerStyle={{ alignItems: 'center', gap: 6 }}>{tools}</ScrollView>}
       {actions}
     </View>
   </View>;
@@ -584,6 +603,60 @@ export function StopButton({ label = 'Stop', onPress }: { label?: string; onPres
     style={({ pressed }) => [styles.send, { backgroundColor: palette.text }, pressed && { opacity: 0.7 }]}>
     <Square size={13} color={palette.bg} fill={palette.bg} />
   </Pressable>;
+}
+
+/** Follow the bottom after native layout settles. The keyboard and composer
+ * can resize the viewport without any change to the transcript content. */
+export function useTranscriptScroll() {
+  const ref = useRef<ScrollView>(null);
+  const follower = useMemo(createBottomFollower, []);
+  const [atBottom, setAtBottom] = useState(true);
+  const followBottom = () => { follower.follow(); setAtBottom(true); };
+  const props = useMemo(() => {
+    let pending = false;
+    let viewport = 0;
+    function align() {
+      if (pending || !follower.following()) return;
+      pending = true;
+      requestAnimationFrame(() => {
+        pending = false;
+        if (follower.following()) ref.current?.scrollToEnd({ animated: false });
+      });
+    }
+    const onScroll: ScrollViewProps['onScroll'] = ({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) => {
+      follower.scrolled({ top: contentOffset.y, contentHeight: contentSize.height, viewHeight: layoutMeasurement.height });
+      setAtBottom(follower.following());
+    };
+    const onLayout: ScrollViewProps['onLayout'] = event => {
+      viewport = event.nativeEvent.layout.height;
+      align();
+    };
+    const onContentSizeChange = (_width: number, height: number) => {
+      if (follower.resized(height, viewport)) align();
+      setAtBottom(follower.following());
+    };
+    return { ref, onLayout, onContentSizeChange, scrollEventThrottle: 64, onScroll };
+  }, [follower]);
+  const jump = () => {
+    followBottom();
+    ref.current?.scrollToEnd({ animated: true });
+  };
+  return { atBottom, follower, props, followBottom, jump };
+}
+
+const KeepReadingPosition = createContext<(() => void) | undefined>(undefined);
+
+export function Transcript({ scroll, ...rest }: ScrollViewProps & { scroll: ReturnType<typeof useTranscriptScroll> }) {
+  return <KeepReadingPosition.Provider value={scroll.follower.keepPosition}>
+    <ScrollView {...rest} {...scroll.props} />
+  </KeepReadingPosition.Provider>;
+}
+
+/** Opening details changes the content height without adding a new reply. */
+export function useTranscriptDetails() {
+  const keepPosition = useContext(KeepReadingPosition);
+  const [open, setOpen] = useState(false);
+  return [open, () => { keepPosition?.(); setOpen(value => !value); }] as const;
 }
 
 /** Floats over a transcript that has been scrolled away from its newest message. */

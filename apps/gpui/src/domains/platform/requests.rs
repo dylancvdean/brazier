@@ -114,6 +114,13 @@ pub(crate) async fn execute(
             .into();
             page
         }
+        SetMemberWorkspace { user, path, share } => {
+            let method = if share { Method::POST } else { Method::DELETE };
+            checked(api.request(method, "/api/v1/agent/workspace")
+                .json(&json!({"path":path,"user_id":user}))).await?;
+            *notice = if share { "Folder shared for Agent tasks." } else { "Folder sharing stopped." }.into();
+            Page::Users
+        }
         EditUser(id, patch) => {
             checked(
                 api.request(

@@ -351,7 +351,10 @@ struct Desktop {
     download_action: bool,
     download_error: Option<String>,
     pending_browser: std::collections::HashMap<String, (Value, Value)>,
-    followups: std::collections::HashMap<String, std::collections::VecDeque<(uuid::Uuid, String)>>,
+    followups: std::collections::HashMap<
+        String,
+        std::collections::VecDeque<std::sync::Arc<domains::agents::Followup>>,
+    >,
     queue_client: Option<Box<session::QueueClient>>,
     connection_generation: u64,
     matches: Option<(String, Vec<Value>)>,
@@ -972,6 +975,7 @@ impl Desktop {
                 &session,
                 uuid::Uuid::new_v4(),
                 &prompt,
+                &[],
             )
             .await
             .map(|value| value.unwrap_or(Value::Null));
@@ -2171,6 +2175,10 @@ impl Desktop {
         if self.chat_computer_active || self.interrupted_chat_computer(&self.chat) {
             self.close_chat_computer();
         }
+        if self.computer.live.chat_api.is_some() {
+            self.computer.live.detach();
+            self.sync_computer_stream_quiet();
+        }
         self.chat_revision = self.chat_revision.wrapping_add(1);
         self.chat.clear();
         self.messages.edit().clear();
@@ -2270,6 +2278,35 @@ impl Desktop {
                 "content": delta,
             }));
         }
+    }
+
+    fn restore_agent_summary(&mut self, session: &str, data: &mut Value) {
+        // Older hosts only send a report on the live stream. Keep it on refresh.
+        let Some(report) = data.get_mut("last_run_completion").map(Value::take) else {
+            return;
+        };
+        if self
+            .agent_stream
+            .as_ref()
+            .is_some_and(|(_, id, run, _)| id == session && report["runId"] != *run)
+        {
+            return;
+        }
+        let latest = &data["runs"][0];
+        let summary = (report["type"] == "run-completed"
+            && report["sessionId"] == session
+            && data["session"]["last_run_status"] == "completed"
+            && latest["status"] == "completed"
+            && report["runId"].is_string()
+            && report["runId"] == latest["id"])
+            .then_some(report);
+        if self.agent_run_summary.as_ref().map(|s| &s["runId"])
+            != summary.as_ref().map(|s| &s["runId"])
+        {
+            self.agent_summary_collapsed = true;
+            self.agent_outcome = None;
+        }
+        self.agent_run_summary = summary;
     }
 
     fn restore_agent_delegations(&mut self, data: &Value) {
@@ -2385,37 +2422,40 @@ impl Desktop {
             }
             "approval-required" => {
                 self.set_agent_session_status(session, "awaiting-approval");
+                // Foreground approvals are handled by apply_agent_event once the card is
+                // installed. Only a background task needs a direct, location-bound decision.
+                if self.page == Page::Agent(session.to_owned()) {
+                    return;
+                }
                 if self.computer.agent_without_asking
                     && event["approval"]["tool"] == "computer_use"
+                    && event["approval"]["execution_location"]["kind"].is_string()
                     && let Some(approval_id) = event["approval"]["id"].as_str()
+                    && let Some(client) = &self.queue_client
                 {
-                    if let Some(client) = &self.queue_client {
-                        let api = client.api();
-                        let session_id = session.to_owned();
-                        let run_id = run.to_owned();
-                        let approval = approval_id.to_owned();
-                        self.runtime.spawn(async move {
-                            let Ok(sid) = crate::workspace::segment(&session_id) else {
-                                return;
-                            };
-                            let Ok(rid) = crate::workspace::segment(&run_id) else {
-                                return;
-                            };
-                            let Ok(aid) = crate::workspace::segment(&approval) else {
-                                return;
-                            };
-                            let path = format!(
-                                "{}/{sid}/runs/{rid}/approvals/{aid}/resolve",
-                                crate::workspace::AGENTS
-                            );
-                            let _ = crate::daemon::checked(
-                                api.request(reqwest::Method::POST, &path)
-                                    .json(&json!({"decision": "approve", "scope": "once"})),
-                            )
-                            .await;
-                        });
+                    if !self.computer.auto_approved.insert(approval_id.to_owned()) {
+                        return;
                     }
-                } else if self.page != Page::Agent(session.to_owned()) {
+                    let api = client.api();
+                    let session = session.to_owned();
+                    let run = run.to_owned();
+                    let approval = event["approval"].clone();
+                    let events = self.events_tx.clone();
+                    let host = self.connection_generation;
+                    self.runtime.spawn(async move {
+                        if let Err(error) = domains::agents::requests::decide_approval(
+                            &api, &session, &run, &approval, true,
+                        )
+                        .await
+                        {
+                            let _ = events.unbounded_send(Event::BackgroundApprovalFailed(
+                                host,
+                                session,
+                                format!("{error:#}"),
+                            ));
+                        }
+                    });
+                } else {
                     let summary = event["approval"]["summary"]
                         .as_str()
                         .filter(|summary| !summary.is_empty())
@@ -2439,7 +2479,7 @@ impl Desktop {
             "question-answered" => {
                 self.set_agent_session_status(session, "running");
             }
-            "tool-started" | "tool-completed" => {
+            "tool-completed" => {
                 if event["tool"] == "computer_use" && self.page == Page::Agent(session.to_owned()) {
                     self.check_agent_live_computer(session, true, cx);
                 }
@@ -2449,7 +2489,7 @@ impl Desktop {
                 if let Some(id) = event["message"]["steerId"].as_str()
                     && let Some(queue) = self.followups.get_mut(session)
                 {
-                    queue.retain(|(token, _)| token.to_string() != id);
+                    queue.retain(|item| item.id.to_string() != id);
                 }
             }
             "run-completed" | "run-failed" | "run-cancelled" | "run-interrupted" => {
@@ -2856,18 +2896,16 @@ impl Desktop {
             abort.abort();
         }
         self.computer.live_thought = None;
-    }
-
-    pub(crate) fn follow_computer_preview(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.follow_computer_preview_quiet(id);
-        cx.notify();
+        self.computer.live.stream_error = None;
     }
 
     pub(crate) fn follow_computer_preview_quiet(&mut self, id: &str) {
         if self
             .computer_stream
             .as_ref()
-            .is_some_and(|(_, current, abort)| current == id && !abort.is_finished())
+            .is_some_and(|(host, current, abort)| {
+                *host == self.connection_generation && current == id && !abort.is_finished()
+            })
         {
             return;
         }
@@ -2876,8 +2914,22 @@ impl Desktop {
             return;
         };
         let host = self.connection_generation;
-        let abort =
-            session::follow_computer_stream(client, host, id.to_owned(), self.events_tx.clone());
+        let api = if self.page == Page::Chat {
+            self.computer
+                .live
+                .chat_api
+                .clone()
+                .unwrap_or_else(|| client.api())
+        } else {
+            client.api()
+        };
+        let abort = session::follow_computer_stream(
+            client,
+            api,
+            host,
+            id.to_owned(),
+            self.events_tx.clone(),
+        );
         self.computer_stream = Some((host, id.to_owned(), abort));
     }
 
@@ -2890,6 +2942,7 @@ impl Desktop {
     }
 
     pub(crate) fn sync_computer_stream_quiet(&mut self) {
+        self.computer.live.sync_workspace(&self.page);
         if let Page::Steps(id) = self.page.clone() {
             if matches!(
                 self.panel["session"]["target"].as_str(),
@@ -4805,7 +4858,7 @@ impl Desktop {
                     self.notice.clear();
                 }
             }
-            Event::AgentSnapshot(id, data) => {
+            Event::AgentSnapshot(id, mut data) => {
                 // The event stream owns the partial reply. A slow snapshot can
                 // otherwise replace newer text or show a reply twice at commit.
                 if self.page == Page::Agent(id.clone())
@@ -4848,6 +4901,7 @@ impl Desktop {
                     if !self.busy {
                         let follow = self.agent_is_near_bottom();
                         let messages_changed = self.panel["data"] != data["data"];
+                        self.restore_agent_summary(&id, &mut data);
                         self.restore_agent_delegations(&data);
                         self.panel = data;
                         if messages_changed && follow {
@@ -4922,6 +4976,19 @@ impl Desktop {
                 self.agent_sessions = sessions;
                 cx.notify();
             }
+            Event::BackgroundApprovalFailed(host, session, error) => {
+                if host == self.connection_generation {
+                    let title = self
+                        .agent_sessions
+                        .iter()
+                        .find(|s| s["id"] == session)
+                        .and_then(|s| s["title"].as_str())
+                        .unwrap_or("Background task");
+                    self.agent_background_outcome =
+                        Some(format!("{title} needs approval · {error}"));
+                    cx.notify();
+                }
+            }
             Event::AgentEvent(host, session, run, event) => {
                 if host == self.connection_generation
                     && !self
@@ -4934,7 +5001,22 @@ impl Desktop {
                     self.apply_agent_event(&session, &run, event, cx);
                 }
             }
-            Event::ComputerFrame(host, session, data) => {
+            Event::ComputerStreamStatus(host, id, message) => {
+                if host == self.connection_generation
+                    && self
+                        .computer_stream
+                        .as_ref()
+                        .is_some_and(|(h, current, _)| *h == host && current == &id)
+                {
+                    if message.is_some() && self.preview.as_ref().is_some_and(|(key, _)| key == &id)
+                    {
+                        self.preview = None;
+                    }
+                    self.computer.live.stream_error = message;
+                    cx.notify();
+                }
+            }
+            Event::ComputerFrame(host, session, image, dimensions) => {
                 if host != self.connection_generation {
                     return;
                 }
@@ -4945,12 +5027,20 @@ impl Desktop {
                 if !on_steps && !in_live_sidebar {
                     return;
                 }
-                use base64::Engine as _;
-                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
-                    let image = domains::computer::sidebar::decode_frame_bytes(bytes);
-                    self.preview = Some((session, image));
-                    cx.notify();
+                if let Some((width, height)) = dimensions {
+                    let viewport = if on_steps {
+                        &mut self.panel["viewport"]
+                    } else {
+                        &mut self.computer.live.session_meta["viewport"]
+                    };
+                    if viewport["width"] != width || viewport["height"] != height {
+                        *viewport = json!({"width":width, "height":height});
+                        self.computer.live.drag_start = None;
+                    }
                 }
+                self.computer.live.stream_error = None;
+                self.preview = Some((session, image));
+                cx.notify();
             }
             Event::ComputerThought(session, thought) => {
                 let current = match &self.page {
@@ -5087,32 +5177,31 @@ impl Desktop {
             Event::ChatComputerActive(chat, active) => {
                 if chat == self.chat {
                     self.chat_computer_active = active;
-                    if !active && self.computer.live.session_meta["title"] == "Chat" {
-                        self.computer.live.session_id = None;
-                        self.computer.live.session_meta = Value::Null;
+                    if !active && self.computer.live.chat_api.is_some() {
+                        self.computer.live.detach();
                         self.sync_computer_stream(cx);
                     }
                 }
             }
-            Event::ChatComputerSession(chat, _target, session_id) => {
+            Event::ChatComputerSession(chat, session_id, api) => {
                 if chat == self.chat && self.page == Page::Chat {
-                    self.attach_live_session_id(session_id, true, cx);
+                    self.attach_live_session_id(session_id, Some(api), cx);
                 }
             }
-            Event::LiveDevices(host, result) => {
-                self.apply_live_devices(host, result, cx);
+            Event::LiveDevices(host, discovery, result) => {
+                self.apply_live_devices(host, discovery, result, cx);
             }
             Event::LiveSessionAttached(host, result) => {
                 self.apply_live_session_attached(host, result, window, cx);
             }
-            Event::LiveAgentSessions(host, sessions) => {
-                self.apply_live_agent_sessions(host, sessions, cx);
+            Event::LiveAgentSessions(request, auto_open, sessions) => {
+                self.apply_live_agent_sessions(request, auto_open, sessions, window, cx);
             }
             Event::LiveActionDone(host, session_id, result) => {
                 self.apply_live_action_done(host, session_id, result, window, cx);
             }
             Event::LiveDeviceOp(host, result) => {
-                self.apply_live_device_op(host, result, window, cx);
+                self.apply_live_device_op(host, result, cx);
             }
             Event::Stats(v) => {
                 self.chat_prefill = None;
@@ -5184,9 +5273,8 @@ impl Desktop {
                 self.fields.agent_settings.computer_use_enabled = None;
                 self.fields.agent_settings.computer_use_targets = None;
                 self.fields.agent_settings.worktree = None;
-                self.computer.live.dismissed_auto = false;
-                self.computer.live.agent_sessions.clear();
                 self.page = Page::Agent(id);
+                self.sync_computer_stream(cx);
                 self.panel =
                     serde_json::json!({"data":[],"runs":[],"approvals":{},"tool_executions":[]});
                 cx.notify();
@@ -5525,6 +5613,9 @@ impl Desktop {
                 self.rename_chat_id = None;
                 self.searching = false;
                 self.computer.reset_permissions();
+                self.fields.agent_settings = Default::default();
+                self.computer.live.address =
+                    cx.new(|cx| InputState::new(window, cx).placeholder("https://example.com"));
                 self.chat_computer_proposal = None;
                 self.chat_computer_grants = Default::default();
                 self.chat_computer_active = false;
@@ -5759,7 +5850,7 @@ impl Desktop {
                     // Desktop sessions have no browser screencast; restore the
                     // newest recorded capture so reopened history still has a
                     // live-looking viewport.
-                    if data["session"]["target"] != "browser" {
+                    if data["session"]["target"] == "desktop" {
                         let latest =
                             panels::entries(&data["steps"])
                                 .iter()
@@ -5916,6 +6007,7 @@ impl Desktop {
                         self.agent_stream_cursor = 0;
                         self.agent_scroll_to_bottom();
                     }
+                    self.restore_agent_summary(id, &mut data);
                     self.restore_agent_delegations(&data);
                 }
                 if let Page::Preferences(section) = page {
@@ -5958,6 +6050,13 @@ impl Desktop {
                     self.settings = Default::default();
                 }
                 if page == Page::Agents {
+                    if !self.computer.agent_config.targets_explicit
+                        && let Some(targets) = data["computer_use_targets"]
+                            .as_array()
+                            .filter(|list| !list.is_empty())
+                    {
+                        self.computer.agent_config.targets = targets.iter().map(text).collect();
+                    }
                     if self.page != Page::Agents
                         && let Some(runtime) = data["default_runtime_id"].as_str()
                     {
@@ -6198,8 +6297,8 @@ impl Desktop {
                             .update(cx, |field, cx| field.set_value("", window, cx));
                     }
                 }
+                self.sync_computer_stream(cx);
                 if let Some(id) = computer_page {
-                    self.follow_computer_preview(&id, cx);
                     // History may end in a pending prompt or proposal. Only
                     // continue a loop started here by ComputerTaskPanel.
                     if self.computer.auto_session.as_deref() != Some(&id) {
@@ -6210,13 +6309,11 @@ impl Desktop {
                         self.advance_computer_auto(cx);
                     }
                 } else {
-                    self.sync_computer_stream(cx);
                     self.computer.auto_session = None;
                     self.computer.auto_armed = false;
                 }
                 if let Some(id) = agent_page {
                     self.auto_approve_agent_computer(cx);
-                    self.computer.live.dismissed_auto = false;
                     if self.computer.live.open {
                         self.check_agent_live_computer(&id, false, cx);
                     }
@@ -6266,6 +6363,9 @@ impl Desktop {
                 let local_host = client.api().is_local();
                 let welcome_client = client.api();
                 self.session = client.session.clone();
+                if self.preference_scope != scope || self.queue_client.is_none() {
+                    self.computer.load_agent_host(&scope);
+                }
                 self.queue_client = Some(client);
                 if self.page == Page::Generate {
                     self.load_generation_previews(cx);
@@ -6839,8 +6939,8 @@ impl Desktop {
                     Ok(None) => {}
                     Ok(Some(record)) => {
                         let prompt = self.followups.get_mut(&id).and_then(|queue| {
-                            let at = queue.iter().position(|(token, _)| *token == run)?;
-                            queue.remove(at).map(|(_, prompt)| prompt)
+                            let at = queue.iter().position(|item| item.id == run)?;
+                            queue.remove(at)
                         });
                         if self.page == Page::Agent(id.clone())
                             && let Some(runs) = self.panel["runs"].as_array_mut()
@@ -6855,9 +6955,9 @@ impl Desktop {
                                 if let Some(prompt) = prompt {
                                     if let Some(messages) = self.panel["data"].as_array_mut() {
                                         messages.push(json!({"id":format!("pending-{run}"),
-                                            "role":"user","payload":{"content":prompt}}));
+                                            "role":"user","payload":{"content":prompt.text,"images":prompt.images}}));
                                     }
-                                    self.coordinate_agent_started(&id, &next, &prompt);
+                                    self.coordinate_agent_started(&id, &next, &prompt.text);
                                 }
                                 self.follow_agent_run(&id, &next, cx);
                                 self.agent_scroll_to_bottom();
@@ -6891,9 +6991,10 @@ impl Desktop {
             {
                 continue;
             }
-            if let Some((id, prompt)) = queue.front() {
-                let task = client.advance(session.clone(), *id, prompt.clone());
-                self.queued_in_flight.insert(session.clone(), (*id, task));
+            if let Some(item) = queue.front() {
+                let task = client.advance(session.clone(), item.clone());
+                self.queued_in_flight
+                    .insert(session.clone(), (item.id, task));
             }
         }
     }

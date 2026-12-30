@@ -346,11 +346,36 @@ impl Database {
 
     pub async fn list_agent_runs(&self, session_id: &str) -> anyhow::Result<Vec<AgentRunRecord>> {
         Ok(sqlx::query_as(
-            "SELECT * FROM agent_runs WHERE session_id = ? ORDER BY created_at DESC, id",
+            "SELECT * FROM agent_runs WHERE session_id = ? ORDER BY created_at DESC, rowid DESC",
         )
         .bind(session_id)
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    /// Retrieve only the last run's terminal event. A newer unfinished or
+    /// failed run must hide the older report. Ties within a millisecond use
+    /// insertion order, just like list_agent_runs. Stream pruning keeps the
+    /// original sequence numbers, so this is a single indexed event lookup.
+    /// Omit duplicate tool arguments and results, which can contain large edits.
+    pub async fn latest_agent_run_completion(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Option<Value>> {
+        let payload: Option<String> = sqlx::query_scalar(
+            "SELECT json_remove(e.payload, '$.tool_calls') FROM (
+                SELECT id, next_sequence, status FROM agent_runs
+                WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1
+             ) r JOIN agent_run_events e ON e.run_id = r.id AND e.sequence = r.next_sequence
+             WHERE r.status = 'completed'",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let event = payload
+            .map(|raw| serde_json::from_str::<Value>(&raw))
+            .transpose()?;
+        Ok(event.filter(|e| e["type"] == "run-completed" && e["sessionId"] == session_id))
     }
 
     pub async fn agent_run_events(&self, run_id: &str, after: i64) -> anyhow::Result<Vec<Value>> {

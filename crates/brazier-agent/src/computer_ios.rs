@@ -70,12 +70,17 @@ fn runtime_display_name(runtime_key: &str) -> String {
 /// Parse `xcrun simctl list devices -j` output into a sorted simulator list.
 pub fn parse_simctl_devices_json(raw: &str) -> Result<Vec<IosSimulatorDevice>> {
     let root: Value = serde_json::from_str(raw).context("parse simctl devices JSON")?;
-    let Some(by_runtime) = root["devices"].as_object() else {
-        return Ok(Vec::new());
-    };
+    let by_runtime = root["devices"]
+        .as_object()
+        .context("simctl returned no device inventory")?;
     let mut devices = Vec::new();
     for (runtime_key, list) in by_runtime {
         let runtime = runtime_display_name(runtime_key);
+        // Xcode also lists watchOS, tvOS and visionOS. They do not
+        // support the iOS touch and navigation controls offered here.
+        if !runtime.starts_with("iOS ") && runtime != "iOS" {
+            continue;
+        }
         let Some(items) = list.as_array() else {
             continue;
         };
@@ -144,33 +149,41 @@ pub fn pixels_to_points(
     viewport: &ComputerViewport,
     logical_points: Option<(f64, f64)>,
 ) -> (i64, i64) {
-    if let Some((pt_w, pt_h)) = logical_points
-        && viewport.width > 0
-        && viewport.height > 0
-        && pt_w > 0.0
-        && pt_h > 0.0
-    {
-        let px_x = (x / viewport.width as f64) * pt_w;
-        let px_y = (y / viewport.height as f64) * pt_h;
-        return (px_x.round().max(0.0) as i64, px_y.round().max(0.0) as i64);
-    }
-    let dpr = viewport.device_pixel_ratio.unwrap_or(1.0).max(1.0) as f64;
-    let scale = if dpr > 1.0 {
-        dpr
-    } else if viewport.width >= 1000 && viewport.height >= 2000 {
-        3.0
-    } else if viewport.width >= 750 {
-        2.0
-    } else {
-        1.0
+    let (width, height) = (viewport.width.max(1) as f64, viewport.height.max(1) as f64);
+    let (pt_w, pt_h) = match logical_points {
+        // idb may return the native portrait dimensions even in landscape.
+        Some((w, h)) if w > 0.0 && h > 0.0 => {
+            if (width > height) != (w > h) {
+                (h, w)
+            } else {
+                (w, h)
+            }
+        }
+        _ => {
+            let dpr = viewport.device_pixel_ratio.unwrap_or(1.0) as f64;
+            let short = width.min(height);
+            let long = width.max(height);
+            let scale = if dpr > 1.0 {
+                dpr
+            } else if short >= 1000.0 && long / short >= 1.7 {
+                3.0
+            } else if short >= 640.0 {
+                2.0
+            } else {
+                1.0
+            };
+            (width / scale, height / scale)
+        }
     };
-    (
-        (x / scale).round().max(0.0) as i64,
-        (y / scale).round().max(0.0) as i64,
-    )
+    let point = |pixel: f64, size: f64, points: f64| {
+        (pixel / size * points)
+            .round()
+            .clamp(0.0, (points - 1.0).max(0.0)) as i64
+    };
+    (point(x, width, pt_w), point(y, height, pt_h))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn logical_points_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, (f64, f64)>>
 {
     static CACHE: std::sync::OnceLock<
@@ -179,7 +192,7 @@ fn logical_points_cache() -> &'static std::sync::Mutex<std::collections::HashMap
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 pub fn find_idb() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("BRAZIER_IDB_PATH") {
         let candidate = PathBuf::from(explicit.trim());
@@ -216,22 +229,21 @@ pub fn find_idb() -> Option<PathBuf> {
     None
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", all(test, unix))))]
 pub fn find_idb() -> Option<PathBuf> {
     None
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 mod mac {
     use super::*;
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use brazier_protocol::computer_types::ComputerActionStatus;
     use std::{path::Path, process::Stdio, time::Duration};
     use tokio::{process::Command, time::sleep};
 
     async fn run_cmd(program: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
         let mut cmd = Command::new(program);
         cmd.args(args)
+            .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -255,11 +267,10 @@ mod mac {
             &["simctl", "list", "devices", "-j"],
             Duration::from_secs(8),
         )
-        .await;
+        .await
+        .and_then(|out| parse_simctl_devices_json(&String::from_utf8_lossy(&out)));
         match simctl {
-            Ok(stdout) => {
-                let devices = parse_simctl_devices_json(&String::from_utf8_lossy(&stdout))
-                    .unwrap_or_default();
+            Ok(devices) => {
                 let idb_available = idb.is_some();
                 IosSetupStatus {
                     available: true,
@@ -280,7 +291,7 @@ mod mac {
                     }),
                 }
             }
-            Err(_) => IosSetupStatus {
+            Err(error) => IosSetupStatus {
                 available: false,
                 supported_os: true,
                 simctl_available: false,
@@ -288,10 +299,9 @@ mod mac {
                 input_backend: "unavailable",
                 idb_path: idb.map(|p| p.display().to_string()),
                 devices: Vec::new(),
-                requirement: Some(
-                    "Xcode Command Line Tools with `xcrun simctl` are required for iOS Simulators."
-                        .to_owned(),
-                ),
+                requirement: Some(format!(
+                    "Could not list iOS Simulators on the host. Install Xcode and select its developer directory. {error:#}"
+                )),
                 input_hint: None,
             },
         }
@@ -300,25 +310,26 @@ mod mac {
     pub async fn boot_simulator(udid: &str) -> Result<IosSimulatorDevice> {
         let udid = udid.trim();
         ensure!(!udid.is_empty(), "Simulator UDID is required");
-        let _ = run_cmd("xcrun", &["simctl", "boot", udid], Duration::from_secs(15)).await;
+        let device = super::listed_device(discover().await, udid)?;
+        if device.booted {
+            return Ok(device);
+        }
         run_cmd(
             "xcrun",
             &["simctl", "bootstatus", udid, "-b"],
             Duration::from_secs(90),
         )
         .await?;
-        let status = discover().await;
-        status
-            .devices
-            .into_iter()
-            .find(|d| d.udid == udid)
-            .context("iOS Simulator booted but disappeared from simctl device list")
+        super::resolve_listed_device(discover().await, Some(udid))
     }
 
     pub async fn shutdown_simulator(udid: &str) -> Result<()> {
         let udid = udid.trim();
         ensure!(!udid.is_empty(), "Simulator UDID is required");
-        let _ = run_cmd(
+        // simctl also accepts selectors such as "all" and "booted".
+        // Only the exact device reviewed by the user may be stopped.
+        super::listed_device(discover().await, udid)?;
+        run_cmd(
             "xcrun",
             &["simctl", "shutdown", udid],
             Duration::from_secs(15),
@@ -441,7 +452,11 @@ mod mac {
             ComputerAction::LaunchApp { command } => {
                 let bundle_id = command.trim();
                 ensure!(
-                    !bundle_id.is_empty(),
+                    bundle_id.split('.').all(|part| !part.is_empty()
+                        && !part.starts_with('-')
+                        && part
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')),
                     "Enter an iOS bundle identifier (e.g. com.apple.mobilesafari)."
                 );
                 run_cmd(
@@ -635,7 +650,7 @@ mod mac {
                 let prog = idb.to_string_lossy().into_owned();
                 run_cmd(
                     &prog,
-                    &["ui", "text", "--udid", udid, text],
+                    &["ui", "text", "--udid", udid, "--", text],
                     Duration::from_secs(10),
                 )
                 .await?;
@@ -643,7 +658,8 @@ mod mac {
             ComputerAction::Keypress { keys } => {
                 let idb = require_idb()?;
                 let prog = idb.to_string_lossy().into_owned();
-                let primary = keys.last().map(String::as_str).unwrap_or_default();
+                anyhow::ensure!(keys.len() == 1, "iOS Simulator accepts one key at a time.");
+                let primary = &keys[0];
                 match map_ios_key(primary) {
                     Some(IdbKeyTarget::Button(button)) => {
                         run_cmd(
@@ -677,20 +693,12 @@ mod mac {
         if should_settle {
             cancellable_wait(settle_delay_ms, cancel).await?;
         }
-        let (png, actual_viewport) = capture_png(udid).await?;
-        Ok(ComputerActionResult {
-            status: ComputerActionStatus::Ok,
-            message: Some(format!("iOS Simulator ({udid}): {}", action.kind())),
-            screenshot_base64: Some(STANDARD.encode(png)),
-            mime_type: Some("image/png".to_owned()),
-            viewport: Some(actual_viewport),
-            url: None,
-            title: Some(udid.to_owned()),
-            needs_approval: false,
-            approval_id: None,
-            execution_location: None,
-            decided_by_client_id: None,
-        })
+        crate::computer_android::mobile_action_result(
+            "iOS Simulator",
+            udid,
+            action,
+            capture_png(udid).await,
+        )
     }
 }
 
@@ -718,8 +726,17 @@ pub async fn discover() -> IosSetupStatus {
     }
 }
 
-pub async fn resolve_device(requested: Option<&str>) -> Result<IosSimulatorDevice> {
-    let status = discover().await;
+fn listed_device(status: IosSetupStatus, udid: &str) -> Result<IosSimulatorDevice> {
+    let devices = available_devices(status)?;
+    devices
+        .into_iter()
+        .find(|d| d.udid == udid)
+        .with_context(|| {
+            format!("iOS Simulator `{udid}` was not found. Use the UDID from list_devices.")
+        })
+}
+
+fn available_devices(status: IosSetupStatus) -> Result<Vec<IosSimulatorDevice>> {
     if !status.available {
         bail!(
             "{}",
@@ -728,12 +745,19 @@ pub async fn resolve_device(requested: Option<&str>) -> Result<IosSimulatorDevic
                 .unwrap_or_else(|| "iOS Simulators are unavailable on this host.".to_owned())
         );
     }
+    Ok(status.devices)
+}
+
+pub async fn resolve_device(requested: Option<&str>) -> Result<IosSimulatorDevice> {
+    resolve_listed_device(discover().await, requested)
+}
+
+fn resolve_listed_device(
+    status: IosSetupStatus,
+    requested: Option<&str>,
+) -> Result<IosSimulatorDevice> {
     if let Some(udid) = requested.map(str::trim).filter(|s| !s.is_empty()) {
-        let device = status
-            .devices
-            .into_iter()
-            .find(|d| d.udid == udid)
-            .with_context(|| format!("iOS Simulator `{udid}` was not found."))?;
+        let device = listed_device(status, udid)?;
         ensure!(
             device.booted,
             "iOS Simulator `{}` is currently `{}`. Boot it before running actions.",
@@ -742,9 +766,15 @@ pub async fn resolve_device(requested: Option<&str>) -> Result<IosSimulatorDevic
         );
         return Ok(device);
     }
-    status.devices.into_iter().find(|d| d.booted).context(
+    let mut booted = available_devices(status)?.into_iter().filter(|d| d.booted);
+    let device = booted.next().context(
         "No booted iOS Simulator found. Boot one in Xcode or from the Brazier device sidebar.",
-    )
+    )?;
+    ensure!(
+        booted.next().is_none(),
+        "Multiple iOS Simulators are booted. Use list_devices and specify the UDID as device_id."
+    );
+    Ok(device)
 }
 
 pub async fn boot_simulator(udid: &str) -> Result<IosSimulatorDevice> {
@@ -805,10 +835,102 @@ pub async fn execute_ios_action(
 mod tests {
     use super::*;
 
+    /// Run the command adapter against fixture executables in a separate
+    /// process. Neither PATH nor discovery in concurrent tests is affected.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn simulator_command_adapter() -> Result<()> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use std::{fs, process::Command};
+        if std::env::var_os("BRAZIER_IOS_TEST_CHILD").is_none() {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let script = |name: &str, contents: &str| {
+                crate::write_test_driver(&root.join(name), &format!("set -eu\n{contents}"))
+            };
+            script(
+                "xcrun",
+                r#"
+case "$*" in
+    "simctl list devices -j")
+        state=Shutdown
+        if test -f booted; then state=Booted; fi
+        printf '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-18-2":[{"name":"Phone","udid":"SIM","state":"%s"},{"name":"Other","udid":"OTHER","state":"Booted"}]}}\n' "$state" ;;
+    "simctl bootstatus SIM -b") echo started >booted ;;
+    "simctl io SIM screenshot --type=png "*) /bin/cat portrait >"$6" ;;
+    "simctl shutdown SIM") echo stopped >stopped ;;
+    "simctl launch SIM com.example.App") echo launched >launched ;;
+    *) echo "$*" >>unexpected; exit 1 ;;
+esac
+"#,
+            )?;
+            script(
+                "idb",
+                r#"
+case "$*" in
+    "describe --udid SIM --json") echo '{"screen_dimensions":{"width_points":50,"height_points":100}}' ;;
+    "ui tap --udid SIM 25 50") echo tapped >tapped ;;
+    "ui text --udid SIM -- --sample text") test "$6" = '--sample text'; echo typed >typed ;;
+    *) echo "$*" >>unexpected; exit 1 ;;
+esac
+"#,
+            )?;
+            let portrait = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAGQAAADIAQAAAAA2R3lsAAAAGUlEQVR4nO3BAQ0AAADCoPdPbQ8HFAAA/BoK8AAB/4iNfAAAAABJRU5ErkJggg==")?;
+            fs::write(root.join("portrait"), portrait)?;
+            let output = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "computer_ios::tests::simulator_command_adapter",
+                    "--nocapture",
+                ])
+                .current_dir(root)
+                .env("PATH", root)
+                .env("TMPDIR", root)
+                .env("BRAZIER_IDB_PATH", root.join("idb"))
+                .env("BRAZIER_IOS_TEST_CHILD", "1")
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            for marker in ["booted", "launched", "tapped", "typed", "stopped"] {
+                assert!(root.join(marker).exists(), "missing {marker}");
+            }
+            assert!(!root.join("unexpected").exists());
+            return Ok(());
+        }
+
+        assert!(mac::discover().await.idb_available);
+        assert!(mac::boot_simulator("booted").await.is_err());
+        assert!(mac::shutdown_simulator("all").await.is_err());
+        assert!(mac::boot_simulator("SIM").await?.booted);
+        assert!(resolve_listed_device(mac::discover().await, None).is_err());
+        let (_, viewport) = mac::capture_png("SIM").await?;
+        assert_eq!((viewport.width, viewport.height), (100, 200));
+        for action in [
+            ComputerAction::LaunchApp {
+                command: "com.example.App".into(),
+            },
+            ComputerAction::LeftClick { x: 50., y: 100. },
+            ComputerAction::Type {
+                text: "--sample text".into(),
+            },
+        ] {
+            let result = mac::execute_ios_action("SIM", &action, &viewport, 0, None).await?;
+            assert!(result.screenshot_base64.is_some());
+        }
+        mac::shutdown_simulator("SIM").await
+    }
+
     #[test]
     fn parses_simctl_devices_json_sorting_booted_first() {
         let sample = r#"{
           "devices": {
+            "com.apple.CoreSimulator.SimRuntime.watchOS-11-2": [
+              {"udid":"WATCH","name":"Watch","state":"Booted"}
+            ],
             "com.apple.CoreSimulator.SimRuntime.iOS-18-2": [
               {
                 "udid": "AAA-111",
@@ -838,6 +960,26 @@ mod tests {
         assert_eq!(devices[0].display_name(), "iPhone 16 (iOS 18.2)");
         assert_eq!(devices[1].udid, "AAA-111");
         assert!(!devices[1].booted);
+    }
+
+    #[test]
+    fn rotated_screens_use_landscape_points_and_stay_inside_the_last_pixel() {
+        let vp = ComputerViewport {
+            width: 2556,
+            height: 1179,
+            device_pixel_ratio: Some(1.0),
+        };
+        for points in [Some((393., 852.)), Some((852., 393.)), None] {
+            assert_eq!(pixels_to_points(1278., 589.5, &vp, points), (426, 197));
+            assert_eq!(pixels_to_points(2556., 1179., &vp, points), (851, 392));
+        }
+        // iPads with a tall framebuffer are still 2x.
+        let ipad = ComputerViewport {
+            width: 2048,
+            height: 2732,
+            ..vp
+        };
+        assert_eq!(pixels_to_points(1024., 1366., &ipad, None), (512, 683));
     }
 
     #[test]

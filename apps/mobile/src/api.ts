@@ -298,13 +298,24 @@ export function interruptsRunningWork(cause: unknown): boolean {
   return cause instanceof DaemonError && cause.status === 409 && cause.message.includes('interrupt running tasks');
 }
 
-/** The request never got an answer from the host. */
-export class UnreachableError extends DaemonError {
-  /** Keeps the system's reason, which tells a refused certificate from a dead route. */
-  static from(cause: unknown): UnreachableError {
-    const detail = cause instanceof Error ? cause.message.trim() : '';
-    return new UnreachableError('Could not reach the host. Check the address, network, and HTTPS certificate.' + (detail ? ` (${detail})` : ''));
+/** A dropped connection or an unavailable host can recover on retry. */
+export class UnreachableError extends DaemonError {}
+
+/** Native clients can return a multi-line TLS trace including process addresses.
+ * A certificate or protocol refusal needs attention before retrying. */
+export function connectionError(cause: unknown): DaemonError {
+  const detail = cause instanceof Error ? cause.message.trim() : '';
+  if (/does not match the pinned|certificate pinning failure/i.test(detail)) {
+    return new DaemonError('The host certificate changed or does not match this invite. Check the host address and confirm the change with its owner before pairing again.');
   }
+  if (/SSLPeerUnverifiedException|CertPathValidatorException|CertificateException|certificate (?:for this server is invalid|verify failed|has expired)|NSURLErrorDomain Code=-120[1-6]/i.test(detail)) {
+    return new DaemonError('Could not verify the host certificate. Check the address and use the QR code or full invite from the host.');
+  }
+  if (/SSLHandshakeException|SSLProtocolException|HANDSHAKE_FAILURE|secure connection (?:could not be made|failed)|NSURLErrorDomain Code=-1200/i.test(detail)) {
+    return new DaemonError('This device and the host could not establish a secure connection. Check for app and system updates or ask the host owner for a trusted HTTPS address.');
+  }
+  const reason = detail.split(/[\r\n]/, 1)[0].replace(/^fetch failed:\s*/i, '');
+  return new UnreachableError('Could not reach the host. Check the address and network.' + (reason && reason.length < 160 ? ` (${reason})` : ''));
 }
 
 export function pairingOrigin(input: string, allowAndroidEmulator = false): string {
@@ -339,6 +350,24 @@ type MobileRequestInit = {
 };
 type Request = (url: string, init: MobileRequestInit) => Promise<Pick<Response, 'ok' | 'status' | 'json' | 'body'>>;
 
+export type PairingPost = (url: string, body: string, pin: string) => Promise<{ status: number; body: string }>;
+
+/** Direct invites use a private connection throughout preview, identity check and claim.
+ * Never install a proposed certificate in the client that holds the current user's key. */
+export function pairingRequest(fetch: Request, input: InviteInput, post?: PairingPost): Request {
+  const pin = input.certificateSha256;
+  if (!pin) return fetch;
+  if (!post) throw new DaemonError('Update the installed Brazier app to verify this invite’s certificate.');
+  return async (url, init) => {
+    if (!url.startsWith(input.origin + '/api/v1/auth/pairings/') || init.method !== 'POST' ||
+        !init.body || init.signal?.aborted) throw new Error('Invalid pairing request.');
+    const result = await post(url, init.body, pin);
+    if (init.signal?.aborted) throw new Error('Pairing timed out.');
+    const status = result.status;
+    return { status, ok: status >= 200 && status < 300, body: null, json: async () => JSON.parse(result.body) };
+  };
+}
+
 export async function request(fetch: Request, origin: string, path: string, init: MobileRequestInit, key?: string): ReturnType<Request> {
   const headers = new Headers(init.headers);
   if (init.body) headers.set('content-type', 'application/json');
@@ -348,7 +377,7 @@ export async function request(fetch: Request, origin: string, path: string, init
     response = await fetch(origin + path, { ...init, headers, credentials: 'omit', redirect: 'error' });
   } catch (error) {
     if (init.signal?.aborted) throw error;
-    throw UnreachableError.from(error);
+    throw connectionError(error);
   }
   if (response.ok) return response;
   const body = await response.json().catch(() => null) as { error?: { message?: string } } | null;
@@ -357,12 +386,34 @@ export async function request(fetch: Request, origin: string, path: string, init
   throw new DaemonError(body?.error?.message ?? `The host returned HTTP ${response.status}.`, response.status);
 }
 
-async function exchange(fetch: Request, input: InviteInput, action: 'preview' | 'claim', instanceId?: string, clientName?: string): ReturnType<Request> {
+/** A stalled pairing would otherwise leave the form locked indefinitely. */
+async function pairingJson<T>(fetch: Request, origin: string, path: string, body: object): Promise<T> {
+  const timeout = new AbortController();
+  const timer = setTimeout(() => timeout.abort(), 15_000);
   try {
-    return await request(fetch, input.origin, `/api/v1/auth/pairings/${encodeURIComponent(input.pairingId)}/${action}`, {
-      method: 'POST',
-      body: JSON.stringify({ code: input.code, expected_daemon_instance_id: instanceId,
-        ...(action === 'claim' && clientName ? { client_name: clientName } : {}) }),
+    const response = await request(fetch, origin, path, {
+      method: 'POST', body: JSON.stringify(body), signal: timeout.signal,
+    });
+    return await response.json() as T;
+  } catch (cause) {
+    if (timeout.signal.aborted) {
+      if (path.endsWith('/claim')) {
+        throw new DaemonError('Pairing timed out. The host may have used this invite. Check the device list on the host before trying again.');
+      }
+      throw new UnreachableError('The host did not answer. Check the address and network, then try again.');
+    }
+    if (cause instanceof SyntaxError) throw new DaemonError('The host returned an invalid pairing response. Check the address.');
+    throw cause;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function exchange<T>(fetch: Request, input: InviteInput, action: 'preview' | 'claim', instanceId?: string, clientName?: string): Promise<T> {
+  try {
+    return await pairingJson<T>(fetch, input.origin, `/api/v1/auth/pairings/${encodeURIComponent(input.pairingId)}/${action}`, {
+      code: input.code, expected_daemon_instance_id: instanceId,
+      ...(action === 'claim' && clientName ? { client_name: clientName } : {}),
     });
   } catch (error) {
     if (error instanceof DaemonError && error.status === 400) {
@@ -376,7 +427,7 @@ async function exchange(fetch: Request, input: InviteInput, action: 'preview' | 
 }
 
 export async function previewInvite(fetch: Request, input: InviteInput): Promise<Preview> {
-  const data = await (await exchange(fetch, input, 'preview')).json() as Preview;
+  const data = await exchange<Preview>(fetch, input, 'preview');
   if (!data?.daemon?.instance_id || !data.daemon.display_name || data.pairing?.id !== input.pairingId ||
       typeof data.pairing.client_name !== 'string' || !scopesAreValid(data.pairing.scopes) || !Number.isSafeInteger(data.pairing.expires_at)) {
     throw new DaemonError('The host returned an invalid pairing preview.');
@@ -389,16 +440,13 @@ export async function previewInvite(fetch: Request, input: InviteInput): Promise
 
 async function verifyPublicIdentity(fetch: Request, origin: string, instanceId: string): Promise<void> {
   const updateHost = 'The host does not support public identity verification. Update Brazier on the host.';
-  const probe = await request(fetch, origin,
-    '/api/v1/auth/pairings/00000000-0000-0000-0000-000000000000/preview', {
-      method: 'POST', body: JSON.stringify({ code: '' }),
-    }).catch((error) => {
+  const identity = await pairingJson<{ instance_id?: unknown }>(fetch, origin,
+    '/api/v1/auth/pairings/00000000-0000-0000-0000-000000000000/preview', { code: '' }).catch((error) => {
     if (error instanceof DaemonError && [400, 404, 405].includes(error.status ?? 0)) {
       throw new DaemonError(updateHost);
     }
     throw error;
   });
-  const identity = await probe.json().catch(() => null) as { instance_id?: unknown } | null;
   if (typeof identity?.instance_id !== 'string' || !identity.instance_id) throw new DaemonError(updateHost);
   assertIdentity(identity.instance_id, instanceId);
 }
@@ -413,7 +461,7 @@ export async function claimInvite(fetch: Request, input: InviteInput, preview: P
   if (preview.pairing.expires_at <= Date.now() / 1000) throw new DaemonError('This invite expired. Ask for a fresh invite.');
   await verifyPublicIdentity(fetch, input.origin, preview.daemon.instance_id);
   const name = deviceName ? [...deviceName.replace(/\p{Cc}/gu, '').trim()].slice(0, 80).join('') : undefined;
-  const data = await (await exchange(fetch, input, 'claim', preview.daemon.instance_id, name)).json() as { api_key?: string };
+  const data = await exchange<{ api_key?: string }>(fetch, input, 'claim', preview.daemon.instance_id, name);
   if (typeof data?.api_key !== 'string' || !data.api_key) {
     throw new DaemonError('The host did not return a credential. It may have used the invitation; ask for a fresh invite.');
   }

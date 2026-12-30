@@ -1666,13 +1666,13 @@ impl Desktop {
                     settings_card(cx)
                         .child(card_heading("Agent computer use"))
                         .child(caption(
-                            "On by default in Heavy mode when the OS sandbox is trusted, off by default in Light mode. Your choices are remembered across tasks.",
+                            "On by default in Heavy mode when the OS sandbox is trusted, off by default in Light mode. Your choices are remembered for this host.",
                             cx,
                         ))
                         .children(agent_targets)
                         .child(setting_row(
                             "Agents act without asking",
-                            Some("Agents can click and type without your approval while Brazier is open."),
+                            Some("Computer Use actions on this host are automatically approved while Brazier is open, including for background tasks."),
                             crate::ember::toggle("computer-agent-without-asking")
                                 .accessibility_label("Agents act without asking")
                                 .checked(agent_on)

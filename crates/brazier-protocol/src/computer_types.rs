@@ -131,6 +131,10 @@ mod viewport_tests {
             ComputerAction::LeftClick { x: 500.0, y: 250.0 }.scaled_for_viewport(&viewport),
             ComputerAction::LeftClick { x: 960.0, y: 270.0 },
         );
+        assert_eq!(
+            ComputerAction::LeftClick { x: 1000., y: 1000. }.scaled_for_viewport(&viewport),
+            ComputerAction::LeftClick { x: 1919., y: 1079. },
+        );
     }
 }
 
@@ -248,8 +252,10 @@ impl ComputerAction {
         let scale_y = viewport.height as f64 / FARA_DISPLAY_SIZE;
         let point = |x: f64, y: f64| {
             (
-                x.clamp(0.0, FARA_DISPLAY_SIZE) * scale_x,
-                y.clamp(0.0, FARA_DISPLAY_SIZE) * scale_y,
+                (x.clamp(0.0, FARA_DISPLAY_SIZE) * scale_x)
+                    .min(viewport.width.saturating_sub(1) as f64),
+                (y.clamp(0.0, FARA_DISPLAY_SIZE) * scale_y)
+                    .min(viewport.height.saturating_sub(1) as f64),
             )
         };
         match self {

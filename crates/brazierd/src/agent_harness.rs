@@ -434,6 +434,9 @@ fn settle_outstanding(messages: &mut Vec<OpenAiMessage>, outstanding: &mut Vec<(
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RunSummary {
     pub(crate) files_changed: Vec<String>,
+    /// Present for a manual compact run. Zero means the recent turns all fit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) compacted_messages: Option<usize>,
     commands_run: Vec<String>,
     tool_calls: usize,
     tool_call_list: Vec<Value>,
@@ -580,10 +583,19 @@ impl RunSummary {
 
     pub fn finish(mut self) -> Self {
         let mut parts = Vec::new();
+        let counted =
+            |n: usize, label: &str| format!("{n} {label}{}", if n == 1 { "" } else { "s" });
+        if let Some(count) = self.compacted_messages {
+            parts.push(match count {
+                0 => "No older messages to compact".to_owned(),
+                1 => "Compacted one older message".to_owned(),
+                _ => format!("Compacted {count} older messages"),
+            });
+        }
         if !self.files_changed.is_empty() {
             parts.push(format!(
-                "Changed {} file(s): {}{}",
-                self.files_changed.len(),
+                "Changed {} ({}{})",
+                counted(self.files_changed.len(), "file"),
                 self.files_changed
                     .iter()
                     .take(8)
@@ -598,18 +610,21 @@ impl RunSummary {
             ));
         }
         if !self.commands_run.is_empty() {
-            parts.push(format!("Ran {} command(s)", self.commands_run.len()));
+            parts.push(format!(
+                "Ran {}",
+                counted(self.commands_run.len(), "command")
+            ));
         }
         if !self.host_actions.is_empty() {
             parts.push(format!(
-                "{} action(s) ran outside the sandbox",
-                self.host_actions.len()
+                "{} ran outside the sandbox",
+                counted(self.host_actions.len(), "action")
             ));
         }
         if !self.failures.is_empty() {
             parts.push(format!(
-                "{} failure(s): {}",
-                self.failures.len(),
+                "{} ({})",
+                counted(self.failures.len(), "failure"),
                 self.failures
                     .iter()
                     .take(3)
@@ -624,7 +639,7 @@ impl RunSummary {
 
     /// Structured payload folded into the durable `run-completed` event.
     pub fn event_fields(&self) -> Value {
-        json!({
+        let mut fields = json!({
             "summary": self.text,
             "tool_call_count": self.tool_calls,
             "tool_calls": self.tool_call_list,
@@ -635,7 +650,11 @@ impl RunSummary {
             "approvals": self.approvals,
             "host_actions": self.host_actions,
             "failures": self.failures,
-        })
+        });
+        if let Some(count) = self.compacted_messages {
+            fields["compacted_messages"] = json!(count);
+        }
+        fields
     }
 }
 

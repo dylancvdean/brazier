@@ -125,7 +125,8 @@ class BrazierBackgroundWaitModule(
     }
     val activity = reactContext.currentActivity as? PermissionAwareActivity
     if (activity == null) {
-      promise.resolve(false)
+      // No decision was made. Retry when the app next has an activity.
+      promise.reject("not_foreground", "Open Brazier to allow notifications.")
       return
     }
     activity.requestPermissions(

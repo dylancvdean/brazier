@@ -27,7 +27,7 @@ models. It features LLMs with llama.cpp, mlx-lm, mlx-vlm, and vLLM backends; ima
 | Knowledge bases | ✅ Desktop Manage and phone Settings download offline Wikipedia and other Kiwix archives, and knowledge packs from a registry you configure; chat and agent search, read and query them with citations ([status](https://github.com/dylancvdean/brazier-knowledge/blob/master/docs/roadmap-status.md)) |
 | Multimodal input | ✅ Image, audio, and sampled video input with capability-aware fallback |
 | Agent | 🟨 Sandboxed native agent harness on macOS, Linux, and Windows with brokered MCP tools |
-| Computer Use | 🟨 Browser-first observe–act mode with multi-dialect VLM adapters (OpenAI tools, Fara1.5 XML, UI-TARS, prompted JSON), isolated Chromium/CDP sessions, and durable task recovery on macOS/Linux; desktop OS control probes X11/Wayland/macOS and fails closed; Computer Use is unavailable on Windows in this beta |
+| Computer Use | 🟨 Chromium, Android devices and emulators, Xcode iOS Simulators and supervised local desktop control. [Live View and remote setup](docs/remote-access.md#live-view-and-mobile-devices) cover the supported host platforms and permissions. Windows hosts support manual Android connections in this beta. |
 | Media generation | 🟨 Curated image/video models and managed runtimes; backend reliability varies and AMD APU Vulkan support is experimental |
 | Speech recognition | ✅ whisper.cpp, WhisperKit, and Nemotron streaming ASR |
 | Multi-GPU | 🟨 Manual llama.cpp GPU splits are supported; automatic and cross-engine placement are not |
@@ -94,7 +94,7 @@ including an offline catalogue and seeding verified Hugging Face downloads.
 
 ### Mobile
 
-See the [mobile guide](apps/mobile/README.md) for development and iOS TestFlight builds.
+A paired phone can follow host Agent tasks, send images and follow-ups, review approvals, apply isolated worktree changes and open a task’s browser or device screen. See the [mobile guide](apps/mobile/README.md) for setup, development and iOS TestFlight builds.
 
 ## Security
 

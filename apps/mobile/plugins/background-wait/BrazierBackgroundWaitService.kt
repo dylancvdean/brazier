@@ -11,26 +11,12 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
-import java.net.Socket
-import java.net.URL
-import java.security.KeyStore
-import java.security.MessageDigest
-import java.security.cert.CertificateException
-import java.security.cert.X509Certificate
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
-import javax.net.ssl.HostnameVerifier
-import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SSLContext
-import javax.net.ssl.SSLEngine
-import javax.net.ssl.SSLSession
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.TrustManagerFactory
-import javax.net.ssl.X509ExtendedTrustManager
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -123,19 +109,6 @@ class BrazierBackgroundWaitService : Service() {
   }
 
   private fun startWatch(job: WatchJob) {
-    // Register pin in BrazierTlsPinning as well so shared trust lookup stays up to date.
-    if (!job.pin.isNullOrBlank()) {
-      try {
-        val parsed = URL(job.url)
-        val port = if (parsed.port > 0) parsed.port else parsed.defaultPort
-        if (port > 0) {
-          BrazierTlsPinning.pin("${parsed.host}:$port", job.pin)
-        }
-      } catch (_: Exception) {
-        // Invalid URL handled below when creating the request.
-      }
-    }
-
     activeJobs.put(job.jobId, job)?.let { previous ->
       previous.cancelled.set(true)
       previous.currentCall.getAndSet(null)?.cancel()
@@ -147,14 +120,23 @@ class BrazierBackgroundWaitService : Service() {
   }
 
   private fun runWatchLoop(job: WatchJob) {
-    val client = buildClient(job.pin)
     try {
+      val request = try {
+        Request.Builder().url(job.url).get().apply {
+          if (job.authorization.isNotBlank()) header("Authorization", job.authorization)
+        }.build()
+      } catch (_: IllegalArgumentException) {
+        return
+      }
+      val client = BrazierTlsPinning.configure(OkHttpClient.Builder(), request.url, job.pin)
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(3900, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .callTimeout(0, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .build()
       while (!job.cancelled.get()) {
-        val requestBuilder = Request.Builder().url(job.url).get()
-        if (job.authorization.isNotBlank()) {
-          requestBuilder.header("Authorization", job.authorization)
-        }
-        val call = client.newCall(requestBuilder.build())
+        val call = client.newCall(request)
         job.currentCall.set(call)
         if (job.cancelled.get()) {
           call.cancel()
@@ -300,80 +282,6 @@ class BrazierBackgroundWaitService : Service() {
 
     val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     manager.notify(notificationId, notification)
-  }
-
-  private fun buildClient(explicitPin: String?): OkHttpClient {
-    val system = systemTrustManager()
-    val trustManager = WaitPinningTrustManager(system, explicitPin)
-    val sslContext = SSLContext.getInstance("TLS")
-    sslContext.init(null, arrayOf(trustManager), null)
-    return OkHttpClient.Builder()
-      .connectTimeout(30, TimeUnit.SECONDS)
-      .readTimeout(3900, TimeUnit.SECONDS)
-      .writeTimeout(30, TimeUnit.SECONDS)
-      .callTimeout(0, TimeUnit.SECONDS)
-      .sslSocketFactory(sslContext.socketFactory, trustManager)
-      .hostnameVerifier(WaitPinningHostnameVerifier(explicitPin))
-      .build()
-  }
-
-  private fun systemTrustManager(): X509ExtendedTrustManager {
-    val factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-    factory.init(null as KeyStore?)
-    return factory.trustManagers.filterIsInstance<X509ExtendedTrustManager>().first()
-  }
-
-  private class WaitPinningTrustManager(
-    private val system: X509ExtendedTrustManager,
-    private val explicitPin: String?,
-  ) : X509ExtendedTrustManager() {
-    private fun effectivePin(host: String?, port: Int): String? =
-      explicitPin ?: BrazierTlsPinning.pinFor(host, port)
-
-    private fun verifyPin(chain: Array<X509Certificate>, pin: String) {
-      if (chain.isEmpty()) {
-        throw CertificateException("Empty server certificate chain.")
-      }
-      val digest = MessageDigest.getInstance("SHA-256")
-        .digest(chain[0].encoded)
-        .joinToString("") { "%02x".format(it) }
-      if (digest != pin) {
-        throw CertificateException("The host certificate does not match the pinned Brazier certificate.")
-      }
-    }
-
-    override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String, socket: Socket) {
-      val session = (socket as? SSLSocket)?.handshakeSession
-      val pin = effectivePin(session?.peerHost, session?.peerPort ?: -1)
-      if (pin != null) verifyPin(chain, pin) else system.checkServerTrusted(chain, authType, socket)
-    }
-
-    override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String, engine: SSLEngine) {
-      val pin = effectivePin(engine.peerHost, engine.peerPort)
-      if (pin != null) verifyPin(chain, pin) else system.checkServerTrusted(chain, authType, engine)
-    }
-
-    override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
-      if (explicitPin != null) verifyPin(chain, explicitPin) else system.checkServerTrusted(chain, authType)
-    }
-
-    override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String, socket: Socket) =
-      system.checkClientTrusted(chain, authType, socket)
-
-    override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String, engine: SSLEngine) =
-      system.checkClientTrusted(chain, authType, engine)
-
-    override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) =
-      system.checkClientTrusted(chain, authType)
-
-    override fun getAcceptedIssuers(): Array<X509Certificate> = system.acceptedIssuers
-  }
-
-  private class WaitPinningHostnameVerifier(private val explicitPin: String?) : HostnameVerifier {
-    override fun verify(hostname: String, session: SSLSession): Boolean =
-      explicitPin != null ||
-        BrazierTlsPinning.pinFor(hostname, session.peerPort) != null ||
-        HttpsURLConnection.getDefaultHostnameVerifier().verify(hostname, session)
   }
 
   companion object {

@@ -95,25 +95,24 @@ struct PersistedState {
 }
 #[derive(Serialize, Deserialize)]
 struct PersistedSession {
+    #[serde(default)]
+    stopped: bool,
     record: ComputerSession,
     steps: Vec<ComputerStep>,
     pending: HashMap<String, PendingComputerApproval>,
 }
 
-struct ScreencastEntry {
-    tx: tokio::sync::broadcast::Sender<String>,
-    last_frame: Arc<std::sync::Mutex<Option<String>>>,
-}
+type Screencast = tokio::sync::watch::Sender<Option<String>>;
 
 pub struct ComputerBroker {
     browsers: SharedBrowserRegistry,
-    sessions: Mutex<HashMap<String, LiveSession>>,
+    sessions: Arc<Mutex<HashMap<String, LiveSession>>>,
     /// Live frames keyed by session id. Every SSE subscriber shares one
     /// Chromium screencast or adaptive device capture loop per session.
-    screencasts: Arc<Mutex<HashMap<String, ScreencastEntry>>>,
+    screencasts: Arc<Mutex<HashMap<String, Screencast>>>,
     /// Serializes starting a screencast so concurrent subscribers cannot begin
     /// a second relay (double-acking) for the same browser or device.
-    screencast_start: Mutex<()>,
+    screencast_start: Arc<Mutex<()>>,
     approvals_changed: Arc<Notify>,
     persist_path: Option<PathBuf>,
     /// Serializes durable snapshots. State is copied while this is held, then
@@ -166,6 +165,10 @@ impl ComputerBroker {
                         // A process cannot still be executing after daemon restart,
                         // and any pending approvals from before restart are stale.
                         item.record.running = false;
+                        let cancel = Arc::new(ActionCancel::new());
+                        if item.stopped {
+                            cancel.trip();
+                        }
                         item.pending.retain(|_, approval| {
                             approval.approved == Some(false) || approval.consumed_at.is_some()
                         });
@@ -179,7 +182,7 @@ impl ComputerBroker {
                                 pending: item.pending,
                                 action_gate: Arc::new(Mutex::new(())),
                                 desktop_authorized: false,
-                                cancel: Arc::new(ActionCancel::new()),
+                                cancel,
                             },
                         )
                     })
@@ -202,9 +205,9 @@ impl ComputerBroker {
     ) -> Self {
         Self {
             browsers: Arc::new(BrowserSessionRegistry::new()),
-            sessions: Mutex::new(sessions),
+            sessions: Arc::new(Mutex::new(sessions)),
             screencasts: Arc::new(Mutex::new(HashMap::new())),
-            screencast_start: Mutex::new(()),
+            screencast_start: Arc::new(Mutex::new(())),
             approvals_changed: Arc::new(Notify::new()),
             persist_path,
             persistence: Mutex::new(()),
@@ -244,6 +247,7 @@ impl ComputerBroker {
                 sessions: sessions
                     .values()
                     .map(|session| PersistedSession {
+                        stopped: session.cancel.is_cancelled(),
                         record: session.record.clone(),
                         steps: session.steps.clone(),
                         pending: session.pending.clone(),
@@ -316,6 +320,41 @@ impl ComputerBroker {
         out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         out
     }
+    /// Stopped sessions remain in history, but must not be reused for live
+    /// input, including by the next computer_use call in the same agent task.
+    pub(crate) async fn active_sessions_for(&self, owner: &str) -> Vec<ComputerSession> {
+        let mut sessions: Vec<_> = self
+            .sessions
+            .lock()
+            .await
+            .values()
+            .filter(|s| s.record.owner_client_id == owner && !s.cancel.is_cancelled())
+            .map(|s| s.record.clone())
+            .collect();
+        sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        sessions
+    }
+
+    /// After a device has shut down, its serial may subsequently identify a
+    /// different emulator. End every live capture and retire pending input.
+    pub async fn device_stopped(&self, target: ComputerTarget, id: &str) {
+        let affected: Vec<_> = self
+            .sessions
+            .lock()
+            .await
+            .values()
+            .filter(|s| {
+                !s.cancel.is_cancelled()
+                    && s.record.target == target
+                    && s.record.device_id.as_deref() == Some(id.trim())
+            })
+            .map(|s| s.record.id.clone())
+            .collect();
+        for session_id in affected {
+            let _ = self.stop(&session_id).await;
+        }
+    }
+
     pub async fn get_session(&self, id: &str) -> Result<ComputerSession> {
         self.sessions
             .lock()
@@ -411,17 +450,9 @@ impl ComputerBroker {
             }
             ComputerTarget::Android => {
                 let device = crate::computer_android::resolve_device(device_id.as_deref()).await?;
-                if let Ok((_, actual_vp)) =
-                    crate::computer_android::capture_png(&device.serial).await
-                {
-                    viewport = actual_vp;
-                } else {
-                    viewport = ComputerViewport {
-                        width: 1080,
-                        height: 2400,
-                        device_pixel_ratio: Some(1.0),
-                    };
-                }
+                // A guessed viewport can send the very first tap to the wrong
+                // place. Fail here with the capture error instead of a blank view.
+                (_, viewport) = crate::computer_android::capture_png(&device.serial).await?;
                 let display = device.display_name();
                 resolved_device_id = Some(device.serial);
                 resolved_device_name = Some(display.clone());
@@ -429,15 +460,7 @@ impl ComputerBroker {
             }
             ComputerTarget::IosSimulator => {
                 let device = crate::computer_ios::resolve_device(device_id.as_deref()).await?;
-                if let Ok((_, actual_vp)) = crate::computer_ios::capture_png(&device.udid).await {
-                    viewport = actual_vp;
-                } else {
-                    viewport = ComputerViewport {
-                        width: 1179,
-                        height: 2556,
-                        device_pixel_ratio: Some(1.0),
-                    };
-                }
+                (_, viewport) = crate::computer_ios::capture_png(&device.udid).await?;
                 let display = device.display_name();
                 resolved_device_id = Some(device.udid);
                 resolved_device_name = Some(display.clone());
@@ -512,17 +535,6 @@ impl ComputerBroker {
         self.persist().await
     }
 
-    /// Return the most recent frame captured by an active screencast so newly
-    /// attached SSE subscribers immediately see the current viewport even when
-    /// the screen is static.
-    pub async fn cached_screencast_frame(&self, session_id: &str) -> Option<String> {
-        let entry_frame = {
-            let map = self.screencasts.lock().await;
-            map.get(session_id).map(|e| Arc::clone(&e.last_frame))
-        }?;
-        entry_frame.lock().ok().and_then(|guard| guard.clone())
-    }
-
     /// Subscribe to a session's live screencast frames (base64 JPEG for browser
     /// sessions, base64 PNG for Android, iOS Simulator, and isolated desktops).
     /// Starts the relay on first use and fans every subscriber out from one
@@ -530,7 +542,7 @@ impl ComputerBroker {
     pub async fn subscribe_screencast(
         &self,
         session_id: &str,
-    ) -> Result<tokio::sync::broadcast::Receiver<String>> {
+    ) -> Result<tokio::sync::watch::Receiver<Option<String>>> {
         enum PollSource {
             Android(String),
             IosSimulator(String),
@@ -538,9 +550,6 @@ impl ComputerBroker {
         }
 
         let _start = self.screencast_start.lock().await;
-        if let Some(entry) = self.screencasts.lock().await.get(session_id) {
-            return Ok(entry.tx.subscribe());
-        }
         let (target, device_id, viewport, cancel, gate) = {
             let sessions = self.sessions.lock().await;
             let session = sessions
@@ -559,15 +568,56 @@ impl ComputerBroker {
             )
         };
 
-        let last_frame = Arc::new(std::sync::Mutex::new(None::<String>));
-        let (frames, rx) = tokio::sync::broadcast::channel(16);
+        if let Some(tx) = self.screencasts.lock().await.get(session_id) {
+            let mut rx = tx.subscribe();
+            // A static page can send a single frame. Give new viewers the
+            // latest one immediately, with no gap between cache and stream.
+            rx.mark_changed();
+            return Ok(rx);
+        }
+        // Only the most recent frame matters. A lagging client should never
+        // retain a queue of multi-megabyte PNGs or replay an old screen.
+        let (frames, rx) = tokio::sync::watch::channel(None);
 
         match target {
             ComputerTarget::Browser => {
                 let browser_id = self.ensure_browser(session_id).await?;
-                self.browsers
+                let mut relay = self
+                    .browsers
                     .start_screencast(&browser_id, frames.clone())
                     .await?;
+                let tx = frames.clone();
+                let browsers = self.browsers.clone();
+                let screencasts = self.screencasts.clone();
+                let start = self.screencast_start.clone();
+                let sid = session_id.to_owned();
+                tokio::spawn(async move {
+                    loop {
+                        let ended = tokio::select! {
+                            _ = tx.closed() => false,
+                            _ = &mut relay => true,
+                        };
+                        // A subscriber may have returned while we waited for
+                        // the lock. Never stop a replacement relay.
+                        let _start = start.lock().await;
+                        let mut map = screencasts.lock().await;
+                        if map
+                            .get(&sid)
+                            .is_none_or(|current| !current.same_channel(&tx))
+                        {
+                            relay.abort();
+                            break;
+                        }
+                        if !ended && tx.receiver_count() > 0 {
+                            continue;
+                        }
+                        map.remove(&sid);
+                        drop(map);
+                        relay.abort();
+                        let _ = browsers.stop_screencast(&browser_id).await;
+                        break;
+                    }
+                });
             }
             ComputerTarget::Android | ComputerTarget::IosSimulator | ComputerTarget::Isolated => {
                 let source = match target {
@@ -592,9 +642,9 @@ impl ComputerBroker {
                     _ => unreachable!(),
                 };
                 let screencasts = Arc::clone(&self.screencasts);
+                let sessions = Arc::clone(&self.sessions);
                 let sid = session_id.to_owned();
                 let tx = frames.clone();
-                let cached = Arc::clone(&last_frame);
                 tokio::spawn(async move {
                     use base64::{Engine as _, engine::general_purpose::STANDARD};
                     use std::{
@@ -610,17 +660,28 @@ impl ComputerBroker {
                             break;
                         }
                         let captured: Result<Vec<u8>> = match &source {
-                            PollSource::Android(serial) => {
+                            PollSource::Android(_) | PollSource::IosSimulator(_) => {
                                 let _g = gate.lock().await;
-                                crate::computer_android::capture_png(serial)
-                                    .await
-                                    .map(|(png, _)| png)
-                            }
-                            PollSource::IosSimulator(udid) => {
-                                let _g = gate.lock().await;
-                                crate::computer_ios::capture_png(udid)
-                                    .await
-                                    .map(|(png, _)| png)
+                                if cancel.is_cancelled() || tx.receiver_count() == 0 {
+                                    break;
+                                }
+                                let frame = match &source {
+                                    PollSource::Android(serial) => {
+                                        crate::computer_android::capture_png(serial).await
+                                    }
+                                    PollSource::IosSimulator(udid) => {
+                                        crate::computer_ios::capture_png(udid).await
+                                    }
+                                    PollSource::Isolated(..) => unreachable!(),
+                                };
+                                if let Ok((_, viewport)) = &frame
+                                    && let Some(session) = sessions.lock().await.get_mut(&sid)
+                                {
+                                    // Keep the next normalized tap aligned with rotations
+                                    // seen on the stream, even with no intervening action.
+                                    session.record.viewport = viewport.clone();
+                                }
+                                frame.map(|(png, _)| png)
                             }
                             PollSource::Isolated(desktop, vp) => {
                                 if !desktop.is_alive().await {
@@ -648,6 +709,9 @@ impl ComputerBroker {
                                 }
                             }
                         };
+                        if cancel.is_cancelled() || tx.receiver_count() == 0 {
+                            break;
+                        }
                         match captured {
                             Ok(png) => {
                                 consecutive_errors = 0;
@@ -657,11 +721,7 @@ impl ComputerBroker {
                                 if last_hash != Some(hash) {
                                     last_hash = Some(hash);
                                     idle_ticks = 0;
-                                    let encoded = STANDARD.encode(&png);
-                                    if let Ok(mut guard) = cached.lock() {
-                                        *guard = Some(encoded.clone());
-                                    }
-                                    let _ = tx.send(encoded);
+                                    let _ = tx.send(Some(STANDARD.encode(&png)));
                                 } else {
                                     idle_ticks = idle_ticks.saturating_add(1);
                                 }
@@ -688,7 +748,7 @@ impl ComputerBroker {
                     let mut map = screencasts.lock().await;
                     if map
                         .get(&sid)
-                        .is_some_and(|existing| existing.tx.same_channel(&tx))
+                        .is_some_and(|existing| existing.same_channel(&tx))
                     {
                         map.remove(&sid);
                     }
@@ -699,13 +759,10 @@ impl ComputerBroker {
             }
         }
 
-        self.screencasts.lock().await.insert(
-            session_id.to_owned(),
-            ScreencastEntry {
-                tx: frames,
-                last_frame,
-            },
-        );
+        self.screencasts
+            .lock()
+            .await
+            .insert(session_id.to_owned(), frames);
         Ok(rx)
     }
     pub async fn list_steps(&self, id: &str) -> Result<Vec<ComputerStep>> {
@@ -1066,7 +1123,8 @@ impl ComputerBroker {
             target,
             mode,
             action: &request.action,
-            desktop_permitted: desktop_permitted(&self.os_permissions()),
+            desktop_permitted: target == ComputerTarget::Desktop
+                && desktop_permitted(&self.os_permissions()),
         });
         let mut consumed_approval_id = None;
         let mut decided_by_client_id = None;
@@ -1322,19 +1380,23 @@ impl ComputerBroker {
                 result.approval_id = consumed_approval_id.clone();
                 result.execution_location = Some(result_location);
                 result.decided_by_client_id = decided_by_client_id;
-                self.record_with_role(
-                    &request.session_id,
-                    step_role,
-                    request.action,
-                    result.clone(),
-                )
-                .await?;
+                // The caller receives the full image. Streamed targets have
+                // a non-recording preview and the model keeps its own frames.
+                // Do not clone and rewrite every PNG on every subsequent step.
+                let frame = result.screenshot_base64.take();
+                let mut step_result = result.clone();
+                if target == ComputerTarget::Desktop {
+                    step_result.screenshot_base64 = frame.clone();
+                }
+                result.screenshot_base64 = frame;
+                self.record_with_role(&request.session_id, step_role, request.action, step_result)
+                    .await?;
                 Ok(result)
             }
             Err(error) => {
                 let result = ComputerActionResult {
                     status: ComputerActionStatus::Error,
-                    message: Some(format!("{error}; no successful action was reported.")),
+                    message: Some(format!("{error:#}")),
                     screenshot_base64: None,
                     mime_type: None,
                     viewport: None,
@@ -1723,6 +1785,87 @@ mod tests {
         assert_eq!(broker.action_settle_delay_ms(), 1_250);
         broker.set_action_settle_delay_ms(MAX_ACTION_SETTLE_DELAY_MS + 1);
         assert_eq!(broker.action_settle_delay_ms(), MAX_ACTION_SETTLE_DELAY_MS);
+    }
+
+    #[tokio::test]
+    async fn shutdown_retires_only_sessions_attached_to_the_stopped_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("computer.json");
+        let location = ExecutionLocation::daemon("host", "Test host");
+        let broker = ComputerBroker::open_at(&path, location.clone())
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for serial in ["emulator-5554", "emulator-5556"] {
+            let record = broker
+                .create_session(
+                    None,
+                    ComputerTarget::Desktop,
+                    None,
+                    ComputerPermissionMode::Ask,
+                    None,
+                )
+                .await
+                .unwrap();
+            let mut sessions = broker.sessions.lock().await;
+            let live = sessions.get_mut(&record.id).unwrap();
+            live.record.target = ComputerTarget::Android;
+            live.record.device_id = Some(serial.into());
+            ids.push(record.id);
+        }
+        broker
+            .device_stopped(ComputerTarget::Android, "emulator-5554")
+            .await;
+        assert_eq!(broker.list_sessions().await.len(), 2);
+        let active = broker.active_sessions_for("owner").await;
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, ids[1]);
+        assert!(broker.subscribe_screencast(&ids[0]).await.is_err());
+        assert!(broker.live_screenshot(&ids[0]).await.is_err());
+        let restored = ComputerBroker::open_at(&path, location).await.unwrap();
+        let active = restored.active_sessions_for("owner").await;
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, ids[1]);
+        assert!(restored.subscribe_screencast(&ids[0]).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires a working Chromium and local TCP loopback"]
+    async fn computer_static_browser_replays_to_late_viewers_and_stops_when_detached() -> Result<()>
+    {
+        use tokio::time::{Duration, timeout};
+        let broker = ComputerBroker::new();
+        let session = broker
+            .create_session(
+                None,
+                ComputerTarget::Browser,
+                None,
+                ComputerPermissionMode::Ask,
+                None,
+            )
+            .await?;
+        let mut first = broker.subscribe_screencast(&session.id).await?;
+        timeout(Duration::from_secs(8), first.changed()).await??;
+        assert!(first.borrow().as_ref().is_some_and(|data| !data.is_empty()));
+        let mut second = broker.subscribe_screencast(&session.id).await?;
+        assert!(first.same_channel(&second));
+        timeout(Duration::from_secs(1), second.changed()).await??;
+        assert!(second.borrow().is_some());
+        drop(first);
+        assert!(broker.screencasts.lock().await.contains_key(&session.id));
+        drop(second);
+        timeout(Duration::from_secs(5), async {
+            while broker.screencasts.lock().await.contains_key(&session.id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let mut resumed = broker.subscribe_screencast(&session.id).await?;
+        timeout(Duration::from_secs(8), resumed.changed()).await??;
+        assert!(resumed.borrow().is_some());
+        broker.delete_session(&session.id).await?;
+        Ok(())
     }
 
     #[tokio::test]

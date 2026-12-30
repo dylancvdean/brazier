@@ -28,9 +28,15 @@ use crate::{
     client_auth::ClientScope,
 };
 
+#[derive(PartialEq, Eq, Hash)]
+enum LockKey {
+    Workspace(PathBuf),
+    Account(String),
+}
+
 #[derive(Default)]
 pub struct AgentRuns {
-    workspace_locks: SummaryMutex<HashMap<PathBuf, std::sync::Weak<Mutex<()>>>>,
+    locks: SummaryMutex<HashMap<LockKey, std::sync::Weak<Mutex<()>>>>,
     pub(super) active: Mutex<HashMap<String, ActiveRun>>,
     changed: Notify,
     stopping: AtomicBool,
@@ -47,7 +53,18 @@ pub(super) struct ActiveRun {
 impl AgentRuns {
     pub(super) fn workspace_lock(&self, path: &str) -> Arc<Mutex<()>> {
         let key = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
-        let mut locks = self.workspace_locks.lock().expect("workspace locks");
+        self.lock_for(LockKey::Workspace(key))
+    }
+
+    /// Serialize changes to folder membership, session settings and run start
+    /// for this account only. Never hold the global active map while waiting
+    /// for Git. Running tasks do not hold this lock during inference or tools.
+    pub(super) fn account_lock(&self, user_id: &str) -> Arc<Mutex<()>> {
+        self.lock_for(LockKey::Account(user_id.to_owned()))
+    }
+
+    fn lock_for(&self, key: LockKey) -> Arc<Mutex<()>> {
+        let mut locks = self.locks.lock().expect("agent locks");
         locks.retain(|_, lock| lock.strong_count() > 0);
         let entry = locks.entry(key).or_default();
         if let Some(lock) = entry.upgrade() {
@@ -223,6 +240,11 @@ async fn start(
     Path(session_id): Path<String>,
     Json(input): Json<StartRun>,
 ) -> ApiResult<(StatusCode, Json<AgentRunRecord>)> {
+    let _account = state
+        .agent_runs
+        .account_lock(&auth.user_id)
+        .lock_owned()
+        .await;
     require_inference(&auth)?;
     let session = authorized_agent_session(&state, &auth, &session_id).await?;
     if is_subagent_session(session.runtime_metadata.as_ref()) {
@@ -308,6 +330,11 @@ async fn compact(
     Path(session_id): Path<String>,
     input: Option<Json<CompactSession>>,
 ) -> ApiResult<(StatusCode, Json<AgentRunRecord>)> {
+    let _account = state
+        .agent_runs
+        .account_lock(&auth.user_id)
+        .lock_owned()
+        .await;
     require_inference(&auth)?;
     let session = authorized_agent_session(&state, &auth, &session_id).await?;
     if is_subagent_session(session.runtime_metadata.as_ref()) {
@@ -563,6 +590,11 @@ async fn resume(
     Extension(auth): Extension<AuthContext>,
     Path((session_id, run_id)): Path<(String, String)>,
 ) -> ApiResult<(StatusCode, Json<AgentRunRecord>)> {
+    let _account = state
+        .agent_runs
+        .account_lock(&auth.user_id)
+        .lock_owned()
+        .await;
     require_inference(&auth)?;
     let mut active = state.agent_runs.active.lock().await;
     state.agent_runs.require_running()?;
@@ -743,7 +775,7 @@ fn launch(
     cancel
 }
 
-async fn current_auth(state: &AppState, auth: &AuthContext) -> ApiResult<AuthContext> {
+pub(super) async fn current_auth(state: &AppState, auth: &AuthContext) -> ApiResult<AuthContext> {
     let Some(id) = &auth.client_id else {
         return Ok(auth.clone());
     };
@@ -752,7 +784,7 @@ async fn current_auth(state: &AppState, auth: &AuthContext) -> ApiResult<AuthCon
         .api_client(id)
         .await
         .map_err(ApiError::internal)?
-        .filter(|client| client.revoked_at.is_none())
+        .filter(|client| client.revoked_at.is_none() && client.user_id == auth.user_id)
         .ok_or_else(|| ApiError::forbidden("The device is no longer authorized."))?;
     let user = state
         .db
@@ -1024,7 +1056,15 @@ impl Runner<'_> {
             compaction::keep_budget(context),
             clip_tail,
         );
-        if plan.removed == 0 && !plan.clipped && !manual {
+        if manual {
+            self.summary
+                .lock()
+                .expect("run summary lock")
+                .compacted_messages = Some(plan.removed);
+        }
+        // A manual request on a short task should neither reassign message IDs
+        // nor copy every retained attachment into another durable event.
+        if plan.removed == 0 && !plan.clipped {
             return Ok(false);
         }
         let narrative = if plan.removed > 0 {

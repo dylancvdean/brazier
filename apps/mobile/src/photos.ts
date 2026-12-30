@@ -62,9 +62,9 @@ async function heicAsJpeg(uri: string, name: string): Promise<PickedFile | null>
 }
 
 /** Photos and videos from the library. As with `pickPhoto`, a photo kept as HEIC arrives as a JPEG. */
-export async function pickLibraryMedia(): Promise<PickedFile[]> {
+export async function pickLibraryMedia(imagesOnly = false, selectionLimit = 10): Promise<PickedFile[]> {
   const picked = await ImagePicker.launchImageLibraryAsync({
-    mediaTypes: ['images', 'videos'], quality: 0.9, base64: true, allowsMultipleSelection: true, selectionLimit: 10,
+    mediaTypes: imagesOnly ? ['images'] : ['images', 'videos'], quality: 0.9, base64: true, allowsMultipleSelection: true, selectionLimit,
     preferredAssetRepresentationMode: ImagePicker.UIImagePickerPreferredAssetRepresentationMode.Compatible,
   });
   if (picked.canceled) return [];

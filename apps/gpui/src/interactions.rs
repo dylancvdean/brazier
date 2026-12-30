@@ -1560,6 +1560,37 @@ async fn manage_remembers_access_page_and_revocation_requires_confirmation(
 }
 
 #[gpui_kit::test]
+async fn member_folders_require_confirmation_and_name_the_exact_user_and_folder(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let users = json!({
+            "daemon":{"display_name":"Test"}, "clients":[],
+            "users":[{"id":"member","name":"Alex","role":"member","agent_allowed":true,
+                "agent_workspaces":["/work/project"]},
+                {"id":"other","name":"Ben","role":"member","agent_allowed":true}]
+        });
+        view.update(cx, |v, cx| {
+            v.receive(Event::Panel(Page::Users, users, String::new()), w, cx);
+            v.receive(Event::Finished(Ok(())), w, cx);
+            cx.notify()
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("choose-member-folder", 0usize)).is_some());
+        assert!(w.try_find(("choose-member-folder", 1usize)).is_none());
+        w.click("stop-sharing-0-0", cx);
+        w.click(("cancel-member-folder", 0usize), cx);
+        assert!(requests.try_recv().is_err());
+        w.click("stop-sharing-0-0", cx);
+        w.click(("confirm-member-folder", 0usize), cx);
+        assert!(matches!(requests.try_recv(),
+            Ok(Job::Work(Command::SetMemberWorkspace { user, path, share: false }))
+                if user == "member" && path == "/work/project"));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn workspace_shortcuts_follow_visible_modes(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
@@ -2141,12 +2172,46 @@ async fn a_steered_message_leaves_the_queue_once_the_run_reads_it(cx: &mut TestA
         w.input("add tests", cx);
         w.press("enter", cx);
         view.update(cx, |v, cx| {
-            let read = v.followups["session"][0].0;
+            let read = v.followups["session"][0].id;
             let event = json!({"type":"message-committed","sequence":1,
                 "message":{"role":"user","text":"use tabs","steerId":read}});
             v.observe_agent_event("session", "run", &event, cx);
             assert_eq!(v.followups["session"].len(), 1);
-            assert_eq!(v.followups["session"][0].1, "add tests");
+            assert_eq!(v.followups["session"][0].text, "add tests");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn photo_steers_and_interrupts_hold_their_own_images(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("photo.png");
+    std::fs::write(&image, TINY_PNG).unwrap();
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("session".into());
+            v.panel = json!({"data":[],"runs":[{"id":"run","status":"running"}]});
+            v.attach_agent_paths([image.clone()], cx);
+            v.send_agent_input(false, w, cx);
+            assert_eq!(v.followups["session"][0].images.len(), 1);
+            assert!(v.agent_images.is_empty());
+            v.attach_agent_paths([image], cx);
+            v.fields
+                .agent
+                .update(cx, |s, cx| s.set_value("Use this one", w, cx));
+            v.send_agent_input(true, w, cx);
+            let q = &v.followups["session"];
+            assert_eq!(q.len(), 2);
+            assert_eq!(q[0].text, "Use this one");
+            assert!(q[0].images[0].starts_with("data:image/png;base64,"));
+            assert!(q[1].text.is_empty());
+            assert_ne!(q[0].id, q[1].id);
+            assert!(v.agent_images.is_empty() && v.fields.agent.read(cx).value().is_empty());
+            assert!(matches!(
+                requests.try_recv(),
+                Ok(Job::Work(Command::CancelRun(..)))
+            ));
         });
     })
     .await;
@@ -2208,7 +2273,7 @@ async fn enter_queues_without_interrupting_an_active_agent(cx: &mut TestAppConte
         });
         w.input("follow up", cx);
         w.press("enter", cx);
-        assert_eq!(view.read(cx).followups["session"][0].1, "follow up");
+        assert_eq!(view.read(cx).followups["session"][0].text, "follow up");
         assert!(view.read(cx).fields.agent.read(cx).value().is_empty());
         assert!(requests.try_recv().is_err());
 
@@ -2222,8 +2287,8 @@ async fn enter_queues_without_interrupting_an_active_agent(cx: &mut TestAppConte
             if id == "session" && run == "run")
         );
         let queue = &view.read(cx).followups["session"];
-        assert_eq!(queue[0].1, "urgent");
-        assert_eq!(queue[1].1, "follow up");
+        assert_eq!(queue[0].text, "urgent");
+        assert_eq!(queue[1].text, "follow up");
         assert_eq!(
             view.read(cx).fields.agent.read(cx).value().as_ref(),
             "unsent draft"
@@ -2536,7 +2601,7 @@ async fn local_recovery_refresh_preserves_unsent_work(cx: &mut TestAppContext) {
             v.draft.update(cx, |s, cx| s.set_value("my draft", w, cx));
             let attachment = std::path::PathBuf::from("attachment");
             v.options.files.push(attachment.clone());
-            let followup = (uuid::Uuid::new_v4(), "queued draft".into());
+            let followup = crate::domains::agents::Followup::new("queued draft".into(), vec![]);
             v.followups
                 .entry("agent".into())
                 .or_default()
@@ -2674,7 +2739,7 @@ async fn agent_settings_and_followups_do_not_dispatch_over_each_other(cx: &mut T
             v.followups
                 .entry("session".into())
                 .or_default()
-                .push_back((uuid::Uuid::new_v4(), "next".into()));
+                .push_back(crate::domains::agents::Followup::new("next".into(), vec![]));
             cx.notify();
         });
         w.render_frame(cx);
@@ -6030,6 +6095,37 @@ async fn agent_subagent_review_and_summary_events_update_live_state(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+async fn reopening_a_task_restores_only_its_latest_completed_report(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _requests, _w, cx| {
+        view.update(cx, |v, _| {
+            let mut panel = json!({
+                "session": {"id":"task","last_run_status":"completed"},
+                "runs":[{"id":"run","status":"completed"}],
+                "last_run_completion":{"type":"run-completed","sessionId":"task","runId":"run",
+                    "tool_call_count":1,"host_actions":["computer_use (host)"]}
+            });
+            let mut stale = panel.clone();
+            v.restore_agent_summary("task", &mut panel);
+            assert_eq!(v.agent_run_summary.as_ref().unwrap()["tool_call_count"], 1);
+            v.restore_agent_summary("task", &mut json!({}));
+            assert!(
+                v.agent_run_summary.is_some(),
+                "legacy snapshot erased a live report"
+            );
+            stale["runs"][0]["id"] = json!("newer");
+            v.restore_agent_summary("task", &mut stale);
+            assert!(v.agent_run_summary.is_none());
+            stale["runs"][0]["id"] = json!("run");
+            stale["last_run_completion"] =
+                json!({"type":"run-completed","sessionId":"other","runId":"run"});
+            v.restore_agent_summary("task", &mut stale);
+            assert!(v.agent_run_summary.is_none());
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn agent_computer_approval_auto_approves_immediately_when_configured(
     cx: &mut TestAppContext,
 ) {
@@ -7510,12 +7606,20 @@ async fn measure_long_agent_transcript_frames(cx: &mut TestAppContext) {
         for _ in 0..3 {
             w.render_frame(cx);
         }
-        let started = std::time::Instant::now();
-        for _ in 0..20 {
-            view.update(cx, |_, cx| cx.notify());
-            w.render_frame(cx);
+        // Compare the same transcript with and without offscreen layout reuse.
+        for rebuild in [true, false] {
+            let started = std::time::Instant::now();
+            for _ in 0..20 {
+                view.update(cx, |v, cx| {
+                    if rebuild {
+                        v.agent_window.clear_measurements();
+                    }
+                    cx.notify();
+                });
+                w.render_frame(cx);
+            }
+            println!("FRAME rebuild={rebuild} {:?}", started.elapsed() / 20);
         }
-        println!("FRAME {:?}", started.elapsed() / 20);
     })
     .await;
 }
@@ -7678,6 +7782,109 @@ async fn tab_scrolls_the_page_to_the_focused_control(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn live_agent_screen_ignores_late_replies_and_respects_dismissal(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            let screens = || {
+                vec![json!({
+                    "id":"live", "target":"android", "device_id":"emulator-5554",
+                    "viewport":{"width":720, "height":1280}
+                })]
+            };
+            v.page = Page::Agent("first".into());
+            v.sync_computer_stream(cx);
+            let empty = v.agent_screen_request();
+            v.apply_live_agent_sessions(empty, true, Ok(vec![]), w, cx);
+            assert!(!v.computer.live.open);
+            let stale = v.agent_screen_request();
+            let request = v.agent_screen_request();
+            v.apply_live_agent_sessions(stale, true, Ok(screens()), w, cx);
+            assert!(!v.computer.live.open);
+            v.apply_live_agent_sessions(request, true, Ok(screens()), w, cx);
+            assert!(v.computer.live.open);
+            assert_eq!(v.computer.live.session_id.as_deref(), Some("live"));
+            assert_eq!(v.computer.live.device_id.as_deref(), Some("emulator-5554"));
+
+            let previous = v.agent_screen_request();
+            v.page = Page::Agent("second".into());
+            v.sync_computer_stream(cx);
+            v.apply_live_agent_sessions(previous, true, Ok(screens()), w, cx);
+            assert!(v.computer.live.session_id.is_none());
+            assert!(v.computer.live.agent_sessions.is_empty());
+            v.toggle_live_sidebar(w, cx);
+            let dismissed = v.agent_screen_request();
+            v.apply_live_agent_sessions(dismissed, true, Ok(screens()), w, cx);
+            assert!(!v.computer.live.open);
+            assert!(v.computer.live.session_id.is_none());
+
+            v.toggle_live_sidebar(w, cx);
+            let previous_host = v.agent_screen_request();
+            v.connection_generation += 1;
+            v.apply_live_agent_sessions(previous_host, true, Ok(screens()), w, cx);
+            assert!(v.computer.live.session_id.is_none());
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn live_device_requires_a_choice_and_preserves_a_manual_session(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("task".into());
+            v.queue_client = Some(crate::session::QueueClient::fixture(
+                v.connection_generation,
+                v.runtime.clone(),
+            ));
+            v.toggle_live_sidebar(w, cx);
+            v.set_live_sidebar_target("android", w, cx);
+            v.apply_live_devices(
+                v.connection_generation,
+                v.computer.live.discovery,
+                Ok(json!({"android":{"devices":[
+                    {"serial":"private-phone", "online":true},
+                    {"serial":"emulator-5554", "online":true}
+                ]}})),
+                cx,
+            );
+            assert!(v.computer.live.device_id.is_none());
+            v.start_live_session(cx);
+            assert!(requests.try_recv().is_err());
+            assert!(v.computer.live.error.is_some());
+            v.computer.live.device_id = Some("emulator-5554".into());
+            v.start_live_session(cx);
+            let Ok(Job::StartLive(request, target, _, device)) = requests.try_recv() else {
+                panic!("expected a live session to be requested");
+            };
+            assert_eq!(target, "android");
+            assert_eq!(device.as_deref(), Some("emulator-5554"));
+            v.apply_live_session_attached(
+                request,
+                Ok(json!({
+                    "id":"selected", "target":target, "device_id":device
+                })),
+                w,
+                cx,
+            );
+            let list = v.agent_screen_request();
+            v.apply_live_agent_sessions(
+                list,
+                true,
+                Ok(vec![json!({"id":"automated", "target":"browser"})]),
+                w,
+                cx,
+            );
+            assert_eq!(v.computer.live.session_id.as_deref(), Some("selected"));
+            assert_eq!(v.computer.live.agent_sessions[0]["id"], "automated");
+            assert_eq!(v.computer_stream.as_ref().unwrap().1, "selected");
+            v.toggle_live_sidebar(w, cx);
+            assert!(v.computer_stream.is_none());
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn live_device_sidebar_toggles_across_chat_and_agent_and_shows_devices(
     cx: &mut TestAppContext,
 ) {
@@ -7699,6 +7906,7 @@ async fn live_device_sidebar_toggles_across_chat_and_agent_and_shows_devices(
             let host_gen = v.connection_generation;
             v.apply_live_devices(
                 host_gen,
+                v.computer.live.discovery,
                 Ok(json!({
                     "browser": {"available": true},
                     "isolated": {"available": false},

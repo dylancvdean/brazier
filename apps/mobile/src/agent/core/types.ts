@@ -154,7 +154,7 @@ export type AgentToolCallSummary = {
  */
 export type AgentMessage =
   /** `steerId` marks a message given to a run while it was working. */
-  | { role: 'user'; text: string; timestamp: string; steerId?: string }
+  | { role: 'user'; text: string; timestamp: string; steerId?: string; images?: string[] }
   | {
       role: 'assistant'
       text: string
@@ -443,9 +443,13 @@ export type AgentRunSummary = {
   filesChanged: string[]
   commandsRun: string[]
   toolCalls: number
+  /** Defined only for a requested compaction. Zero means the recent turns all fit. */
+  compactedMessages?: number
   failures: string[]
   hostActions: string[]
   approvalsRequested: number
+  /** The latest decision for each approval in the host report. */
+  approvals?: string[]
   /** Approvals "Approve for me" granted without asking. */
   approvalsAutoApproved?: number
   text: string

@@ -198,6 +198,22 @@ async fn execute_inner(
         ));
     };
 
+    // Resolve the model's omitted target before both creating and validating
+    // approval. A later settings change must not send approved input elsewhere.
+    let resolved;
+    let request = if request.tool == crate::agent_computer::TOOL_NAME
+        && let Some(arguments) = crate::agent_computer::review_arguments(
+            &request.arguments,
+            context.session.runtime_metadata.as_ref(),
+        ) {
+        resolved = ToolExecRequest {
+            arguments,
+            ..request.clone()
+        };
+        &resolved
+    } else {
+        request
+    };
     let workspace = workspace_root(context.session)?;
     let requested_environment = request.environment.unwrap_or(AgentEnvironment::Sandbox);
     let grants = context.db.session_grants(&context.session.id).await?;
@@ -4793,6 +4809,47 @@ startxref
             .expect("execute");
         assert_eq!(replay.status, ToolExecStatus::Denied);
         assert!(replay.output.contains("already used"));
+    }
+
+    #[tokio::test]
+    async fn an_approval_cannot_move_between_default_screen_targets() {
+        let mut harness = Harness::new(AgentPermissionMode::Ask).await;
+        let arguments = json!({"action":"left_click","coordinate":[100,200]});
+        let approval = harness
+            .call("computer_use", arguments.clone())
+            .await
+            .approval
+            .unwrap();
+        assert_eq!(approval.arguments["target"], "browser");
+        harness
+            .db
+            .decide_approval(
+                &approval.id,
+                true,
+                Some(ApprovalScope::Once),
+                None,
+                Some("test-client"),
+            )
+            .await
+            .unwrap();
+        harness.session.runtime_metadata = Some(json!({"computer_use_targets":["android"]}));
+        let result = execute(
+            &harness.context(),
+            &ToolExecRequest {
+                session_id: harness.session.id.clone(),
+                run_id: None,
+                tool_call_id: None,
+                tool: "computer_use".to_owned(),
+                arguments,
+                environment: None,
+                reason: None,
+                approval_id: Some(approval.id),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.status, ToolExecStatus::Denied, "{}", result.output);
+        assert!(result.output.contains("different call"));
     }
 
     #[tokio::test]

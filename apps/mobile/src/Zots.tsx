@@ -12,13 +12,12 @@ import {
   type ZotTurnWatch,
 } from './api.ts';
 import { allowCompletionNotice, cancelCompletionNotice, noticeWhenDone } from './backgroundWait.ts';
-import { createBottomFollower } from './bottomFollower.ts';
 import { Markdown } from './Markdown.tsx';
 import { withReconnect } from './reconnect.ts';
 import { useTheme } from './theme.ts';
 import {
   Action, Badge, Busy, Composer, dragDismiss, EmptyState, ErrorText, errorText, Glyph, Header, IconButton, KeyboardScreen, Segmented,
-  JumpToLatest, SendButton, Sheet, StopButton, TextInput, useStyles,
+  JumpToLatest, Transcript, useTranscriptScroll, SendButton, Sheet, StopButton, TextInput, useStyles,
 } from './ui.tsx';
 import { emptyThread, formatCadence, promptWasSaved, updateZotThread } from './zotThreads.ts';
 import type { ItemRequest } from './navigation.ts';
@@ -130,7 +129,6 @@ export function Zots({
   const [tab, setTab] = useState<'chat' | 'tasks'>('chat');
   const [threads, dispatch] = useReducer(updateZotThread, new Map());
   const [loadingOlder, setLoadingOlder] = useState('');
-  const [atBottom, setAtBottom] = useState(true);
   const [running, setRunning] = useState<string | null>(null);
   const sending = running !== null;
   const [streamed, setStreamed] = useState('');
@@ -155,12 +153,8 @@ export function Zots({
   const mounted = useRef(true);
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
-  const scroll = useRef<ScrollView>(null);
-  const follower = useRef(createBottomFollower()).current;
-  function followBottom() {
-    follower.follow();
-    setAtBottom(true);
-  }
+  const transcript = useTranscriptScroll();
+  const { atBottom, followBottom, jump, follower } = transcript;
   const activeTurn = useRef<Turn | null>(null);
   const historyRead = useRef<AbortController | null>(null);
   const overviewRead = useRef(0);
@@ -683,14 +677,8 @@ export function Zots({
               : 'Summarize the tasks you are currently tracking',
           )}
         />
-      </EmptyState> : <View style={styles.flex}><ScrollView key={agentId} ref={scroll} style={styles.flex} contentContainerStyle={styles.messages}
+      </EmptyState> : <View style={styles.flex}><Transcript key={agentId} scroll={transcript} style={styles.flex} contentContainerStyle={styles.messages}
         maintainVisibleContentPosition={{ minIndexForVisible: 1 }}
-        onContentSizeChange={() => { if (follower.following()) scroll.current?.scrollToEnd({ animated: false }); }}
-        scrollEventThrottle={64}
-        onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) => {
-          follower.scrolled({ top: contentOffset.y, contentHeight: contentSize.height, viewHeight: layoutMeasurement.height });
-          setAtBottom(follower.following());
-        }}
         keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
         <View collapsable={false}>
           {thread.hasMore ? <Action quiet small label={loadingOlder === agentId ? 'Loading older messages…' : 'Load older messages'}
@@ -704,11 +692,8 @@ export function Zots({
           {streamed ? <Markdown text={streamed} /> : null}
           <Busy inline label={`${selectedAgent.name} is replying…`} />
         </View> : null}
-      </ScrollView>
-        {atBottom ? null : <JumpToLatest onPress={() => {
-          followBottom();
-          scroll.current?.scrollToEnd({ animated: true });
-        }} />}
+      </Transcript>
+        {atBottom ? null : <JumpToLatest onPress={jump} />}
       </View>}
 
       {running && !replyingHere ? <View style={[styles.inline, { paddingHorizontal: 14 }]}>

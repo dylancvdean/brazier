@@ -3,6 +3,12 @@ apply plugin: 'org.jetbrains.kotlin.android'
 
 def safeExtGet = { name, fallback -> rootProject.ext.has(name) ? rootProject.ext.get(name) : fallback }
 
+// A local single-ABI build (for example, an x86_64 emulator) should not
+// compile the entire image engine for every other device as well.
+def supportedAbis = ['arm64-v8a', 'x86_64']
+def requestedAbis = project.findProperty('reactNativeArchitectures')?.split(',')?.collect { it.trim() }
+def imageAbis = requestedAbis ? supportedAbis.intersect(requestedAbis) : supportedAbis
+
 // stable-diffusion.cpp is compiled from source at the commit in SDCPP_COMMIT.
 def fetchSdcpp = tasks.register('fetchSdcpp', Exec) {
   commandLine 'bash', file('../scripts/fetch.sh').absolutePath
@@ -19,7 +25,7 @@ android {
       cmake {
         arguments '-DANDROID_STL=c++_shared', '-DCMAKE_BUILD_TYPE=Release'
         // 64-bit only: image models do not fit a 32-bit address space.
-        abiFilters 'arm64-v8a', 'x86_64'
+        abiFilters(*(imageAbis ?: supportedAbis))
       }
     }
   }

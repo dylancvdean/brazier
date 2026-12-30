@@ -41,3 +41,31 @@ pub mod computer_policy;
 pub mod computer_portal;
 #[cfg(target_os = "linux")]
 pub mod computer_x11;
+
+/// Another test can fork while a fixture is being written, keeping an inherited
+/// writer open until exec. Probe only the fixture, never replay a device action.
+#[cfg(all(test, unix))]
+fn write_test_driver(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    use std::{fs, io, os::unix::fs::PermissionsExt, process::Command, time::Duration};
+    fs::write(
+        path,
+        format!("#!/bin/sh\n[ \"$1\" = --fixture-ready ] && exit 0\n{contents}\n"),
+    )?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    for delay in [5, 10, 25, 50, 100, 200, 0] {
+        match Command::new(path).arg("--fixture-ready").status() {
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy && delay != 0 => {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            result => {
+                assert!(
+                    result?.success(),
+                    "failed to start fixture {}",
+                    path.display()
+                );
+                return Ok(());
+            }
+        }
+    }
+    unreachable!()
+}

@@ -1,14 +1,27 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { IOSConfig, withDangerousMod, withMainApplication, withXcodeProject } = require('expo/config-plugins');
+const { IOSConfig, withAppBuildGradle, withDangerousMod, withMainApplication, withXcodeProject } = require('expo/config-plugins');
 
 const sources = path.join(__dirname, 'tls-pinning');
 const iosSource = 'BrazierTLSPinning.m';
 const androidSource = 'BrazierTlsPinning.kt';
+const androidProvider = 'org.conscrypt:conscrypt-android:2.10.0';
 
 // Pairing invites pin the daemon's self-signed certificate. These native
 // sources make expo/fetch accept exactly that certificate for its host.
 module.exports = function withTlsPinning(config) {
+  config = withAppBuildGradle(config, (config) => {
+    const gradle = config.modResults;
+    const dependencies = /^dependencies\s*\{/m;
+    if (!dependencies.test(gradle.contents)) {
+      throw new Error('Expo app Gradle template changed. Review the Android TLS provider dependency.');
+    }
+    const dependency = `implementation("${androidProvider}")`;
+    if (!gradle.contents.includes(dependency)) {
+      gradle.contents = gradle.contents.replace(dependencies, `$&\n    ${dependency}`);
+    }
+    return config;
+  });
   config = withXcodeProject(config, (config) => {
     const projectName = IOSConfig.XcodeUtils.getProjectName(config.modRequest.projectRoot);
     const target = path.join(config.modRequest.platformProjectRoot, projectName, iosSource);

@@ -13,6 +13,7 @@ use std::{
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::{io::AsyncWriteExt, process::Command};
 use uuid::Uuid;
 
@@ -367,6 +368,12 @@ pub async fn create_worktree(
 /// A temporary index keeps the user's real index untouched. Ignored files are
 /// intentionally excluded: build products and dependency trees are not source.
 async fn snapshot_tree(path: &Path) -> anyhow::Result<String> {
+    Ok(snapshot_with_index(path).await?.0)
+}
+
+/// Files on disk and staged files can contain different versions of the same
+/// path. Keep both tree IDs for cleanup checks without touching the real index.
+async fn snapshot_with_index(path: &Path) -> anyhow::Result<(String, String)> {
     let index_path =
         std::env::temp_dir().join(format!("brazier-worktree-index-{}", Uuid::new_v4()));
     let result = async {
@@ -403,7 +410,10 @@ async fn snapshot_tree(path: &Path) -> anyhow::Result<String> {
         if !tree.status.success() {
             bail!("could not write worktree snapshot: {}", git_stderr(&tree));
         }
-        Ok(String::from_utf8_lossy(&tree.stdout).trim().to_owned())
+        Ok((
+            String::from_utf8_lossy(&tree.stdout).trim().to_owned(),
+            seed,
+        ))
     }
     .await;
     let _ = std::fs::remove_file(index_path);
@@ -417,11 +427,59 @@ pub struct ApplyWorktreeResult {
     pub already_up_to_date: bool,
 }
 
+/// The exact worktree and source versions presented for review. Values sent
+/// back by a client are compared with fresh host data, never used as Git arguments.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorktreeRevision {
+    pub worktree: WorktreeInfo,
+    base: String,
+    tree: String,
+    source_head: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorktreeReview {
+    pub revision: WorktreeRevision,
+    pub changed_paths: Vec<String>,
+    pub source_clean: bool,
+}
+
+pub async fn review_worktree(info: &WorktreeInfo) -> anyhow::Result<WorktreeReview> {
+    let (revision, source_clean) = pending_revision(info).await?;
+    let changed_paths =
+        changed_files(Path::new(&info.path), &revision.base, &revision.tree).await?;
+    Ok(WorktreeReview {
+        revision,
+        changed_paths,
+        source_clean,
+    })
+}
+
 /// Apply the worktree delta to its source checkout without committing or staging it.
 ///
 /// Repeated calls are incremental: `last_applied_tree` is advanced only after
 /// the complete patch passes preflight and applies successfully.
 pub async fn apply_to_source(info: &WorktreeInfo) -> anyhow::Result<ApplyWorktreeResult> {
+    apply_reviewed_to_source(info, None).await
+}
+
+pub async fn apply_reviewed_to_source(
+    info: &WorktreeInfo,
+    reviewed: Option<&WorktreeRevision>,
+) -> anyhow::Result<ApplyWorktreeResult> {
+    let (revision, clean) = pending_revision(info).await?;
+    anyhow::ensure!(
+        clean,
+        "source checkout must be clean before applying worktree changes"
+    );
+    anyhow::ensure!(
+        reviewed.is_none_or(|wanted| wanted == &revision),
+        "The task or source checkout changed. Refresh and review the files again."
+    );
+    apply_delta(info, &revision.base, revision.tree).await
+}
+
+async fn pending_revision(info: &WorktreeInfo) -> anyhow::Result<(WorktreeRevision, bool)> {
     let source = PathBuf::from(&info.source_path);
     let path = PathBuf::from(&info.path);
     validate_worktree_info(&source, &path, &info.branch)?;
@@ -442,10 +500,14 @@ pub async fn apply_to_source(info: &WorktreeInfo) -> anyhow::Result<ApplyWorktre
             git_stderr(&source_status)
         );
     }
+    let source_clean = source_status.stdout.is_empty();
+    let head = git_output(&source, &["rev-parse", "HEAD"]).await?;
     anyhow::ensure!(
-        source_status.stdout.is_empty(),
-        "source checkout must be clean before applying worktree changes"
+        head.status.success(),
+        "could not identify the source checkout: {}",
+        git_stderr(&head)
     );
+    let source_head = String::from_utf8_lossy(&head.stdout).trim().to_owned();
 
     let old_tree = match &info.last_applied_tree {
         Some(tree) => tree.clone(),
@@ -470,8 +532,16 @@ pub async fn apply_to_source(info: &WorktreeInfo) -> anyhow::Result<ApplyWorktre
             String::from_utf8_lossy(&tree.stdout).trim().to_owned()
         }
     };
-    let new_tree = snapshot_tree(&path).await?;
-    apply_delta(info, &old_tree, new_tree).await
+    let tree = snapshot_tree(&path).await?;
+    Ok((
+        WorktreeRevision {
+            worktree: info.clone(),
+            base: old_tree,
+            tree,
+            source_head,
+        },
+        source_clean,
+    ))
 }
 
 async fn changed_files(path: &Path, old_tree: &str, new_tree: &str) -> anyhow::Result<Vec<String>> {
@@ -602,6 +672,11 @@ pub struct WorktreeStatus {
     /// Dirty work that is not reflected in the source checkout. Removing the
     /// worktree would discard this unless the user confirms.
     pub has_discardable_changes: bool,
+    /// Only a short preview is sent to the confirmation UI.
+    pub uncommitted_count: usize,
+    pub uncommitted_paths: Vec<String>,
+    /// An opaque comparison value for this checkout, its index and its files.
+    pub cleanup_revision: String,
 }
 
 /// True when the managed worktree contains staged, unstaged, or untracked work.
@@ -623,25 +698,48 @@ pub async fn inspect_worktree(info: &WorktreeInfo) -> anyhow::Result<WorktreeSta
             dirty: false,
             ahead_of_source: false,
             has_discardable_changes: false,
+            uncommitted_count: 0,
+            uncommitted_paths: vec![],
+            cleanup_revision: format!("{:x}", Sha256::digest(serde_json::to_vec(info)?)),
         });
     }
     let output = git_output(
         &path,
-        &["status", "--porcelain=v1", "--untracked-files=all"],
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+        ],
     )
     .await?;
     if !output.status.success() {
         bail!("could not inspect worktree: {}", git_stderr(&output));
     }
+    let mut uncommitted_paths = Vec::new();
+    let mut uncommitted_count = 0;
+    let mut staged = false;
+    for row in output.stdout.split(|&b| b == 0).filter(|row| row.len() > 3) {
+        staged |= !matches!(row[0], b' ' | b'?' | b'!');
+        uncommitted_count += 1;
+        if uncommitted_paths.len() < 20 {
+            uncommitted_paths.push(String::from_utf8_lossy(&row[3..]).into_owned());
+        }
+    }
     let dirty = !output.stdout.is_empty();
-    let current_tree = snapshot_tree(&path).await?;
+    let (current_tree, index_tree) = snapshot_with_index(&path).await?;
+    let mut revision = Sha256::new();
+    revision.update(serde_json::to_vec(&(info, &current_tree, &index_tree))?);
+    revision.update(&output.stdout);
     let ahead_of_source = match &info.last_applied_tree {
         Some(applied) => current_tree != *applied,
         None => true,
     };
-    // Only uncommitted drift is discarded by `git worktree remove --force`.
-    // Clean commits remain on the task branch after the checkout is removed.
-    let has_discardable_changes = dirty && ahead_of_source;
+    // Applying a snapshot copies the files on disk. A different staged version
+    // would still be lost even if those files match the last applied tree.
+    let has_discardable_changes =
+        dirty && (ahead_of_source || (staged && index_tree != current_tree));
     Ok(WorktreeStatus {
         source_path: info.source_path.clone(),
         path: info.path.clone(),
@@ -650,6 +748,9 @@ pub async fn inspect_worktree(info: &WorktreeInfo) -> anyhow::Result<WorktreeSta
         dirty,
         ahead_of_source,
         has_discardable_changes,
+        uncommitted_count,
+        uncommitted_paths,
+        cleanup_revision: format!("{:x}", revision.finalize()),
     })
 }
 
@@ -659,10 +760,22 @@ pub async fn inspect_worktree(info: &WorktreeInfo) -> anyhow::Result<WorktreeSta
 /// work is never discarded unless `discard_unapplied` is true — callers must
 /// confirm with the user first.
 pub async fn remove_worktree(info: &WorktreeInfo, discard_unapplied: bool) -> anyhow::Result<()> {
+    remove_reviewed_worktree(info, discard_unapplied, None).await
+}
+
+pub async fn remove_reviewed_worktree(
+    info: &WorktreeInfo,
+    discard_unapplied: bool,
+    reviewed: Option<&str>,
+) -> anyhow::Result<()> {
     let source = PathBuf::from(&info.source_path);
     let path = PathBuf::from(&info.path);
     validate_worktree_info(&source, &path, &info.branch)?;
     let status = inspect_worktree(info).await?;
+    anyhow::ensure!(
+        reviewed.is_none_or(|revision| revision == status.cleanup_revision),
+        "The worktree changed. Review it again before removing it."
+    );
     if status.has_discardable_changes && !discard_unapplied {
         bail!(
             "worktree {} has unapplied changes; apply, commit, or discard them before cleanup",
@@ -928,9 +1041,41 @@ mod tests {
         assert!(worktree_is_dirty(&info).await.unwrap());
         let status = inspect_worktree(&info).await.unwrap();
         assert!(status.has_discardable_changes);
+        assert_eq!(status.uncommitted_count, 1);
+        assert_eq!(status.uncommitted_paths, ["README.md"]);
         assert!(remove_worktree(&info, false).await.is_err());
         assert!(PathBuf::from(&info.path).exists());
-        remove_worktree(&info, true).await.expect("discard");
+        // Staging a second version and restoring the first leaves the working
+        // files identical. Removing now would still lose the staged version.
+        let path = Path::new(&info.path);
+        let applied = WorktreeInfo {
+            last_applied_tree: Some(snapshot_tree(path).await.unwrap()),
+            ..info.clone()
+        };
+        let reviewed = inspect_worktree(&applied).await.unwrap();
+        assert!(!reviewed.has_discardable_changes);
+        std::fs::write(path.join("README.md"), "staged only\n").unwrap();
+        assert!(
+            git_output(path, &["add", "README.md"])
+                .await
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::write(path.join("README.md"), "changed\n").unwrap();
+        let current = inspect_worktree(&applied).await.unwrap();
+        assert!(!current.ahead_of_source);
+        assert!(current.has_discardable_changes);
+        assert_ne!(reviewed.cleanup_revision, current.cleanup_revision);
+        assert!(remove_worktree(&applied, false).await.is_err());
+        let stale = remove_reviewed_worktree(&applied, true, Some(&reviewed.cleanup_revision))
+            .await
+            .unwrap_err();
+        assert!(stale.to_string().contains("worktree changed"));
+        assert!(path.exists());
+        remove_reviewed_worktree(&applied, true, Some(&current.cleanup_revision))
+            .await
+            .expect("discard");
         assert!(!PathBuf::from(&info.path).exists());
     }
 
@@ -990,6 +1135,9 @@ mod tests {
         std::fs::write(worktree.join("new.txt"), "untracked\n").unwrap();
 
         std::fs::write(repo.join("local-only.txt"), "do not overwrite\n").unwrap();
+        let review = review_worktree(&info).await.unwrap();
+        assert!(!review.source_clean);
+        assert_eq!(review.changed_paths, ["new.txt", "tracked.txt"]);
         let dirty_error = apply_to_source(&info).await.unwrap_err();
         assert!(
             dirty_error
@@ -1002,7 +1150,18 @@ mod tests {
         );
         std::fs::remove_file(repo.join("local-only.txt")).unwrap();
 
-        let first = apply_to_source(&info).await.unwrap();
+        let review = review_worktree(&info).await.unwrap();
+        assert!(review.source_clean);
+        std::fs::write(worktree.join("new.txt"), "different contents, same paths\n").unwrap();
+        let stale = apply_reviewed_to_source(&info, Some(&review.revision))
+            .await
+            .unwrap_err();
+        assert!(stale.to_string().contains("review the files again"));
+        assert!(!repo.join("new.txt").exists());
+        std::fs::write(worktree.join("new.txt"), "untracked\n").unwrap();
+        let first = apply_reviewed_to_source(&info, Some(&review.revision))
+            .await
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(repo.join("tracked.txt")).unwrap(),
             "committed\n"

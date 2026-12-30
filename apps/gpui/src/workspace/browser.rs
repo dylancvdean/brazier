@@ -483,6 +483,18 @@ pub(crate) async fn create_with_device(
     mode: ComputerPermissionMode,
     device_id: Option<&str>,
 ) -> Result<String> {
+    let session = create_session(api, goal, model, target, mode, device_id).await?;
+    Ok(text(&session["id"]))
+}
+
+pub(crate) async fn create_session(
+    api: &Daemon,
+    goal: String,
+    model: String,
+    target: &str,
+    mode: ComputerPermissionMode,
+    device_id: Option<&str>,
+) -> Result<Value> {
     let is_manual_live = goal.trim().is_empty();
     if !is_manual_live {
         ensure!(!model.is_empty(), "Choose a vision model first");
@@ -524,7 +536,7 @@ pub(crate) async fn create_with_device(
         )
         .await?;
     }
-    Ok(id)
+    Ok(session)
 }
 
 pub(crate) async fn set_permission_mode(
@@ -618,7 +630,7 @@ fn require_browser(session: &Value) -> Result<ComputerTarget> {
     Ok(target)
 }
 
-const SUPPORTED_ACTIONS: &str = "screenshot, left_click, right_click, double_click, triple_click, mouse_move, left_click_drag, type, keypress, scroll, wait, visit_url, web_search, history_back, memorize, ask_user, terminate";
+const SUPPORTED_ACTIONS: &str = "screenshot, left_click, right_click, double_click, triple_click, mouse_move, left_click_drag, type, keypress, scroll, wait, visit_url, web_search, history_back, launch_app, memorize, ask_user, terminate";
 
 /// Maximum model-driven action steps in one browser task/run. Starting a new
 /// task (or adding a follow-up task) re-arms a fresh budget.
@@ -804,6 +816,7 @@ fn normalize_kind(kind: &str) -> Option<&'static str> {
         "keypress" | "key" | "hotkey" => "keypress",
         "scroll" | "hscroll" => "scroll",
         "history_back" | "go_back" => "history_back",
+        "launch_app" => "launch_app",
         "wait" => "wait",
         "visit_url" | "goto" | "navigate" | "open_url" => "visit_url",
         "web_search" | "search" => "web_search",
@@ -1141,19 +1154,27 @@ fn action_from_value(args: &Value) -> Result<ComputerAction> {
             let url = required_string(args, &["url"], kind, false)?;
             let trimmed = &with_scheme(url.trim());
             let parsed = reqwest::Url::parse(trimmed)
-                .context("Action \"visit_url\" requires a valid HTTPS URL")?;
+                .context("Action \"visit_url\" requires a valid web address")?;
             ensure!(
-                parsed.scheme() == "https"
+                matches!(parsed.scheme(), "https" | "http")
                     && parsed.username().is_empty()
                     && parsed.password().is_none()
                     && parsed.host_str().is_some(),
-                "Action \"visit_url\" requires an HTTPS page without credentials"
+                "Action \"visit_url\" requires a web address without credentials"
             );
             VisitUrl {
                 url: trimmed.to_owned(),
             }
         }
         "history_back" => HistoryBack,
+        "launch_app" => {
+            let command = required_string(args, &["command"], kind, false)?;
+            ensure!(
+                !command.trim().is_empty(),
+                "Enter an app identifier or launch command"
+            );
+            LaunchApp { command }
+        }
         "web_search" => {
             let query = required_string(args, &["query", "text"], kind, true)?;
             ensure!(
@@ -1424,6 +1445,14 @@ fn action_from_args_space(
 }
 
 fn validate_action_for_target(action: &ComputerAction, target: ComputerTarget) -> Result<()> {
+    if let ComputerAction::VisitUrl { url } = action
+        && !target.is_mobile()
+    {
+        ensure!(
+            reqwest::Url::parse(url)?.scheme() == "https",
+            "Browser navigation requires an HTTPS address"
+        );
+    }
     ensure!(
         action.allowed_on(target),
         "Action \"{}\" is not available on the {} target",
@@ -2280,11 +2309,7 @@ pub(crate) fn extract_thought(reply: &str) -> Option<String> {
 pub(crate) fn parse_for_target(reply: &str, target: ComputerTarget) -> Result<ComputerAction> {
     let value = extract_action_json(reply)?;
     let action = action_from_value(&value)?;
-    ensure!(
-        action.allowed_on(target),
-        "Unsupported {} step",
-        target.as_str()
-    );
+    validate_action_for_target(&action, target)?;
     Ok(action)
 }
 
@@ -2365,6 +2390,7 @@ fn fara_arguments(action: &Value) -> Value {
         "visit_url" => json!({"action": kind, "url": action["url"]}),
         "web_search" => json!({"action": kind, "query": action["query"]}),
         "history_back" => json!({"action": kind}),
+        "launch_app" => json!({"action": kind, "command": action["command"]}),
         "memorize" => json!({"action": "pause_and_memorize_fact", "fact": action["fact"]}),
         "ask_user" => json!({"action": "ask_user_question", "question": action["question"]}),
         "terminate" => json!({"action": kind, "answer": action["response"]}),
@@ -3053,6 +3079,7 @@ fn fara_tool(target: ComputerTarget) -> Value {
                     "start_coordinate": {"type": "array", "description": "(x, y): Where the drag starts. Required only by `action=left_click_drag`."},
                     "pixels": {"type": "number", "description": "The amount of scrolling to perform. Positive values scroll up, negative values scroll down. Required only by `action=scroll` and `action=hscroll`."},
                     "url": {"type": "string", "description": "The URL to visit. Required only by `action=visit_url`."},
+                    "command": {"type": "string", "description": "For launch_app use an Android package, iOS bundle ID or isolated desktop command."},
                     "query": {"type": "string", "description": "The query to search for. Required only by `action=web_search`."},
                     "fact": {"type": "string", "description": "The fact to remember for the future. Required only by `action=pause_and_memorize_fact`."},
                     "question": {"type": "string", "description": "The question to ask. Required by `action=ask_user_question`."},
@@ -3347,6 +3374,13 @@ pub(crate) async fn direct_input(
     .await?
     .json::<Value>()
     .await?;
+    ensure!(
+        !matches!(result["status"].as_str(), Some("error" | "refused")),
+        "{}",
+        result["message"]
+            .as_str()
+            .unwrap_or("The host could not perform that action.")
+    );
     if update_steps_panel {
         let data = history(api, &id).await?;
         if let Ok(image) = decode_preview(&result) {
@@ -3377,6 +3411,52 @@ fn publish_pending_approval(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_urls_support_local_development_servers_without_relaxing_browser_policy() {
+        let input = json!({"type":"visit_url","url":"http://10.0.2.2:8080/app"});
+        assert!(parse(&input.to_string()).is_err());
+        for target in [ComputerTarget::Android, ComputerTarget::IosSimulator] {
+            assert_eq!(
+                json!(parse_for_target(&input.to_string(), target).unwrap()),
+                input
+            );
+            for url in ["http://user:pass@host/", "file:///test", "javascript:foo"] {
+                assert!(
+                    parse_for_target(&json!({"type":"visit_url","url":url}).to_string(), target)
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn launch_actions_round_trip_through_live_input_model_output_and_history() {
+        for (target, command) in [
+            (ComputerTarget::Android, "com.android.settings"),
+            (ComputerTarget::IosSimulator, "com.apple.Preferences"),
+            (ComputerTarget::Isolated, "kcalc"),
+        ] {
+            let input =
+                crate::domains::computer::sidebar::build_address_action(target.as_str(), command)
+                    .unwrap();
+            let action = parse_for_target(&input.to_string(), target).unwrap();
+            assert_eq!(json!(action), input);
+            let model_args = fara_arguments(&input);
+            assert_eq!(
+                parse_for_target(&model_args.to_string(), target).unwrap(),
+                action
+            );
+            for other in [ComputerTarget::Browser, ComputerTarget::Desktop] {
+                assert!(parse_for_target(&input.to_string(), other).is_err());
+            }
+        }
+        for invalid in [json!({}), json!({"command":"   "}), json!({"command":123})] {
+            let mut input = invalid;
+            input["action"] = json!("launch_app");
+            assert!(parse_for_target(&input.to_string(), ComputerTarget::Android).is_err());
+        }
+    }
 
     #[test]
     fn viewport_pointer_actions_round_trip_through_browser_validation() {

@@ -38,11 +38,26 @@ start and every paired device is revoked and must pair again:
 brazierd --service --host 0.0.0.0
 ```
 
+For a direct connection, use the full invite or QR code. The Android app
+bundles [Conscrypt](https://github.com/google/conscrypt/blob/2.10.0/CAPABILITIES.md)
+so it can offer the required TLS group even when the device's default provider
+omits it. Update the installed APK after updating the native Android project.
+On iOS the app uses URLSession. Apple enables
+[hybrid TLS by default starting in iOS 26](https://developer.apple.com/videos/play/wwdc2025/314/).
+If the mobile OS cannot negotiate the host's TLS requirements, use a
+platform-trusted HTTPS proxy and an invite issued for that proxy's origin.
+Both mobile platforms need a new native build to pick up the isolated
+pairing client. Reviewing an invite checks its certificate for that
+connection only. Successful pairing saves it for later requests.
+
 Changing networks does not replace the pairing certificate, even if its IP
 address no longer matches this LAN. If you have permanently moved the host,
 use **Re-pair** on this computer in **Connections → Invite Devices** or
 **Manage → Pairing** to replace it explicitly. This revokes paired devices and
 cancels pending invitations. Create a fresh invitation for each device.
+On a phone, a new invite cannot replace a different certificate saved for
+the same address. Confirm the replacement with the owner, then use
+**Settings → Run models on → … → Remove** for the old host and pair again.
 
 Desktop opens its own daemon to the network the first time you create an invite:
 it restarts the daemon on `0.0.0.0` at the configured server port with API keys
@@ -192,10 +207,12 @@ accepted.
 
 A user is `{ "id", "name", "role": "admin" | "member", "agent_allowed", "remote_computer_use" }`.
 
-Computer Use on the host from a paired device also needs `remote_computer_use` on
-the device's user. It is off for every user, the owner included, until the owner
-turns it on; until then `/api/v1/computer/*` answers `403` with code
-`remote_computer_use_off`. The host's own app is not affected.
+The device needs the `agent` scope and its user needs `remote_computer_use`
+for [Live View and mobile devices](#live-view-and-mobile-devices). The latter
+defaults to off, including for the owner’s paired devices. When it is off,
+`/api/v1/computer/*` and `/api/v1/agent/sessions/{id}/computer` return
+`403 remote_computer_use_off`. The host’s own desktop can still use local controls.
+
 `GET`/`PUT /api/v1/preferences/memory` remains for management clients and reads
 and writes the caller's own setting too.
 
@@ -272,20 +289,93 @@ connections; paired devices can still use the pairing listener.
 
 The pill beside the model picker shows which machine serves the model: **This computer** or the named remote. Open it to switch between saved connections, see whether each remote is reachable, reconnect, or open **Manage → Connections**. Switching is checked first, so an unreachable remote leaves the current connection in place.
 
-In Agent mode on a remote, a second pill chooses where the agent's tools, files and commands run:
+In **Agent → New task**, **Runs on** chooses the daemon that owns the task,
+files, tools and device connections. Selecting a saved host switches the
+desktop to that host and its session list. Select **This computer** and
+choose a remote model in the model picker to keep tools local while sending
+model requests to the configured inference server. Model requests can
+include screenshots, file contents and tool results. Inference access alone
+does not grant control of the inference server’s devices.
 
-- **The remote** (default): sessions and tools run on the host, which needs the `agent` scope.
-- **This computer**: sessions and tools run on this desktop's own daemon and only model requests go to the remote, which needs only the `inference` scope. The local daemon starts on demand. The choice is saved per connection.
+### Share a project with a paired member
 
-Agent sessions stay on the machine that ran them, so each choice has its own session list.
+On the host's own desktop, open **Manage → Users & Devices**. Under the
+member's name, enable **Agent access**, select **Choose folder…** and review
+the project path before selecting **Share folder**. Choose only projects
+you trust that person to read and change. A paired device needs **Agent**
+and **Inference** to run a task. It can then choose the shared project from
+**Folders** on a desktop or **Choose folder** on a phone. Refresh the phone's
+folder list if it was already open.
+
+For a device paired as the owner, open the folder in Agent on the host
+first. Sharing is per account. Opening a folder as the owner does not share
+it with a member.
+
+**Stop sharing…** cancels the member's runs in that folder and blocks access
+to those tasks until the project is shared again. Files and task history
+remain on the host. Changes already made are preserved. Computer Use and
+other permissions are separate. Disable **Agent access** to suspend all of
+a member's Agent access.
+
+### Live View and mobile devices
+
+1. On the execution host, open **Manage → Users & Devices**. For a member,
+   enable **Agent access**. Enable **Computer use from paired devices** for
+   the person who will control screens. This permits direct input and device
+   shutdown, so grant it only to trusted users.
+2. Pair the desktop or phone with **Agent** and **Inference** scopes. If a
+   device was paired with inference alone, create a new invite and re-pair.
+   A member can use the screens without management access.
+3. Open **Live View** in Agent on the connected desktop or tap the monitor
+   in Agent on a paired phone. Check the host name. Choose a running device
+   by serial or UDID, or start one of the virtual devices listed on the host.
+   A running Android emulator shows its AVD name when ADB reports it.
+   Use the serial for actions on that device and the AVD name to boot a stopped one.
+   The clients use the paired daemon connection. ADB and simulator services
+   stay on the host and need no remote listener.
+4. For an agent to operate the screen, choose a vision model, open **Tools**,
+   enable **Computer Use** and select the allowed screen types. The execution
+   host determines which platforms are supported. Light starts
+   with this tool off. Sandbox-only tasks cannot use screens. Ask the agent
+   to list devices and name the one it should use. Check the target and
+   execution host before approving an action.
+
+| Screen | What the execution host needs |
+| --- | --- |
+| Browser | Chrome or Chromium on macOS or Linux. Set `BRAZIER_CHROMIUM_PATH` if discovery fails. Browser navigation uses HTTPS. |
+| Android | Android SDK Platform Tools. Authorize USB debugging on a connected phone or create an Android Virtual Device in Android Studio. Booting also requires the SDK emulator and an installed system image. Set `BRAZIER_ADB_PATH` and `BRAZIER_ANDROID_EMULATOR_PATH` to the executables if needed. |
+| iOS Simulator | A Mac with Xcode, a selected developer directory and an installed iOS runtime. `xcrun simctl` handles discovery, boot, screenshots, app launches and URLs. Install [idb and its companion](https://fbidb.io/docs/installation/) for touch, keyboard input and buttons. Set `BRAZIER_IDB_PATH` if needed. Physical iPhones are outside this driver. |
+
+Run `adb devices -l`, `emulator -list-avds` or `xcrun simctl list devices -j`
+as the user running the host daemon to troubleshoot missing devices. Restart
+the daemon after changing its environment. On Windows hosts this beta offers
+manual Android connections. The agent Computer Use tool runs on macOS and Linux.
+
+Desktop Live View follows an agent screen when it becomes available.
+Selecting a screen manually pins it. Close the panel to stop watching.
+On the phone, **Live View** beside the latest screen action opens the
+matching task screen or asks you to pick one. It starts in **Watch** mode.
+**Control** shares input
+with the agent and leaves the run active. The diagonal arrows expand the
+screen for more precise taps. Resuming a paused task screen starts in **Watch**.
+After a permission change, reopen **Tools** or refresh it to see the current grant.
+Closing a temporary phone screen ends that session. A device may still be running afterward. **Shut down**
+stops the emulator or simulator and affects everyone using it. Physical
+Android phones cannot be shut down this way.
+
+Computer sessions are private to their owner, but a connected device has
+one shared display and input focus. Use a dedicated test device and avoid
+typing secrets. Direct input can appear in session history. A desktop
+Chat tool using this computer with remote inference still controls this
+computer. Check the host displayed on the screen before sending input.
 
 ### People on a host
 
-On the host's own desktop (or any device paired as its owner with management access), **Manage → Connections** has a **People** group: add a person, rename them, sign all their devices out, or remove them. Removing a person deletes their chats, memories, files, generations and agent sessions on that host and asks first. There is no screen that shows another person's chats or memories.
+On the host's own desktop (or any device paired as its owner with management access), **Manage → Users & Devices** lets you add a person, rename them, sign all their devices out, or remove them. Removing a person deletes their chats, memories, files, generations and agent sessions on that host and asks first. There is no screen that shows another person's chats or memories.
 
 - **Invites** go to a chosen person (**Who is this device for**, yourself by default). The choice appears once the host has a second person.
 - **Agent** is off for a new person. Turning it on shows the host's warning first, and an invite for that person can include Agent only afterwards.
-- **Remote computer use** is off for everyone. The owner turns it on per person to let that person's devices control the host's screen and browser.
+- **Computer use from paired devices** starts off for everyone. The owner grants it per person for supported browser and device sessions.
 - A receiving desktop shows **Joining <host> as <person>** and any warning in the invite review, before the claim is sent.
 - The pill beside the model picker shows the person's name next to a remote host; its menu says whose data the device sees.
 - While a request waits for another person's job on the host, a bar above the composer says so. It never says who the other person is.

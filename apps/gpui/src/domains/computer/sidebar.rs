@@ -5,7 +5,7 @@
 //! Agent runs — without blocking `Desktop::busy` or switching away from the
 //! active workspace.
 
-use crate::daemon::checked;
+use crate::daemon::{Daemon, checked};
 use crate::panels::entries;
 use crate::workspace::{Action as A, COMPUTER, browser, get, segment};
 use crate::*;
@@ -57,7 +57,50 @@ impl LiveSidebarSide {
 #[derive(Clone, Copy)]
 struct LiveSidebarDrag;
 
+#[derive(Clone)]
+pub(crate) struct LiveRequest {
+    pub(crate) host: u64,
+    revision: u64,
+    page: Page,
+    agent_discovery: u64,
+}
+
+impl LiveRequest {
+    fn current(&self, view: &Desktop) -> bool {
+        self.host == view.connection_generation
+            && self.revision == view.computer.live.revision
+            && self.page == view.page
+    }
+}
+
+pub(crate) enum LiveDeviceOp {
+    Booted { target: String, id: String, label: String },
+    Shutdown { target: String, id: String },
+    Stopped(String),
+}
+
+pub(crate) struct LiveResponse {
+    result: Value,
+    image: Option<Arc<Image>>,
+}
+
+impl LiveResponse {
+    fn from_result(mut result: Value) -> Self {
+        let image = result.get_mut("screenshot_base64")
+            .and_then(|value| value.take().as_str().and_then(|data| decode_frame(data).ok()))
+            .map(|(image, _)| image);
+        Self { result, image }
+    }
+}
+
 pub(crate) struct LiveSidebar {
+    revision: u64,
+    pub(crate) discovery: u64,
+    agent_discovery: u64,
+    workspace: Option<Page>,
+    follow_agent: bool,
+    pub(crate) chat_api: Option<Arc<Daemon>>,
+    pub(crate) stream_error: Option<String>,
     pub(crate) open: bool,
     pub(crate) open_generation: u64,
     pub(crate) dismissed_auto: bool,
@@ -81,6 +124,13 @@ pub(crate) struct LiveSidebar {
 impl LiveSidebar {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
         Self {
+            revision: 0,
+            discovery: 0,
+            agent_discovery: 0,
+            workspace: None,
+            follow_agent: true,
+            chat_api: None,
+            stream_error: None,
             open: false,
             open_generation: 0,
             dismissed_auto: false,
@@ -102,16 +152,51 @@ impl LiveSidebar {
         }
     }
 
-    pub(crate) fn reset_for_host(&mut self) {
+    fn invalidate(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.loading = false;
+        self.drag_start = None;
+        self.last_scroll = None;
+    }
+
+    pub(crate) fn detach(&mut self) {
+        self.invalidate();
         self.session_id = None;
         self.session_meta = Value::Null;
+        self.chat_api = None;
+        self.error = None;
+        self.stream_error = None;
+    }
+
+    pub(crate) fn sync_workspace(&mut self, page: &Page) {
+        if self.workspace.as_ref() == Some(page) {
+            return;
+        }
+        if self.workspace.is_some() {
+            if self.chat_api.is_some() || self.agent_sessions.iter().any(|s| {
+                s["id"].as_str().is_some_and(|id| self.session_id.as_deref() == Some(id))
+            }) {
+                self.detach();
+            } else {
+                self.invalidate();
+            }
+        }
+        self.workspace = Some(page.clone());
+        self.follow_agent = self.session_id.is_none();
+        self.agent_sessions.clear();
+        self.dismissed_auto = false;
+    }
+
+    pub(crate) fn reset_for_host(&mut self) {
+        self.detach();
+        self.open = false;
+        self.workspace = None;
+        self.follow_agent = true;
+        self.target = "browser".into();
         self.agent_sessions.clear();
         self.device_id = None;
         self.devices = Value::Null;
-        self.loading = false;
         self.booting = None;
-        self.error = None;
-        self.drag_start = None;
         self.dismissed_auto = false;
     }
 
@@ -147,6 +232,73 @@ impl LiveSidebar {
     pub(crate) fn is_active(&self) -> bool {
         self.session_id.is_some()
     }
+}
+
+type DecodedFrame = (Arc<Image>, Option<(u32, u32)>);
+
+pub(crate) fn decode_frame(data: &str) -> anyhow::Result<DecodedFrame> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data)?;
+    // Device screenshots are PNGs. Read only the header so a rotation can
+    // update the input transform in the same paint as the new frame.
+    let size = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(image::ImageReader::with_format(
+            std::io::Cursor::new(&bytes), image::ImageFormat::Png,
+        ).into_dimensions()?)
+    } else {
+        None
+    };
+    Ok((decode_frame_bytes(bytes), size))
+}
+
+pub(super) fn android_label(device: &Value) -> String {
+    let serial = text(&device["serial"]);
+    if let Some(name) = device["avd_name"].as_str().filter(|s| !s.is_empty()) {
+        format!("{name} ({serial})")
+    } else if let Some(model) = device["model"].as_str().filter(|s| !s.is_empty()) {
+        format!("{} ({serial})", model.replace('_', " "))
+    } else {
+        serial
+    }
+}
+
+/// The SDK lists installed AVDs even when they already have a running instance.
+pub(super) fn stopped_avds(android: &Value) -> Vec<&Value> {
+    let devices = entries(&android["devices"]);
+    entries(&android["avds"]).iter().filter(|name| {
+        !devices.iter().any(|d| d["online"] == true && d["avd_name"] == **name)
+    }).collect()
+}
+
+/// CoreSimulator permits multiple copies of the same model and runtime.
+pub(super) fn simulator_label(sim: &Value, devices: &[Value]) -> String {
+    let mut label = text(&sim["name"]);
+    if let Some(runtime) = sim["runtime"].as_str().filter(|s| !s.is_empty()) {
+        label.push_str(&format!(" · {runtime}"));
+    }
+    if devices.iter().any(|other| other["name"] == sim["name"]
+        && other["runtime"] == sim["runtime"] && other["udid"] != sim["udid"])
+    {
+        label.push_str(&format!(" · {:.8}", text(&sim["udid"])));
+    }
+    label
+}
+
+/// A disconnected selection must not silently redirect input to another phone.
+pub(super) fn selected_device(devices: &Value, target: &str, selected: Option<&str>) -> Option<String> {
+    let (online, id) = match target {
+        "android" => ("online", "serial"),
+        "ios_simulator" => ("booted", "udid"),
+        _ => return None,
+    };
+    let mut candidates = entries(&devices[target]["devices"]).iter()
+        .filter(|d| d[online] == true)
+        .filter_map(|d| d[id].as_str().filter(|id| !id.is_empty()));
+    if let Some(selected) = selected {
+        return candidates.find(|id| *id == selected).map(str::to_owned);
+    }
+    let only = candidates.next()?;
+    candidates.next().is_none().then(|| only.to_owned())
 }
 
 pub(crate) fn decode_frame_bytes(bytes: Vec<u8>) -> Arc<Image> {
@@ -202,19 +354,40 @@ pub(crate) fn build_address_action(target: &str, raw: &str) -> Option<Value> {
 }
 
 impl Desktop {
+    fn live_request(&self) -> LiveRequest {
+        LiveRequest {
+            host: self.connection_generation,
+            revision: self.computer.live.revision,
+            page: self.page.clone(),
+            agent_discovery: self.computer.live.agent_discovery,
+        }
+    }
+
+    // A tool completion can overtake an earlier manual refresh on a slow link.
+    // This sequence is independent of in-flight actions, boot requests and device lists.
+    pub(crate) fn agent_screen_request(&mut self) -> LiveRequest {
+        self.computer.live.agent_discovery = self.computer.live.agent_discovery.wrapping_add(1);
+        self.live_request()
+    }
+
     pub(crate) fn supports_live_sidebar(&self) -> bool {
         matches!(self.page, Page::Chat | Page::Agents | Page::Agent(_))
     }
 
     pub(crate) fn toggle_live_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.computer.live.sync_workspace(&self.page);
         if self.computer.live.open {
             self.computer.live.open = false;
+            self.computer.live.invalidate();
             self.computer.live.dismissed_auto = true;
             self.sync_computer_stream(cx);
             cx.notify();
             return;
         }
         self.computer.live.mark_opened();
+        if self.computer.live.session_id.is_none() {
+            self.computer.live.follow_agent = true;
+        }
         self.computer.live.dismissed_auto = false;
         self.computer.live.error = None;
         let placeholder = address_placeholder(&self.computer.live.target);
@@ -231,8 +404,7 @@ impl Desktop {
                 cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         }
         self.refresh_live_devices(cx);
-        if self.computer.live.session_id.is_none()
-            && let Page::Agent(agent_id) = self.page.clone()
+        if let Page::Agent(agent_id) = self.page.clone()
         {
             self.check_agent_live_computer(&agent_id, false, cx);
         }
@@ -249,17 +421,11 @@ impl Desktop {
         if self.computer.live.target == target {
             return;
         }
+        self.computer.live.detach();
+        self.computer.live.follow_agent = false;
         self.computer.live.target = target.to_owned();
-        self.computer.live.error = None;
-        // If the currently attached session is for a different target, detach
-        // the view (without killing it) so the user can start or attach one
-        // for the newly chosen target.
-        if self.computer.live.session_meta["target"].as_str() != Some(target) {
-            self.computer.live.session_id = None;
-            self.computer.live.session_meta = Value::Null;
-            self.sync_computer_stream(cx);
-        }
-        self.computer.live.device_id = self.default_device_for_target(target);
+        self.computer.live.device_id = selected_device(&self.computer.live.devices, target, None);
+        self.sync_computer_stream(cx);
         let placeholder = address_placeholder(target);
         self.computer.live.address =
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
@@ -267,123 +433,81 @@ impl Desktop {
         cx.notify();
     }
 
-    fn default_device_for_target(&self, target: &str) -> Option<String> {
-        match target {
-            "android" => entries(&self.computer.live.devices["android"]["devices"])
-                .iter()
-                .find(|d| d["online"] == true)
-                .and_then(|d| d["serial"].as_str())
-                .map(str::to_owned),
-            "ios_simulator" => entries(&self.computer.live.devices["ios_simulator"]["devices"])
-                .iter()
-                .find(|d| d["booted"] == true)
-                .and_then(|d| d["udid"].as_str())
-                .map(str::to_owned),
-            _ => None,
+    fn select_live_device(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.computer.live.session_meta["device_id"] != id {
+            self.computer.live.detach();
+            self.sync_computer_stream(cx);
         }
+        self.computer.live.device_id = Some(id);
+        self.computer.live.follow_agent = false;
+        cx.notify();
     }
 
     pub(crate) fn refresh_live_devices(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.queue_client.as_ref() else {
-            return;
-        };
+        let Some(client) = self.queue_client.as_ref() else { return };
         let api = client.api();
+        if self.computer.live.chat_api.is_some() && !api.is_local() { return }
         let events = self.events_tx.clone();
         let host = self.connection_generation;
+        self.computer.live.discovery = self.computer.live.discovery.wrapping_add(1);
+        let discovery = self.computer.live.discovery;
         client.runtime().spawn(async move {
             let res = get(&api, "/api/v1/computer/devices").await;
-            let _ = events.unbounded_send(Event::LiveDevices(host, res));
+            let _ = events.unbounded_send(Event::LiveDevices(host, discovery, res));
         });
         cx.notify();
     }
 
     pub(crate) fn start_live_session(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.queue_client.as_ref() else {
-            return;
-        };
-        if self.computer.live.loading {
+        let live = &mut self.computer.live;
+        if live.loading || !live.open || self.queue_client.is_none() { return }
+        let target = live.target.clone();
+        let device = live.device_id.clone();
+        if matches!(target.as_str(), "android" | "ios_simulator") && device.is_none() {
+            live.error = Some("Choose a running device first.".into());
+            cx.notify();
             return;
         }
-        let target = self.computer.live.target.clone();
-        let device_id = self.computer.live.device_id.clone();
-        let model = self.computer_model().to_owned();
-        let api = client.api();
-        let events = self.events_tx.clone();
-        let host = self.connection_generation;
-        self.computer.live.loading = true;
-        self.computer.live.error = None;
-        client.runtime().spawn(async move {
-            let outcome: anyhow::Result<Value> = async {
-                let id = browser::create_with_device(
-                    &api,
-                    String::new(),
-                    model,
-                    &target,
-                    brazier_protocol::computer_types::ComputerPermissionMode::Ask,
-                    device_id.as_deref(),
-                )
-                .await?;
-                let session = get(&api, &format!("{COMPUTER}/{}", segment(&id)?)).await?;
-                if let Ok(frame) = checked(api.request(
-                    Method::POST,
-                    &format!("{COMPUTER}/{}/preview", segment(&id)?),
-                ))
-                .await
-                    && let Ok(frame_json) = frame.json::<Value>().await
-                    && let Some(encoded) = frame_json["screenshot_base64"].as_str()
-                {
-                    use base64::Engine as _;
-                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) {
-                        let _ = events
-                            .unbounded_send(Event::Preview(id.clone(), decode_frame_bytes(bytes)));
-                    }
-                }
-                Ok(session)
-            }
-            .await;
-            let _ = events.unbounded_send(Event::LiveSessionAttached(host, outcome));
-        });
+        live.detach();
+        live.follow_agent = false;
+        live.loading = true;
+        self.sync_computer_stream(cx);
+        let job = Job::StartLive(self.live_request(), target, self.computer_model().to_owned(), device);
+        if self.jobs.send(job).is_err() {
+            self.computer.live.loading = false;
+            self.computer.live.error = Some("Lost connection to the host.".into());
+        }
         cx.notify();
     }
 
     pub(crate) fn attach_live_session_id(
         &mut self,
         session_id: String,
-        auto_open: bool,
+        chat_api: Option<Arc<Daemon>>,
         cx: &mut Context<Self>,
     ) {
-        let Some(client) = self.queue_client.as_ref() else {
-            return;
-        };
-        if auto_open && !self.computer.live.dismissed_auto {
-            self.computer.live.mark_opened();
-        }
-        let api = client.api();
+        self.computer.live.sync_workspace(&self.page);
+        let Some(client) = self.queue_client.as_ref() else { return };
+        if chat_api.is_some() && self.computer.live.dismissed_auto { return }
+        if self.computer.live.session_id.as_ref() == Some(&session_id) { return }
+        let api = chat_api.clone().unwrap_or_else(|| client.api());
+        let runtime = client.runtime().clone();
         let events = self.events_tx.clone();
-        let host = self.connection_generation;
+        self.computer.live.detach();
+        if chat_api.is_some() {
+            self.computer.live.discovery = self.computer.live.discovery.wrapping_add(1);
+        }
+        self.computer.live.chat_api = chat_api;
+        self.computer.live.follow_agent = false;
+        self.computer.live.mark_opened();
         self.computer.live.loading = true;
-        self.computer.live.error = None;
-        client.runtime().spawn(async move {
-            let outcome: anyhow::Result<Value> = async {
-                let seg = segment(&session_id)?;
-                let session = get(&api, &format!("{COMPUTER}/{seg}")).await?;
-                if let Ok(frame) =
-                    checked(api.request(Method::POST, &format!("{COMPUTER}/{seg}/preview"))).await
-                    && let Ok(frame_json) = frame.json::<Value>().await
-                    && let Some(encoded) = frame_json["screenshot_base64"].as_str()
-                {
-                    use base64::Engine as _;
-                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) {
-                        let _ = events.unbounded_send(Event::Preview(
-                            session_id.clone(),
-                            decode_frame_bytes(bytes),
-                        ));
-                    }
-                }
-                Ok(session)
-            }
-            .await;
-            let _ = events.unbounded_send(Event::LiveSessionAttached(host, outcome));
+        self.sync_computer_stream(cx);
+        let request = self.live_request();
+        runtime.spawn(async move {
+            let outcome = async {
+                get(&api, &format!("{COMPUTER}/{}", segment(&session_id)?)).await
+            }.await;
+            let _ = events.unbounded_send(Event::LiveSessionAttached(request, outcome));
         });
         cx.notify();
     }
@@ -392,47 +516,26 @@ impl Desktop {
         &mut self,
         agent_session_id: &str,
         auto_open: bool,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) {
-        let Some(client) = self.queue_client.as_ref() else {
-            return;
-        };
+        self.computer.live.sync_workspace(&self.page);
+        if !matches!(&self.page, Page::Agent(id) if id == agent_session_id)
+            || self.computer.live.dismissed_auto
+            || (!auto_open && !self.computer.live.open)
+        { return }
+        let request = self.agent_screen_request();
+        let Some(client) = self.queue_client.as_ref() else { return };
         let api = client.api();
         let events = self.events_tx.clone();
-        let host = self.connection_generation;
         let agent_id = agent_session_id.to_owned();
-        if auto_open && !self.computer.live.dismissed_auto {
-            self.computer.live.mark_opened();
-        }
         client.runtime().spawn(async move {
-            let Ok(seg) = segment(&agent_id) else {
-                return;
-            };
-            let Ok(resp) = get(&api, &format!("/api/v1/agent/sessions/{seg}/computer")).await
-            else {
-                return;
-            };
-            let list = resp["sessions"].as_array().cloned().unwrap_or_default();
-            let _ = events.unbounded_send(Event::LiveAgentSessions(host, list.clone()));
-            let Some(latest) = list.into_iter().next() else {
-                return;
-            };
-            if let Some(id) = latest["id"].as_str()
-                && let Ok(s) = segment(id)
-                && let Ok(frame) =
-                    checked(api.request(Method::POST, &format!("{COMPUTER}/{s}/preview"))).await
-                && let Ok(frame_json) = frame.json::<Value>().await
-                && let Some(encoded) = frame_json["screenshot_base64"].as_str()
-            {
-                use base64::Engine as _;
-                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) {
-                    let _ = events
-                        .unbounded_send(Event::Preview(id.to_owned(), decode_frame_bytes(bytes)));
-                }
-            }
-            let _ = events.unbounded_send(Event::LiveSessionAttached(host, Ok(latest)));
+            let outcome = async {
+                let seg = segment(&agent_id)?;
+                let mut resp = get(&api, &format!("/api/v1/agent/sessions/{seg}/computer")).await?;
+                Ok(resp["sessions"].as_array_mut().map(std::mem::take).unwrap_or_default())
+            }.await;
+            let _ = events.unbounded_send(Event::LiveAgentSessions(request, auto_open, outcome));
         });
-        cx.notify();
     }
 
     pub(crate) fn send_live_action(&mut self, action_value: Value, cx: &mut Context<Self>) {
@@ -446,12 +549,20 @@ impl Desktop {
             .as_str()
             .unwrap_or(self.computer.live.target.as_str())
             .to_owned();
-        let api = client.api();
+        if target_str == "ios_simulator" && self.computer.live.chat_api.is_none()
+            && self.computer.live.devices["ios_simulator"]["idb_available"] == false
+            && !matches!(action_value["type"].as_str(), Some("visit_url" | "launch_app" | "screenshot"))
+        {
+            self.computer.live.error = Some("Install idb on the Mac host for taps, swipes and typing.".into());
+            cx.notify();
+            return;
+        }
+        let api = self.computer.live.chat_api.clone().unwrap_or_else(|| client.api());
         let events = self.events_tx.clone();
-        let host = self.connection_generation;
+        let request = self.live_request();
         self.computer.live.error = None;
         client.runtime().spawn(async move {
-            let outcome: anyhow::Result<Value> = async {
+            let outcome = async {
                 let target = browser::session_target(&json!({"target": target_str}))?;
                 let action = browser::parse_for_target(&action_value.to_string(), target)?;
                 let body = json!({
@@ -467,196 +578,154 @@ impl Desktop {
                 .await?
                 .json()
                 .await?;
-                if let Some(encoded) = result["screenshot_base64"].as_str() {
-                    use base64::Engine as _;
-                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) {
-                        let _ = events.unbounded_send(Event::Preview(
-                            session_id.clone(),
-                            decode_frame_bytes(bytes),
-                        ));
-                    }
-                }
-                Ok(result)
+                Ok(LiveResponse::from_result(result))
             }
             .await;
-            let _ = events.unbounded_send(Event::LiveActionDone(host, session_id, outcome));
+            let _ = events.unbounded_send(Event::LiveActionDone(request, session_id, outcome));
         });
         cx.notify();
     }
 
-    pub(crate) fn refresh_live_frame(&mut self, _cx: &mut Context<Self>) {
+    pub(crate) fn refresh_live_frame(&mut self, cx: &mut Context<Self>) {
+        self.sync_computer_stream(cx);
         let Some(client) = self.queue_client.as_ref() else {
             return;
         };
         let Some(session_id) = self.computer.live.session_id.clone() else {
             return;
         };
-        let api = client.api();
+        let api = self.computer.live.chat_api.clone().unwrap_or_else(|| client.api());
         let events = self.events_tx.clone();
-        let host = self.connection_generation;
+        let request = self.live_request();
         client.runtime().spawn(async move {
-            let outcome: anyhow::Result<Value> = async {
+            let outcome = async {
                 let seg = segment(&session_id)?;
                 let result: Value =
                     checked(api.request(Method::POST, &format!("{COMPUTER}/{seg}/preview")))
                         .await?
                         .json()
                         .await?;
-                if let Some(encoded) = result["screenshot_base64"].as_str() {
-                    use base64::Engine as _;
-                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) {
-                        let _ = events.unbounded_send(Event::Preview(
-                            session_id.clone(),
-                            decode_frame_bytes(bytes),
-                        ));
-                    }
-                }
-                Ok(result)
+                Ok(LiveResponse::from_result(result))
             }
             .await;
-            let _ = events.unbounded_send(Event::LiveActionDone(host, session_id, outcome));
+            let _ = events.unbounded_send(Event::LiveActionDone(request, session_id, outcome));
         });
     }
 
     pub(crate) fn boot_live_device(&mut self, target: &str, id: String, cx: &mut Context<Self>) {
-        let Some(client) = self.queue_client.as_ref() else {
-            return;
-        };
-        if self.computer.live.booting.is_some() {
-            return;
-        }
+        let Some(client) = self.queue_client.as_ref() else { return };
+        if self.computer.live.booting.is_some() { return }
         let api = client.api();
         let events = self.events_tx.clone();
-        let host = self.connection_generation;
-        let target_owned = target.to_owned();
-        let id_clone = id.clone();
+        let request = self.live_request();
+        let target = target.to_owned();
         self.computer.live.booting = Some(id.clone());
         self.computer.live.error = None;
         client.runtime().spawn(async move {
-            let outcome: anyhow::Result<(String, Option<(String, String)>)> = async {
+            let outcome = async {
                 let resp: Value = checked(
                     api.request(Method::POST, "/api/v1/computer/devices/boot")
-                        .json(&json!({
-                            "target": target_owned,
-                            "id": id_clone,
-                            "headless": true,
-                        })),
-                )
-                .await?
-                .json()
-                .await?;
-                let resolved_id = resp["device"]["serial"]
-                    .as_str()
-                    .or_else(|| resp["device"]["udid"].as_str())
-                    .unwrap_or(&id_clone)
-                    .to_owned();
-                let label = resp["device"]["name"]
-                    .as_str()
-                    .or_else(|| resp["device"]["model"].as_str())
-                    .unwrap_or(&resolved_id);
-                Ok((
-                    format!("Booted {label}"),
-                    Some((target_owned, resolved_id)),
-                ))
-            }
-            .await;
-            let _ = events.unbounded_send(Event::LiveDeviceOp(host, outcome));
+                        .timeout(std::time::Duration::from_secs(150))
+                        .json(&json!({"target":target,"id":id,"headless":true})),
+                ).await?.json().await?;
+                let device = &resp["device"];
+                let id = device["serial"].as_str().or_else(|| device["udid"].as_str())
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("Host did not return a device ID."))?.to_owned();
+                let label = device["name"].as_str().or_else(|| device["model"].as_str())
+                    .unwrap_or(&id).to_owned();
+                Ok(LiveDeviceOp::Booted { target, id, label })
+            }.await;
+            let _ = events.unbounded_send(Event::LiveDeviceOp(request, outcome));
         });
         cx.notify();
     }
 
-    pub(crate) fn shutdown_live_device(
-        &mut self,
-        target: &str,
-        id: String,
-        cx: &mut Context<Self>,
+    fn confirm_shutdown_live_device(
+        &mut self, target: &'static str, id: String, window: &mut Window, cx: &mut Context<Self>,
     ) {
-        let (api, runtime) = {
-            let Some(client) = self.queue_client.as_ref() else {
-                return;
-            };
-            (client.api(), client.runtime().clone())
-        };
+        if self.computer.live.booting.is_some() { return }
+        let request = self.live_request();
+        let message = format!("Shut down {id} on {}? This stops every session using that device.", self.host_name());
+        let answer = window.prompt(PromptLevel::Warning, "Shut down device?", Some(&message),
+            &[PromptButton::Cancel("Cancel".into()), PromptButton::Other("Shut down".into())], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(1) {
+                let _ = this.update_in(cx, |view, _, cx| {
+                    if request.current(view) {
+                        view.shutdown_live_device(target, id, cx);
+                    }
+                });
+            }
+        }).detach();
+    }
+
+    fn shutdown_live_device(&mut self, target: &str, id: String, cx: &mut Context<Self>) {
+        let Some(client) = self.queue_client.as_ref() else { return };
+        if self.computer.live.booting.is_some() { return }
+        let api = client.api();
         let events = self.events_tx.clone();
-        let host = self.connection_generation;
-        let target_owned = target.to_owned();
-        let id_clone = id.clone();
+        let request = self.live_request();
+        let target = target.to_owned();
+        self.computer.live.booting = Some(id.clone());
         self.computer.live.error = None;
-        if self.computer.live.device_id.as_deref() == Some(id.as_str()) {
-            self.computer.live.device_id = None;
-        }
-        if self.computer.live.session_meta["device_id"].as_str() == Some(id.as_str()) {
-            self.computer.live.session_id = None;
-            self.computer.live.session_meta = Value::Null;
-            self.sync_computer_stream(cx);
-        }
-        runtime.spawn(async move {
-            let outcome: anyhow::Result<(String, Option<(String, String)>)> = async {
+        client.runtime().spawn(async move {
+            let outcome = async {
                 checked(
                     api.request(Method::POST, "/api/v1/computer/devices/shutdown")
-                        .json(&json!({
-                            "target": target_owned,
-                            "id": id_clone,
-                        })),
-                )
-                .await?;
-                Ok((format!("Stopped {id_clone}"), None))
-            }
-            .await;
-            let _ = events.unbounded_send(Event::LiveDeviceOp(host, outcome));
+                        .json(&json!({"target":target,"id":id})),
+                ).await?;
+                Ok(LiveDeviceOp::Shutdown { target, id })
+            }.await;
+            let _ = events.unbounded_send(Event::LiveDeviceOp(request, outcome));
         });
         cx.notify();
     }
 
     pub(crate) fn stop_live_session(&mut self, cx: &mut Context<Self>) {
-        let (api, runtime) = {
-            let Some(client) = self.queue_client.as_ref() else {
-                return;
-            };
-            (client.api(), client.runtime().clone())
-        };
-        let Some(session_id) = self.computer.live.session_id.take() else {
-            return;
-        };
-        self.computer.live.session_meta = Value::Null;
-        self.sync_computer_stream(cx);
+        let Some(client) = self.queue_client.as_ref() else { return };
+        let Some(id) = self.computer.live.session_id.clone() else { return };
+        if self.computer.live.booting.is_some() { return }
+        let api = self.computer.live.chat_api.clone().unwrap_or_else(|| client.api());
         let events = self.events_tx.clone();
-        let host = self.connection_generation;
-        runtime.spawn(async move {
-            let outcome: anyhow::Result<(String, Option<(String, String)>)> = async {
-                let seg = segment(&session_id)?;
-                checked(
-                    api.request(Method::POST, &format!("{COMPUTER}/{seg}/stop"))
-                        .json(&json!({})),
-                )
-                .await?;
-                Ok(("Stopped live session".to_owned(), None))
-            }
-            .await;
-            let _ = events.unbounded_send(Event::LiveDeviceOp(host, outcome));
+        let request = self.live_request();
+        self.computer.live.booting = Some(id.clone());
+        self.computer.live.error = None;
+        client.runtime().spawn(async move {
+            let outcome = async {
+                let seg = segment(&id)?;
+                checked(api.request(Method::POST, &format!("{COMPUTER}/{seg}/stop"))
+                    .json(&json!({}))).await?;
+                Ok(LiveDeviceOp::Stopped(id))
+            }.await;
+            let _ = events.unbounded_send(Event::LiveDeviceOp(request, outcome));
         });
         cx.notify();
     }
 
     pub(crate) fn apply_live_devices(
-        &mut self,
-        host: u64,
-        result: anyhow::Result<Value>,
-        cx: &mut Context<Self>,
+        &mut self, host: u64, discovery: u64, result: anyhow::Result<Value>, cx: &mut Context<Self>,
     ) {
-        if host != self.connection_generation {
-            return;
-        }
+        let live = &mut self.computer.live;
+        if host != self.connection_generation || discovery != live.discovery { return }
         match result {
             Ok(devices) => {
-                self.computer.live.devices = devices;
-                if self.computer.live.device_id.is_none() {
-                    let target = self.computer.live.target.clone();
-                    self.computer.live.device_id = self.default_device_for_target(&target);
+                if live.session_id.is_none() && !live.loading {
+                    if let Some(host) = devices["supported_targets"].as_array()
+                        && !host.iter().any(|name| name == &live.target)
+                        && let Some(first) = host.iter().filter_map(Value::as_str)
+                            .find(|name| matches!(*name, "browser" | "android" | "ios_simulator"))
+                    {
+                        live.target = first.to_owned();
+                        live.device_id = None;
+                    }
+                    live.device_id = selected_device(&devices, &live.target, live.device_id.as_deref());
                 }
+                live.devices = devices;
             }
             Err(error) => {
-                self.computer.live.error = Some(format!("{error:#}"));
+                live.devices = Value::Null;
+                live.error = Some(format!("{error:#}"));
             }
         }
         cx.notify();
@@ -664,14 +733,12 @@ impl Desktop {
 
     pub(crate) fn apply_live_session_attached(
         &mut self,
-        host: u64,
+        request: LiveRequest,
         result: anyhow::Result<Value>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if host != self.connection_generation {
-            return;
-        }
+        if !request.current(self) || !self.computer.live.open { return }
         self.computer.live.loading = false;
         match result {
             Ok(session) => {
@@ -689,9 +756,7 @@ impl Desktop {
                             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
                     }
                 }
-                if let Some(dev) = session["device_id"].as_str() {
-                    self.computer.live.device_id = Some(dev.to_owned());
-                }
+                self.computer.live.device_id = session["device_id"].as_str().map(str::to_owned);
                 self.computer.live.session_id = Some(id);
                 if let Some(url) = session["url"]
                     .as_str()
@@ -706,6 +771,7 @@ impl Desktop {
                 }
                 self.computer.live.session_meta = session;
                 self.computer.live.error = None;
+                self.computer.live.stream_error = None;
                 self.sync_computer_stream(cx);
             }
             Err(error) => {
@@ -716,34 +782,61 @@ impl Desktop {
     }
 
     pub(crate) fn apply_live_agent_sessions(
-        &mut self,
-        host: u64,
-        sessions: Vec<Value>,
-        cx: &mut Context<Self>,
+        &mut self, request: LiveRequest, auto_open: bool, result: anyhow::Result<Vec<Value>>,
+        window: &mut Window, cx: &mut Context<Self>,
     ) {
-        if host != self.connection_generation {
-            return;
+        if !request.current(self)
+            || request.agent_discovery != self.computer.live.agent_discovery
+            || self.computer.live.dismissed_auto
+        { return }
+        let live = &mut self.computer.live;
+        let sessions = match result {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                if live.open && live.follow_agent {
+                    live.error = Some(format!("{error:#}"));
+                    cx.notify();
+                }
+                return;
+            }
+        };
+        let was_agent = live.agent_sessions.iter().any(|s| s["id"].as_str() == live.session_id.as_deref());
+        live.agent_sessions = sessions;
+        if was_agent && !live.agent_sessions.iter().any(|s| s["id"].as_str() == live.session_id.as_deref()) {
+            live.detach();
+            self.sync_computer_stream(cx);
         }
-        self.computer.live.agent_sessions = sessions;
-        cx.notify();
+        let live = &mut self.computer.live;
+        if !live.follow_agent || live.loading { cx.notify(); return }
+        let Some(latest) = live.agent_sessions.first().cloned() else { cx.notify(); return };
+        if latest["id"].as_str() == live.session_id.as_deref() { cx.notify(); return }
+        let opening = auto_open && !live.open;
+        if opening {
+            live.mark_opened();
+            self.refresh_live_devices(cx);
+        }
+        self.computer.live.invalidate();
+        self.apply_live_session_attached(self.live_request(), Ok(latest), window, cx);
     }
 
     pub(crate) fn apply_live_action_done(
         &mut self,
-        host: u64,
+        request: LiveRequest,
         session_id: String,
-        result: anyhow::Result<Value>,
+        result: anyhow::Result<LiveResponse>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if host != self.connection_generation {
-            return;
-        }
+        if !request.current(self) { return }
         if self.computer.live.session_id.as_deref() != Some(session_id.as_str()) {
             return;
         }
         match result {
-            Ok(res) => {
+            Ok(LiveResponse { result: res, image }) => {
+                let has_frame = image.is_some();
+                if let Some(image) = image {
+                    self.preview = Some((session_id, image));
+                }
                 if let Some(url) = res["url"].as_str()
                     && !url.is_empty()
                 {
@@ -767,13 +860,16 @@ impl Desktop {
                 if res["viewport"].is_object() {
                     self.computer.live.session_meta["viewport"] = res["viewport"].clone();
                 }
-                if matches!(res["status"].as_str(), Some("error" | "refused"))
-                    && let Some(msg) = res["message"].as_str()
+                self.computer.live.error = if matches!(
+                    res["status"].as_str(), Some("error" | "refused" | "needs_approval")
+                ) || (matches!(self.computer.live.target.as_str(), "android" | "ios_simulator")
+                    && !has_frame)
                 {
-                    self.computer.live.error = Some(msg.to_owned());
+                    // The input may have succeeded even if the device failed to send a frame.
+                    res["message"].as_str().map(str::to_owned)
                 } else {
-                    self.computer.live.error = None;
-                }
+                    None
+                };
             }
             Err(error) => {
                 self.computer.live.error = Some(format!("{error:#}"));
@@ -783,40 +879,61 @@ impl Desktop {
     }
 
     pub(crate) fn apply_live_device_op(
-        &mut self,
-        host: u64,
-        result: anyhow::Result<(String, Option<(String, String)>)>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        &mut self, request: LiveRequest, result: anyhow::Result<LiveDeviceOp>, cx: &mut Context<Self>,
     ) {
-        if host != self.connection_generation {
-            return;
-        }
+        if request.host != self.connection_generation { return }
         self.computer.live.booting = None;
+        let current = request.current(self);
         match result {
-            Ok((msg, booted)) => {
-                self.computer.live.error = None;
-                self.notice = msg;
-                self.refresh_live_devices(cx);
-                if let Some((target, device_id)) = booted {
-                    if self.computer.live.target != target {
-                        self.computer.live.target = target.clone();
-                        let placeholder = address_placeholder(&target);
-                        self.computer.live.address =
-                            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-                    }
-                    self.computer.live.device_id = Some(device_id);
-                    if self.computer.live.open && !self.computer.live.loading {
-                        self.start_live_session(cx);
-                    }
+            Ok(LiveDeviceOp::Booted { target, id, label }) => {
+                self.notice = format!("Booted {label} on {}", self.host_name());
+                if current && self.page == Page::Computer && self.computer.target == target {
+                    self.computer.device_id = Some(id);
+                } else if current && self.computer.live.open && self.computer.live.target == target
+                    && !self.computer.live.loading
+                {
+                    self.select_live_device(id, cx);
+                    self.start_live_session(cx);
                 }
-                if self.page == Page::Computer && !self.busy {
-                    self.start(crate::session::Job::Work(A::Visit(Page::Computer)));
+            }
+            Ok(LiveDeviceOp::Shutdown { target, id }) => {
+                self.notice = format!("Stopped {id}");
+                let live = &mut self.computer.live;
+                live.agent_sessions.retain(|s| s["target"] != target || s["device_id"] != id);
+                if live.chat_api.is_none() && live.target == target && live.device_id.as_ref() == Some(&id) {
+                    live.detach();
+                    live.device_id = None;
+                    self.sync_computer_stream(cx);
                 }
+                if self.computer.target == target && self.computer.device_id.as_ref() == Some(&id) {
+                    self.computer.device_id = None;
+                }
+            }
+            Ok(LiveDeviceOp::Stopped(id)) => {
+                self.computer.live.agent_sessions.retain(|s| s["id"] != id);
+                if self.computer.live.session_id.as_ref() == Some(&id) {
+                    self.computer.live.detach();
+                    self.computer.live.follow_agent = false;
+                    self.sync_computer_stream(cx);
+                }
+                self.notice = "Stopped live session".into();
+                cx.notify();
+                return;
             }
             Err(error) => {
-                self.computer.live.error = Some(format!("{error:#}"));
+                if current && self.page != Page::Computer {
+                    self.computer.live.error = Some(format!("{error:#}"));
+                } else {
+                    self.notice = format!("{error:#}");
+                }
+                cx.notify();
+                return;
             }
+        }
+        if self.page == Page::Computer && !self.busy {
+            self.start(Job::Work(A::Visit(Page::Computer)));
+        } else if self.computer.live.open {
+            self.refresh_live_devices(cx);
         }
         cx.notify();
     }
@@ -836,13 +953,18 @@ impl Desktop {
             .iter()
             .filter(|d| d["online"] == true)
             .count();
-        let android_avds = entries(&devices["android"]["avds"]);
+        let android_avds = stopped_avds(&devices["android"]);
         let ios_devices = entries(&devices["ios_simulator"]["devices"]);
         let ios_booted = ios_devices.iter().filter(|d| d["booted"] == true).count();
         let browser_available = devices["browser"]["available"].as_bool();
         let isolated_available = devices["isolated"]["available"].as_bool();
         let local_control = self.queue_client.as_ref().is_some_and(|c| c.local_control);
 
+        let local_chat = live.chat_api.is_some() && self.queue_client.as_ref().is_some_and(|c| !c.api().is_local());
+        // A successful device request reflects permission changes since pairing.
+        let allowed = !devices.is_null() || self.access_json()["can_use_computer"] != false;
+        let host_name = if local_chat { "This computer · Chat" } else { self.host_name() };
+        let has_frame = self.preview.as_ref().is_some_and(|(key, _)| Some(key) == attached_id.as_ref());
         let target_label = match target {
             "android" => "Android",
             "ios_simulator" => "iOS Simulator",
@@ -877,7 +999,7 @@ impl Desktop {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Live View"),
                     )
-                    .when(attached_id.is_some(), |r| {
+                    .when(has_frame && live.stream_error.is_none(), |r| {
                         r.child(
                             div()
                                 .id("live-sidebar-dot")
@@ -899,12 +1021,16 @@ impl Desktop {
                             "Refresh devices & screen",
                         )
                         .ghost()
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.refresh_live_devices(cx);
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.computer.live.error = None;
+                            if !local_chat { v.refresh_live_devices(cx); }
                             v.refresh_live_frame(cx);
+                            if let Page::Agent(id) = v.page.clone() {
+                                v.check_agent_live_computer(&id, false, cx);
+                            }
                         })),
                     )
-                    .when_some(attached_id.clone(), |r, sid| {
+                    .when_some(attached_id.clone().filter(|_| !local_chat), |r, sid| {
                         r.child(
                             icon_button("live-open-full", Glyph::Maximize, "Open in Computer Use")
                                 .ghost()
@@ -964,7 +1090,9 @@ impl Desktop {
             ("ios_simulator", ios_badge),
             ("isolated", "Isolated".to_owned()),
         ] {
-            if id_key == "isolated" && (!cfg!(target_os = "linux") || !local_control) {
+            if (id_key == "isolated" && (!cfg!(target_os = "linux") || !local_control))
+                || devices["supported_targets"].as_array()
+                    .is_some_and(|host| !host.iter().any(|name| name == id_key)) {
                 continue;
             }
             let selected = target == id_key;
@@ -1000,12 +1128,7 @@ impl Desktop {
                         let serial = text(&dev["serial"]);
                         let online = dev["online"] == true;
                         let is_emu = dev["is_emulator"] == true;
-                        let model = text(&dev["model"]).replace('_', " ");
-                        let label = if model.is_empty() {
-                            serial.clone()
-                        } else {
-                            format!("{model} ({serial})")
-                        };
+                        let label = android_label(dev);
                         let active = live.device_id.as_deref() == Some(serial.as_str());
                         let select_serial = serial.clone();
                         let kill_serial = serial.clone();
@@ -1026,15 +1149,7 @@ impl Desktop {
                                     .disabled(!online)
                                     .on_click(cx.listener(
                                         move |v, _, _, cx| {
-                                            v.computer.live.device_id = Some(select_serial.clone());
-                                            if v.computer.live.session_meta["device_id"].as_str()
-                                                != Some(select_serial.as_str())
-                                            {
-                                                v.computer.live.session_id = None;
-                                                v.computer.live.session_meta = Value::Null;
-                                                v.sync_computer_stream(cx);
-                                            }
-                                            cx.notify();
+                                            v.select_live_device(select_serial.clone(), cx);
                                         },
                                     )),
                                 )
@@ -1047,11 +1162,11 @@ impl Desktop {
                                         )
                                         .ghost()
                                         .on_click(
-                                            cx.listener(move |v, _, _, cx| {
-                                                v.shutdown_live_device(
+                                            cx.listener(move |v, _, window, cx| {
+                                                v.confirm_shutdown_live_device(
                                                     "android",
                                                     kill_serial.clone(),
-                                                    cx,
+                                                    window, cx,
                                                 );
                                             }),
                                         ),
@@ -1089,7 +1204,9 @@ impl Desktop {
                     }
                     device_strip = device_strip.child(avd_row);
                 }
-                if android_devices.is_empty() && android_avds.is_empty() {
+                if let Some(message) = devices["android"]["emulator_hint"].as_str() {
+                    device_strip = device_strip.child(hint(message.to_owned(), cx));
+                } else if android_devices.is_empty() && android_avds.is_empty() {
                     device_strip = device_strip.child(hint(
                         "Connect an Android phone with USB debugging or create an AVD in Android Studio.",
                         cx,
@@ -1125,15 +1242,9 @@ impl Desktop {
                     let mut chips = row().flex_wrap().gap(px(space::XS));
                     for (i, sim) in ios_devices.iter().enumerate() {
                         let udid = text(&sim["udid"]);
-                        let name = text(&sim["name"]);
-                        let runtime = text(&sim["runtime"]);
+                        let label = simulator_label(sim, ios_devices);
                         let booted = sim["booted"] == true;
                         let is_booting = live.booting.as_deref() == Some(udid.as_str());
-                        let label = if runtime.is_empty() {
-                            name.clone()
-                        } else {
-                            format!("{name} · {runtime}")
-                        };
                         if booted {
                             let active = live.device_id.as_deref() == Some(udid.as_str());
                             let select_udid = udid.clone();
@@ -1144,17 +1255,7 @@ impl Desktop {
                                     .child(
                                         choice_button(("live-ios-dev", i), label, active, cx)
                                             .on_click(cx.listener(move |v, _, _, cx| {
-                                                v.computer.live.device_id =
-                                                    Some(select_udid.clone());
-                                                if v.computer.live.session_meta["device_id"]
-                                                    .as_str()
-                                                    != Some(select_udid.as_str())
-                                                {
-                                                    v.computer.live.session_id = None;
-                                                    v.computer.live.session_meta = Value::Null;
-                                                    v.sync_computer_stream(cx);
-                                                }
-                                                cx.notify();
+                                                v.select_live_device(select_udid.clone(), cx);
                                             })),
                                     )
                                     .child(
@@ -1165,11 +1266,11 @@ impl Desktop {
                                         )
                                         .ghost()
                                         .on_click(
-                                            cx.listener(move |v, _, _, cx| {
-                                                v.shutdown_live_device(
+                                            cx.listener(move |v, _, window, cx| {
+                                                v.confirm_shutdown_live_device(
                                                     "ios_simulator",
                                                     stop_udid.clone(),
-                                                    cx,
+                                                    window, cx,
                                                 );
                                             }),
                                         ),
@@ -1181,7 +1282,7 @@ impl Desktop {
                                 control(
                                     ("live-ios-boot", i),
                                     if is_booting {
-                                        format!("Booting {name}…")
+                                        format!("Booting {label}…")
                                     } else {
                                         format!("Boot {label}")
                                     },
@@ -1348,8 +1449,8 @@ impl Desktop {
                     control("live-detach", "Detach", false, cx)
                         .ghost()
                         .on_click(cx.listener(|v, _, _, cx| {
-                            v.computer.live.session_id = None;
-                            v.computer.live.session_meta = Value::Null;
+                            v.computer.live.detach();
+                            v.computer.live.follow_agent = false;
                             v.sync_computer_stream(cx);
                             cx.notify();
                         })),
@@ -1357,6 +1458,7 @@ impl Desktop {
                 .child(
                     control("live-stop", "Stop", false, cx)
                         .danger()
+                        .disabled(live.booting.is_some())
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.stop_live_session(cx);
                         })),
@@ -1436,11 +1538,10 @@ impl Desktop {
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(move |v, event: &MouseUpEvent, w, cx| {
-                            let start = v.computer.live.drag_start.take();
+                            let Some((sx, sy)) = v.computer.live.drag_start.take() else { return };
                             if let Some((ex, ey)) = up_coords(event.position) {
                                 up_focus.focus(w, cx);
-                                let action = match start {
-                                    Some((sx, sy)) if (ex - sx).hypot(ey - sy) >= 12.0 => {
+                                let action = if (ex - sx).hypot(ey - sy) >= 12.0 {
                                         json!({
                                             "type": "left_click_drag",
                                             "start_x": sx,
@@ -1448,8 +1549,8 @@ impl Desktop {
                                             "end_x": ex,
                                             "end_y": ey,
                                         })
-                                    }
-                                    _ => json!({"type": "left_click", "x": ex, "y": ey}),
+                                } else {
+                                    json!({"type": "left_click", "x": ex, "y": ey})
                                 };
                                 v.send_live_action(action, cx);
                             }
@@ -1528,8 +1629,10 @@ impl Desktop {
                     .gap(px(space::SM))
                     .rounded(px(radius::GROUP))
                     .bg(cx.theme().muted)
-                    .child(ember::spinner(cx))
-                    .child(caption(format!("Waiting for {target_label} frame…"), cx))
+                    .when(live.stream_error.is_none(), |c| c.child(ember::spinner(cx)))
+                    .child(caption(if live.stream_error.is_some() {
+                        format!("{target_label} disconnected")
+                    } else { format!("Waiting for {target_label} frame…") }, cx))
                     .child(
                         control("live-capture-now", "Capture frame", false, cx)
                             .on_click(cx.listener(|v, _, _, cx| v.refresh_live_frame(cx))),
@@ -1537,10 +1640,9 @@ impl Desktop {
                     .into_any_element()
             }
         } else {
-            let can_start = match target {
+            let can_start = allowed && live.booting.is_none() && match target {
                 "browser" => browser_available != Some(false),
-                "android" => android_online > 0,
-                "ios_simulator" => ios_booted > 0,
+                "android" | "ios_simulator" => live.device_id.is_some() && !devices.is_null(),
                 "isolated" => isolated_available == Some(true) && local_control,
                 _ => false,
             };
@@ -1551,12 +1653,15 @@ impl Desktop {
                 _ => "Start Live Browser",
             };
             let detail = match target {
+                _ if !allowed => "Ask the host owner to enable Agent access and Remote Computer Use for your account.",
+                "android" | "ios_simulator" if devices.is_null() => "Refresh to discover devices on this host.",
                 "android" if android_online == 0 => {
                     "Boot an AVD above or connect an Android device with USB debugging to view and control it live."
                 }
                 "ios_simulator" if ios_booted == 0 => {
                     "Boot an iOS Simulator above (on macOS or a remote Mac host) to view and drive it live."
                 }
+                "android" | "ios_simulator" if live.device_id.is_none() => "Select the device you want to control above.",
                 "isolated" if isolated_available == Some(false) => {
                     devices["isolated"]["requirement"]
                         .as_str()
@@ -1652,7 +1757,7 @@ impl Desktop {
                 }))
         });
 
-        let agent_switcher = (live.agent_sessions.len() > 1).then(|| {
+        let agent_switcher = (!live.agent_sessions.is_empty()).then(|| {
             let mut pills = row()
                 .px(px(space::SM))
                 .py(px(space::XS))
@@ -1679,7 +1784,7 @@ impl Desktop {
                 pills = pills.child(
                     choice_button(("live-agent-sess", i), pill_label, active, cx).on_click(
                         cx.listener(move |v, _, _, cx| {
-                            v.attach_live_session_id(sid.clone(), false, cx);
+                            v.attach_live_session_id(sid.clone(), None, cx);
                         }),
                     ),
                 );
@@ -1730,7 +1835,10 @@ impl Desktop {
                 ))
             })
             .child(header)
-            .child(target_tabs)
+            .child(ember::ellipsis("live-host-label", format!("Host · {host_name}"), cx)
+                .px(px(space::SM)).pt(px(space::XS))
+                .text_size(px(type_scale::CAPTION)).text_color(cx.theme().muted_foreground))
+            .when(!local_chat, |c| c.child(target_tabs))
             .when_some(agent_switcher, |c, bar| c.child(bar))
             .child(
                 column()
@@ -1738,7 +1846,7 @@ impl Desktop {
                     .min_h_0()
                     .p(px(space::SM))
                     .gap(px(space::SM))
-                    .when(has_device_strip, |c| {
+                    .when(has_device_strip && !local_chat && allowed && !devices.is_null(), |c| {
                         c.child(
                             div()
                                 .id("live-device-strip-scroll")
@@ -1747,7 +1855,7 @@ impl Desktop {
                                 .child(device_strip),
                         )
                     })
-                    .when_some(live.error.clone(), |c, err| {
+                    .when_some(live.error.clone().or_else(|| live.stream_error.clone()), |c, err| {
                         c.child(ember::notice_kind(err, ember::NoticeKind::Warning, cx).mx_0())
                     })
                     .when(attached_id.is_some(), |c| c.child(quick_bar))
@@ -1824,10 +1932,50 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::{
-        LIVE_SIDEBAR_MAX, LIVE_SIDEBAR_MIN, LiveSidebar, LiveSidebarSide, build_address_action,
+        LIVE_SIDEBAR_MAX, LIVE_SIDEBAR_MIN, LiveSidebar, LiveSidebarSide, build_address_action, selected_device,
     };
     use gpui_kit::px;
     use serde_json::json;
+
+    #[test]
+    fn an_online_avd_appears_as_one_named_connection() {
+        let android = json!({
+            "avds": ["Work_Pixel", "Test_Pixel"],
+            "devices": [
+                {"online":true,"avd_name":"Work_Pixel","model":"sdk_gphone","serial":"emulator-5556"},
+                {"online":true,"model":"Pixel_9","serial":"usb"},
+            ]
+        });
+        let devices = &android["devices"];
+        assert_eq!(super::android_label(&devices[0]), "Work_Pixel (emulator-5556)");
+        assert_eq!(super::android_label(&devices[1]), "Pixel 9 (usb)");
+        assert_eq!(super::stopped_avds(&android), vec![&android["avds"][1]]);
+    }
+
+    #[test]
+    fn simulator_choices_distinguish_runtimes_and_clones() {
+        let devices = [
+            json!({"name":"Phone","runtime":"iOS 18.2","udid":"12345678-1234"}),
+            json!({"name":"Phone","runtime":"iOS 18.2","udid":"12345679-5678"}),
+            json!({"name":"Phone","runtime":"iOS 18.3","udid":"11111111-1234"}),
+        ];
+        assert_eq!(super::simulator_label(&devices[0], &devices), "Phone · iOS 18.2 · 12345678");
+        assert_eq!(super::simulator_label(&devices[1], &devices), "Phone · iOS 18.2 · 12345679");
+        assert_eq!(super::simulator_label(&devices[2], &devices), "Phone · iOS 18.3");
+    }
+
+    #[test]
+    fn discovery_never_guesses_between_devices_or_replaces_a_disconnected_selection() {
+        let devices = json!({
+            "android":{"devices":[{"serial":"a","online":true}, {"serial":"b","online":true}]},
+            "ios_simulator":{"devices":[{"udid":"old","booted":false}, {"udid":"sim","booted":true}]}
+        });
+        assert_eq!(selected_device(&devices, "android", None), None);
+        assert_eq!(selected_device(&devices, "android", Some("b")).as_deref(), Some("b"));
+        assert_eq!(selected_device(&devices, "ios_simulator", Some("old")), None);
+        assert_eq!(selected_device(&devices, "ios_simulator", None).as_deref(), Some("sim"));
+        assert_eq!(selected_device(&devices, "browser", Some("b")), None);
+    }
 
     #[test]
     fn address_bar_builds_target_appropriate_actions() {

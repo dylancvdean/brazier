@@ -45,14 +45,54 @@ by title, folder, Git branch, model or status. Combine words to narrow the
 list. Press Search to open a single match. A draft stays with its task while
 you switch tasks in the app. Unsent drafts live in memory only.
 
-You can start a task without a folder. Choose a folder on the host to work
-with files or run commands. New tasks on the phone edit that folder directly.
-Open a desktop task's **Isolated** folder chip to see its Git branch and
-working folder. Manage isolation on the desktop.
+### Agent on a paired host
 
-If the phone loses the host's response when starting a task, tap **Check
-delivery**. The phone checks for the run and returns a missing message to
-the draft. You can review it before sending again.
+Pair with **Agent** and **Inference** access. The host runs the agent and
+owns its files. Tap **Choose folder** for projects available to your account
+or start without one. The host owner can [share a project with a member](../../docs/remote-access.md#share-a-project-with-a-paired-member).
+New tasks work in that folder directly unless you
+choose **Use a separate Git worktree** for a Git repository. Tap **Isolated**
+to check the task branch, working folder and source checkout. On a host with
+worktree review, check the list of files and confirm **Apply to source
+checkout**. The source must be clean. If either side changes after review,
+refresh before trying again. Changes are left unstaged.
+
+Tap the photo button to attach up to eight images to a task or follow-up.
+Use a model with image input. If the phone loses acknowledgement of a new
+task, tap **Check delivery**. The phone checks for the run and returns a
+missing message and its photos to the draft for review. **Compact context**
+starts a host run to summarize a long task. Short tasks keep all their
+messages. Tap **Review approval request** or **View question** to return to
+a pending decision. After a run, expand the summary to see changed files,
+commands, host actions, approval decisions and failures. Updated hosts
+restore the latest completed run’s report when you reopen the task.
+
+Open **…** beside a task or press and hold its title to rename or delete
+it. Stop a running task first. For an isolated checkout, review the branch,
+path and any uncommitted files before confirming deletion. Unapplied
+edits can be lost, including staged versions. Commits stay on the branch.
+
+Open **Tools** to set the runtime, tools and screen types for a new task.
+The runtime is fixed once a task exists. **All standard** leaves screen
+access unchanged. To use the agent’s screen, the owner must also enable
+**Computer use from paired devices** for your account on the host. See
+[Live View and mobile devices](../../docs/remote-access.md#live-view-and-mobile-devices)
+for Android SDK and Mac simulator setup.
+
+Tap **Live View** beside the last completed screen action to watch that
+device. If there is no unique match, pick a screen under **This task**.
+You can also tap the monitor in the Agent header to see all task screens
+or start a temporary browser, Android screen or iOS Simulator. Task
+screens open in **Watch** mode. **Control** lets you tap,
+drag, type, open a URL or launch an app by package or bundle ID. The agent
+can keep acting while you control the screen. Tap the diagonal arrows to
+expand the screen. Return to the sheet for keyboard and app controls.
+Resuming a paused task screen returns you to **Watch**. If the host owner
+changes your access, reopen **Tools** or use its refresh button.
+Close Live View to stop watching. Shutting down the device is a separate action and affects all users.
+
+These are paired-host controls. **This device** has its own
+[on-device agent](#agent-on-this-device) and local workspace.
 
 `src/ui.tsx` holds the shared parts: `Header`, `Group` and `Row` for lists,
 `Segmented`, `Sheet`, `Drawer`, `Composer` and the buttons. Build screens from
@@ -126,6 +166,11 @@ device. From the repo root:
 pnpm --filter @brazier/mobile android
 ```
 
+If this checkout already has a generated Android project, rerun
+`pnpm --filter @brazier/mobile exec expo prebuild --platform android --no-install`
+and rebuild the APK to pick up the native TLS provider. A JavaScript reload
+alone keeps the previous native networking code.
+
 To build a debug APK separately and run it with Metro:
 
 ```sh
@@ -177,6 +222,10 @@ Configure the workflow as follows:
 The connected [Master → TestFlight workflow](https://appstoreconnect.apple.com/teams/e3cc8a33-1ac0-4665-98c9-31cd24d0f31c/xcode-cloud/products/5a1c8513-5003-4686-a295-5ac62e266e80/workflows/92686A25-B109-4793-B628-F736D591076B)
 uses `master` for both code-push and manual starts. Apple stores these settings
 in Xcode Cloud, not a GitHub Actions YAML file.
+Rebuild the iOS app after changes to the native pairing bridge. The
+checked-in `ios/Brazier/BrazierTLSPinning.m` and the Expo plugin copy
+must match for Xcode Cloud and local prebuilds to use the same checks.
+
 The committed `ios/ci_scripts/ci_post_clone.sh` installs Node 24 and pinned
 pnpm, checks the mobile app, and installs locked CocoaPods dependencies.
 `ci_pre_xcodebuild.sh` uses Xcode Cloud's build number so each TestFlight
@@ -387,9 +436,10 @@ while its screen is mounted. Switching conversations returns any queued
 follow-ups to the draft they came from. Starting an incognito chat moves the
 current new-chat draft into it. Leaving incognito discards that draft.
 
-Paired Agent tasks and Zot chats also keep separate text drafts in memory.
-When you reopen a task, guidance that the running task has yet to read stays
-in its queue. If the run ended first, review that text in the composer.
+Paired Agent tasks keep separate text and image drafts in memory. When
+you reopen a task, unread guidance stays queued for the same run. If the
+run ended first, review those messages in the composer. Zot chats keep
+separate text drafts.
 
 In **Zots**, scroll up and tap **Load older messages** to see earlier history.
 **Stop waiting** disconnects this phone from the reply. The Zot can still
@@ -400,21 +450,30 @@ Completion notifications open on the host and account that produced them.
 The app asks before switching hosts, since doing so clears in-memory drafts.
 For older notifications with no host information and multiple paired hosts,
 open the item from its original host's history.
+Declining the notification prompt turns **Settings → Completion alerts** off.
+Enable it again there to request permission or open the system settings.
 
 `src/local/engine.ts` is the interface Chat talks to; a paired host and this
 device both implement it, and each on-device runtime is a `Runtime` behind it.
 
 ## Pair and chat
 
-1. Set up a reachable, platform-trusted HTTPS origin for the host. See
-   [remote access](../../docs/remote-access.md).
-2. In desktop **Manage → Connections**, create a one-time invite with
-   **inference** access. Scan the QR or paste **Copy invite** into the mobile app.
+1. Use the host's direct HTTPS address on a reachable network or a trusted
+   HTTPS reverse proxy. See [remote access](../../docs/remote-access.md).
+2. In desktop **Manage → Connections → Invite Devices**, create a one-time
+   invite with **Inference** access. Include **Agent** to run tasks or use
+   Live View. Scan the QR or paste the complete **Copy invite** text into
+   the mobile app. Direct connections need the certificate in that invite.
 3. Review the host, origin, and scopes, then confirm. The app stores its
    credential in Keychain (iOS) or Keystore-backed encrypted storage (Android).
    If the host revokes it, choose **Pair again** and use a new invite.
 4. Choose a text model to prepare it for chat. Open a saved conversation or start
    a new one, send a message, and use **Stop** to abort generation.
+
+If the certificate at a saved address changes, check with the host owner
+before proceeding. Once you have confirmed the change, go to **Settings →
+Run models on**, open **…** beside that host, select **Remove**, and scan
+a fresh invite. Removing the host only forgets the connection on this phone.
 
 A model's reasoning is shown folded above its reply, with a paired host or on
 this device, and is saved with the reply. **Regenerate** under the last reply

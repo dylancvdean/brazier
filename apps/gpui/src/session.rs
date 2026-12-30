@@ -3,6 +3,7 @@ use crate::domains::computer::chat_hook::{
     self as computer, ApprovalJournal, ChatComputerDecision, ChatComputerGrants,
     ChatComputerProposal, InterruptedApproval, tool_for_targets,
 };
+use crate::domains::computer::sidebar::{LiveDeviceOp, LiveRequest, LiveResponse};
 use crate::workspace::{COMPUTER, control::SafetyOverlay};
 use anyhow::{Context, Result, bail};
 use brazier_protocol::computer_types::{ComputerAction, ComputerPermissionMode};
@@ -129,6 +130,7 @@ pub enum Job {
     RecoverLocal,
     Open(String),
     CloseComputer(String, Option<uuid::Uuid>),
+    StartLive(LiveRequest, String, String, Option<String>),
     ResumeComputer(String, Options),
     Sync(String),
     Poll(Poll),
@@ -230,10 +232,11 @@ impl Job {
                 | A::UndoAgent(..)
                 | A::SetAgentModel(..)
                 | A::AgentPermission(..)
-                | A::ApplyAgentWorktree(_) => JobKind::Agent,
+                | A::ApplyAgentWorktree(..) => JobKind::Agent,
                 _ => JobKind::Other,
             },
             Job::CloseComputer(..)
+            | Job::StartLive(..)
             | Job::StopTurn(_)
             | Job::Poll(_)
             | Job::Stop
@@ -254,6 +257,7 @@ impl Job {
             Job::Work(A::Dictate(_)) => "dictate".into(),
             Job::Work(A::Desktop(..)) => "desktop".into(),
             Job::Work(A::Preview(_)) => "preview".into(),
+            Job::StartLive(..) => "start-live".into(),
             Job::Work(A::PlayVideo(_)) => "video".into(),
             Job::Open(id) => format!("open:{id}"),
             Job::Sync(id) | Job::Cancel(id) => format!("chat-sync:{id}"),
@@ -304,7 +308,7 @@ fn action_key(action: &crate::workspace::Action) -> String {
         A::OpenExternalVideo(_) => "video-external".into(),
         A::Run(id, ..) => format!("agent-run:{id}"),
         A::CreateAgent(..) => "agent-create".into(),
-        A::DeleteAgent(id, _) => format!("agent-delete:{id}"),
+        A::DeleteAgent(id, ..) => format!("agent-delete:{id}"),
         A::Decide(id, run, ..) => format!("agent-approval:{id}:{run}"),
         A::CancelRun(id, run) => format!("agent-cancel:{id}:{run}"),
         A::AnswerQuestion(id, run, ..) => format!("agent-answer:{id}:{run}"),
@@ -387,12 +391,12 @@ pub enum Event {
     ),
     ChatComputerResolved(String),
     ChatComputerActive(String, bool),
-    ChatComputerSession(String, String, String),
-    LiveDevices(u64, Result<Value>),
-    LiveSessionAttached(u64, Result<Value>),
-    LiveAgentSessions(u64, Vec<Value>),
-    LiveActionDone(u64, String, Result<Value>),
-    LiveDeviceOp(u64, Result<(String, Option<(String, String)>)>),
+    ChatComputerSession(String, String, std::sync::Arc<Daemon>),
+    LiveDevices(u64, u64, Result<Value>),
+    LiveSessionAttached(LiveRequest, Result<Value>),
+    LiveAgentSessions(LiveRequest, bool, Result<Vec<Value>>),
+    LiveActionDone(LiveRequest, String, Result<LiveResponse>),
+    LiveDeviceOp(LiveRequest, Result<LiveDeviceOp>),
     Stats(Value),
     AgentCreated(String),
     AgentList(Vec<Value>),
@@ -408,7 +412,14 @@ pub enum Event {
     AgentRunPanel(String, Value, String),
     AgentSnapshot(String, Value),
     AgentEvent(u64, String, String, Value),
-    ComputerFrame(u64, String, String),
+    BackgroundApprovalFailed(u64, String, String),
+    ComputerFrame(
+        u64,
+        String,
+        std::sync::Arc<gpui_kit::Image>,
+        Option<(u32, u32)>,
+    ),
+    ComputerStreamStatus(u64, String, Option<String>),
     ComputerThought(String, Option<String>),
     ComputerSessions(Vec<Value>),
     Polled(Option<String>),
@@ -450,10 +461,15 @@ impl QueueClient {
 
     /// Hand a queued message to the live run. A failure needs no handling: the
     /// message stays queued and is sent when the run ends.
-    pub fn steer(&self, session: String, run: String, id: uuid::Uuid, prompt: String) {
+    pub fn steer(
+        &self,
+        session: String,
+        run: String,
+        item: std::sync::Arc<crate::domains::agents::Followup>,
+    ) {
         let api = self.api.clone();
         self.runtime.spawn(async move {
-            crate::domains::agents::requests::steer(&api, &session, &run, id, &prompt).await
+            crate::domains::agents::requests::steer(&api, &session, &run, &item).await
         });
     }
 
@@ -654,17 +670,21 @@ impl QueueClient {
     pub fn advance(
         &self,
         session: String,
-        run: uuid::Uuid,
-        prompt: String,
+        item: std::sync::Arc<crate::domains::agents::Followup>,
     ) -> tokio::task::AbortHandle {
         let api = self.api.clone();
         let events = self.events.clone();
         self.runtime
             .spawn(async move {
-                let result =
-                    crate::domains::agents::requests::try_followup(&api, &session, run, &prompt)
-                        .await;
-                let _ = events.unbounded_send(Event::Followup(session, run, result));
+                let result = crate::domains::agents::requests::try_followup(
+                    &api,
+                    &session,
+                    item.id,
+                    &item.text,
+                    &item.images,
+                )
+                .await;
+                let _ = events.unbounded_send(Event::Followup(session, item.id, result));
             })
             .abort_handle()
     }
@@ -672,25 +692,42 @@ impl QueueClient {
 
 // HTTP chunks can split a UTF-8 code point. Decode only complete SSE lines.
 #[derive(Default)]
-pub(crate) struct StreamLines(Vec<u8>);
+pub(crate) struct StreamLines {
+    bytes: Vec<u8>,
+    start: usize,
+    scanned: usize,
+}
 
 impl StreamLines {
     pub(crate) fn push(&mut self, chunk: &[u8]) {
-        self.0.extend_from_slice(chunk);
+        // A screenshot can span hundreds of chunks. Only scan each byte once
+        // and compact the unconsumed tail once per batch, not once per line.
+        if self.start != 0 {
+            self.bytes.drain(..self.start);
+            self.scanned -= self.start;
+            self.start = 0;
+        }
+        self.bytes.extend_from_slice(chunk);
     }
 
-    /// What is left after the last complete line, such as a final event the
-    /// host sent without a newline.
     pub(crate) fn remainder(&self) -> String {
-        String::from_utf8_lossy(&self.0).into_owned()
+        String::from_utf8_lossy(&self.bytes[self.start..]).into_owned()
     }
 
     pub(crate) fn next_line(&mut self) -> Option<String> {
-        let end = self.0.iter().position(|byte| *byte == b'\n')?;
-        let line = String::from_utf8_lossy(&self.0[..end])
+        let Some(offset) = self.bytes[self.scanned..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+        else {
+            self.scanned = self.bytes.len();
+            return None;
+        };
+        let end = self.scanned + offset;
+        let line = String::from_utf8_lossy(&self.bytes[self.start..end])
             .trim_end_matches('\r')
             .to_owned();
-        self.0.drain(..=end);
+        self.start = end + 1;
+        self.scanned = self.start;
         Some(line)
     }
 }
@@ -852,69 +889,95 @@ pub fn follow_agent_stream(
 
 pub fn follow_computer_stream(
     client: &QueueClient,
+    api: std::sync::Arc<Daemon>,
     host: u64,
     session: String,
     events: UnboundedSender<Event>,
 ) -> tokio::task::AbortHandle {
-    let api = client.api.clone();
+    use std::time::Duration;
+    use tokio::time::timeout;
+
     client
         .runtime
         .spawn(async move {
-            let path = match crate::workspace::segment(&session) {
-                Ok(s) => format!("/api/v1/computer/sessions/{s}/stream"),
-                Err(_) => return,
+            let Ok(id) = crate::workspace::segment(&session) else {
+                return;
+            };
+            let path = format!("/api/v1/computer/sessions/{id}/stream");
+            let status = |message| {
+                events
+                    .unbounded_send(Event::ComputerStreamStatus(host, session.clone(), message))
+                    .is_ok()
             };
             let mut failures: u32 = 0;
+            // The host sends keep-alives every ten seconds, including on static screens.
+            let deadline = Duration::from_secs(30);
             loop {
-                let response = checked(
-                    api.request(Method::GET, &path)
-                        .header("accept", "text/event-stream"),
-                )
-                .await;
-                let mut response = match response {
-                    Ok(response) => response,
-                    Err(error) => {
-                        let lower = format!("{error:#}").to_ascii_lowercase();
-                        if lower.contains("does not exist")
-                            || lower.contains("unknown computer session")
-                            || lower.contains("session stopped")
-                            || lower.contains("remote computer use is off")
-                            || lower.contains("unauthorized")
-                            || lower.contains("forbidden")
-                        {
-                            return;
-                        }
-                        failures = failures.saturating_add(1);
-                        if failures > 12 {
-                            return;
-                        }
-                        let delay = (1u64 << failures.min(3)).min(5);
-                        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
-                        continue;
-                    }
-                };
-                failures = 0;
-                let mut buffer = StreamLines::default();
-                while let Some(chunk) = response.chunk().await.ok().flatten() {
-                    buffer.push(&chunk);
-                    while let Some(line) = buffer.next_line() {
-                        if let Some(data) = line.strip_prefix("data:") {
-                            let data = data.trim();
-                            if !data.is_empty()
-                                && events
+                let request = api
+                    .request(Method::GET, &path)
+                    .header("accept", "text/event-stream");
+                let reason = match timeout(deadline, checked(request)).await {
+                    Ok(Ok(mut response)) => {
+                        let mut buffer = StreamLines::default();
+                        let mut received = false;
+                        while let Ok(Ok(Some(chunk))) = timeout(deadline, response.chunk()).await {
+                            buffer.push(&chunk);
+                            // Limit a malformed stream with no line breaks.
+                            if buffer.bytes.len() > 64 * 1024 * 1024 {
+                                let _ = status(Some("Live frame exceeded 64 MiB.".into()));
+                                return;
+                            }
+                            while let Some(line) = buffer.next_line() {
+                                let Some(data) = line.strip_prefix("data:") else {
+                                    continue;
+                                };
+                                let Ok((image, size)) =
+                                    crate::domains::computer::sidebar::decode_frame(data.trim())
+                                else {
+                                    continue;
+                                };
+                                if !received {
+                                    failures = 0;
+                                    received = true;
+                                    let _ = status(None);
+                                }
+                                if events
                                     .unbounded_send(Event::ComputerFrame(
                                         host,
                                         session.clone(),
-                                        data.to_owned(),
+                                        image,
+                                        size,
                                     ))
                                     .is_err()
-                            {
-                                return;
+                                {
+                                    return;
+                                }
                             }
                         }
+                        "Live connection ended".to_owned()
                     }
+                    Ok(Err(error)) => {
+                        let message = format!("{error:#}");
+                        if ["400 ", "401 ", "403 ", "404 ", "410 "]
+                            .iter()
+                            .any(|code| message.starts_with(code))
+                        {
+                            let _ = status(Some(message));
+                            return;
+                        }
+                        message
+                    }
+                    Err(_) => "Live connection timed out".to_owned(),
+                };
+                failures += 1;
+                if failures > 6 {
+                    let _ = status(Some(format!("{reason}. Refresh to retry.")));
+                    return;
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if !status(Some(format!("{reason}. Reconnecting…"))) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_secs((1 << (failures - 1)).min(5))).await;
             }
         })
         .abort_handle()
@@ -1684,8 +1747,8 @@ impl ComputerTurn {
         if target != "desktop" {
             let _ = events.unbounded_send(Event::ChatComputerSession(
                 chat.to_owned(),
-                target.to_owned(),
                 id.to_owned(),
+                std::sync::Arc::new(api.background_client()),
             ));
         }
         let base = format!("{COMPUTER}/{id}");
@@ -2386,6 +2449,23 @@ async fn execute(api: &Daemon, job: Job, events: &Events) -> Result<()> {
         | Job::Stop
         | Job::RecoverLocal
         | Job::Connect(_) => return Ok(()),
+        Job::StartLive(request, target, model, device) => {
+            // Only the foreground host client holds the local proof needed to
+            // create an isolated desktop. Keep it out of the queue client.
+            if request.host == api.generation {
+                let result = crate::workspace::browser::create_session(
+                    api,
+                    String::new(),
+                    model,
+                    &target,
+                    ComputerPermissionMode::Ask,
+                    device.as_deref(),
+                )
+                .await;
+                events.unbounded_send(Event::LiveSessionAttached(request, result))?;
+            }
+            return Ok(());
+        }
         Job::Refresh => {}
     }
     refresh(api, events).await
@@ -3078,7 +3158,7 @@ mod tests {
             "run".into(),
             events.clone(),
         );
-        let computer = follow_computer_stream(&client, 0, "session".into(), events);
+        let computer = follow_computer_stream(&client, client.api(), 0, "session".into(), events);
         agent.abort();
         computer.abort();
     }
@@ -3123,6 +3203,24 @@ mod tests {
         }
         assert_eq!(kinds, ["run-resumed", "text-delta", "run-completed"]);
         assert_eq!(replay.after, 4);
+    }
+
+    #[test]
+    fn live_frames_and_short_events_share_split_chunks() {
+        let mut lines = StreamLines::default();
+        lines.push(b"one\ntwo\r\ndata: ");
+        assert_eq!(lines.next_line().as_deref(), Some("one"));
+        lines.push(b"start");
+        assert_eq!(lines.next_line().as_deref(), Some("two"));
+        for _ in 0..256 {
+            assert!(lines.next_line().is_none());
+            assert_eq!(lines.scanned, lines.bytes.len());
+            lines.push(&[b'x'; 8192]);
+        }
+        lines.push(b"\r\n\nend");
+        assert_eq!(lines.next_line().unwrap().len(), 11 + 256 * 8192);
+        assert_eq!(lines.next_line().as_deref(), Some(""));
+        assert_eq!(lines.remainder(), "end");
     }
 
     #[test]
@@ -3885,11 +3983,12 @@ mod tests {
         let Event::Library(_, _, _, _, _, client) = queue_rx.try_recv()? else {
             panic!("Missing background client")
         };
-        let token = uuid::Uuid::new_v4();
+        let item = crate::domains::agents::Followup::new("follow-up".into(), vec![]);
+        let token = item.id;
         // No active view and no foreground job. Redelivering the same request
         // must find the original run, even after it has reached a terminal state.
         for _ in 0..2 {
-            client.advance(agent_id.clone(), token, "follow-up".into());
+            client.advance(agent_id.clone(), item.clone());
             use futures::StreamExt;
             let Some(Event::Followup(id, request, result)) =
                 tokio::time::timeout(std::time::Duration::from_secs(5), queue_rx.next()).await?

@@ -32,6 +32,32 @@ pub const TARGETS: &[&str] = &["browser", "android", "ios_simulator", "isolated"
 /// Default subcategories enabled for agent Computer Use when not overridden.
 pub const DEFAULT_TARGETS: &[&str] = &["browser", "android", "ios_simulator"];
 
+/// Platform support, independent of the SDKs and devices currently installed.
+/// A phone or a remote desktop must use the *daemon's* operating system here.
+pub fn supported_targets() -> Vec<&'static str> {
+    TARGETS
+        .iter()
+        .copied()
+        .filter(|name| match *name {
+            "browser" => cfg!(unix),
+            "android" => true,
+            "ios_simulator" => cfg!(target_os = "macos"),
+            "isolated" => cfg!(target_os = "linux"),
+            _ => false,
+        })
+        .collect()
+}
+
+/// Preserve saved preferences across hosts. An unsupported-only selection
+/// disables the tool on this host instead of granting a different screen.
+pub fn effective_targets(metadata: Option<&Value>) -> Vec<String> {
+    let supported = supported_targets();
+    allowed_targets_from_metadata(metadata)
+        .into_iter()
+        .filter(|target| supported.contains(&target.as_str()))
+        .collect()
+}
+
 /// Key under `AgentSessionRecord.runtime_metadata` storing enabled subcategories.
 pub const METADATA_TARGETS_KEY: &str = "computer_use_targets";
 
@@ -115,6 +141,8 @@ fn actions_for_targets(targets: &[String]) -> Vec<&'static str> {
         .copied()
         .filter(|action| match *action {
             "web_search" => has_browser,
+            "visit_url" | "history_back" => has_browser || has_mobile,
+            "mouse_move" => has_browser || targets.iter().any(|t| t == "isolated"),
             "launch_app" => has_launch,
             "list_devices" | "boot_device" | "shutdown_device" => has_mobile,
             _ => true,
@@ -156,7 +184,7 @@ pub fn description_for_targets(targets: &[String]) -> String {
         .iter()
         .any(|t| matches!(*t, "android" | "ios_simulator"))
     {
-        " Use \"list_devices\" to inspect available Android devices/AVDs and iOS Simulators, \"boot_device\" to boot an AVD or simulator, and \"shutdown_device\" to stop one."
+        " Use \"list_devices\" to find devices. Pass target and device_id for mobile actions. For an online Android avd_name use its serial directly. Use an AVD name or simulator UDID for \"boot_device\", then use the returned serial or UDID for screen actions and \"shutdown_device\"."
     } else {
         ""
     };
@@ -202,7 +230,7 @@ pub fn schema_for_targets(targets: &[String]) -> Value {
             "coordinate": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Target [x, y], or the end point of a drag. Optional for \"scroll\", which then scrolls the middle of the page." },
             "start_coordinate": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Start [x, y] of a left_click_drag." },
             "text": { "type": "string", "description": "Text to enter for \"type\"." },
-            "keys": { "type": "array", "items": { "type": "string" }, "description": "Key or chord for \"key\", e.g. [\"Enter\"], [\"Ctrl\", \"L\"], or mobile buttons [\"Home\"], [\"Back\"], [\"Recents\"]." },
+            "keys": { "type": "array", "items": { "type": "string" }, "description": "Key for \"key\", e.g. [\"Enter\"]. Browser and desktop accept chords such as [\"Ctrl\", \"L\"]. Mobile targets take one key at a time, e.g. [\"Home\"]. Android also supports [\"Back\"] and [\"Recents\"]." },
             "delta_x": { "type": "number", "description": "Horizontal scroll amount in pixels for \"scroll\"; positive scrolls right." },
             "delta_y": { "type": "number", "description": "Vertical scroll amount in pixels for \"scroll\"; positive scrolls down, negative scrolls up (default 400)." },
             "url": { "type": "string", "description": "Full URL for \"visit_url\"." },
@@ -235,8 +263,23 @@ fn text<'a>(arguments: &'a Value, key: &str) -> Result<&'a str> {
         .with_context(|| format!("`{key}` is required for this action"))
 }
 
+/// Treat an omitted optional selector as a default, but never redirect a
+/// malformed selector to the first screen/device.
+fn validate_selectors(arguments: &Value) -> Result<()> {
+    for field in ["target", "device_id"] {
+        if let Some(value) = arguments.get(field)
+            && !value.is_null()
+            && value.as_str().is_none_or(|s| s.trim().is_empty())
+        {
+            bail!("Supply a non-empty string for {field}, or leave it out.");
+        }
+    }
+    Ok(())
+}
+
 /// The action a call asks for.
 pub fn action(arguments: &Value) -> Result<ComputerAction> {
+    validate_selectors(arguments)?;
     let name = arguments
         .get("action")
         .and_then(Value::as_str)
@@ -272,8 +315,13 @@ pub fn action(arguments: &Value) -> Result<ComputerAction> {
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter_map(|key| key.as_str().map(str::to_owned))
-                .collect();
+                .map(|key| {
+                    key.as_str()
+                        .filter(|k| !k.trim().is_empty())
+                        .map(str::to_owned)
+                })
+                .collect::<Option<_>>()
+                .context("Each entry in keys must be a non-empty key name.")?;
             if keys.is_empty() {
                 bail!("`keys` is required for this action");
             }
@@ -345,6 +393,7 @@ pub enum DeviceOp {
 /// Parse a simulator lifecycle action if `arguments["action"]` is one of
 /// `list_devices`, `boot_device`, or `shutdown_device`.
 pub fn device_op(arguments: &Value) -> Result<Option<DeviceOp>> {
+    validate_selectors(arguments)?;
     let Some(name) = arguments.get("action").and_then(Value::as_str) else {
         return Ok(None);
     };
@@ -373,20 +422,50 @@ pub fn device_op(arguments: &Value) -> Result<Option<DeviceOp>> {
     }
 }
 
+/// Resolve an omitted target consistently for the approval, log and actual call.
+/// A device listing can cover multiple enabled screen types at once.
+#[cfg(any(feature = "execution", test))]
+pub(crate) fn review_arguments(arguments: &Value, metadata: Option<&Value>) -> Option<Value> {
+    if !arguments.is_object() || arguments.get("target").is_some_and(|t| !t.is_null()) {
+        return None;
+    }
+    let targets = effective_targets(metadata);
+    let default = if let Some(op) = device_op(arguments).ok()? {
+        let mut mobile = targets
+            .iter()
+            .filter(|name| matches!(name.as_str(), "android" | "ios_simulator"));
+        if matches!(op, DeviceOp::ShutdownDevice { ref id } if id.starts_with("emulator-")) {
+            "android"
+        } else {
+            let only = mobile.next()?;
+            if mobile.next().is_some() {
+                return None;
+            }
+            only.as_str()
+        }
+    } else {
+        // allowed_targets_from_metadata returns canonical order, browser first.
+        targets.first()?.as_str()
+    };
+    let mut review = arguments.clone();
+    review["target"] = serde_json::json!(default);
+    Some(review)
+}
+
 /// One line a person can read before allowing the call.
 pub fn summary(arguments: &Value) -> String {
     if let Ok(Some(op)) = device_op(arguments) {
         let where_label = match arguments.get("target").and_then(Value::as_str) {
-            Some("android") => "Android on this computer",
-            Some("ios_simulator") => "iOS Simulator on this computer",
-            _ => "simulators on this computer",
+            Some("android") => "Android on the host",
+            Some("ios_simulator") => "iOS Simulator on the host",
+            _ => "Mobile devices on the host",
         };
         let what = match op {
             DeviceOp::ListDevices => "list available devices and simulators".to_owned(),
             DeviceOp::BootDevice { id } => format!("boot {}", quoted(&id, 80)),
             DeviceOp::ShutdownDevice { id } => format!("shut down {}", quoted(&id, 80)),
         };
-        return format!("Computer use in {where_label}: {what}");
+        return format!("{where_label} · {what}");
     }
     let what = match action(arguments) {
         Ok(ComputerAction::Screenshot) => "take a screenshot".to_owned(),
@@ -409,12 +488,18 @@ pub fn summary(arguments: &Value) -> String {
         _ => "run an action".to_owned(),
     };
     let where_label = match arguments.get("target").and_then(Value::as_str) {
-        Some("android") => "an Android device on this computer",
-        Some("ios_simulator") => "an iOS Simulator on this computer",
-        Some("isolated") => "an isolated desktop on this computer",
-        _ => "a browser on this computer",
+        Some("android") => "Android on the host",
+        Some("ios_simulator") => "iOS Simulator on the host",
+        Some("isolated") => "Isolated desktop on the host",
+        _ => "Browser on the host",
     };
-    format!("Computer use in {where_label}: {what}")
+    let device = arguments
+        .get("device_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| format!(" ({})", quoted(id, 80)))
+        .unwrap_or_default();
+    format!("{where_label}{device} · {what}")
 }
 
 /// What the model gets back: a line of text and the new screenshot.
@@ -425,9 +510,8 @@ pub struct Outcome {
     pub images: Vec<ToolImage>,
 }
 
-/// Who owns the Computer Use session behind an agent session's tool. It is
-/// no client's id, so no device can reach through the Computer Use API a
-/// session that runs without asking; the asking is done by the agent policy.
+/// The host resolves this owner through the parent task when a paired
+/// client lists or opens an agent screen. Agent actions use the task policy.
 pub fn session_owner(agent_session_id: &str) -> String {
     format!("agent-session:{agent_session_id}")
 }
@@ -450,15 +534,9 @@ pub async fn sessions_for_agent(
     broker: &ComputerBroker,
     agent_session_id: &str,
 ) -> Vec<brazier_protocol::computer_types::ComputerSession> {
-    let owner = session_owner(agent_session_id);
-    let mut sessions: Vec<_> = broker
-        .list_sessions()
+    broker
+        .active_sessions_for(&session_owner(agent_session_id))
         .await
-        .into_iter()
-        .filter(|session| session.owner_client_id == owner)
-        .collect();
-    sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    sessions
 }
 
 #[cfg(feature = "execution")]
@@ -529,16 +607,20 @@ async fn find_or_open(
     target: ComputerTarget,
     device_id: Option<String>,
 ) -> Result<String> {
-    let existing = broker
-        .list_sessions()
+    let mut matches = broker
+        .active_sessions_for(owner)
         .await
         .into_iter()
-        .find(|session| {
-            session.owner_client_id == owner
-                && session.target == target
-                && (device_id.is_none() || session.device_id == device_id)
-        })
-        .map(|session| session.id);
+        .filter(|session| {
+            session.target == target && (device_id.is_none() || session.device_id == device_id)
+        });
+    let existing = matches.next().map(|session| session.id);
+    if target.is_mobile() && device_id.is_none() && matches.next().is_some() {
+        bail!(
+            "Multiple {} devices are open in this task. Specify device_id from list_devices.",
+            target.as_str()
+        );
+    }
     match existing {
         Some(id) => Ok(id),
         None => open(broker, owner, model, target, device_id).await,
@@ -582,13 +664,27 @@ async fn run_device_op(
                     images: Vec::new(),
                 });
             }
+            let (android, ios) = tokio::join!(
+                async {
+                    if want_android {
+                        Some(crate::computer_android::discover().await)
+                    } else {
+                        None
+                    }
+                },
+                async {
+                    if want_ios {
+                        Some(crate::computer_ios::discover().await)
+                    } else {
+                        None
+                    }
+                }
+            );
             let mut payload = serde_json::Map::new();
-            if want_android {
-                let status = crate::computer_android::discover().await;
+            if let Some(status) = android {
                 payload.insert("android".to_owned(), serde_json::to_value(status)?);
             }
-            if want_ios {
-                let status = crate::computer_ios::discover().await;
+            if let Some(status) = ios {
                 payload.insert("ios_simulator".to_owned(), serde_json::to_value(status)?);
             }
             Ok(Outcome {
@@ -713,10 +809,17 @@ async fn run_device_op(
                     images: Vec::new(),
                 });
             }
-            match target {
-                "android" => crate::computer_android::shutdown_emulator(&id).await?,
-                _ => crate::computer_ios::shutdown_simulator(&id).await?,
-            }
+            let stopped = match target {
+                "android" => {
+                    crate::computer_android::shutdown_emulator(&id).await?;
+                    ComputerTarget::Android
+                }
+                _ => {
+                    crate::computer_ios::shutdown_simulator(&id).await?;
+                    ComputerTarget::IosSimulator
+                }
+            };
+            broker.device_stopped(stopped, &id).await;
             Ok(Outcome {
                 output: format!("Shut down {target} device `{id}`."),
                 is_error: false,
@@ -749,15 +852,14 @@ pub async fn run_with_targets(
     arguments: &Value,
     allowed_targets: &[String],
 ) -> Result<Outcome> {
-    let allowed = sanitize_targets(allowed_targets);
-    let allowed = if allowed.is_empty() {
-        DEFAULT_TARGETS
-            .iter()
-            .map(|t| (*t).to_owned())
-            .collect::<Vec<_>>()
-    } else {
-        allowed
-    };
+    let mut allowed = sanitize_targets(allowed_targets);
+    let supported = supported_targets();
+    allowed.retain(|name| supported.contains(&name.as_str()));
+    if allowed.is_empty() {
+        bail!(
+            "None of the selected screens are supported on this host. Choose a different target in Tools."
+        );
+    }
     if let Some(op) = device_op(arguments)? {
         let explicit_target = arguments.get("target").and_then(Value::as_str);
         return run_device_op(
@@ -793,7 +895,13 @@ pub async fn run_with_targets(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    if device_id.is_some() && !target.is_mobile() {
+        bail!("device_id requires an Android or iOS Simulator target.");
+    }
     let action = action(arguments)?;
+    if !action.allowed_on(target) {
+        bail!("{} is not supported on {target_str}.", action.kind());
+    }
     let owner = session_owner(agent_session_id);
     let session_id = find_or_open(broker, &owner, model, target, device_id).await?;
     let took_screenshot = action == ComputerAction::Screenshot;
@@ -868,6 +976,45 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn permission_review_names_the_effective_host_target() {
+        let ios = json!({"computer_use_targets":["ios_simulator"]});
+        let call = json!({"action":"screenshot","device_id":"sim-2"});
+        let review = review_arguments(&call, Some(&ios));
+        if cfg!(target_os = "macos") {
+            let review = review.unwrap();
+            assert!(summary(&review).contains("iOS Simulator on the host"));
+            assert!(summary(&review).contains("sim-2"));
+        } else {
+            assert!(review.is_none());
+            assert!(effective_targets(Some(&ios)).is_empty());
+        }
+        assert!(call.get("target").is_none());
+        let android = json!({"computer_use_targets":["android","browser"]});
+        assert_eq!(
+            review_arguments(&call, Some(&android)).unwrap()["target"],
+            if cfg!(unix) { "browser" } else { "android" }
+        );
+        let boot = json!({"action":"boot_device","device_id":"Pixel"});
+        assert_eq!(
+            review_arguments(&boot, Some(&android)).unwrap()["target"],
+            "android"
+        );
+        let list = review_arguments(&json!({"action":"list_devices"}), None);
+        if cfg!(target_os = "macos") {
+            assert!(list.is_none());
+        } else {
+            assert_eq!(list.unwrap()["target"], "android");
+        }
+        assert!(
+            review_arguments(
+                &json!({"target":"android","action":"screenshot"}),
+                Some(&ios)
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn a_call_becomes_one_action() {
         assert_eq!(
             action(&json!({ "action": "screenshot" })).unwrap(),
@@ -882,6 +1029,15 @@ mod tests {
         );
         assert!(action(&json!({ "action": "left_click" })).is_err());
         assert!(action(&json!({ "action": "terminate" })).is_err());
+        assert!(action(&json!({"action":"key", "keys":[false, "delete"]})).is_err());
+        assert!(action(&json!({"action":"screenshot","target":3})).is_err());
+        assert!(action(&json!({"action":"screenshot","device_id":" "})).is_err());
+        assert!(
+            device_op(
+                &json!({"action":"shutdown_device","device_id":123,"command":"emulator-5594"})
+            )
+            .is_err()
+        );
         assert!(action(&json!({ "action": "type", "text": "" })).is_err());
         assert_eq!(
             action(&json!({ "action": "wait" })).unwrap(),
@@ -936,6 +1092,14 @@ mod tests {
         assert!(actions.iter().any(|a| a == "boot_device"));
         assert!(!actions.iter().any(|a| a == "web_search"));
 
+        assert!(!actions.iter().any(|a| a == "mouse_move"));
+        let isolated = schema_for_targets(&["isolated".to_owned()]);
+        let isolated_actions = isolated["properties"]["action"]["enum"].as_array().unwrap();
+        assert!(
+            !isolated_actions
+                .iter()
+                .any(|a| a == "visit_url" || a == "history_back")
+        );
         let meta = metadata_with_targets(Some(json!({"worktree":{"branch":"x"}})), &mobile_only);
         assert_eq!(meta["worktree"]["branch"], "x");
         assert_eq!(
@@ -956,17 +1120,17 @@ mod tests {
     fn the_summary_says_what_will_happen() {
         assert_eq!(
             summary(&json!({ "action": "type", "text": "hello\nthere" })),
-            "Computer use in a browser on this computer: type “hello there”"
+            "Browser on the host · type “hello there”"
         );
         assert_eq!(
             summary(&json!({ "action": "list_devices", "target": "ios_simulator" })),
-            "Computer use in iOS Simulator on this computer: list available devices and simulators"
+            "iOS Simulator on the host · list available devices and simulators"
         );
         assert_eq!(
             summary(
                 &json!({ "action": "boot_device", "target": "android", "device_id": "Pixel_8" })
             ),
-            "Computer use in Android on this computer: boot “Pixel_8”"
+            "Android on the host · boot “Pixel_8”"
         );
     }
 }

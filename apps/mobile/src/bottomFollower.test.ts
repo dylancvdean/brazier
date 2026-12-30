@@ -19,3 +19,19 @@ test('a transcript follows new content until the reader scrolls up, and again at
   follower.follow();
   assert.equal(follower.following(), true);
 });
+
+test('opening tool details preserves the reading position and collapsing them can follow again', () => {
+  const follower = createBottomFollower();
+  follower.scrolled({ top: 300, contentHeight: 900, viewHeight: 600 });
+  assert.equal(follower.resized(1000, 600), true);
+  follower.keepPosition();
+  assert.equal(follower.resized(1700, 600), false);
+  assert.equal(follower.following(), false);
+  assert.equal(follower.resized(1750, 600), false);
+  follower.keepPosition();
+  assert.equal(follower.resized(935, 600), false);
+  assert.equal(follower.following(), true);
+  follower.keepPosition();
+  follower.follow();
+  assert.equal(follower.resized(800, 600), true);
+});

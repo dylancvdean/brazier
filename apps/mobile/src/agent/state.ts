@@ -13,6 +13,7 @@ export type { AgentApproval, AgentEvent, AgentMessage, AgentPermissionMode, Agen
 export type AgentSessionSummary = {
   runtime_metadata?: {
     kind?: string; parent_session_id?: string;
+    computer_use_targets?: string[];
     worktree?: { source_path?: string; branch?: string; path?: string } | null;
     /** Turns whose file changes can be undone or restored. Absent on hosts without undo. */
     undo?: unknown[]; redo?: unknown[];
@@ -44,6 +45,8 @@ export function filterTasks(
 }
 
 export type AgentSessionDetail = {
+  /** Undefined on older hosts. Null when the newest run has no report. */
+  lastRunSummary?: AgentRunSummary | null;
   delegations?: Delegation[];
   session: AgentSessionSummary;
   messages: { payload: AgentMessage; created_at?: string }[];
@@ -56,11 +59,21 @@ export type AgentTool = {
   name: string; label: string; description: string; risk: string; needs_workspace: boolean; power_tool?: boolean;
   /** The pi-shaped core: all a Light session offers, besides MCP tools. */
   light_tool?: boolean;
+  opt_in?: boolean;
   /** Legacy alias returned by older daemons before Simple was renamed to Light. */
   simple_tool?: boolean;
 };
 export type AgentCapabilities = {
   delegation_controls?: boolean;
+  manual_compaction?: boolean;
+  worktree_confinement?: boolean;
+  worktree_review?: boolean;
+  workspace_listing?: boolean;
+  can_use_computer?: boolean;
+  computer_use_targets?: string[];
+  computer_use_supported_targets?: string[];
+  power_tools?: string[];
+  sandbox_trusted?: boolean;
   runtimes?: { id: string; available: boolean }[];
   sandbox: { backend: string; isolated: boolean; sandboxed_execution: boolean; detail: string };
   permission_modes: AgentPermissionMode[];
@@ -121,32 +134,95 @@ export function permissionModesFor(capabilities: AgentCapabilities | null): Agen
     (mode !== 'sandbox-only' || capabilities.sandbox.sandboxed_execution)));
 }
 
-/**
- * Tools a session can toggle: what its mode offers, plus anything the host already enabled for it.
- * Light mode offers the core and MCP tools; Heavy offers everything but the power tools, which
- * only the host turns on. An older host marks no core, so every mode gets the Heavy rule there.
- */
+const delegationHelpers = new Set(['list_agents', 'wait_agent', 'send_message', 'stop_agent']);
+const isLightTool = (tool: AgentTool) => tool.light_tool === true || tool.simple_tool === true;
+const isLight = (id?: string) => id === 'light' || id === 'simple';
+
+/** Older hosts do not advertise their defaults. Keep their list of existing grants intact. */
 export function selectableTools(
   catalog: readonly AgentTool[], enabled: readonly string[] | null | undefined, runtimeId?: string,
+  capabilities?: AgentCapabilities | null,
 ): AgentTool[] {
-  const isLightTool = (tool: AgentTool) => tool.light_tool === true || tool.simple_tool === true;
-  const light = (runtimeId === 'light' || runtimeId === 'simple') && catalog.some(isLightTool);
-  // The host grants these together with spawn_subagent.
-  return catalog.filter((tool) => !['list_agents', 'wait_agent', 'send_message', 'stop_agent'].includes(tool.name)
-    && (enabled?.includes(tool.name)
-      || (light ? isLightTool(tool) || tool.name.startsWith('mcp/') : !tool.power_tool)));
+  const light = isLight(runtimeId) && catalog.some(isLightTool);
+  return catalog.filter((tool) => {
+    if (delegationHelpers.has(tool.name)) return false;
+    if (tool.name === 'computer_use') return capabilities?.can_use_computer === true;
+    if (enabled?.includes(tool.name)) return true;
+    if (tool.opt_in) return false;
+    return light ? isLightTool(tool) || tool.name.startsWith('mcp/')
+      : !tool.power_tool || !!capabilities?.power_tools?.includes(tool.name);
+  });
+}
+
+/** Match the daemon's default_enabled_tools when editing a new task for the first time. */
+export function defaultTools(catalog: readonly AgentTool[], runtime: string | undefined,
+  capabilities: AgentCapabilities | null, mode: AgentPermissionMode): string[] {
+  return selectableTools(catalog, null, runtime, capabilities).filter(tool => {
+    if (tool.name === 'computer_use') return !isLight(runtime) && mode !== 'sandbox-only'
+      && capabilities?.sandbox_trusted && capabilities.power_tools?.includes(tool.name);
+    return !tool.opt_in;
+  }).map(tool => tool.name);
+}
+
+/** A phone may not know every tool in a session created on another client. Only edit the
+ * visible choices. In particular, selecting all ordinary tools must never grant screen access. */
+export function editTools(enabled: readonly string[], offered: readonly AgentTool[], choice: 'all' | 'none' | { toggle: string }) {
+  const names = new Set(enabled);
+  for (const tool of offered) {
+    if (choice === 'none') names.delete(tool.name);
+    else if (choice === 'all') {
+      if (!tool.opt_in && tool.name !== 'computer_use') names.add(tool.name);
+    } else if (tool.name === choice.toggle) {
+      if (names.has(tool.name)) names.delete(tool.name);
+      else names.add(tool.name);
+    }
+  }
+  return [...names];
 }
 
 /** Daemon refusals a paired device cannot fix by itself, said in terms of what to do on the host. */
 export function agentErrorText(message: string): string {
   if (message.includes('owner must authorize this workspace')) {
-    return 'This folder has not been opened on the host yet. Open it once in Agent mode in Brazier on the host, then try again.';
+    return 'This account cannot use that folder. Ask the host owner to share it in Manage → Users & Devices. For the owner’s own account, open the folder in Agent on the host.';
   }
   if (message.includes('local desktop')) return 'That permission level can only be granted from the host itself.';
   return message;
 }
 
+/** Never infer workspace or network isolation just because a request lists no extra paths. */
+export function approvalFacts(approval: AgentApproval) {
+  const { elevation, sandbox } = approval;
+  const host = approval.environment === 'host' || !!elevation.requested_host_execution;
+  const isolated = !host && sandbox.isolated;
+  const paths = elevation.requested_filesystem_paths ?? [];
+  const screen = approval.tool === 'computer_use';
+  const facts: [string, string, boolean][] = [
+    ['Runs on', locationLine(approval.execution_location), false],
+    ['Environment', host ? 'Host · full user privileges' : isolated ? `Sandbox · ${sandbox.backend}` : 'No sandbox', !isolated],
+  ];
+  if (screen) {
+    const discovery = approval.arguments?.action === 'list_devices';
+    if (approval.arguments?.action !== 'shutdown_device') {
+      facts.push(['Shared with model', discovery ? 'Device list' : 'Screen images', false]);
+    }
+  } else {
+    facts.push(['Tool', `${approval.tool} · ${approval.risk}`, false]);
+  }
+  if (paths.length || !screen) {
+    const files = paths.length ? paths.map(entry => `${entry.path}${entry.write ? ' (write)' : ' (read)'}`).join(', ')
+      : isolated ? 'No extra paths requested' : 'Host user permissions';
+    facts.push(['Filesystem', files, paths.length > 0 || !isolated]);
+  }
+  facts.push(['Network', elevation.requested_network_access ? 'Outbound access requested'
+    : !isolated ? 'Host network' : sandbox.network ? 'Allowed' : 'Blocked', !!elevation.requested_network_access]);
+  return { host, facts };
+}
+
 export function argsPreview(tool: string, args: Record<string, unknown>): string {
+  if (tool === 'computer_use') {
+    return [args.action, args.target === 'ios_simulator' ? 'iOS Simulator' : args.target, args.device_id]
+      .filter(value => typeof value === 'string').join(' · ') || 'Computer Use';
+  }
   if (tool === 'spawn_subagent') return Array.isArray(args.prompts) ? 'Delegate ' + args.prompts.length + ' tasks' : 'Delegate task';
   if (typeof args.command === 'string') return args.command;
   if (typeof args.path === 'string') return args.path;
@@ -185,10 +261,33 @@ export function canSendFollowup(status: string, stopping: boolean): boolean {
 }
 
 /** A task sent while the agent works. The host reads it at the next step; `id` keeps it from arriving twice. */
-export type QueuedTask = { id: string; text: string };
+export type QueuedTask = { id: string; text: string; images?: string[] };
 
-export const queuedTask = (text: string): QueuedTask =>
-  ({ id: `phone-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`, text });
+const withImages = (images?: string[]) => images?.length ? { images } : {};
+
+export const queuedTask = (text: string, images?: string[]): QueuedTask =>
+  ({ id: 'phone-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12), text, ...withImages(images) });
+
+export const maxTaskImages = 8;
+
+/** Keep external URLs out of the image renderer, including in imported transcripts. */
+export function isTaskImage(url: unknown): url is string {
+  return typeof url === 'string' && /^data:image\/(png|jpeg|webp|gif);base64,[a-zA-Z0-9+/]/.test(url);
+}
+
+/** The host accepts eight images and limits the encoded run/steer JSON to 20 MiB. */
+export function taskImageProblem(text: string, images: readonly string[]) {
+  if (images.length > maxTaskImages) return 'Attach at most eight images per message.';
+  if (images.some(url => !isTaskImage(url))) {
+    return 'Choose JPEG, PNG, WebP or GIF images.';
+  }
+  // ASCII data URLs have one byte per character. Leave room for request IDs and JSON keys.
+  const bytes = images.reduce((total, image) => total + image.length + 3, 0);
+  if (bytes + new TextEncoder().encode(JSON.stringify(text)).length + 256 > 20 * 1024 * 1024) {
+    return 'This message is over the 20 MB upload limit. Remove an image or send it separately.';
+  }
+  return null;
+}
 
 /** What is still waiting once the host's transcript is known. */
 export function stillQueued(queue: readonly QueuedTask[], messages: readonly AgentMessage[]): QueuedTask[] {
@@ -196,8 +295,14 @@ export function stillQueued(queue: readonly QueuedTask[], messages: readonly Age
   return queue.filter(({ id }) => !read.has(id));
 }
 
-function promptCount(text: string, messages: readonly AgentMessage[]): number {
-  return messages.reduce((count, message) => message.role === 'user' && message.text === text ? count + 1 : count, 0);
+function sameImages(a: readonly string[] = [], b: readonly string[] = []): boolean {
+  return a.length === b.length && a.every((url, i) => url === b[i]);
+}
+
+function promptCount(text: string, messages: readonly AgentMessage[], images: string[] = []): number {
+  return messages.reduce((count, message) => message.role === 'user' && message.text === text
+    && sameImages(message.images, images)
+    ? count + 1 : count, 0);
 }
 
 /**
@@ -206,14 +311,14 @@ function promptCount(text: string, messages: readonly AgentMessage[]): number {
  * editable text, dropping any that the host already committed while we were away.
  */
 export function createTaskDrafts() {
-  type Draft = { text: string; queued: readonly QueuedTask[]; run?: string };
+  type Draft = { text: string; queued: readonly QueuedTask[]; run?: string; images?: string[] };
   const drafts = new Map<string | null, Draft>();
   const pending = new Map<string, { task: QueuedTask; priorCopies: number }>();
   return {
     // A network error can happen after the host committed a task. Keep the
     // request ID when switching sessions, even if there is no draft text.
     unconfirmed(id: string, task: QueuedTask, before: readonly AgentMessage[]) {
-      pending.set(id, { task, priorCopies: promptCount(task.text, before) });
+      pending.set(id, { task, priorCopies: promptCount(task.text, before, task.images) });
     },
     needsCheck(id: string) { return pending.has(id); },
     checkStart(id: string, stored: readonly AgentMessage[], runs: readonly { id: string }[]) {
@@ -225,21 +330,22 @@ export function createTaskDrafts() {
       // phone and host clocks can disagree and users can repeat a prompt.
       const accepted = runs.some(run => run.id === task.id)
         || stored.some(message => message.role === 'user' && message.steerId === task.id)
-        || promptCount(task.text, stored) > priorCopies;
-      return { text: task.text, accepted };
+        || promptCount(task.text, stored, task.images) > priorCopies;
+      return { text: task.text, accepted, ...withImages(task.images) };
     },
-    save(id: string | null, text: string, queued: readonly QueuedTask[], run?: string) {
-      if (text || queued.length) drafts.set(id, { text, queued, run });
+    save(id: string | null, text: string, queued: readonly QueuedTask[], run?: string, images?: string[]) {
+      if (text || queued.length || images?.length) drafts.set(id, { text, queued, run, ...withImages(images) });
       else drafts.delete(id);
     },
     remove(id: string) { drafts.delete(id); pending.delete(id); },
-    take(id: string | null, messages: readonly AgentMessage[] = [], run?: string) {
+    take(id: string | null, messages: readonly AgentMessage[] = [], run?: string): { text: string; queued: QueuedTask[]; images?: string[] } {
       const draft = drafts.get(id);
       if (!draft) return { text: '', queued: [] };
       drafts.delete(id);
       const waiting = draft.queued.length ? stillQueued(draft.queued, messages) : [];
-      if (run && draft.run === run) return { text: draft.text, queued: waiting };
-      return { text: [...waiting.map(task => task.text), draft.text].filter(Boolean).join('\n\n'), queued: [] };
+      if (run && draft.run === run) return { text: draft.text, queued: waiting, ...withImages(draft.images) };
+      const images = [...waiting.flatMap(task => task.images ?? []), ...(draft.images ?? [])];
+      return { text: [...waiting.map(task => task.text), draft.text].filter(Boolean).join('\n\n'), queued: [], ...withImages(images) };
     },
   };
 }
@@ -264,10 +370,10 @@ export const CONTINUE_PROMPT = 'Continue from where you stopped.';
 export function unsentPrompt(shown: readonly AgentMessage[], stored: readonly AgentMessage[]): string | null {
   const asked = shown.findLast(message => message.role === 'user');
   if (!asked) return null;
-  if (promptCount(asked.text, stored) >= promptCount(asked.text, shown)) return null;
+  if (promptCount(asked.text, stored, asked.images) >= promptCount(asked.text, shown, asked.images)) return null;
   const saved = stored.some(message => message.role === 'user' && (
     (asked.steerId && message.steerId === asked.steerId)
-    || (message.text === asked.text && asked.timestamp && message.timestamp === asked.timestamp)
+    || (message.text === asked.text && asked.timestamp && message.timestamp === asked.timestamp && sameImages(asked.images, message.images))
   ));
   return saved ? null : asked.text;
 }
@@ -276,6 +382,7 @@ export function unsentPrompt(shown: readonly AgentMessage[], stored: readonly Ag
 export function viewFromDetail(detail: AgentSessionDetail): AgentView {
   return {
     ...emptyView,
+    summary: detail.lastRunSummary ?? null,
     messages: detail.messages.map((record) => ({
       ...record.payload,
       timestamp: record.payload.timestamp || record.created_at || '',
@@ -308,33 +415,58 @@ export type TranscriptRow =
   | { kind: 'message'; key: string; message: AgentMessage }
   | { kind: 'tool'; key: string; entry: TimelineEntry };
 
+export function isContextSummary(message?: AgentMessage) {
+  return message?.role === 'system' && ('activeGoal' in message || message.text?.includes('messages compacted):'));
+}
+
 /**
- * Messages and tool calls in the order they happened; a message precedes a tool call of the same instant.
- * A stored tool call's time is cut to the second, which can fall before the message that made the call (or
- * before the user's own message), so a call takes the time of the assistant message that asked for it.
+ * A compaction summary is newer than the messages it precedes and host
+ * and phone clocks can differ. Preserve transcript order and match tool
+ * IDs from the end, since the ledger outlives compacted messages.
  */
-export function transcriptRows(view: Pick<AgentView, 'messages' | 'timeline'>): TranscriptRow[] {
-  const askedAt = new Map<string, string[]>();
-  for (const message of view.messages) {
-    if (message.role !== 'assistant') continue;
+export function transcriptRows({ messages, timeline }: Pick<AgentView, 'messages' | 'timeline'>): TranscriptRow[] {
+  const positions = new Map<string, number[]>();
+  messages.forEach((message, index) => {
+    if (message.role !== 'assistant') return;
     for (const call of message.toolCalls ?? []) {
-      const times = askedAt.get(call.id) ?? [];
-      times.push(message.timestamp);
-      askedAt.set(call.id, times);
+      const indices = positions.get(call.id) ?? [];
+      indices.push(index);
+      positions.set(call.id, indices);
     }
+  });
+  // Only unlinked records need timestamps. The database records UTC seconds.
+  const time = (at: string) => Date.parse(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(at) ? at.replace(' ', 'T') + 'Z' : at) || 0;
+  const compactedAt = isContextSummary(messages[0]) ? time(messages[0]!.timestamp) : undefined;
+  const linked = new Map<number, TranscriptRow[]>();
+  const unlinked: { row: TranscriptRow; at: number }[] = [];
+  for (let index = timeline.length - 1; index >= 0; index--) {
+    const entry = timeline[index]!;
+    const row = { kind: 'tool' as const, key: 't' + index + '-' + entry.toolCallId, entry };
+    const position = positions.get(entry.toolCallId)?.pop();
+    if (position !== undefined) {
+      const group = linked.get(position) ?? [];
+      group.push(row);
+      linked.set(position, group);
+      continue;
+    }
+    const at = time(entry.timestamp);
+    const live = entry.status === 'running' || entry.status === 'awaiting-approval' || entry.status === 'reviewing';
+    if (!live && compactedAt !== undefined && at <= compactedAt) continue;
+    unlinked.push({ row, at: live || !at ? Infinity : at });
   }
-  // Messages carry ISO timestamps; stored tool calls carry the host database's `YYYY-MM-DD HH:MM:SS` (UTC).
-  const time = (at: string) => Date.parse(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(at) ? `${at.replace(' ', 'T')}Z` : at) || 0;
-  const rows = [
-    ...view.messages.flatMap((message, index) => isVisible(message)
-      ? [{ row: { kind: 'message' as const, key: `m${index}`, message }, at: time(message.timestamp), order: 0, index }] : []),
-    ...view.timeline.map((entry, index) => ({
-      row: { kind: 'tool' as const, key: `t${index}-${entry.toolCallId}`, entry },
-      at: time(askedAt.get(entry.toolCallId)?.shift() ?? entry.timestamp), order: 1, index,
-    })),
-  ];
-  rows.sort((a, b) => a.at - b.at || a.order - b.order || a.index - b.index);
-  return rows.map(({ row }) => row);
+  // The execution ledger arrives in order. Walk it and the transcript once.
+  const rows: TranscriptRow[] = [];
+  messages.forEach((message, index) => {
+    if (unlinked.length && !(index === 0 && compactedAt !== undefined)) {
+      const at = time(message.timestamp);
+      while (unlinked.length && unlinked.at(-1)!.at < at) rows.push(unlinked.pop()!.row);
+    }
+    if (isVisible(message)) rows.push({ kind: 'message', key: 'm' + index, message });
+    const tools = linked.get(index);
+    if (tools) rows.push(...tools.reverse());
+  });
+  while (unlinked.length) rows.push(unlinked.pop()!.row);
+  return rows;
 }
 
 // Older records without run ids fall back to the most recent matching call.
@@ -474,22 +606,26 @@ export function applyEvent(view: AgentView, event: AgentEvent): AgentView {
         JSON.stringify(m.toolCalls ?? null) === JSON.stringify(message.toolCalls ?? null))) return next;
       if (message.role === 'system' && view.messages.some(m => m.role === 'system' &&
         m.timestamp === message.timestamp && (m.text ?? '') === (message.text ?? ''))) return next;
-      return isVisible(event.message) ? { ...next, messages: [...next.messages, event.message] } : next;
+      // A tool-only turn anchors its results even though it draws no bubble.
+      return isVisible(message) || (message.role === 'assistant' && message.toolCalls?.length)
+        ? { ...next, messages: [...next.messages, message] } : next;
     }
     case 'run-completed':
-      // Desktop hosts send a text summary and separate counts, older cores send an object.
       return { ...stopped(view, event.timestamp), summary: typeof event.summary === 'object' ? event.summary : null };
     case 'run-cancelled':
       return stopped(view, event.timestamp);
     case 'run-failed':
       return { ...stopped(view, event.timestamp), error: agentErrorText(event.error) };
-    case 'compacted':
-      return {
-        ...view, messages: [
-          { role: 'system', text: event.state.summary, timestamp: event.state.compactedAt },
-          ...(event.keptMessages ?? view.messages.slice(-6)),
-        ],
-      };
+    case 'compacted': {
+      // Both current runtimes return the complete replacement, including any
+      // new summary. An older server may send just the state and no messages.
+      const { summary, compactedAt, removedMessages } = event.state;
+      const kept = event.keptMessages ?? view.messages.slice(removedMessages);
+      const summarized = kept[0]?.role === 'system' && kept[0].text === summary;
+      return { ...view, messages: !removedMessages || summarized ? kept : [
+        { role: 'system', text: summary, timestamp: compactedAt }, ...kept,
+      ] };
+    }
     default:
       return view;
   }
@@ -497,12 +633,19 @@ export function applyEvent(view: AgentView, event: AgentEvent): AgentView {
 
 /** A short "what was done" line for the end of a run. */
 export function summaryLine(summary: AgentRunSummary): string {
+  if (summary.compactedMessages != null) {
+    const count = summary.compactedMessages;
+    return count === 0 ? 'No older messages to compact' : `Compacted ${count} older message${count === 1 ? '' : 's'}`;
+  }
   const parts = [
     `${summary.toolCalls} tool call${summary.toolCalls === 1 ? '' : 's'}`,
     summary.filesChanged.length ? `${summary.filesChanged.length} file${summary.filesChanged.length === 1 ? '' : 's'} changed` : '',
+    summary.commandsRun.length ? `${summary.commandsRun.length} command${summary.commandsRun.length === 1 ? '' : 's'}` : '',
+    summary.hostActions.length ? `${summary.hostActions.length} host action${summary.hostActions.length === 1 ? '' : 's'}` : '',
     summary.failures.length ? `${summary.failures.length} failed` : '',
     summary.approvalsRequested ? `${summary.approvalsRequested} approval${summary.approvalsRequested === 1 ? '' : 's'}` : '',
   ];
+  if (!summary.toolCalls && !parts.slice(1).some(Boolean)) return summary.text;
   return parts.filter(Boolean).join(' · ');
 }
 

@@ -27,6 +27,7 @@ pub(crate) struct Controls {
     pub(crate) fullscreen: Option<(String, bool)>,
     pub(crate) agent_without_asking: bool,
     pub(crate) agent_config: chat_hook::AgentComputerConfig,
+    agent_config_dir: std::path::PathBuf,
     pub(crate) auto_approved: std::collections::HashSet<String>,
     pub(crate) auto_loop: bool,
     // Captured when the user submits. A late acknowledgement after navigating
@@ -62,6 +63,7 @@ impl Controls {
             fullscreen: None,
             agent_without_asking,
             agent_config,
+            agent_config_dir: brazier_protocol::desktop::default_data_dir(),
             auto_approved: Default::default(),
             auto_loop: true,
             pending_task_auto: None,
@@ -153,7 +155,23 @@ impl Controls {
         self.confirmation = None;
         self.pending_desktop = None;
         self.auto_approved.clear();
+        self.agent_without_asking = false;
+        self.agent_config = Default::default();
+        self.device_id = None;
         self.live.reset_for_host();
+    }
+
+    /// A local opt-in must never silently allow actions on another machine or account.
+    pub(crate) fn load_agent_host(&mut self, scope: &str) {
+        let base = brazier_protocol::desktop::default_data_dir();
+        self.agent_config_dir = if scope == "local" { base } else { base.join(format!("gpui-agent-{scope}")) };
+        self.agent_config = if cfg!(test) {
+            Default::default()
+        } else {
+            chat_hook::AgentComputerConfig::load(&self.agent_config_dir).unwrap_or_default()
+        };
+        self.agent_without_asking = self.agent_config.without_asking;
+        self.auto_approved.clear();
     }
 
     pub(crate) fn set_agent_without_asking(
@@ -170,7 +188,7 @@ impl Controls {
         config: chat_hook::AgentComputerConfig,
     ) -> anyhow::Result<()> {
         if !cfg!(test) {
-            config.save(&brazier_protocol::desktop::default_data_dir())?;
+            config.save(&self.agent_config_dir)?;
         }
         self.agent_without_asking = config.without_asking;
         self.agent_config = config;
@@ -1211,16 +1229,20 @@ impl Desktop {
         } else {
             self.computer.mode
         };
-        let selected_target = if mode == Mode::BrowserOnly
+        let setup = &data["setup"];
+        let supported = |target: &str| target == "desktop" || setup["supported_targets"].as_array()
+            .is_none_or(|host| host.iter().any(|name| name == target));
+        let selected_target = if mode == Mode::BrowserOnly {
+            "browser"
+        } else if !supported(&self.computer.target)
             || (self.computer.target == "desktop" && !local)
         {
-            "browser"
+            if supported("browser") { "browser" } else { "android" }
         } else {
             self.computer.target.as_str()
         };
         let desktop = selected_target == "desktop";
         let desktop_blocked = desktop && local && !desktop_permissions_ready(permissions);
-        let setup = &data["setup"];
         let browser_available = setup["browser"]["available"].as_bool();
         let android_setup = &setup["android"];
         let android_devices = entries(&android_setup["devices"]);
@@ -1228,7 +1250,7 @@ impl Desktop {
             .iter()
             .filter(|d| d["online"] == true)
             .collect();
-        let android_avds = entries(&android_setup["avds"]);
+        let android_avds = sidebar::stopped_avds(android_setup);
         let ios_setup = &setup["ios_simulator"];
         let ios_devices = entries(&ios_setup["devices"]);
         let ios_booted: Vec<&Value> = ios_devices
@@ -1250,7 +1272,8 @@ impl Desktop {
             ("desktop", "This Computer", !local || mode == Mode::BrowserOnly),
         ];
         for (target_id, label, disabled) in target_choices {
-            if target_id == "isolated" && !cfg!(target_os = "linux") {
+            if (target_id == "isolated" && !cfg!(target_os = "linux"))
+                || (!supported(target_id) && selected_target != target_id) {
                 continue;
             }
             target = target.child(
@@ -1266,38 +1289,13 @@ impl Desktop {
                     })),
             );
         }
+        let active_device_id = sidebar::selected_device(setup, selected_target, self.computer.device_id.as_deref());
         let target_ready = match selected_target {
             "desktop" => !desktop_blocked,
             "browser" => browser_available != Some(false),
-            "android" => android_setup["available"] != false && !android_online.is_empty(),
-            "ios_simulator" => ios_setup["available"] != false && !ios_booted.is_empty(),
+            "android" | "ios_simulator" => active_device_id.is_some() && self.computer.live.booting.is_none(),
             "isolated" => isolated_available == Some(true) && local_control,
             _ => true,
-        };
-        let active_device_id: Option<String> = match selected_target {
-            "android" => self
-                .computer
-                .device_id
-                .clone()
-                .filter(|id| android_online.iter().any(|d| d["serial"] == id.as_str()))
-                .or_else(|| {
-                    android_online
-                        .first()
-                        .and_then(|d| d["serial"].as_str())
-                        .map(str::to_owned)
-                }),
-            "ios_simulator" => self
-                .computer
-                .device_id
-                .clone()
-                .filter(|id| ios_booted.iter().any(|d| d["udid"] == id.as_str()))
-                .or_else(|| {
-                    ios_booted
-                        .first()
-                        .and_then(|d| d["udid"].as_str())
-                        .map(str::to_owned)
-                }),
-            _ => None,
         };
         let mut body = body
             .child(toolbar().justify_between()
@@ -1318,7 +1316,7 @@ impl Desktop {
                     if local_control {
                         "Desktop control requires the local macOS or Linux host."
                     } else {
-                        "Only browser sessions can start from this connection. Desktop control has to be started on the host itself."
+                        "Browsers and devices run on the selected host. Start desktop control from the host itself."
                     },
                     cx,
                 )))
@@ -1407,12 +1405,7 @@ impl Desktop {
                             let mut row_devs = toolbar();
                             for (i, dev) in android_online.iter().enumerate() {
                                 let serial = text(&dev["serial"]);
-                                let model = text(&dev["model"]).replace('_', " ");
-                                let label = if model.is_empty() {
-                                    serial.clone()
-                                } else {
-                                    format!("{model} ({serial})")
-                                };
+                                let label = sidebar::android_label(dev);
                                 let chosen = active_device_id.as_deref() == Some(serial.as_str());
                                 let pick = serial.clone();
                                 row_devs = row_devs.child(
@@ -1424,7 +1417,7 @@ impl Desktop {
                                 );
                             }
                             section = section
-                                .child(caption("Android device", cx))
+                                .child(caption(if active_device_id.is_some() { "Android device" } else { "Choose an Android device" }, cx))
                                 .child(row_devs);
                         } else {
                             section = section.child(
@@ -1435,6 +1428,9 @@ impl Desktop {
                                 )
                                 .mx_0(),
                             );
+                        }
+                        if let Some(message) = android_setup["emulator_hint"].as_str() {
+                            section = section.child(hint(message.to_owned(), cx));
                         }
                         if !android_avds.is_empty() {
                             let mut avds_bar = toolbar();
@@ -1485,13 +1481,7 @@ impl Desktop {
                             let mut row_sims = toolbar();
                             for (i, sim) in ios_booted.iter().enumerate() {
                                 let udid = text(&sim["udid"]);
-                                let name = text(&sim["name"]);
-                                let runtime = text(&sim["runtime"]);
-                                let label = if runtime.is_empty() {
-                                    name
-                                } else {
-                                    format!("{name} ({runtime})")
-                                };
+                                let label = sidebar::simulator_label(sim, ios_devices);
                                 let chosen = active_device_id.as_deref() == Some(udid.as_str());
                                 let pick = udid.clone();
                                 row_sims = row_sims.child(
@@ -1503,7 +1493,7 @@ impl Desktop {
                                 );
                             }
                             section = section
-                                .child(caption("Booted iOS Simulator", cx))
+                                .child(caption(if active_device_id.is_some() { "Booted iOS Simulator" } else { "Choose an iOS Simulator" }, cx))
                                 .child(row_sims);
                         } else {
                             section = section.child(
@@ -1518,13 +1508,12 @@ impl Desktop {
                         let shutdown_sims: Vec<&Value> = ios_devices
                             .iter()
                             .filter(|d| d["booted"] != true)
-                            .take(6)
                             .collect();
                         if !shutdown_sims.is_empty() {
                             let mut boot_bar = toolbar();
                             for (i, sim) in shutdown_sims.iter().enumerate() {
                                 let udid = text(&sim["udid"]);
-                                let name = text(&sim["name"]);
+                                let name = sidebar::simulator_label(sim, ios_devices);
                                 let booting = self.computer.live.booting.as_deref() == Some(udid.as_str());
                                 let boot_udid = udid.clone();
                                 boot_bar = boot_bar.child(
@@ -2488,12 +2477,16 @@ impl Desktop {
                             .on_click(cx.listener({
                                 let refresh = refresh.clone();
                                 move |v, _, _, cx| {
+                                    v.sync_computer_stream(cx);
                                     v.start(Job::Work(refresh.clone()));
                                     cx.notify();
                                 }
                             })),
                     ),
             )
+            .when_some(self.computer.live.stream_error.clone(), |d, err| {
+                d.child(ember::notice_kind(err, ember::NoticeKind::Warning, cx).mx_0())
+            })
             .when(!pending, |d| {
                 let button_label = match session_target.as_str() {
                     "browser" => "Navigate",

@@ -1,4 +1,4 @@
-import type { Credential } from './api.ts';
+import type { Credential, InviteInput } from './api.ts';
 import type { ThemePreference } from './theme.ts';
 
 /** Who this phone is on a host, as last heard from it. `shared`: the owner's phone knows the host has other users. */
@@ -26,6 +26,27 @@ export const DEVICE_ID = '@device';
 
 export const emptyIndex: HostIndex = { active: null, hosts: [] };
 export const defaultPreferences: Preferences = { theme: 'system', disabledTools: [], disabledLocalTools: [] };
+
+type HostTrust = Pick<Credential, 'origin' | 'certificateSha256'>;
+
+/** Credentials and invites already have normalized origins. The native network
+ * stack shares one trust policy per host and port, including background tasks. */
+export function conflictingTrust(target: HostTrust, saved: Record<string, HostTrust>) {
+  return Object.values(saved).some(known => known.origin === target.origin &&
+    known.certificateSha256 !== target.certificateSha256);
+}
+
+export function pairingTarget(input: InviteInput, saved: Record<string, HostTrust>): InviteInput {
+  // A manually entered pairing code has no certificate field. Preserve the
+  // existing pin both during review and when storing the new credential.
+  const known = Object.values(saved).find(host => host.origin === input.origin);
+  const target = !input.certificateSha256 && known?.certificateSha256
+    ? { ...input, certificateSha256: known.certificateSha256 } : input;
+  if (conflictingTrust(target, saved)) {
+    throw new Error('The host certificate differs from the one saved for this address. Confirm the change with the owner. If the host was replaced, remove its old entry in Settings before pairing again.');
+  }
+  return target;
+}
 
 /** One saved credential per host: pairing again with the same host replaces it. */
 export function hostId(credential: Pick<Credential, 'instanceId'>): string {

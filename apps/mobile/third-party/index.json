@@ -12,6 +12,12 @@
     "file": "codec.cpp.txt"
   },
   {
+    "name": "Conscrypt (Android)",
+    "license": "Apache-2.0",
+    "source": "https://github.com/google/conscrypt/tree/2.10.0",
+    "file": "Conscrypt.txt"
+  },
+  {
     "name": "darts-clone",
     "license": "BSD-2-Clause",
     "source": "https://github.com/s-yata/darts-clone",

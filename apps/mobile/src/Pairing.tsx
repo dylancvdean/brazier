@@ -3,15 +3,16 @@ import { fetch } from 'expo/fetch';
 import * as Device from 'expo-device';
 import { ChevronDown, ChevronRight, QrCode } from 'lucide-react-native';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { BackHandler, Platform, Pressable, ScrollView, Text, View } from 'react-native';
+import { BackHandler, Keyboard, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 import type { TextInput as NativeTextInput } from 'react-native';
 import { parsePairingInvite } from '../../../packages/pairing/src/invite.ts';
 import {
-  claimInvite, pairingOrigin, previewInvite, UnreachableError,
+  claimInvite, pairingOrigin, pairingRequest, previewInvite, UnreachableError,
   type Credential, type HostUser, type InviteInput, type Preview,
 } from './api.ts';
 import { checkLocalNetwork } from './localNetwork';
-import { pinCertificate } from './tlsPinning';
+import { postPairing } from './tlsPinning';
+import { pairingTarget } from './hosts.ts';
 import { useTheme } from './theme.ts';
 import { describeScopes } from './navigation.ts';
 import { Action, Busy, dragDismiss, ErrorText, errorText, Glyph, Group, Header, TextInput, useStyles } from './ui.tsx';
@@ -32,7 +33,8 @@ const fields = [
 ] as const;
 
 /** `onPaired` must persist the credential and throw if it cannot. `header` and `footer` scroll with the form. */
-export function Pairing({ onPaired, onCancel, header, footer }: {
+export function Pairing({ onPaired, onCancel, header, footer, saved }: {
+  saved: Record<string, Pick<Credential, 'origin' | 'certificateSha256'>>;
   onPaired: (credential: Credential, hostName: string, user?: HostUser) => Promise<void>; onCancel?: () => void;
   header?: ReactNode; footer?: ReactNode;
 }) {
@@ -47,6 +49,10 @@ export function Pairing({ onPaired, onCancel, header, footer }: {
   const [manual, setManual] = useState(false);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
+  const form = useRef<ScrollView>(null);
+  useEffect(() => {
+    if (error) form.current?.scrollTo({ y: 0, animated: false });
+  }, [error]);
   const inputs = useRef<Partial<Record<typeof fields[number]['field'], NativeTextInput | null>>>({});
 
   function cancelReview() {
@@ -77,17 +83,17 @@ export function Pairing({ onPaired, onCancel, header, footer }: {
   }
 
   async function inspect(candidate: InviteInput) {
+    Keyboard.dismiss();
     setBusy('Contacting the host…');
     setError('');
     try {
-      const target = { ...candidate, origin: pairingOrigin(candidate.origin, androidEmulator),
-        pairingId: candidate.pairingId.trim(), code: candidate.code.trim() };
+      const target = pairingTarget({ ...candidate, origin: pairingOrigin(candidate.origin, androidEmulator),
+        pairingId: candidate.pairingId.trim(), code: candidate.code.trim() }, saved);
       if (!target.pairingId || !target.code) throw new Error('Enter the pairing ID and code.');
       // The check connects directly, so a host behind the phone's proxy can
       // fail it and still be reachable: only report it if the request fails too.
       const unreachable = await checkLocalNetwork(target.origin).then(() => null, (cause: unknown) => cause);
-      await pinCertificate(target.origin, target.certificateSha256);
-      const preview = await previewInvite(fetch, target).catch((cause: unknown) => {
+      const preview = await previewInvite(pairingRequest(fetch, target, postPairing), target).catch((cause: unknown) => {
         throw unreachable && cause instanceof UnreachableError ? unreachable : cause;
       });
       setReview({ input: target, preview });
@@ -113,7 +119,8 @@ export function Pairing({ onPaired, onCancel, header, footer }: {
     setBusy('Pairing…');
     setError('');
     try {
-      const issued = await claimInvite(fetch, review.input, review.preview, deviceName);
+      const target = pairingTarget(review.input, saved);
+      const issued = await claimInvite(pairingRequest(fetch, target, postPairing), target, review.preview, deviceName);
       try {
         await onPaired(issued, review.preview.daemon.display_name, review.preview.user);
       } catch {
@@ -136,7 +143,7 @@ export function Pairing({ onPaired, onCancel, header, footer }: {
   const back = busy ? undefined : review ? cancelReview : scanning ? () => setScanning(false) : onCancel;
 
   return <>{back || onCancel ? <Header title="" onBack={back ?? (() => undefined)} /> : null}
-  <ScrollView contentContainerStyle={[styles.panel, { paddingBottom: 40 }]} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
+  <ScrollView ref={form} key={review ? 'review' : scanning ? 'scanner' : 'invite'} contentContainerStyle={[styles.panel, { paddingBottom: 40 }]} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
     {review || scanning ? null : header}
     <Text accessibilityRole="header" style={header && !review && !scanning ? styles.heading : styles.brand}>{title}</Text>
     {error ? <ErrorText message={error} /> : null}
@@ -178,14 +185,16 @@ export function Pairing({ onPaired, onCancel, header, footer }: {
             setError(errorText(cause));
           }
         }} />
-      <Text style={[styles.listMeta, { textAlign: 'center' }]}>Manage → Connections → Create invite</Text>
+      <Text style={[styles.listMeta, { textAlign: 'center' }]}>Manage → Connections → Invite Devices</Text>
     </> : <>
-      <Text style={[styles.body, { color: palette.soft }]}>On your Brazier host, open Manage → Connections and create an invite. Then scan its QR code or paste it here.</Text>
+      <Text style={[styles.body, { color: palette.soft }]}>On your host, open Manage → Connections → Invite Devices. Create an invitation and scan its QR code or paste it here.</Text>
       <Action icon={QrCode} label="Scan QR code" quiet={!!inviteText.trim()} disabled={!!busy} onPress={() => void scan()} />
       <TextInput accessibilityLabel="Pairing invite" placeholder="Paste pairing invite" value={inviteText}
         style={[styles.input, styles.invite]} editable={!busy} onChangeText={setInviteText} multiline
-        autoCapitalize="none" autoCorrect={false} />
+        keyboardType={Platform.OS === 'android' ? 'visible-password' : 'default'}
+        autoCapitalize="none" autoCorrect={false} spellCheck={false} autoComplete="off" />
       <Action label="Review invite" quiet={!inviteText.trim()} disabled={!!busy || !inviteText.trim()} onPress={() => {
+        Keyboard.dismiss();
         try {
           const invite = parse(inviteText);
           const candidate = { origin: invite.origin ?? input.origin, pairingId: invite.pairingId, code: invite.code,

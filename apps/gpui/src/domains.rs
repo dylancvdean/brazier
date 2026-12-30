@@ -64,6 +64,7 @@ register_domains! {
         actions: [Action::Configure(_), Action::CheckInvite(_), Action::CheckCode(..), Action::Claim(..),
             Action::Reconnect(_), Action::Forget(_), Action::SetModes(_), Action::SupportBundle(_),
             Action::Access(_), Action::RepairDevices, Action::Invite(_), Action::Revoke(..), Action::EditUser(..),
+            Action::SetMemberWorkspace { .. },
             Action::IssueKey(_), Action::AddUser(_), Action::RenameHost(_), Action::RenameUser(..),
             Action::RevokeUserDevices(_), Action::ResetHostName]
     },
@@ -72,7 +73,7 @@ register_domains! {
         actions: [Action::Decide(..), Action::CompactAgent(_), Action::ForkAgent(_), Action::UndoAgent(..), Action::DeleteAgent(..),
             Action::Resume(..), Action::NewZot(..), Action::EnableZot(_), Action::CreateAgent(..), Action::Run(..),
             Action::SetAgentModel(..),
-            Action::CancelRun(..), Action::AnswerQuestion(..), Action::ManageSubagent { .. }, Action::ApplyAgentWorktree(_), Action::AgentPermission(..)]
+            Action::CancelRun(..), Action::AnswerQuestion(..), Action::ManageSubagent { .. }, Action::ApplyAgentWorktree(..), Action::AgentPermission(..)]
     },
     generate => {
         pages: [Page::Generate],

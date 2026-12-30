@@ -49,6 +49,7 @@ pub struct Connections {
     new_user: Entity<InputState>,
     rename_user: Option<String>,
     rename_user_name: Entity<InputState>,
+    member_folder: Option<(String, String, bool)>,
     pub devices: Value,
     pub invite: Option<(Value, Arc<Image>)>,
     pub confirm: Option<String>,
@@ -129,6 +130,7 @@ impl Connections {
             new_user: field("New user’s name", false),
             rename_user_name: field("User’s name", false),
             rename_user: None,
+            member_folder: None,
             host_name: field("Host’s name", false),
             devices: Value::Null,
             invite: None,
@@ -163,6 +165,7 @@ impl Connections {
     pub fn update_users(&mut self, data: &Value, w: &mut Window, cx: &mut Context<Desktop>) {
         self.confirm = None;
         self.rename_user = None;
+        self.member_folder = None;
         self.new_user.update(cx, |s, cx| s.set_value("", w, cx));
         self.host_name.update(cx, |s, cx| {
             s.set_value(text(&data["daemon"]["display_name"]), w, cx)
@@ -1310,6 +1313,137 @@ impl Desktop {
         body
     }
 
+    fn member_folders(
+        &self,
+        user: &Value,
+        folders: &[Value],
+        index: usize,
+        cx: &Context<Self>,
+    ) -> Div {
+        let id = text(&user["id"]);
+        let name = text(&user["name"]);
+        let mut body = column()
+            .gap(px(space::SM))
+            .child(caption("Agent folders", cx));
+        for (n, path) in folders.iter().filter_map(Value::as_str).enumerate() {
+            let user = id.clone();
+            let chosen = path.to_owned();
+            body = body.child(
+                row()
+                    .w_full()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(caption(chosen.clone(), cx)))
+                    .child(
+                        control(
+                            format!("stop-sharing-{index}-{n}"),
+                            "Stop sharing…",
+                            false,
+                            cx,
+                        )
+                        .disabled(self.busy)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.connections.member_folder =
+                                Some((user.clone(), chosen.clone(), false));
+                            cx.notify();
+                        })),
+                    ),
+            );
+        }
+        if let Some((_, path, share)) = self
+            .connections
+            .member_folder
+            .as_ref()
+            .filter(|(member, _, _)| member == &id)
+        {
+            let warning = if *share {
+                format!(
+                    "Share {path} with {name}? Their paired devices with Agent access can read and edit files and run commands in this folder."
+                )
+            } else {
+                format!(
+                    "Stop sharing {path} with {name}? This cancels their runs here and blocks their saved tasks until the folder is shared again. Files stay on this host."
+                )
+            };
+            return body
+                .child(crate::ember::notice_kind(
+                    warning,
+                    crate::ember::NoticeKind::Warning,
+                    cx,
+                ))
+                .child(
+                    row()
+                        .gap_2()
+                        .child(
+                            control(("cancel-member-folder", index), "Cancel", false, cx).on_click(
+                                cx.listener(|v, _, _, cx| {
+                                    v.connections.member_folder = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            task(
+                                ("confirm-member-folder", index),
+                                if *share {
+                                    "Share folder"
+                                } else {
+                                    "Stop sharing"
+                                },
+                                Command::SetMemberWorkspace {
+                                    user: id,
+                                    path: path.clone(),
+                                    share: *share,
+                                },
+                                cx,
+                            )
+                            .when(!share, |button| button.danger())
+                            .disabled(self.busy),
+                        ),
+                );
+        }
+        if user["agent_allowed"] != true {
+            return body;
+        }
+        body.child(
+            control(("choose-member-folder", index), "Choose folder…", false, cx)
+                .disabled(self.busy)
+                .on_click(cx.listener(move |v, _, window, cx| {
+                    let generation = v.connection_generation;
+                    let user = id.clone();
+                    let picker = cx.prompt_for_paths(PathPromptOptions {
+                        files: false,
+                        directories: true,
+                        multiple: false,
+                        prompt: Some("Choose project folder".into()),
+                    });
+                    cx.spawn_in(window, async move |view, cx| {
+                        let selected = picker.await;
+                        let _ = view.update_in(cx, |v, _, cx| {
+                            if v.connection_generation != generation
+                                || v.page != Page::Users
+                                || v.hosts.current.is_some()
+                                || v.busy
+                            {
+                                return;
+                            }
+                            match selected {
+                                Ok(Ok(Some(paths))) => {
+                                    if let Some(path) = paths.first() {
+                                        v.connections.member_folder =
+                                            Some((user, path.display().to_string(), true));
+                                    }
+                                }
+                                Ok(Ok(None)) => {}
+                                _ => v.notice = "Could not open the folder picker.".into(),
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                })),
+        )
+    }
+
     pub fn users_panel(&self, cx: &Context<Self>) -> Div {
         let c = &self.connections;
         let access = self.access_json();
@@ -1598,6 +1732,13 @@ impl Desktop {
                             );
                     }
                 }
+            }
+            if member
+                && self.hosts.current.is_none()
+                && let Some(folders) = u["agent_workspaces"].as_array()
+                && (u["agent_allowed"] == true || !folders.is_empty())
+            {
+                body = body.child(self.member_folders(u, folders, i, cx));
             }
             if member {
                 let key = format!("user-{id}");

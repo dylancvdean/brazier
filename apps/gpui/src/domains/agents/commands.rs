@@ -153,16 +153,26 @@ impl Desktop {
                 _ => self.notice = "This command requires an existing agent session.".into(),
             }
             self.fields.agent.update(cx, |field, cx| field.set_value("", window, cx));
-        } else if !interrupt && !has_images && self.agent_question().is_some() {
+        } else if !interrupt && self.agent_question().is_some() {
+            if prompt.is_empty() {
+                self.notice = "Type an answer. Photos stay in your draft for the next message.".into();
+                cx.notify();
+                return;
+            }
             self.answer_agent_question(prompt, cx);
             self.fields.agent.update(cx, |field, cx| field.set_value("", window, cx));
         } else if let Page::Agent(id) = self.page.clone() {
+            if !super::agent_input_fits(&prompt, &self.agent_images) {
+                self.notice = "This message exceeds 20 MB. Shorten it or send fewer images.".into();
+                cx.notify();
+                return;
+            }
             if self.agent_is_subagent() {
                 if let Some((parent_session, parent_run, child_run, true)) =
                     self.agent_subagent_context(&id)
                 {
-                    if prompt.is_empty() {
-                        self.notice = "Subagent guidance carries text only.".into();
+                    if prompt.is_empty() || has_images {
+                        self.notice = "Subagent guidance carries text only. Remove images before sending.".into();
                         cx.notify();
                         return;
                     }
@@ -186,8 +196,6 @@ impl Desktop {
             } else if let Some(run) = active {
                 if session::interrupted_run(run) {
                     self.notice = "Resume or discard the interrupted run first.".into();
-                } else if has_images {
-                    self.notice = "Wait for the current run to finish before attaching images. Queued follow-ups carry text only.".into();
                 } else {
                     self.queue_agent(id, interrupt.then(|| text(&run["id"])), window, cx);
                 }

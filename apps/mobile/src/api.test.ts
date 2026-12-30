@@ -4,13 +4,81 @@ import { test } from 'node:test';
 import { encodePairingInvite, parsePairingInvite } from '../../../packages/pairing/src/invite.ts';
 import {
   attachmentsOf, branchPoints, branchSiblings, indexBranchSiblings, chatBranch, chatContext, latestBranchTip, toolCallsOf, userContent, viewedBranch, claimInvite, consumeChatStream, consumeZotStream, daemonClient, DaemonError,
-  hostUser, interruptsRunningWork, pairingOrigin, parseCredential, previewInvite, reasoningOf, regenerationPoint, UnreachableError,
+  hostUser, interruptsRunningWork, pairingOrigin, pairingRequest, parseCredential, previewInvite, reasoningOf, regenerationPoint, UnreachableError,
 } from './api.ts';
 
 const origin = 'https://brazier.example';
 const probeUrl = origin + '/api/v1/auth/pairings/00000000-0000-0000-0000-000000000000/preview';
 const until = Math.floor(Date.now() / 1000) + 300;
 const credential = { origin, instanceId: 'known-host', apiKey: 'paired-key' };
+
+test('pinned invite requests are isolated through preview, identity check and claim', async () => {
+  const basic = { origin, pairingId: 'new', code: 'one-time-code' };
+  const input = { ...basic, certificateSha256: 'a'.repeat(64) };
+  const regular = async () => assert.fail('must not change or use the shared client for a proposed pin');
+  assert.equal(pairingRequest(regular, basic), regular);
+  assert.throws(() => pairingRequest(regular, input), /Update the installed/);
+  const paths: string[] = [];
+  const isolated = pairingRequest(regular, input, async (url, body, pin) => {
+    assert.equal(pin, input.certificateSha256);
+    paths.push(url);
+    const params = JSON.parse(body);
+    assert.equal(params.code, url === probeUrl ? '' : input.code);
+    const response = url === probeUrl ? { instance_id: 'known-host' }
+      : url.endsWith('/claim') ? { api_key: 'replacement' }
+      : { daemon: { display_name: 'Desktop', instance_id: 'known-host' },
+        pairing: { id: 'new', client_name: 'Phone', scopes: ['inference'], expires_at: until } };
+    return { status: 200, body: JSON.stringify(response) };
+  });
+  const preview = await previewInvite(isolated, input);
+  const next = await claimInvite(isolated, input, preview);
+  assert.deepEqual(next, { ...credential, apiKey: 'replacement', certificateSha256: input.certificateSha256 });
+  assert.deepEqual(paths, [origin + '/api/v1/auth/pairings/new/preview', probeUrl, origin + '/api/v1/auth/pairings/new/claim']);
+  await assert.rejects(isolated('https://elsewhere.example/api/v1/auth/pairings/new/claim',
+    { method: 'POST', body: '{}' }), /Invalid pairing/);
+  assert.equal(paths.length, 3);
+  await assert.rejects(previewInvite(pairingRequest(regular, input, async () => ({ status: 400, body: '' })), input),
+    /invite expired/);
+});
+
+test('pairing distinguishes TLS failures from a dropped connection without showing native traces', async () => {
+  const input = { origin, pairingId: 'invite', code: 'code' };
+  for (const [native, message] of [
+    ['fetch failed: javax.net.ssl.SSLHandshakeException: Read error: ssl=0x123\nHANDSHAKE_FAILURE_ON_CLIENT_HELLO', /secure connection/],
+    ['javax.net.ssl.SSLHandshakeException: The host certificate does not match the pinned Brazier certificate.', /confirm the change/],
+    ['java.security.cert.CertPathValidatorException: Trust anchor missing', /verify the host certificate/],
+    ['NSURLErrorDomain Code=-1200', /secure connection/],
+  ] as const) {
+    await assert.rejects(previewInvite(async () => { throw new Error(native); }, input), error => {
+      assert.ok(error instanceof DaemonError && !(error instanceof UnreachableError));
+      assert.match(error.message, message);
+      assert.doesNotMatch(error.message, /0x123|javax|NSURLErrorDomain/);
+      return true;
+    });
+  }
+  await assert.rejects(previewInvite(async () => { throw new Error('offline'); }, input), UnreachableError);
+});
+
+test('the pairing timeout covers the response body and a stalled claim is never repeated', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const input = { origin, pairingId: 'invite', code: 'code' };
+  let claims = 0;
+  const fetch: Parameters<typeof claimInvite>[0] = async (url, init) => {
+    if (url === probeUrl) return Response.json({ instance_id: credential.instanceId });
+    if (url.endsWith('/claim')) claims++;
+    return { ok: true, status: 200, body: null, json: () => new Promise((_, reject) => {
+      init.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      t.mock.timers.tick(16_000);
+    }) };
+  };
+  await assert.rejects(previewInvite(fetch, input), UnreachableError);
+  const preview = await previewInvite(async () => Response.json({
+    daemon: { instance_id: credential.instanceId, display_name: 'Host' },
+    pairing: { id: 'invite', client_name: '', scopes: ['inference'], expires_at: until },
+  }), input);
+  await assert.rejects(claimInvite(fetch, input, preview), /host may have used/);
+  assert.equal(claims, 1);
+});
 
 test('an unnamed invitation accepts the receiving phone’s system name at claim time', async () => {
   const bodies: unknown[] = [];

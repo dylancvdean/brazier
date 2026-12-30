@@ -576,7 +576,10 @@ impl CdpBrowserSession {
     /// (base64 payloads). The relay acks each frame so Chromium keeps
     /// producing them and ends when the browser closes; a slow subscriber
     /// simply misses frames instead of backing up the pipe.
-    async fn start_screencast(&mut self, frames: broadcast::Sender<String>) -> Result<()> {
+    async fn start_screencast(
+        &mut self,
+        frames: tokio::sync::watch::Sender<Option<String>>,
+    ) -> Result<JoinHandle<()>> {
         // Listen first: a page that never changes sends only one frame, and it
         // can arrive right behind the reply.
         let mut events = self.pipe.subscribe_events();
@@ -593,7 +596,7 @@ impl CdpBrowserSession {
             )
             .await?;
         let writer = self.pipe.writer_handle();
-        tokio::spawn(async move {
+        Ok(tokio::spawn(async move {
             loop {
                 let event = match events.recv().await {
                     Ok(event) => event,
@@ -613,11 +616,10 @@ impl CdpBrowserSession {
                     let _ = writer.send_ack(&frame_id).await;
                 }
                 if let Some(data) = data {
-                    let _ = frames.send(data);
+                    let _ = frames.send(Some(data));
                 }
             }
-        });
-        Ok(())
+        }))
     }
 
     async fn execute(
@@ -1408,19 +1410,29 @@ impl BrowserSessionRegistry {
             .execute(action, settle_delay_ms, cancel)
             .await
     }
-    /// Start streaming live frames for a browser session. Re-entrant: calling
-    /// again for a browser already screencasting simply subscribes more senders.
+    /// The broker shares one relay across viewers and cancels it before stopping capture.
     pub async fn start_screencast(
         &self,
         id: &str,
-        frames: broadcast::Sender<String>,
-    ) -> Result<()> {
+        frames: tokio::sync::watch::Sender<Option<String>>,
+    ) -> Result<JoinHandle<()>> {
         self.session(id)
             .await?
             .lock()
             .await
             .start_screencast(frames)
             .await
+    }
+
+    pub async fn stop_screencast(&self, id: &str) -> Result<()> {
+        let session = self.session(id).await?;
+        session
+            .lock()
+            .await
+            .pipe
+            .call("Page.stopScreencast", json!({}))
+            .await?;
+        Ok(())
     }
 }
 pub type SharedBrowserRegistry = Arc<BrowserSessionRegistry>;
@@ -1812,12 +1824,15 @@ mod tests {
             device_pixel_ratio: Some(1.0),
         };
         let id = registry.open(viewport).await.unwrap();
-        let (frames, mut rx) = tokio::sync::broadcast::channel::<String>(8);
-        registry.start_screencast(&id, frames).await.unwrap();
-        let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        let (frames, mut rx) = tokio::sync::watch::channel(None);
+        let relay = registry.start_screencast(&id, frames).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
             .await
             .expect("screencast produced no frame within 5s")
             .expect("screencast stream closed before the first frame");
+        let frame = rx.borrow_and_update().clone().unwrap();
+        relay.abort();
+        registry.stop_screencast(&id).await.unwrap();
         let jpeg = base64::engine::general_purpose::STANDARD
             .decode(frame)
             .unwrap();

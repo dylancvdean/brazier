@@ -6,7 +6,6 @@ import { offerVoice } from './voice.ts';
 import { HostPreferences } from './HostPreferences.tsx';
 import { VoiceSheet, VoiceButton, type VoiceHost } from './Voice.tsx';
 import { withReconnect } from './reconnect.ts';
-import { createBottomFollower } from './bottomFollower.ts';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert, AppState, Keyboard, Platform, Pressable, ScrollView, Share, Text, View,
@@ -35,7 +34,7 @@ import { useTheme } from './theme.ts';
 import type { ItemRequest } from './navigation.ts';
 import { WorkspaceDrawer, type Mode, type Navigation } from './WorkspaceDrawer.tsx';
 import { SettingSwitch } from './SettingsUI.tsx';
-import { Glyph, Action, Busy, Composer, dragDismiss, EmptyState, ErrorText, errorText, Group, Header, IconButton, JumpToLatest, Reasoning, Row, SendButton, StopButton, ToolBar, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
+import { Glyph, Action, Busy, Composer, dragDismiss, EmptyState, ErrorText, errorText, Group, Header, IconButton, JumpToLatest, Transcript, useTranscriptScroll, Reasoning, Row, SendButton, StopButton, ToolBar, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
 
 // Only retry reads. Repeating a write after a lost response could submit the same turn twice.
 const retryHostRead = (cause: unknown) => !(cause instanceof DaemonError) ||
@@ -235,10 +234,8 @@ export function Chat({
   const suspended = useRef(false);
   const shownChat = useRef<Conversation | null>(null);
   shownChat.current = selected;
-  const scroll = useRef<ScrollView>(null);
-  const follower = useRef(createBottomFollower()).current;
-  const [atBottom, setAtBottom] = useState(true);
-  const followBottom = () => { follower.follow(); setAtBottom(true); };
+  const transcript = useTranscriptScroll();
+  const { atBottom, followBottom, jump } = transcript;
   const afterDismiss = useRef<(() => void) | null>(null);
   // On iOS a modal whose screen is hidden while it is still closing never finishes, and no modal opens after it.
   const leave = (open: () => void) => {
@@ -1056,12 +1053,8 @@ export function Chat({
         : noModels && openLibrary ? <Action label="Add a model" onPress={openLibrary} />
         : <Action label="Choose model" onPress={() => setShowModels(true)} />}</View> : null}
       {navigation.host(!!busy, true)}
-    </EmptyState> : <View style={styles.flex}><ScrollView style={styles.flex} contentContainerStyle={styles.messages} ref={scroll}
-      onContentSizeChange={() => { if (follower.following()) scroll.current?.scrollToEnd({ animated: false }); }}
-      scrollEventThrottle={64} onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) => {
-        follower.scrolled({ top: contentOffset.y, contentHeight: contentSize.height, viewHeight: layoutMeasurement.height });
-        setAtBottom(follower.following());
-      }} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
+    </EmptyState> : <View style={styles.flex}><Transcript style={styles.flex} contentContainerStyle={styles.messages} scroll={transcript}
+      keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
       {savedRows}
       {running.length ? <View style={styles.assistant}>
         <ToolCalls calls={running} />
@@ -1076,8 +1069,8 @@ export function Chat({
         <Action small icon={RotateCw} label="Retry" quiet disabled={!model} onPress={() => void send(null)} />
       </View> : null}
       <Queued messages={queued.map(outgoingLabel)} onRemove={(index) => setQueue(queued.filter((_, at) => at !== index))} />
-    </ScrollView>
-      {atBottom ? null : <JumpToLatest onPress={() => { followBottom(); scroll.current?.scrollToEnd({ animated: true }); }} />}
+    </Transcript>
+      {atBottom ? null : <JumpToLatest onPress={jump} />}
     </View>}
     {busy ? <Busy inline label={generating && status ? status : busy} /> : attaching ? <Busy inline label={attaching} /> : null}
     {editing ? <View style={[styles.row, { paddingHorizontal: 16, paddingTop: 4 }]}>

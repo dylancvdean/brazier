@@ -15,17 +15,27 @@ use std::time::Duration;
 pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
     Ok(match page {
         Page::Agents => {
-            let (history, preferences, capabilities) = tokio::join!(
+            let (history, capabilities) = tokio::join!(
                 get(api, crate::workspace::AGENT_HISTORY),
-                get(api, preferences::AGENT),
                 get(api, "/api/v1/agent/capabilities")
             );
             let mut data = history?;
-            if let Ok(pref) = preferences {
-                data["default_runtime_id"] = pref["default_runtime_id"].clone();
-            }
             if let Ok(caps) = capabilities {
                 data["sandbox"] = caps["sandbox"].clone();
+                data["default_runtime_id"] = caps["default_runtime_id"].clone();
+                data["computer_use_targets"] = caps["computer_use_targets"].clone();
+                data["can_use_computer"] = caps["can_use_computer"].clone();
+                if caps["workspace_listing"] == true && !api.has_local_control() {
+                    match api.list("/api/v1/agent/workspace").await {
+                        Ok(folders) => data["workspaces"] = Value::Array(folders),
+                        Err(error) => data["workspace_error"] = format!("Could not load shared folders · {error:#}").into(),
+                    }
+                }
+            }
+            if !data["default_runtime_id"].is_string()
+                && let Ok(pref) = get(api, preferences::AGENT).await
+            {
+                data["default_runtime_id"] = pref["default_runtime_id"].clone();
             }
             data
         }
@@ -49,12 +59,16 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
                     }
                 }
             }
-            json!({
+            let mut panel = json!({
                 "replay":detail["replay"], "data":detail["messages"], "session":detail["session"], "sandbox":detail["sandbox"],
                 "tool_executions":detail["tool_executions"], "runs":runs, "approvals":approvals,
                 "delegations":detail.get("team").filter(|team| team.is_array()).unwrap_or(&detail["delegations"]),
                 "pending_approvals":detail["pending_approvals"], "pending_question":detail["pending_question"], "grants":detail["grants"]
-            })
+            });
+            if let Some(report) = detail.get("last_run_completion") {
+                panel["last_run_completion"] = report.clone();
+            }
+            panel
         }
         Page::Zots => zot_overview(api).await?,
         _ => Value::Null,
@@ -174,11 +188,14 @@ pub(crate) async fn execute(
             ;
             Page::Agent(id)
         }
-        DeleteAgent(id, discard_unapplied) => {
+        DeleteAgent(id, discard_unapplied, reviewed) => {
             let mut request =
                 api.request(Method::DELETE, &format!("{AGENTS}/{}", segment(&id)?));
             if discard_unapplied {
                 request = request.query(&[("discard_unapplied", "true")]);
+            }
+            if let Some(revision) = reviewed {
+                request = request.query(&[("expected_cleanup_revision", revision)]);
             }
             checked(request).await?;
             Page::Agents
@@ -317,12 +334,15 @@ pub(crate) async fn execute(
                     } else {
                         tools.retain(|t| t != "computer_use");
                     }
-                    let _ = checked(super::editor::session_patch(
+                    let updated = checked(super::editor::session_patch(
                         &id,
                         json!({"enabled_tools": tools}),
                         api,
-                    )?)
-                    .await;
+                    )?).await.context("Could not apply Computer Use settings. The task was not started")?
+                        .json::<Value>().await?;
+                    ensure!(updated["enabled_tools"].as_array().is_some_and(|tools|
+                        tools.iter().any(|name| name == "computer_use") == want_cu),
+                        "The host did not apply Computer Use settings. The task was not started.");
                 }
             }
             if let Some(path) = git_path.as_deref() {
@@ -359,11 +379,12 @@ pub(crate) async fn execute(
             post(api, &path, json!({"answer": answer})).await?;
             Page::Agent(id)
         }
-        ApplyAgentWorktree(id) => {
+        ApplyAgentWorktree(id, revision) => {
             let path = format!("{AGENTS}/{}", segment(&id)?);
             let result: Value = checked(
                 api.request(Method::POST, &format!("{path}/apply-worktree"))
-                    .json(&json!({})),
+                    .timeout(std::time::Duration::from_secs(60))
+                    .json(&json!({ "expected_revision": revision })),
             )
             .await?
             .json()
@@ -468,7 +489,7 @@ async fn start_run(
     let path = format!("{AGENTS}/{}/runs", segment(id)?);
     Ok(checked(
         api.request(Method::POST, &path)
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(if images.is_empty() { 30 } else { 60 }))
             .json(&json!({"text":prompt,"runId":run,"images":images})),
     )
     .await?
@@ -482,6 +503,7 @@ pub async fn try_followup(
     id: &str,
     run: uuid::Uuid,
     prompt: &str,
+    images: &[String],
 ) -> Result<Option<Value>> {
     let runs = api.list(&format!("{AGENTS}/{}/runs", segment(id)?)).await?;
     if let Some(existing) = runs.iter().find(|r| r["id"] == run.to_string()) {
@@ -490,7 +512,7 @@ pub async fn try_followup(
     if runs.iter().any(crate::session::occupied_run) {
         return Ok(None);
     }
-    start_run(api, id, run, prompt, &[]).await.map(Some)
+    start_run(api, id, run, prompt, images).await.map(Some)
 }
 
 async fn run_agent(
@@ -541,10 +563,17 @@ pub async fn steer(
     api: &Daemon,
     session: &str,
     run: &str,
-    id: uuid::Uuid,
-    prompt: &str,
+    item: &super::Followup,
 ) -> Result<()> {
-    post(api, &steer_path(session, run)?, json!({"id": id, "text": prompt})).await
+    let path = steer_path(session, run)?;
+    let mut body = json!({"id":item.id,"text":item.text});
+    if !item.images.is_empty() {
+        body["images"] = json!(item.images);
+    }
+    checked(api.request(Method::POST, &path)
+        .timeout(Duration::from_secs(if item.images.is_empty() { 30 } else { 60 }))
+        .json(&body)).await?;
+    Ok(())
 }
 
 pub async fn retract(api: &Daemon, session: &str, run: &str, id: uuid::Uuid) -> Result<()> {
@@ -590,6 +619,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let origin = format!("http://{}", listener.local_addr()?);
         let token = uuid::Uuid::new_v4();
+        const PHOTO: &str = "data:image/png;base64,YWJj";
+        let photos = vec![PHOTO.to_owned()];
         let server = tokio::spawn(async move {
             let mut pending = true;
             let mut interrupted = false;
@@ -664,7 +695,9 @@ mod tests {
                     }
                     ("POST", "/api/v1/agent/sessions/task/runs") => {
                         assert!(!pending && !interrupted && !accepted);
-                        assert_eq!(serde_json::from_slice::<Value>(&body)?["runId"], token.to_string());
+                        assert_eq!(serde_json::from_slice::<Value>(&body)?, json!({
+                            "runId":token, "text":"next", "images":[PHOTO]
+                        }));
                         accepted = true;
                         json!({"id":token,"status":"running"})
                     }
@@ -684,7 +717,7 @@ mod tests {
         let (api, _) = Daemon::verified(reqwest::Client::new(), origin, "fixture".into(), None).await?;
         let page = Page::Agent("task".into());
         let snapshot = visit(&api, &page).await?;
-        assert!(try_followup(&api, "task", token, "next").await?.is_none());
+        assert!(try_followup(&api, "task", token, "next", &photos).await?.is_none());
         let (events, _feedback) = futures::channel::mpsc::unbounded();
         let (_, mut jobs) = tokio::sync::mpsc::unbounded_channel();
         let mut notice = String::new();
@@ -704,7 +737,7 @@ mod tests {
             &mut jobs,
             &mut String::new(),
         ).await?;
-        assert!(try_followup(&api, "task", token, "next").await?.is_none());
+        assert!(try_followup(&api, "task", token, "next", &photos).await?.is_none());
         execute(
             &api,
             Action::CancelRun("task".into(), "first".into()),
@@ -712,8 +745,8 @@ mod tests {
             &mut jobs,
             &mut String::new(),
         ).await?;
-        let first = try_followup(&api, "task", token, "next").await?.unwrap();
-        assert_eq!(first, try_followup(&api, "task", token, "next").await?.unwrap());
+        let first = try_followup(&api, "task", token, "next", &photos).await?.unwrap();
+        assert_eq!(first, try_followup(&api, "task", token, "next", &photos).await?.unwrap());
         checked(super::super::editor::session_patch("task", json!({"permission_mode":"ask"}), &api)?).await?;
         server.await??;
         Ok(())

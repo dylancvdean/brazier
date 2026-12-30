@@ -57,9 +57,9 @@ export class AgentController {
   }
 
   /** Resolves when the run ends; its progress arrives through `onEvent`. */
-  run = (sessionId: string, text: string) => {
+  run = (sessionId: string, text: string, images?: string[]) => {
     this.running.add(sessionId);
-    return this.command({ type: 'run', sessionId, input: { text } }).finally(() => this.running.delete(sessionId));
+    return this.command({ type: 'run', sessionId, input: { text, ...(images?.length ? { images } : {}) } }).finally(() => this.running.delete(sessionId));
   };
   isRunning = (sessionId: string) => this.running.has(sessionId);
   /** Reload the session from the host, e.g. after its workspace changed. */

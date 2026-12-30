@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use brazier_protocol::computer_types::{ComputerAction, ComputerActionResult, ComputerViewport};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, watch};
 
 const DRIVER_UNAVAILABLE: &str =
     "Browser computer use is not implemented on this platform; no action was performed.";
@@ -113,8 +113,11 @@ impl BrowserSessionRegistry {
     pub async fn start_screencast(
         &self,
         _id: &str,
-        _frames: broadcast::Sender<String>,
-    ) -> Result<()> {
+        _frames: watch::Sender<Option<String>>,
+    ) -> Result<tokio::task::JoinHandle<()>> {
+        bail!(DRIVER_UNAVAILABLE)
+    }
+    pub async fn stop_screencast(&self, _id: &str) -> Result<()> {
         bail!(DRIVER_UNAVAILABLE)
     }
 }

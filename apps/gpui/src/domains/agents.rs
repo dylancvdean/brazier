@@ -27,6 +27,28 @@ pub(crate) struct AgentImage {
     pub(crate) preview: std::sync::Arc<Image>,
 }
 
+/// The same id and payload go to the running task and to the retry path.
+/// Sharing the payload keeps large photos out of repeated queue checks.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Followup {
+    pub id: uuid::Uuid,
+    pub text: String,
+    pub images: Vec<String>,
+}
+
+impl Followup {
+    pub(crate) fn new(text: String, images: Vec<String>) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self { id: uuid::Uuid::new_v4(), text, images })
+    }
+}
+
+/// Both the start and steer endpoints cap the entire JSON request at 20 MiB.
+/// Include the JSON-escaped prompt and leave room for the ID and field names.
+fn agent_input_fits(prompt: &str, images: &[AgentImage]) -> bool {
+    let encoded = images.iter().map(|image| image.data_url.len() + 3).sum::<usize>();
+    encoded + serde_json::to_string(prompt).map_or(prompt.len(), |text| text.len()) + 256 <= 20 * 1024 * 1024
+}
+
 struct ReasoningCardIds {
     toggle: ElementId,
     preview: ElementId,
@@ -68,6 +90,9 @@ fn decode_agent_data_url(url: &str) -> Option<std::sync::Arc<Image>> {
     use base64::Engine as _;
     let rest = url.strip_prefix("data:")?;
     let (meta, data) = rest.split_once(";base64,")?;
+    if data.len() > crate::session::MAX_ATTACHMENT_BYTES.div_ceil(3) * 4 {
+        return None;
+    }
     let format = match meta.to_ascii_lowercase().as_str() {
         "image/png" => ImageFormat::Png,
         "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
@@ -77,7 +102,81 @@ fn decode_agent_data_url(url: &str) -> Option<std::sync::Arc<Image>> {
         _ => return None,
     };
     let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+    if bytes.len() > crate::session::MAX_ATTACHMENT_BYTES { return None; }
     Some(std::sync::Arc::new(Image::from_bytes(format, bytes)))
+}
+
+fn message_photo_url(value: &Value) -> &str {
+    value.as_str()
+        .or_else(|| value["url"].as_str())
+        .or_else(|| value["image_url"]["url"].as_str())
+        .unwrap_or_default()
+}
+
+// Persisted messages are immutable and replacements receive new IDs. For live
+// entries without IDs, include their content until the next saved snapshot.
+fn message_signature(message: &Value, content: &str, photos: &[Value]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let id = message["id"].as_str().filter(|id| !id.is_empty());
+    id.hash(&mut hasher);
+    if id.is_none() {
+        content.hash(&mut hasher);
+        for photo in photos {
+            message_photo_url(photo).hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+type PhotoKey = (u64, usize);
+
+/// Retain at most a single attachment budget across the task. The same
+/// thumbnail may be drawn on every streamed token and every Live View frame.
+#[derive(Default)]
+struct AgentPhotos {
+    images: std::collections::VecDeque<(PhotoKey, std::sync::Arc<Image>)>,
+    bytes: usize,
+}
+
+impl AgentPhotos {
+    fn get(&mut self, key: PhotoKey, url: &str) -> Option<std::sync::Arc<Image>> {
+        if let Some(index) = self.images.iter().position(|(id, _)| *id == key) {
+            let cached = self.images.remove(index)?;
+            let image = cached.1.clone();
+            self.images.push_back(cached);
+            return Some(image);
+        }
+        let image = decode_agent_data_url(url)?;
+        while self.images.len() >= 2 * AGENT_IMAGE_LIMIT
+            || self.bytes + image.bytes().len() > crate::session::MAX_ATTACHMENT_BYTES
+        {
+            let (_, previous) = self.images.pop_front()?;
+            self.bytes -= previous.bytes().len();
+        }
+        self.bytes += image.bytes().len();
+        self.images.push_back((key, image.clone()));
+        Some(image)
+    }
+}
+
+/// A message keeps its measured height when scrolled well out of view.
+/// Positions are relative to the transcript, independent of the scroll offset.
+#[derive(Clone, Copy)]
+struct MessageLayout {
+    signature: u64,
+    top: Pixels,
+    width: Pixels,
+    height: Pixels,
+}
+
+impl MessageLayout {
+    fn in_range(self, scroll: &ScrollHandle) -> bool {
+        let top = self.top + scroll.offset().y;
+        let height = scroll.bounds().size.height;
+        let extra = height.max(px(240.)) * 0.5;
+        top + self.height >= -extra && top <= height + extra
+    }
 }
 
 /// The part of a long transcript that is laid out. Every drawn message costs
@@ -91,6 +190,8 @@ pub(crate) struct TranscriptWindow {
     /// requested, until the scroll position has been corrected for them. The
     /// count ends the wait when they turn out not to change the height.
     anchor: Option<(Pixels, Pixels, u8)>,
+    measured: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<usize, MessageLayout>>>,
+    photos: std::cell::RefCell<AgentPhotos>,
 }
 
 impl TranscriptWindow {
@@ -100,6 +201,8 @@ impl TranscriptWindow {
         // Move forward only while the newest message is in view, and in steps,
         // so text never shifts under someone reading further up.
         if replaced || (following && len - self.start > 2 * TRANSCRIPT_PAGE) {
+            self.measured.borrow_mut().clear();
+            *self.photos.get_mut() = AgentPhotos::default();
             self.start = len.saturating_sub(TRANSCRIPT_PAGE);
             self.anchor = None;
         }
@@ -107,6 +210,11 @@ impl TranscriptWindow {
             self.session = session.to_owned();
         }
         self.len = len;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_measurements(&self) {
+        self.measured.borrow_mut().clear();
     }
 
     fn show_earlier(&mut self) {
@@ -215,7 +323,14 @@ pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<De
                                 && (!entries(&view.panel["data"]).is_empty()
                                     || !view.agent_live_blocks.is_empty()),
                             |c| c.child(view.agent_scroll_bottom_pill(cx)),
-                        ),
+                        )
+                        // Details open where the user is reading, even on a long task.
+                        .when_some(view.agent_editor_panel(cx), |area, editor| {
+                            area.child(column().id("agent-editor-viewport").absolute().inset_0()
+                                .occlude().bg(cx.theme().background.opacity(0.92))
+                                .overflow_y_scroll().items_center().p(px(space::MD))
+                                .child(editor.flex_shrink_0()))
+                        }),
                 )
                 .child(view.agent_composer(cx));
             let dock_left = show_live
@@ -247,21 +362,22 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let p = self.fields.agent.read(cx).value().trim().to_string();
-        if self.busy || p.is_empty() {
+        let prompt = self.fields.agent.read(cx).value().trim().to_string();
+        if self.busy || (prompt.is_empty() && self.agent_images.is_empty()) {
             return;
         }
+        let images = std::mem::take(&mut self.agent_images).into_iter().map(|img| img.data_url).collect();
+        let followup = Followup::new(prompt, images);
         let q = self.followups.entry(key.clone()).or_default();
         if let Some(run_id) = interrupt {
-            q.push_front((uuid::Uuid::new_v4(), p));
+            q.push_front(followup);
             self.start(Job::Work(A::CancelRun(key, run_id)))
         } else {
-            let id = uuid::Uuid::new_v4();
-            q.push_back((id, p.clone()));
+            q.push_back(followup.clone());
             if let Some(run) = self.live_agent_run()
                 && let Some(client) = &self.queue_client
             {
-                client.steer(key, run, id, p);
+                client.steer(key, run, followup);
             }
         }
         self.fields.agent.update(cx, |s, cx| s.set_value("", w, cx));
@@ -331,6 +447,7 @@ impl Desktop {
     pub(crate) fn update_agent_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Page::Agent(id) = &self.page else {
             self.agent_window.anchor = None;
+            *self.agent_window.photos.get_mut() = AgentPhotos::default();
             return;
         };
         let len = entries(&self.panel["data"]).len();
@@ -550,17 +667,14 @@ impl Desktop {
                 r.child(task("agent-parent-task", "Back to parent task", A::Visit(Page::Agent(parent.to_owned())), cx))
             })
             .when(!is_subagent && worktree.is_object(), |r| r.child(
-                control("apply-agent-worktree", "Apply to checkout", false, cx)
-                    .disabled(self.busy || active)
+                control("apply-agent-worktree", "Review changes", false, cx)
+                    .disabled(self.busy || active || self.agent_options_pending())
                     .tooltip(format!(
-                        "Apply changes from branch {} to the source checkout.",
+                        "Review changes on branch {} before applying them to the source checkout.",
                         text(&worktree["branch"])
                     ))
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        if !v.busy && !v.agent_session_running(&apply_id) {
-                            v.start(Job::Work(A::ApplyAgentWorktree(apply_id.clone())));
-                            cx.notify();
-                        }
+                    .on_click(cx.listener(move |v, _, window, cx| {
+                        v.review_agent_worktree(apply_id.clone(), window, cx);
                     })),
             ))
             .when(!entries(&self.panel["session"]["runtime_metadata"]["undo"]).is_empty(), |r| r.child(
@@ -689,6 +803,7 @@ impl Desktop {
             }
         };
         let worktree = response["worktree"].clone();
+        let reviewed = worktree["cleanup_revision"].as_str().map(str::to_owned);
         let (discard, message, confirm_label) = if !worktree.is_object() {
             (
                 false,
@@ -707,9 +822,21 @@ impl Desktop {
                     "This task uses a managed worktree at {path}, but the checkout no longer exists. Deleting the session removes its record and transcript. This cannot be undone."
                 )
             } else if discard {
-                format!(
-                    "This task uses a managed worktree on branch {branch} at {path}. It has unapplied changes that will be discarded when the worktree is removed. This cannot be undone."
-                )
+                let paths = entries(&worktree["uncommitted_paths"]);
+                let files = paths.iter().take(5).map(text).collect::<Vec<_>>();
+                let more = worktree["uncommitted_count"].as_u64().unwrap_or_default()
+                    .saturating_sub(files.len() as u64);
+                let mut message = format!(
+                    "Deleting this task removes its checkout at {path}. Unapplied changes, including staged versions, will be lost. Commits stay on {branch}. This cannot be undone."
+                );
+                if !files.is_empty() {
+                    message.push_str("\n\n");
+                    message.push_str(&files.join("\n"));
+                    if more > 0 {
+                        message.push_str(&format!("\nand {more} more"));
+                    }
+                }
+                message
             } else if ahead {
                 format!(
                     "This task uses a managed worktree on branch {branch} at {path}. It has no unapplied changes; committed work stays recoverable on branch {branch} after the worktree is removed."
@@ -748,7 +875,7 @@ impl Desktop {
                         && !v.busy
                         && !v.agent_session_running(&id)
                     {
-                        v.start(Job::Work(A::DeleteAgent(id.clone(), discard)));
+                        v.start(Job::Work(A::DeleteAgent(id.clone(), discard, reviewed.clone())));
                         cx.notify();
                     }
                 });
@@ -768,6 +895,7 @@ impl Desktop {
         let host = approval["environment"] == "host"
             || approval["elevation"]["requested_host_execution"] == true;
         let computer = approval["tool"] == "computer_use";
+        let isolated = !host && approval["sandbox"]["isolated"] == true;
         let tint = if host { cx.theme().danger } else { cx.theme().warning };
         let location = &approval["execution_location"];
         let elevation = &approval["elevation"];
@@ -783,9 +911,11 @@ impl Desktop {
             .collect::<Vec<_>>()
             .join(", ");
         let environment = if host {
-            "Host — no sandbox, full user privileges".to_owned()
-        } else {
+            "Host · full user privileges".to_owned()
+        } else if isolated {
             format!("Sandbox · {}", text(&approval["sandbox"]["backend"]))
+        } else {
+            "No sandbox".to_owned()
         };
         let facts = [
             (
@@ -809,26 +939,24 @@ impl Desktop {
             ),
             (
                 "Filesystem",
-                if paths.is_empty() {
-                    "Inside the workspace only".into()
-                } else {
+                if !paths.is_empty() {
                     paths
+                } else if isolated {
+                    "No extra paths requested".into()
+                } else {
+                    "Host user permissions".into()
                 },
             ),
             (
                 "Network",
                 if elevation["requested_network_access"] == true {
                     "Outbound access requested".into()
+                } else if !isolated {
+                    "Host network".into()
+                } else if approval["sandbox"]["network"] == true {
+                    "Allowed".into()
                 } else {
                     "Blocked".into()
-                },
-            ),
-            (
-                "Host execution",
-                if elevation["requested_host_execution"] == true {
-                    "Yes".into()
-                } else {
-                    "No".into()
                 },
             ),
         ];
@@ -891,7 +1019,15 @@ impl Desktop {
                     .child(command.to_owned()),
             );
         }
-        if approval["sandbox"]["isolated"] == false {
+        if computer {
+            let disclosure = match approval["arguments"]["action"].as_str() {
+                Some("list_devices") => "The model will receive a list of devices on this host.",
+                Some("shutdown_device") => "This stops every session using that device.",
+                _ => "The model will receive a screenshot of the selected screen.",
+            };
+            card_div = card_div.child(caption(disclosure, cx));
+        }
+        if !host && approval["sandbox"]["isolated"] == false {
             card_div = card_div.child(
                 row()
                     .gap_2()
@@ -1006,7 +1142,7 @@ impl Desktop {
                 )
                 .disabled(self.agent_busy())
                 .tooltip(if computer {
-                    "Allow computer use for this task session until it ends."
+                    "Allow all enabled screen actions for the rest of this task, including sending screenshots to the model."
                 } else {
                     "Allow this tool for the rest of this task session. It will not ask again until the session ends."
                 })
@@ -1067,14 +1203,70 @@ impl Desktop {
         card_div.child(actions)
     }
 
+    /// Avoid constructing and measuring every historical Markdown tree on each
+    /// token, cursor blink and Live View frame. Keep controls in the focus tree.
+    fn agent_message_body(&self, index: usize, message: &Value, content: &str, cx: &Context<Self>) -> Div {
+        let scroll = self.agent_scroll.clone();
+        let measured = self.agent_window.measured.clone();
+        let photos = if message["role"] == "user" { entries(&message["payload"]["images"]) } else { &[] };
+        let signature = message_signature(message, content, photos);
+        let saved = measured.borrow().get(&index).copied().filter(|layout| {
+            layout.signature == signature && layout.height > px(0.)
+                && layout.width == scroll.bounds().size.width && self.agent_window.anchor.is_none()
+                && !layout.in_range(&scroll)
+        });
+        let child = match saved {
+            Some(layout) => div().h(layout.height),
+            None if photos.is_empty() => div().min_w_0().child(markdown(("agent-msg", index), content)),
+            None => {
+                let mut strip = row().gap_2().flex_wrap();
+                let mut cache = self.agent_window.photos.borrow_mut();
+                for (i, photo) in photos.iter().enumerate() {
+                    if let Some(decoded) = cache.get((signature, i), message_photo_url(photo)) {
+                        strip = strip.child(
+                            img(decoded)
+                                .id(("agent-msg-img", index * 16 + i))
+                                .max_w(px(220.))
+                                .max_h(px(160.))
+                                .rounded(px(radius::CONTROL))
+                                .border_1()
+                                .border_color(cx.theme().border),
+                        );
+                    } else {
+                        strip = strip.child(crate::ember::badge(
+                            format!("Image {}", i + 1), crate::ember::Tone::Neutral, cx,
+                        ));
+                    }
+                }
+                column().min_w_0().gap_1()
+                    .when(!content.is_empty(), |body| body.child(markdown(("agent-msg", index), content)))
+                    .child(strip)
+            }
+        };
+        div().min_w_0().w_full().flex_shrink_0().child(child.w_full())
+            .on_children_prepainted(move |children, window, cx| {
+                let Some(bounds) = children.first() else { return };
+                let view = scroll.bounds();
+                let layout = MessageLayout {
+                    signature, height: bounds.size.height, width: view.size.width,
+                    top: bounds.top() - view.top() - scroll.offset().y,
+                };
+                let mut measured = measured.borrow_mut();
+                if saved.is_some_and(|old| old.width != layout.width || layout.in_range(&scroll)) {
+                    // Layout changed or a programmatic scroll moved a placeholder into view.
+                    measured.remove(&index);
+                    window.defer(cx, |window, _| window.refresh());
+                } else {
+                    measured.insert(index, layout);
+                }
+            })
+    }
+
     fn agents_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let data = &self.panel;
         let rows = entries(&data["data"]);
         let outputs = entries(&data["tool_executions"]);
         if let Page::Agent(id) = &self.page {
-            if let Some(editor) = self.agent_editor_panel(cx) {
-                body = body.child(editor);
-            }
             let mut live = column().gap(px(space::SM));
             for (i, run) in entries(&data["runs"]).iter().enumerate() {
                 let status = text(&run["status"]);
@@ -1396,37 +1588,8 @@ impl Desktop {
                         .flex_col()
                         .gap_1()
                         .child(heading_role("You".into()));
-                    if !content.is_empty() {
-                        card_div = card_div.child(markdown(("agent-msg", mi), &content));
-                    }
-                    let msg_images = entries(&msg["payload"]["images"]);
-                    if !msg_images.is_empty() {
-                        let mut strip = row().gap_2().flex_wrap();
-                        for (ii, image_val) in msg_images.iter().enumerate() {
-                            let url = image_val
-                                .as_str()
-                                .or_else(|| image_val["url"].as_str())
-                                .or_else(|| image_val["image_url"]["url"].as_str())
-                                .unwrap_or_default();
-                            if let Some(decoded) = decode_agent_data_url(url) {
-                                strip = strip.child(
-                                    img(decoded)
-                                        .id(("agent-msg-img", mi * 16 + ii))
-                                        .max_w(px(220.))
-                                        .max_h(px(160.))
-                                        .rounded(px(radius::CONTROL))
-                                        .border_1()
-                                        .border_color(cx.theme().border),
-                                );
-                            } else {
-                                strip = strip.child(crate::ember::badge(
-                                    format!("Image {}", ii + 1),
-                                    crate::ember::Tone::Neutral,
-                                    cx,
-                                ));
-                            }
-                        }
-                        card_div = card_div.child(strip);
+                    if !content.is_empty() || !entries(&msg["payload"]["images"]).is_empty() {
+                        card_div = card_div.child(self.agent_message_body(mi, msg, &content, cx));
                     }
                     body = body.child(
                         row()
@@ -1483,7 +1646,7 @@ impl Desktop {
                 }
                 if !content.is_empty() {
                     flush_pending_tools(&mut pending_group, &mut agent_items, &mut action_index);
-                    agent_items.push(markdown(("agent-msg", mi), &content).into_any_element());
+                    agent_items.push(self.agent_message_body(mi, msg, &content, cx).into_any_element());
                 }
                 if let Some(error) = error {
                     flush_pending_tools(&mut pending_group, &mut agent_items, &mut action_index);
@@ -1502,9 +1665,7 @@ impl Desktop {
                     let expanded = self.details.contains(&group.0);
                     for (ci, call) in calls.iter().enumerate() {
                         let function = call.get("function").unwrap_or(call);
-                        let name = text(&function["name"]);
                         let raw_args = &function["arguments"];
-                        let arguments = tool_arguments(raw_args);
                         let call_id = call["id"]
                             .as_str()
                             .or_else(|| call["tool_call_id"].as_str());
@@ -1517,7 +1678,7 @@ impl Desktop {
                         {
                             group.3 |= output_running(output);
                             if expanded {
-                                group.1.push(self.agent_tool_card(index, output, &arguments, cx));
+                                group.1.push(self.agent_tool_card(index, output, &tool_arguments(raw_args), cx));
                             }
                         } else {
                             let call_running = call_id.is_some_and(|id| live_tool_calls.contains(id));
@@ -1534,7 +1695,7 @@ impl Desktop {
                                 group.1.push(self.agent_tool_preview(
                                     idx,
                                     &card_key,
-                                    &name,
+                                    function["name"].as_str().unwrap_or_default(),
                                     raw_args,
                                     result.map(|(text, _)| text.as_str()),
                                     result.is_some_and(|(_, is_err)| *is_err),
@@ -1847,10 +2008,14 @@ impl Desktop {
                         } else {
                             "Sends when the session is available"
                         }), cx))
-                        .children(q.iter().enumerate().map(|(index, (token, prompt))| {
-                            let token = *token;
+                        .children(q.iter().enumerate().map(|(index, item)| {
+                            let token = item.id;
                             let session = id.clone();
-                            div().flex().flex_col().gap(px(space::SM)).items_start().child(prompt.clone()).when_some(live_run.clone(), |row, run| {
+                            div().flex().flex_col().gap(px(space::SM)).items_start()
+                                .when(!item.text.is_empty(), |row| row.child(item.text.clone()))
+                                .when(!item.images.is_empty(), |row| row.child(
+                                    caption(if item.images.len() == 1 { "1 image".to_owned() } else { format!("{} images", item.images.len()) }, cx)))
+                                .when_some(live_run.clone(), |row, run| {
                                 row.child(control(("send-queued", index), "Stop and send now", false, cx)
                                     .disabled(self.busy || self.queued_in_flight.contains_key(id) || self.paused_queues.contains(id))
                                     .on_click(cx.listener(move |v, _, _, cx| {
@@ -1860,7 +2025,7 @@ impl Desktop {
                                             return;
                                         }
                                         let Some(queue) = v.followups.get_mut(&session) else { return };
-                                        let Some(at) = queue.iter().position(|(key, _)| *key == token) else { return };
+                                        let Some(at) = queue.iter().position(|entry| entry.id == token) else { return };
                                         let next = queue.remove(at).unwrap();
                                         queue.push_front(next);
                                         v.start(Job::Work(A::CancelRun(session.clone(), run.clone())));
@@ -1878,7 +2043,7 @@ impl Desktop {
                                 if let Some(run) = v.live_agent_run()
                                     && let Some(client) = &v.queue_client
                                 {
-                                    let ids = waiting.into_iter().map(|(id, _)| id).collect();
+                                    let ids = waiting.into_iter().map(|item| item.id).collect();
                                     client.retract(k.clone(), run, ids);
                                 }
                                 cx.notify()
@@ -2276,6 +2441,9 @@ impl Desktop {
 
     fn agent_summary_panel(&self, summary: &Value, cx: &Context<Self>) -> Div {
         let summary_text = text(&summary["summary"]);
+        if summary["compacted_messages"].is_u64() {
+            return crate::ember::notice_kind(summary_text, crate::ember::NoticeKind::Success, cx);
+        }
         let copy_value = if summary_text.is_empty() {
             summary.to_string()
         } else {
@@ -2292,24 +2460,26 @@ impl Desktop {
         let approvals = entries(&summary["approvals"]);
         let requests = summary["approvals_requested"].as_u64().unwrap_or(0);
         let auto = summary["approvals_auto_approved"].as_u64().unwrap_or(0);
-        let mut facts = vec![format!("{tool_count} tool calls")];
+        let count = |n: u64, noun: &str| format!("{n} {noun}{}", if n == 1 { "" } else { "s" });
+        let mut facts = vec![count(tool_count, "tool call")];
         if !files.is_empty() {
-            facts.push(format!(
-                "{} files changed",
-                files.len()
-            ));
+            facts.push(format!("{} changed", count(files.len() as u64, "file")));
         }
         if !commands.is_empty() {
-            facts.push(format!("{} commands run", commands.len()));
+            facts.push(format!("{} run", count(commands.len() as u64, "command")));
         }
         if requests > 0 {
-            facts.push(format!("{requests} approvals ({auto} auto-approved)"));
+            let decisions = count(requests, "approval");
+            facts.push(if auto > 0 { format!("{decisions} ({auto} auto-approved)") } else { decisions });
         }
         if !host_actions.is_empty() {
-            facts.push(format!("{} host actions", host_actions.len()));
+            facts.push(count(host_actions.len() as u64, "host action"));
         }
         if !failures.is_empty() {
-            facts.push(format!("{} failures", failures.len()));
+            facts.push(count(failures.len() as u64, "failure"));
+        }
+        if facts.len() == 1 && summary_text.is_empty() && approvals.is_empty() {
+            return caption(if tool_count == 0 { "Run completed".to_owned() } else { facts.remove(0) }, cx);
         }
         let mut card_div = card(cx, radius::CARD)
             .p(px(space::MD))
@@ -2441,14 +2611,10 @@ impl Desktop {
             body: body_id,
         } = ids;
         let expanded = self.agent_expanded_reasoning.contains(&key);
-        let preview: String = reasoning
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(240)
-            .collect();
-        let body_text = reasoning.trim().to_owned();
+        let preview: String = if expanded { String::new() } else {
+            reasoning.split_whitespace().flat_map(|word| word.chars().chain([' ']))
+                .take(240).collect()
+        };
         column()
             .gap_1()
             .child(
@@ -2488,7 +2654,7 @@ impl Desktop {
                             )
                             .when(!expanded && !preview.is_empty(), |r| {
                                 r.child(
-                                    crate::ember::ellipsis(preview_id, preview.clone(), cx)
+                                    crate::ember::ellipsis(preview_id, preview.trim_end().to_owned(), cx)
                                         .flex_1()
                                         .text_size(px(type_scale::CAPTION))
                                         .text_color(cx.theme().muted_foreground.opacity(0.75)),
@@ -2510,7 +2676,7 @@ impl Desktop {
                         .border_l_1()
                         .border_color(cx.theme().border)
                         .text_color(cx.theme().muted_foreground)
-                        .child(markdown(body_id, &body_text)),
+                        .child(markdown(body_id, reasoning.trim())),
                 )
             })
     }
@@ -2940,6 +3106,11 @@ impl Desktop {
         .detach();
     }
 
+    fn agent_attachments_blocked(&self) -> bool {
+        matches!(self.page, Page::Agent(_)) && (self.agent_question().is_some()
+            || entries(&self.panel["runs"]).iter().any(session::interrupted_run))
+    }
+
     pub(crate) fn attach_agent_paths(
         &mut self,
         paths: impl IntoIterator<Item = std::path::PathBuf>,
@@ -2948,10 +3119,8 @@ impl Desktop {
         if self.busy {
             return;
         }
-        if matches!(self.page, Page::Agent(_))
-            && entries(&self.panel["runs"]).iter().any(session::occupied_run)
-        {
-            self.notice = "Wait for the current run to finish before attaching images or audio.".into();
+        if self.agent_attachments_blocked() {
+            self.notice = "Answer the question or finish the interrupted run before attaching files.".into();
             cx.notify();
             return;
         }
@@ -3028,14 +3197,13 @@ impl Desktop {
         if self.busy {
             return false;
         }
-        if matches!(self.page, Page::Agent(_))
-            && entries(&self.panel["runs"]).iter().any(session::occupied_run)
+        if self.agent_attachments_blocked()
             && item
                 .entries()
                 .iter()
                 .any(|entry| matches!(entry, ClipboardEntry::Image(_) | ClipboardEntry::ExternalPaths(_)))
         {
-            self.notice = "Wait for the current run to finish before attaching images.".into();
+            self.notice = "Answer the question or finish the interrupted run before attaching files.".into();
             cx.notify();
             return true;
         }
@@ -3260,12 +3428,8 @@ impl Desktop {
             .gap_2()
             .child(
                 icon_button("attach-agent-images", Glyph::Paperclip, "Attach images or WAV")
-                    .disabled(self.busy || active.is_some())
-                    .tooltip(if active.is_some() {
-                        "Wait for the current run to finish before attaching images."
-                    } else {
-                        "Attach up to 8 images, or a WAV file to transcribe"
-                    })
+                    .disabled(self.busy || self.agent_question().is_some() || active.is_some_and(session::interrupted_run))
+                    .tooltip("Attach up to 8 images, or a WAV file to transcribe")
                     .on_click(cx.listener(|v, _, window, cx| v.pick_agent_files(window, cx))),
             )
             .child(self.agent_tools_button(cx))
@@ -3354,6 +3518,11 @@ impl Desktop {
 
     pub(crate) fn submit_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let task = self.fields.agent.read(cx).value().trim().to_owned();
+        if !agent_input_fits(&task, &self.agent_images) {
+            self.notice = "This message exceeds 20 MB. Shorten it or send fewer images.".into();
+            cx.notify();
+            return;
+        }
         let images: Vec<String> = self
             .agent_images
             .iter()
@@ -3375,12 +3544,12 @@ impl Desktop {
         }
         self.status.clear();
         let mut settings = self.fields.agent_settings.clone();
-        settings.computer_use_enabled = self
-            .computer
-            .agent_config
-            .explicit_enabled(settings.heavy);
-        if settings.computer_use_targets.is_none() {
-            settings.computer_use_targets = Some(self.computer.agent_config.ordered_targets());
+        let config = &self.computer.agent_config;
+        if settings.permission_mode != "sandbox-only" && self.panel["can_use_computer"] != false {
+            settings.computer_use_enabled = config.explicit_enabled(settings.heavy);
+        }
+        if settings.computer_use_targets.is_none() && config.targets_explicit {
+            settings.computer_use_targets = Some(config.ordered_targets());
         }
         self.submit_agent_job(A::CreateAgent(
             self.model.clone(),
@@ -3458,18 +3627,22 @@ impl Desktop {
                 .child(row().flex_1().min_w_0().gap(px(space::SM)).flex_wrap().child(control))
         };
         use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+        let shared = self.panel["workspaces"].as_array();
+        let allowed: HashSet<_> = shared.into_iter().flatten().filter_map(Value::as_str).collect();
         let mut seen = HashSet::new();
         let folders: Vec<_> = self.agent_sessions.iter()
             .filter(|session| session["runtime_metadata"]["kind"] != "subagent")
             .filter_map(crate::panels::agent_folder)
+            .filter(|path| shared.is_none() || allowed.contains(path))
+            .chain(shared.into_iter().flatten().filter_map(Value::as_str))
             .filter(|path| seen.insert(*path))
             .map(str::to_owned)
             .collect();
         let has_folders = !folders.is_empty();
         let selected = self.fields.folder.read(cx).value().to_string();
         let weak = cx.weak_entity();
-        let recent = control("recent-agent-folders", "Recent ▾", false, cx)
-            .tooltip("Choose a folder from an agent session")
+        let recent = control("recent-agent-folders", if shared.is_some() { "Folders ▾" } else { "Recent ▾" }, false, cx)
+            .tooltip("Choose a project folder on the selected host")
             .dropdown_menu(move |mut menu, _, _| {
                 for path in &folders {
                     let weak = weak.clone();
@@ -3563,6 +3736,10 @@ impl Desktop {
                     .when(local_host, |r| r.child(browse))
                     .into_any_element(),
             ))
+            .when_some(self.panel["workspace_error"].as_str(), |d, error| d.child(notice(error, cx)))
+            .when(shared.is_some() && !has_folders, |d| d.child(caption(
+                "No folders are available yet. The host owner can share a folder with a member in Manage → Users & Devices, or open it in Agent for their own account.", cx,
+            )))
             .child(option_row("Checkout", tree.into_any_element()))
             .child(option_row("Runtime", mode.into_any_element()))
             .child(option_row(
@@ -3896,6 +4073,40 @@ mod tests {
             assert!(placed.insert(index));
         }
         assert!(Executions::new(&outputs).next(Some("call_1"), &placed).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn photo_only_messages_and_live_replacements_have_distinct_layouts() {
+        let key = |row: Value, url: &str| message_signature(&row, "", &[json!(url)]);
+        assert_ne!(key(json!({}), "first"), key(json!({}), "second"));
+        assert_ne!(key(json!({"id":"a"}), "first"), key(json!({"id":"b"}), "first"));
+        assert_ne!(key(json!({"id":"a"}), "first"), key(json!({}), "first"));
+        for value in [json!({"url":"first"}), json!({"image_url":{"url":"first"}})] {
+            assert_eq!(message_signature(&Value::Null, "", &[value]), key(json!({}), "first"));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn agent_photos_are_reused_bounded_and_scoped_to_the_current_transcript() {
+        use base64::Engine as _;
+        let mut window = TranscriptWindow::default();
+        window.update("first", 1, true);
+        let url = "data:image/png;base64,YWJj";
+        let original = window.photos.get_mut().get((0, 0), url).unwrap();
+        window.update("first", 2, true);
+        assert!(std::sync::Arc::ptr_eq(&original, &window.photos.get_mut().get((0, 0), url).unwrap()));
+        for n in 0..=2 * AGENT_IMAGE_LIMIT {
+            let data = base64::engine::general_purpose::STANDARD.encode([n as u8; 4]);
+            window.photos.get_mut().get((1, n), &format!("data:image/png;base64,{data}")).unwrap();
+        }
+        assert_eq!(window.photos.get_mut().images.len(), 2 * AGENT_IMAGE_LIMIT);
+        assert_eq!(window.photos.get_mut().bytes, 8 * AGENT_IMAGE_LIMIT);
+        assert!(window.photos.get_mut().get((2, 0), "https://host/image.png").is_none());
+        window.update("second", 2, true);
+        assert_eq!(window.photos.get_mut().bytes, 0);
+        assert!(!std::sync::Arc::ptr_eq(&original, &window.photos.get_mut().get((0, 0), url).unwrap()));
+        window.update("second", 1, true);
+        assert!(window.photos.get_mut().images.is_empty());
     }
 
     #[::core::prelude::v1::test]

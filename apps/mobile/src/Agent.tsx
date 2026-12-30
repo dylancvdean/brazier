@@ -1,19 +1,24 @@
 import { turnReasoning } from './turnReasoning.ts';
-import { Ban, Bot, Check, ChevronLeft, ChevronRight, Clock, Folder, GitFork, LockKeyhole, Menu, Play, Redo2, RotateCw, ScanSearch, ShieldCheck, ShieldQuestion, SquarePen, Trash2, TriangleAlert, Undo2, Users, Wrench, X } from 'lucide-react-native';
+import { Ban, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, Clock, Ellipsis, Folder, GitFork, Images, LockKeyhole, Menu, Monitor, Play, Redo2, RotateCw, ScanSearch, ShieldCheck, ShieldQuestion, SquarePen, TriangleAlert, Undo2, Users, Wrench, X } from 'lucide-react-native';
 import { VoiceButton, type VoiceHost } from './Voice.tsx';
 import { fetch } from 'expo/fetch';
 import { allowCompletionNotice, cancelCompletionNotice, noticeWhenDone } from './backgroundWait.ts';
-import { createBottomFollower } from './bottomFollower.ts';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, AppState, FlatList, Keyboard, Platform, Pressable, ScrollView, Text, View,
+  ActivityIndicator, Alert, AppState, FlatList, Image, Keyboard, Platform, Pressable, ScrollView, Text, View, useWindowDimensions,
 } from 'react-native';
+import { pickLibraryMedia } from './photos.ts';
+import { photoProblem } from './media.ts';
+import { LiveView } from './LiveView.tsx';
+import { TaskMenu } from './TaskMenu.tsx';
+import { WorktreePanel } from './WorktreePanel.tsx';
+import { screenLink, screenNames, supportedScreens, type ScreenLink } from './agent/computer.ts';
 import { AgentController } from './agent/controller.ts';
-import { agentApi } from './agent/rest.ts';
+import { agentApi, type WorktreeReview } from './agent/rest.ts';
 import {
-  createTaskDrafts, queuedTask, stillQueued, type QueuedTask, agentErrorText, applyEvent, argsPreview, followupState, emptyView, locationLine, PERMISSION_LABELS, permissionModesFor,
-  CONTINUE_PROMPT, assistantText, filterTasks, runIsActive, runWasInterrupted, selectableTools, subagentName, summaryLine, taskFolder, unsentPrompt, transcriptRows, viewFromDetail,
-  type AgentApproval, type AgentCapabilities, type AgentPermissionMode, type AgentSessionSummary, type AgentTool,
+  createTaskDrafts, isTaskImage, maxTaskImages, taskImageProblem, queuedTask, stillQueued, type QueuedTask, agentErrorText, applyEvent, argsPreview, followupState, emptyView, approvalFacts, PERMISSION_LABELS, permissionModesFor,
+  CONTINUE_PROMPT, assistantText, isContextSummary, filterTasks, runIsActive, runWasInterrupted, defaultTools, editTools, selectableTools, subagentName, summaryLine, taskFolder, unsentPrompt, transcriptRows, viewFromDetail,
+  type AgentApproval, type AgentRunSummary, type AgentCapabilities, type AgentPermissionMode, type AgentSessionSummary, type AgentTool,
   type Delegation, type AgentSessionDetail, type AgentView, type TimelineEntry,
 } from './agent/state.ts';
 import { daemonClient, DaemonError, UnreachableError, type Credential, type Model } from './api.ts';
@@ -25,10 +30,11 @@ import { friendlyName } from './modelNames.ts';
 import { SettingSwitch } from './SettingsUI.tsx';
 import type { ItemRequest } from './navigation.ts';
 import { DrawerSearch, WorkspaceDrawer, type Navigation } from './WorkspaceDrawer.tsx';
-import { Glyph, Action, Badge, barTextScale, Busy, Composer, dragDismiss, EmptyState, ErrorText, errorText, Group, Header, IconButton, JumpToLatest, Reasoning, Row, Segmented, SendButton, StopButton, ToolBar, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
+import { Glyph, Action, Badge, barTextScale, Busy, Composer, dragDismiss, EmptyState, ErrorText, errorText, Group, Header, IconButton, JumpToLatest, Transcript, useTranscriptScroll, useTranscriptDetails, Reasoning, Row, Segmented, SendButton, StopButton, ToolBar, KeyboardScreen, Queued, Sheet, TextInput, useStyles } from './ui.tsx';
 import { runStatusLabel } from './errors.ts';
 
-type Draft = { runtime?: 'light' | 'heavy' | 'simple' | 'powerful'; model: string; workspace: string; mode: AgentPermissionMode; tools: string[] | null };
+type Draft = { runtime?: 'light' | 'heavy' | 'simple' | 'powerful'; model: string; workspace: string; mode: AgentPermissionMode;
+  tools: string[] | null; targets?: string[]; worktree?: boolean };
 
 const folderName = (path: string) => path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path;
 
@@ -44,7 +50,7 @@ export function AgentUnavailable({ hostName, userName, onRetry, onBack }: {
       Agent tasks read and change files and run commands on the host, so its owner decides who may run them.
       Chat and generation still work.</Text>
     <Text style={styles.body}>
-      Ask the owner of {hostName} to allow Agent for {userName} in Manage → Connections on the host.
+      Ask the owner of {hostName} to enable Agent access for {userName} in Manage → Users &amp; Devices.
       If this device was paired without Agent, it also needs a new invite with “Agent” turned on.</Text>
     {onRetry ? <Action label="Check again" quiet onPress={onRetry} /> : null}
     <Action label="Back to chat" onPress={onBack} />
@@ -55,7 +61,7 @@ export function AgentUnavailable({ hostName, userName, onRetry, onBack }: {
       Agent tasks read and change files and run commands on the host, so the host has to allow them for each device.
       This device was paired without that permission.</Text>
     <Text style={styles.body}>
-      On the host, open Manage → Connections, create a new invite with “Agent” turned on, and pair this device again.</Text>
+      On the host, open Manage → Connections → Invite Devices, create a new invite with “Agent” turned on, and pair this device again.</Text>
     <Action label="Back to chat" onPress={onBack} />
   </View>;
 }
@@ -63,7 +69,7 @@ export function AgentUnavailable({ hostName, userName, onRetry, onBack }: {
 function ToolRow({ entry }: { entry: TimelineEntry }) {
   const styles = useStyles();
   const palette = useTheme();
-  const [open, setOpen] = useState(false);
+  const [open, toggle] = useTranscriptDetails();
   const bad = entry.status === 'failed' || entry.status === 'denied';
   const StatusIcon = { running: Clock, reviewing: ScanSearch, 'awaiting-approval': ShieldQuestion, completed: Check, failed: X, denied: Ban }[entry.status];
   const state = {
@@ -71,7 +77,7 @@ function ToolRow({ entry }: { entry: TimelineEntry }) {
     denied: 'denied',
   }[entry.status];
   return <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} accessibilityLabel={`${entry.tool} ${state}`} style={styles.card}
-    onPress={() => setOpen(!open)}>
+    onPress={toggle}>
     <View style={[styles.row, { flexWrap: 'nowrap' }]}>
       <Glyph icon={StatusIcon} size={16} color={bad ? palette.danger : entry.status === 'completed' ? palette.success : palette.accent} />
       <Text numberOfLines={open ? 6 : 1} style={[styles.mono, styles.flex]}>
@@ -92,8 +98,71 @@ function ToolRow({ entry }: { entry: TimelineEntry }) {
   </Pressable>;
 }
 
+/** Render only data images from the transcript. Never make an external request for a task attachment. */
+function TaskImages({ images, remove }: { images: string[]; remove?: (index: number) => void }) {
+  const styles = useStyles();
+  const [preview, setPreview] = useState<string | null>(null);
+  return <ScrollView horizontal keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 8, paddingVertical: 4 }}>
+    {images.map((uri, index) => isTaskImage(uri) ?
+      <View key={index} style={{ padding: 3 }}>
+        <Pressable accessibilityRole="button" accessibilityLabel={'View image ' + (index + 1)} onPress={() => setPreview(uri)}>
+          <Image source={{ uri }} style={{ width: remove ? 64 : 108, height: remove ? 64 : 108, borderRadius: 12 }} />
+        </Pressable>
+        {remove ? <View style={{ position: 'absolute', right: 0, top: 0 }}>
+          <IconButton filled size={15} icon={X} label={'Remove image ' + (index + 1)} onPress={() => remove(index)} />
+        </View> : null}
+      </View> : null)}
+    {preview ? <Sheet title="Task image" visible onClose={() => setPreview(null)}>
+      <View style={styles.sheetBody}><Image source={{ uri: preview }} resizeMode="contain" style={{ width: '100%', height: 360 }} /></View>
+    </Sheet> : null}
+  </ScrollView>;
+}
+
+function RunReport({ summary }: { summary: AgentRunSummary }) {
+  const styles = useStyles();
+  const palette = useTheme();
+  const [open, toggle] = useTranscriptDetails();
+  const title = summaryLine(summary);
+  if (!title) return null;
+  const details: [string, string[]][] = [
+    ['Files changed', summary.filesChanged], ['Commands', summary.commandsRun],
+    ['Host actions', summary.hostActions], ['Approvals', summary.approvals ?? []], ['Failures', summary.failures],
+  ];
+  const approved = summary.approvalsAutoApproved ?? 0;
+  if (approved) details.push(['Automatically approved', [String(approved)]]);
+  if (!details.some(([, items]) => items.length)) return <Text style={styles.listMeta}>{title}</Text>;
+  return <View style={{ gap: 8 }}>
+    <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }}
+      onPress={toggle} style={[styles.inline, { minHeight: 40 }]}>
+      <Glyph icon={summary.failures.length ? TriangleAlert : Check} size={16}
+        color={summary.failures.length ? palette.danger : palette.success} />
+      <Text style={[styles.listMeta, styles.flex]}>{title}</Text>
+      <Glyph icon={open ? ChevronDown : ChevronRight} size={16} />
+    </Pressable>
+    {open && details.map(([heading, items]) => items.length ? <View key={heading} style={{ gap: 4 }}>
+      <Text style={styles.label}>{heading}</Text>
+      <Text selectable style={[styles.mono, styles.code]}>{items.join('\n')}</Text>
+    </View> : null)}
+  </View>;
+}
+
+function ContextSummary({ text }: { text: string }) {
+  const styles = useStyles();
+  const [shown, toggle] = useTranscriptDetails();
+  return <View style={{ gap: 6 }}>
+    <Pressable accessibilityRole="button" accessibilityState={{ expanded: shown }} hitSlop={6}
+      style={styles.inline} onPress={toggle}>
+      <Text style={styles.listMeta}>Context compacted</Text>
+      <Glyph icon={shown ? ChevronDown : ChevronRight} size={16} />
+    </Pressable>
+    {shown ? <Text selectable style={styles.listMeta}>{text}</Text> : null}
+  </View>;
+}
+
 /** Draft edits and streamed tokens leave the saved transcript untouched. */
-const TaskTranscript = memo(function TaskTranscript({ rows }: { rows: ReturnType<typeof transcriptRows> }) {
+const TaskTranscript = memo(function TaskTranscript({ rows, openLive }: {
+  rows: ReturnType<typeof transcriptRows>; openLive: (link?: ScreenLink) => void;
+}) {
   const styles = useStyles();
   const thoughts = turnReasoning(rows, row => row.kind === 'message' ? {
     key: row.key, role: row.message.role,
@@ -101,12 +170,17 @@ const TaskTranscript = memo(function TaskTranscript({ rows }: { rows: ReturnType
   } : undefined);
   const groups = new Map<string, TimelineEntry[]>();
   let group: TimelineEntry[] | undefined;
+  let screen: { group: TimelineEntry[]; link: ScreenLink } | undefined;
   for (const row of rows) {
     if (row.kind === 'message') {
-      if (row.message.role === 'user') group = undefined;
+      group = undefined;
     } else {
       if (!group) groups.set(row.key, group = []);
       group.push(row.entry);
+      if (row.entry.tool === 'computer_use' && row.entry.status === 'completed') {
+        const link = screenLink(row.entry.args);
+        screen = link ? { group, link } : undefined;
+      }
     }
   }
   return <>{rows.map((row) => {
@@ -114,16 +188,26 @@ const TaskTranscript = memo(function TaskTranscript({ rows }: { rows: ReturnType
       const group = groups.get(row.key);
       if (!group) return null;
       const latest = group.at(-1)!;
-      return <ToolBar key={row.key} failed={latest.status === 'failed' || latest.status === 'denied'}
-        label={latest.status === 'completed' ? latest.tool : `${latest.tool}  ·  ${latest.status.replace('-', ' ')}`} count={group.length}>
+      const name = latest.tool === 'computer_use' ? 'Computer Use' : latest.tool;
+      const link = screen?.group === group ? screen.link : null;
+      return <ToolBar key={row.key} failed={group.some(e => e.status === 'failed' || e.status === 'denied')}
+        shortcut={link ? <Action small quiet icon={Monitor} label="Live View" onPress={() => openLive(link)} /> : null}
+        label={latest.status === 'completed' ? name : `${name}  ·  ${latest.status.replace('-', ' ')}`} count={group.length}>
         {group.map((entry, idx) => <ToolRow key={`${row.key}-${idx}-${entry.toolCallId}`} entry={entry} />)}
       </ToolBar>;
     }
     const message = row.message;
     if (message.role === 'user') {
-      return <View key={row.key} style={styles.userBubble}><Text selectable style={styles.body}>{message.text}</Text></View>;
+      return <View key={row.key} style={styles.userBubble}>
+        {Array.isArray(message.images) && message.images.length ? <TaskImages images={message.images} /> : null}
+        {message.text ? <Text selectable style={styles.body}>{message.text}</Text> : null}
+      </View>;
     }
-    if (message.role === 'system') return <Text key={row.key} style={styles.listMeta}>{message.text}</Text>;
+    if (message.role === 'system') {
+      return isContextSummary(message)
+        ? <ContextSummary key={row.key} text={message.text} />
+        : <Text key={row.key} style={styles.listMeta}>{message.text}</Text>;
+    }
     if (message.role !== 'assistant') return null;
     const reasoning = thoughts.get(row.key);
     const text = assistantText(message.text);
@@ -143,16 +227,15 @@ function ApprovalCard({ approval, busy, reviewNote, onDecide }: {
   const styles = useStyles();
   const palette = useTheme();
   const elevation = approval.elevation;
-  const host = approval.environment === 'host' || !!elevation.requested_host_execution;
-  const paths = elevation.requested_filesystem_paths ?? [];
-  const facts: [string, string, boolean][] = [
-    ['Tool', `${approval.tool} · ${approval.risk}`, false],
-    ['Environment', host ? 'Host — no sandbox, full user privileges' : `Sandbox · ${approval.sandbox.backend}`, host],
-    ['Runs on', locationLine(approval.execution_location), false],
-    ['Filesystem', paths.length ? paths.map((entry) => `${entry.path}${entry.write ? ' (write)' : ' (read)'}`).join(', ')
-      : 'Inside the workspace only', paths.length > 0],
-    ['Network', elevation.requested_network_access ? 'Outbound access requested' : 'Blocked', !!elevation.requested_network_access],
-  ];
+  const { host, facts } = approvalFacts(approval);
+  const allowSession = () => {
+    const allow = () => onDecide(approval, 'approve', 'session');
+    if (approval.tool !== 'computer_use') return allow();
+    Alert.alert('Allow Computer Use for this task?',
+      'The agent can control enabled screens and send screenshots to the model without asking again for this task.', [
+        { text: 'Cancel', style: 'cancel' }, { text: 'Allow for this task', onPress: allow },
+      ]);
+  };
   // The command has its own block below, so the title does not spell it out as well.
   const command = elevation.proposed_command;
   const title = command ? approval.summary.replace('`' + command + '`', () => 'this command') : approval.summary;
@@ -172,7 +255,7 @@ function ApprovalCard({ approval, busy, reviewNote, onDecide }: {
         <Text selectable style={[styles.listMeta, styles.flex, { color: warn ? palette.danger : palette.soft }]}>{value}</Text>
       </View>)}
     </View>
-    {!approval.sandbox.isolated ? <Text style={[styles.listMeta, { color: palette.danger }]}>{approval.sandbox.detail}</Text> : null}
+    {!host && !approval.sandbox.isolated ? <Text style={[styles.listMeta, { color: palette.danger }]}>{approval.sandbox.detail}</Text> : null}
     {reviewNote ? <View style={styles.inline}>
       <ActivityIndicator size="small" color={palette.accent} />
       <Text style={[styles.listMeta, styles.flex]}>{reviewNote}</Text>
@@ -183,7 +266,7 @@ function ApprovalCard({ approval, busy, reviewNote, onDecide }: {
         <View style={styles.flex}><Action label="Allow once" disabled={busy} onPress={() => onDecide(approval, 'approve', 'once')} /></View>
       </View>
       {approval.allow_session_scope
-        ? <Action label="Allow for this session" quiet disabled={busy} onPress={() => onDecide(approval, 'approve', 'session')} /> : null}
+        ? <Action label="Allow for this session" quiet disabled={busy} onPress={allowSession} /> : null}
     </View>
   </View>;
 }
@@ -334,7 +417,8 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
 }) {
   const styles = useStyles();
   const palette = useTheme();
-  const api = useMemo(() => agentApi(fetch, credential), [credential]);
+  const api = useMemo(() => agentApi(fetch, credential),
+    [credential.origin, credential.apiKey, credential.instanceId, credential.certificateSha256]);
   const host = useMemo(() => daemonClient(fetch, credential), [credential]);
   const modelRequest = useRef(0);
   const [readingModels, setReadingModels] = useState(false);
@@ -349,9 +433,19 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
   const [catalog, setCatalog] = useState<AgentTool[]>([]);
   const [capabilities, setCapabilities] = useState<AgentCapabilities | null>(null);
   const [sheet, setSheet] = useState<'models' | 'workspace' | 'mode' | 'tools' | null>(null);
+  const [reloadTools, setReloadTools] = useState(0);
+  const [readingTools, setReadingTools] = useState(false);
+  const [toolsError, setToolsError] = useState('');
+  const [live, setLive] = useState<{ link?: ScreenLink } | null>(null);
+  const openLive = useCallback((link?: ScreenLink) => {
+    Keyboard.dismiss();
+    setLive({ link });
+  }, []);
+  const [isolateFolder, setIsolateFolder] = useState(false);
   const [showTeam, setShowTeam] = useState(false);
   const [selectedChildId, setSelectedChildId] = useState<string | null>(null);
   const [showDrawer, setShowDrawer] = useState(false);
+  const [menu, setMenu] = useState<AgentSessionSummary | null>(null);
   const [taskQuery, setTaskQuery] = useState('');
   const taskList = useRef<FlatList<AgentSessionSummary>>(null);
   useEffect(() => {
@@ -367,6 +461,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     setListLoading(false);
   }
   function closeDrawer() {
+    setMenu(null);
     cancelDrawerRead();
     setShowDrawer(false);
     setTaskQuery('');
@@ -375,14 +470,22 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     if (!visible && showDrawer) closeDrawer();
   }, [visible, showDrawer]);
   const [text, setText] = useState('');
+  const [images, setImages] = useState<string[]>([]);
+  const attached = useRef(images);
+  attached.current = images;
+  const [attaching, setAttaching] = useState(false);
   const typed = useRef(text);
   typed.current = text;
   const [taskDrafts] = useState(createTaskDrafts);
   const [folder, setFolder] = useState('');
+  const [toolsWidth, setToolsWidth] = useState(0);
+  const { fontScale } = useWindowDimensions();
+  const [sharedFolders, setSharedFolders] = useState<string[] | null>(null);
+  const [folderError, setFolderError] = useState('');
+  const [reloadFolders, setReloadFolders] = useState(0);
   const [busy, setBusy] = useState('Refreshing…');
   const [error, setError] = useState('');
   const [deciding, setDeciding] = useState(false);
-  const [atBottom, setAtBottom] = useState(true);
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
   const activeTitleRef = useRef('');
@@ -400,12 +503,9 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
       if (watchedJob.current) cancelCompletionNotice(watchedJob.current);
     };
   }, []);
-  const scroll = useRef<ScrollView>(null);
-  const follower = useRef(createBottomFollower()).current;
-  const followBottom = () => {
-    follower.follow();
-    setAtBottom(true);
-  };
+  const requestTop = useRef(0);
+  const transcript = useTranscriptScroll();
+  const { atBottom, followBottom, jump } = transcript;
   const controller = useMemo(() => new AgentController(fetch, credential, (sessionId, event) => {
     if (sessionId === activeId.current) setView((current) => applyEvent(current, event));
   }), [credential]);
@@ -480,8 +580,12 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
         }
         const terminal = followupState(record.status, !!watchRef.current?.stopping, queue.current.length, record.error);
         if (!terminal.proceed) unsend();
-        setView(current => ({ ...viewFromDetail(detail), delegations: detail.delegations ?? current.delegations, summary: current.summary,
-          error: terminal.error }));
+        setView(current => ({
+          ...viewFromDetail(detail),
+          delegations: detail.delegations ?? current.delegations,
+          summary: detail.lastRunSummary === undefined ? current.summary : detail.lastRunSummary,
+          error: terminal.error,
+        }));
         if (!visibleRef.current && record.status !== 'cancelled') {
           onBackgroundCompleteRef.current?.({
             title: record.status === 'failed' ? 'Agent task failed' : 'Agent task finished',
@@ -591,7 +695,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
         setView(current => ({
           ...viewFromDetail(detail),
           delegations: detail.delegations ?? current.delegations,
-          summary: current.summary,
+          summary: detail.lastRunSummary === undefined ? current.summary : detail.lastRunSummary,
           error: terminal.error,
         }));
       } else {
@@ -639,16 +743,59 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
 
   const model = active?.model ?? draft.model;
   const worktree = active?.runtime_metadata?.worktree;
+  const listingFolders = capabilities?.workspace_listing === true;
+  useEffect(() => {
+    if (!visible || sheet !== 'workspace' || worktree || !listingFolders) return;
+    const reader = new AbortController();
+    setSharedFolders(null);
+    setFolderError('');
+    void api.workspaces(reader.signal).then(paths => {
+      if (!reader.signal.aborted) setSharedFolders(paths);
+    }, cause => {
+      if (reader.signal.aborted) return;
+      if (refused(cause)) onUnauthorized(cause);
+      setFolderError(errorText(cause));
+    });
+    return () => reader.abort();
+  }, [api, visible, sheet, worktree, listingFolders, reloadFolders]);
+  // A host owner can enable or withdraw paired Computer Use while this task stays open.
+  // Refresh the tool list independently of the draft, transcript and model selection.
+  useEffect(() => {
+    if (!visible || sheet !== 'tools') return;
+    const reader = new AbortController();
+    setReadingTools(true);
+    setToolsError('');
+    void Promise.all([api.tools(reader.signal), api.capabilities(reader.signal)]).then(([tools, limits]) => {
+      if (reader.signal.aborted) return;
+      setCatalog(tools);
+      setCapabilities(limits);
+    }, cause => {
+      if (reader.signal.aborted) return;
+      if (refused(cause)) onUnauthorized(cause);
+      setToolsError(errorText(cause));
+    }).finally(() => {
+      if (!reader.signal.aborted) setReadingTools(false);
+    });
+    return () => reader.abort();
+  }, [api, visible, sheet, reloadTools]);
   const workspace = active ? active.workspace_path ?? '' : draft.workspace;
   const mode = active?.permission_mode ?? draft.mode;
   const runtime = active?.runtime_id ?? draft.runtime ?? capabilities?.default_runtime_id;
-  const offered = useMemo(() => selectableTools(catalog, active?.enabled_tools, runtime), [catalog, active?.enabled_tools, runtime]);
-  const enabled = active ? active.enabled_tools ?? null : draft.tools;
-  const isOn = (name: string) => enabled ? enabled.includes(name) : true;
+  const offered = useMemo(() => selectableTools(catalog, active?.enabled_tools, runtime, capabilities),
+    [catalog, active?.enabled_tools, runtime, capabilities]);
+  const defaults = useMemo(() => defaultTools(catalog, runtime, capabilities, mode), [catalog, runtime, capabilities, mode]);
+  const enabled = (active ? active.enabled_tools : draft.tools) ?? defaults;
+  const supported = capabilities?.computer_use_supported_targets;
+  const screenTargets = supportedScreens(supported);
+  const targets = ((active ? active.runtime_metadata?.computer_use_targets : draft.targets)
+    ?? capabilities?.computer_use_targets ?? screenTargets).filter(name => !supported || supported.includes(name));
+  const sandboxOnly = mode === 'sandbox-only';
+  const editableTools = sandboxOnly ? offered.filter(tool => tool.name !== 'computer_use') : offered;
+  const isOn = (name: string) => enabled.includes(name) && !(sandboxOnly && name === 'computer_use');
   const enabledCount = offered.filter((tool) => isOn(tool.name)).length;
   const locked = view.running || !!watch || !!busy;
   // Host-owned runs outlive this screen, so switching tasks or starting a new task stays unlocked.
-  const navLocked = !!busy || deciding || (view.running && !watch);
+  const navLocked = !!busy || attaching || deciding || (view.running && !watch);
   // Tasks sent while the agent is working; they run in order once it is done.
   const [queued, setQueued] = useState<QueuedTask[]>([]);
   const queue = useRef<QueuedTask[]>([]);
@@ -664,18 +811,21 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     if (active && watch && task) void api.unsteer(active.id, watch.run, task.id).catch(() => undefined);
   };
   /** Puts `first` and everything queued back in the composer, ahead of what is typed there. */
-  const unsend = (first: string[] = []) => {
+  const unsend = (first: string[] = [], firstImages: string[] = []) => {
     const unsent = [...first, ...queue.current.map(task => task.text)];
+    const pictures = [...firstImages, ...queue.current.flatMap(task => task.images ?? [])];
+    if (pictures.length) setImages(current => [...pictures, ...current]);
     setQueue([]);
     if (unsent.length) setText((current) => [...unsent, current].filter(Boolean).join('\n\n'));
   };
 
   /** Switch only after loading succeeds. A newly created session keeps its own live input. */
   function switchInput(next: AgentSessionDetail | null, run?: string, deleted = false) {
-    if (!deleted) taskDrafts.save(activeId.current, typed.current, queue.current, watchRef.current?.run);
+    if (!deleted) taskDrafts.save(activeId.current, typed.current, queue.current, watchRef.current?.run, attached.current);
     const saved = taskDrafts.take(next?.session.id ?? null, next?.messages.map(record => record.payload), run);
     setQueue(saved.queued);
     setText(saved.text);
+    setImages(saved.images ?? []);
   }
 
   /** Reconcile a start with fresh host data. Never submit work from a status check. */
@@ -686,6 +836,8 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     if (!checked) return false;
     cutShort.current.delete(id);
     if (!checked.accepted) {
+      const pictures = checked.images;
+      if (pictures?.length) setImages(current => [...pictures, ...current]);
       setText(current => [checked.text, current].filter(Boolean).join('\n\n'));
       setError('The host has no record of that task. Your message is back in the draft.');
     } else {
@@ -742,7 +894,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     setDraft((current) => ({
       ...current, model: current.model || [chatModel, loaded, stored[0]?.model].find(
         candidate => available.some(({ id }) => id === candidate)) || '',
-      workspace: current.workspace || (stored[0]?.runtime_metadata?.worktree ? '' : stored[0]?.workspace_path || ''),
+      workspace: current.workspace || (limits.workspace_listing || stored[0]?.runtime_metadata?.worktree ? '' : stored[0]?.workspace_path || ''),
     }));
   });
 
@@ -791,6 +943,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
   }, [requestedSession, navLocked]);
 
   function newTask() {
+    setLive(null);
     switchInput(null);
     cancelResync();
     setWatch(null);
@@ -803,6 +956,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
   }
 
   async function openSession(id: string) {
+    setLive(null);
     cancelResync();
     closeDrawer();
     setShowTeam(false);
@@ -836,6 +990,35 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     });
   }
 
+  async function compactTask() {
+    if (!active || locked || runningElsewhere || needsCheck) return;
+    const { id } = active;
+    cancelResync();
+    await attempt('Compacting context…', async () => {
+      const run = await api.compact(id);
+      if (mounted.current && activeId.current === id) followRun(id, run.id);
+    });
+  }
+
+  async function applyWorktree(revision: WorktreeReview['revision']) {
+    if (!active || !mounted.current || active.id !== activeId.current || settled) return;
+    cancelResync();
+    const id = active.id;
+    setBusy('Applying changes…');
+    setError('');
+    try {
+      const applied = await api.applyWorktree(id, revision);
+      if (!mounted.current || activeId.current !== id) return;
+      replace(applied.session);
+      setSheet(null);
+      const count = applied.changed_paths.length;
+      Alert.alert(applied.already_up_to_date ? 'Already up to date' : 'Changes applied',
+        count + (count === 1 ? ' file in ' : ' files in ') + revision.worktree.source_path + ' on ' + hostName);
+    } finally {
+      if (mounted.current) setBusy('');
+    }
+  }
+
   async function forkTask() {
     if (!active) return;
     const { id } = active;
@@ -858,26 +1041,28 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     });
   }
 
-  function removeSession(session: AgentSessionSummary) {
-    Alert.alert('Delete this task?', `“${session.title}” and its history are removed from ${hostName}.`, [
-      { text: 'Cancel', style: 'cancel' },
-      { text: 'Delete', style: 'destructive', onPress: () => void attempt('Deleting…', async () => {
-        if (controller.isRunning(session.id)) await controller.close(session.id).catch(() => undefined);
-        await api.deleteSession(session.id);
-        // A pending drawer read or foreground sync may still contain this task.
-        cancelDrawerRead();
-        listRevision.current++;
-        taskDrafts.remove(session.id);
-        setSessions((current) => current.filter((entry) => entry.id !== session.id));
-        if (activeId.current === session.id) {
-          switchInput(null, undefined, true);
-          cancelResync();
-          setWatch(null);
-          select(null);
-          setView(emptyView);
-        }
-      }) },
-    ]);
+  function changedTask(id: string, title: string | null) {
+    // A pending drawer or foreground read may still contain the old task.
+    cancelDrawerRead();
+    listRevision.current++;
+    setMenu(null);
+    if (title !== null) {
+      setSessions(current => current.map(entry => entry.id === id ? { ...entry, title } : entry));
+      if (activeId.current === id) {
+        if (!view.running) cancelResync();
+        setActive(current => current?.id === id ? { ...current, title } : current);
+      }
+      return;
+    }
+    taskDrafts.remove(id);
+    setSessions(current => current.filter(entry => entry.id !== id));
+    if (activeId.current === id) {
+      switchInput(null, undefined, true);
+      cancelResync();
+      setWatch(null);
+      select(null);
+      setView(emptyView);
+    }
   }
 
   async function patchActiveSession(
@@ -916,7 +1101,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     const wanted = path.trim();
     if (busy || worktree) return;
     if (!active) {
-      setDraft((current) => ({ ...current, workspace: wanted }));
+      setDraft((current) => ({ ...current, workspace: wanted, worktree: !!wanted && isolateFolder }));
       return setSheet(null);
     }
     if (!wanted) return;
@@ -933,29 +1118,78 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     await patchActiveSession('Changing tools…', { enabled_tools: names }, (sessionId) => controller.setTools(sessionId, names));
   }
   const toggleTool = (name: string) => {
-    const current = offered.filter((tool) => isOn(tool.name)).map((tool) => tool.name);
-    void setTools(current.includes(name) ? current.filter((other) => other !== name) : [...current, name]);
+    void setTools(editTools(enabled, editableTools, { toggle: name }));
+  };
+
+  const toggleTarget = (target: string) => {
+    const next = targets.includes(target) ? targets.filter(name => name !== target) : [...targets, target];
+    if (!next.length) return;
+    if (!active) return setDraft(current => ({ ...current, targets: next }));
+    void attempt('Changing screens…', async () => {
+      const updated = await api.patchSession(active.id, { computer_use_targets: next });
+      replace(updated);
+    });
   };
 
   const needsCheck = !!active && taskDrafts.needsCheck(active.id);
   const stopping = !!(watch?.stopping || starting.current?.stopping);
-  const canSubmit = !busy && !runningElsewhere && !deciding && !needsCheck && !stopping;
+  const canSubmit = !busy && !attaching && !runningElsewhere && !deciding && !needsCheck && !stopping;
+  const hasMessage = !!text.trim() || (!view.question && images.length > 0);
+  const imageInputs = models.find(entry => entry.id === model)?.capabilities?.input_modalities;
+  const textOnly = !!imageInputs?.length && !imageInputs.includes('image');
+
+  async function attachImages() {
+    if (attaching || images.length >= maxTaskImages) return;
+    if (textOnly) return setError('Choose a model with image input to attach photos.');
+    setAttaching(true);
+    setError('');
+    const id = activeId.current;
+    try {
+      const files = await pickLibraryMedia(true, maxTaskImages - images.length);
+      const urls: string[] = [];
+      try {
+        for (const file of files) {
+          const base64 = await file.read();
+          // The library can report the original HEIC format after exporting JPEG data.
+          const mimeType = base64.startsWith('/9j/') ? 'image/jpeg'
+            : base64.startsWith('iVBOR') ? 'image/png' : file.mimeType;
+          const problem = photoProblem({ base64, mimeType });
+          if (problem) throw new Error(problem);
+          urls.push('data:' + mimeType + ';base64,' + base64);
+        }
+      } finally {
+        for (const file of files) file.discard?.();
+      }
+      if (!mounted.current || activeId.current !== id || !urls.length) return;
+      const next = [...attached.current, ...urls];
+      const problem = taskImageProblem(typed.current, next);
+      if (problem) return setError(problem);
+      setImages(next);
+    } catch (cause) {
+      if (mounted.current && activeId.current === id) setError(errorText(cause));
+    } finally {
+      if (mounted.current) setAttaching(false);
+    }
+  }
+
   function submit() {
-    if (!canSubmit) return;
+    if (!canSubmit || !hasMessage) return;
     const prompt = text.trim();
-    if (!prompt) return;
     if (!model) return setError('Choose a model before starting a task.');
+    if (active && view.question) { setText(''); return void answer(prompt); }
+    const problem = images.length && (textOnly ? 'Choose a model with image input or remove the photos.' : taskImageProblem(prompt, images));
+    if (problem) return setError(problem);
     setText('');
-    if (active && view.question) return void answer(prompt);
+    setImages([]);
     if (locked) {
-      const task = queuedTask(prompt);
+      const task = queuedTask(prompt, images);
       setQueue([...queue.current, task]);
       // A refusal needs no handling: the task stays queued and is sent when the run ends.
       if (active && watch && !watch.stopping) void api.steer(active.id, watch.run, task).catch(() => undefined);
       return;
     }
     Keyboard.dismiss();
-    void send(prompt);
+    void send(prompt, undefined, images);
   }
 
   // Failures and external stops return queued work to the composer.
@@ -963,7 +1197,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     if (locked || runningElsewhere || !queued.length) return;
     if (view.error || error || needsCheck) return unsend();
     setQueue(queued.slice(1));
-    void send(queued[0].text, queued[0].id);
+    void send(queued[0].text, queued[0].id, queued[0].images);
   }, [locked, runningElsewhere, queued]);
 
   async function answer(reply: string) {
@@ -981,27 +1215,32 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     }
   }
 
-  async function send(prompt: string, runId?: string) {
+  async function send(prompt: string, runId?: string, pictures: string[] = []) {
     cancelResync();
     followBottom();
     let session = active;
     if (!session) {
       const created = await attempt('Starting task…', async () => {
         session = await api.createSession({
-          title: Array.from(prompt).slice(0, 60).join(''), workspace_path: workspace || null, model, permission_mode: mode,
+          title: Array.from(prompt).slice(0, 60).join('') || 'Image task', workspace_path: workspace || null, model, permission_mode: mode,
           ...(draft.runtime ? { runtime_id: draft.runtime } : {}),
           ...(draft.tools ? { enabled_tools: draft.tools } : {}),
+          ...(draft.targets ? { computer_use_targets: draft.targets } : {}),
+          ...(draft.worktree && workspace ? { confine_to_worktree: true } : {}),
         });
+        if (draft.worktree && !session.runtime_metadata?.worktree) {
+          throw new DaemonError('The host did not create an isolated worktree. No task was sent.');
+        }
         cancelDrawerRead();
         listRevision.current++;
         select(session);
         setSessions((current) => [session!, ...current.filter(entry => entry.id !== session!.id)]);
       });
-      if (!created || !session) return unsend([prompt]);
+      if (!created || !session) return unsend([prompt], pictures);
     }
     const id = session.id;
-    const task = runId ? { id: runId, text: prompt } : queuedTask(prompt);
-    const optimistic = { role: 'user' as const, text: prompt, timestamp: new Date().toISOString() };
+    const task = runId ? { id: runId, text: prompt, images: pictures } : queuedTask(prompt, pictures);
+    const optimistic = { role: 'user' as const, text: prompt, images: pictures, timestamp: new Date().toISOString() };
     setError('');
     setView((current) => ({
       ...current, running: true, summary: null, error: '',
@@ -1013,7 +1252,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     let legacy = false;
     try {
       try {
-        const run = await api.start(id, prompt, task.id);
+        const run = await api.start(id, prompt, task.id, pictures);
         if (mounted.current && activeId.current === id) followRun(id, run.id, start.stopping);
         if (start.stopping) void stopHosted(id, run.id);
         return;
@@ -1024,7 +1263,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
           if (unsupported) {
             // Nothing has started. Do not launch the legacy loop after Stop.
             if (mounted.current && activeId.current === id) {
-              unsend([prompt]);
+              unsend([prompt], pictures);
               setView(current => ({ ...current, running: false, progress: '', messages: current.messages.filter(item => item !== optimistic) }));
             }
             return;
@@ -1041,14 +1280,14 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
         if (!unsupported) throw cause;
         starting.current = null;
         legacy = true;
-        await controller.run(id, prompt);
+        await controller.run(id, prompt, pictures);
       }
     } catch (cause) {
       if (!mounted.current) return;
       cancelResync();
       const refused = cause instanceof DaemonError && [400, 401, 403, 413, 422].includes(cause.status ?? 0);
       if (activeId.current === id && refused) {
-        unsend([prompt]);
+        unsend([prompt], pictures);
         setView(current => ({ ...current, running: false, progress: '', messages: current.messages.filter(item => item !== optimistic) }));
       } else {
         taskDrafts.unconfirmed(id, task, view.messages);
@@ -1072,6 +1311,7 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     cancelResync();
     const id = active.id;
     let prompt = CONTINUE_PROMPT;
+    let pictures: string[] = [];
     const read = await attempt('Loading task…', async () => {
       const { detail, runs, liveRun } = await api.snapshot(id);
       if (!mounted.current || activeId.current !== id) { prompt = ''; return; }
@@ -1111,11 +1351,12 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
       const asked = unsentPrompt(view.messages, viewFromDetail(detail).messages);
       if (asked === null) return;
       prompt = asked;
+      pictures = view.messages.findLast(message => message.role === 'user')?.images ?? [];
       // The loaded session may hold the task though the host does not: load it afresh so it is not sent twice over.
       await controller.close(id).catch(() => undefined);
       if (activeId.current === id) setView(viewFromDetail(detail));
     });
-    if (read && prompt && activeId.current === id) void send(prompt);
+    if (read && (prompt || pictures.length) && activeId.current === id) void send(prompt, undefined, pictures);
   }
 
   async function stopHosted(id: string, run: string) {
@@ -1133,11 +1374,15 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     if (!active || stopping) return;
     if (interrupt) {
       const typed = text.trim();
-      const prompt = index === undefined ? typed && queuedTask(typed) : queue.current[index];
+      if (index === undefined && images.length) {
+        const problem = textOnly ? 'Choose a model with image input or remove the photos.' : taskImageProblem(typed, images);
+        if (problem) return setError(problem);
+      }
+      const prompt = index === undefined ? hasMessage && queuedTask(typed, images) : queue.current[index];
       if (!watch || !prompt) return;
       setError('');
       setQueue([prompt, ...queue.current.filter((_, at) => at !== index)]);
-      if (index === undefined) setText('');
+      if (index === undefined) { setText(''); setImages([]); }
       Keyboard.dismiss();
     } else unsend();
     if (starting.current?.session === active.id) {
@@ -1171,7 +1416,11 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     (!!view.error || active.last_run_status === 'failed' || runWasInterrupted(active.last_run_status) || cutShort.current.has(active.id));
   const rows = useMemo(() => transcriptRows(view), [view.messages, view.timeline]);
   const modes = permissionModesFor(capabilities);
-  const folders = useMemo(() => [...new Set(sessions.map(taskFolder).filter(Boolean))], [sessions]);
+  const folders = useMemo(() => {
+    if (!listingFolders) return [...new Set(sessions.map(taskFolder).filter(Boolean))];
+    const search = folder.trim().toLowerCase();
+    return (sharedFolders ?? []).filter(path => path.toLowerCase().includes(search));
+  }, [sessions, listingFolders, sharedFolders, folder]);
   const childApproval = watch && view.delegations.some(child => child.parentRunId === watch.run &&
     (child.status === 'awaiting-approval' || child.approvalId || child.approvals?.length));
   const activeStatus = view.running ? (view.approvals.length || childApproval ? 'Needs approval' : view.question ? 'Needs input' : 'Running')
@@ -1182,8 +1431,10 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     return cutShort.current.has(session.id) ? 'Interrupted' : runStatusLabel(session.last_run_status);
   }, [active?.id, activeStatus, taskDrafts]);
   const listed = useMemo(() => filterTasks(sessions, taskQuery, taskStatus), [sessions, taskQuery, taskStatus]);
-  const status = busy || (stopping && 'Stopping task…') || (childApproval && 'A subagent needs approval…') || view.progress || (runningElsewhere ? 'Running elsewhere. Reopen this task to refresh.'
-    : view.running ? view.approvals.length ? 'Waiting for your approval…' : view.question ? 'Waiting for your answer…' : 'Working…' : '');
+  const needsInput = !busy && !stopping && !deciding && (view.approvals.length > 0 || !!view.question);
+  const status = busy || (stopping && 'Stopping task…') || (deciding && 'Sending decision…')
+    || (childApproval && 'A subagent needs approval…') || view.progress
+    || (runningElsewhere ? 'Running elsewhere. Reopen this task to refresh.' : view.running ? 'Working…' : '');
   const blank = !needsCheck && !view.delegations.length && rows.length === 0 && !view.running && !queued.length;
   const activeModel = useMemo(() => models.find(entry => entry.id === model), [model, models]);
   const remote = isRemoteModel(activeModel ?? { id: model });
@@ -1193,12 +1444,24 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     return match ? [{ id: match.id as NonNullable<Draft['runtime']>, label: id === 'light' ? 'Light' : 'Heavy' }] : [];
   });
   const settled = locked || runningElsewhere || needsCheck;
+  // Dictation, stop and steer can all be present. Keep the permission mode
+  // readable first, then use extra space for the project name and tool count.
+  const room = toolsWidth / Math.max(1, Math.min(fontScale, barTextScale));
+  const compactMode = { ask: 'Ask', 'approve-for-me': 'Review', 'sandbox-only': 'Sandbox', 'skip-permissions': 'Skip' };
+  const modeLabel = room >= (mode === 'ask' ? 228 : 295) ? PERMISSION_LABELS[mode].title
+    : room >= 200 ? compactMode[mode] : '';
+  const isolated = worktree || (!active && draft.worktree);
+  const folderLabel = room < (mode === 'ask' ? 275 : 290) ? '' : isolated ? 'Isolated'
+    : workspace ? Array.from(folderName(workspace)).length > 9 && room < 345 ? 'Project' : folderName(workspace) : 'Folder';
   const chip = (label: string, hint: string, target: NonNullable<typeof sheet>) =>
     <Pressable accessibilityRole="button" accessibilityLabel={hint} accessibilityState={{ disabled: settled }} disabled={settled} hitSlop={4}
-      style={({ pressed }) => [styles.chip, { maxWidth: 170 }, pressed && { opacity: 0.6 }, settled && styles.disabled]}
-      onPress={() => { setFolder(workspace); setSheet(target); }}>
+      style={({ pressed }) => [styles.chip, {
+        maxWidth: target === 'workspace' ? Math.max(38, toolsWidth - (mode === 'ask' ? 193 : 242)) : 170,
+        minWidth: 38, minHeight: 38, paddingHorizontal: 7, gap: 4, justifyContent: 'center',
+      }, pressed && { opacity: 0.6 }, settled && styles.disabled]}
+      onPress={() => { setFolder(listingFolders ? '' : workspace); setIsolateFolder(!!draft.worktree); setSheet(target); }}>
       <Glyph icon={{ workspace: Folder, tools: Wrench, mode: ShieldCheck, models: Bot }[target]} size={15} />
-      <Text numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.chipText}>{label}</Text>
+      {label ? <Text numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.chipText}>{label}</Text> : null}
     </Pressable>;
   const openDrawer = () => {
     Keyboard.dismiss();
@@ -1229,7 +1492,12 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     <Header left={<IconButton filled icon={Menu} label="Menu" onPress={openDrawer} />} title={active?.title ?? 'New task'}
       subtitle={modelLabel || 'Choose model'} titleLabel={`Choose model. ${modelLabel || 'None chosen'}`} titleDisabled={settled}
       onTitle={() => setSheet('models')}
-      right={<IconButton filled icon={SquarePen} size={19} label="New task" disabled={navLocked} onPress={newTask} />} />
+      right={<View style={styles.inline}>
+        <IconButton filled icon={Monitor} size={19} label={'Live View on ' + hostName} onPress={() => openLive()} />
+        <IconButton filled icon={SquarePen} size={19} label="New task" disabled={navLocked} onPress={newTask} />
+      </View>} />
+    {visible && live ? <LiveView initialScreen={live.link} key={active?.id || 'new'} api={api} task={active?.id} hostName={hostName}
+      supported={supported} onClose={() => setLive(null)} onUnauthorized={onUnauthorized} /> : null}
     {remote ? <Text accessibilityLiveRegion="polite" style={[styles.listMeta, { textAlign: 'center', marginHorizontal: 16, marginBottom: 6 }]}>
       Tasks and tool results go to the remote model server.
     </Text> : null}
@@ -1251,31 +1519,12 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
       </View> : null}
       {model && !workspace && !busy ? <View style={{ marginTop: 6 }}><Action icon={Folder} label="Choose folder" onPress={() => { setFolder(''); setSheet('workspace'); }} /></View> : null}
     </EmptyState> : <View style={styles.flex}>
-      <ScrollView style={styles.flex} contentContainerStyle={styles.messages} ref={scroll}
-        onContentSizeChange={() => { if (follower.following()) scroll.current?.scrollToEnd({ animated: false }); }}
-        scrollEventThrottle={64} onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) => {
-          follower.scrolled({ top: contentOffset.y, contentHeight: contentSize.height, viewHeight: layoutMeasurement.height });
-          const nextBottom = follower.following();
-          setAtBottom(prev => prev === nextBottom ? prev : nextBottom);
-        }} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
-        <TaskTranscript key={active?.id} rows={rows} />
+      <Transcript style={styles.flex} contentContainerStyle={styles.messages} scroll={transcript}
+        keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
+        <TaskTranscript key={active?.id} rows={rows} openLive={openLive} />
         <Reasoning live text={view.reasoning} />
         {view.streaming ? <View style={styles.assistant}><Markdown text={view.streaming} /></View> : null}
-        {view.approvals.map((approval) =>
-          <ApprovalCard key={approval.id} approval={approval} busy={deciding}
-            reviewNote={view.timeline.findLast(entry =>
-              (entry.approvalId === approval.id || (!entry.approvalId && entry.tool === approval.tool))
-              && (entry.status === 'reviewing' || entry.status === 'awaiting-approval'))?.reviewNote}
-            onDecide={(...args) => void decide(...args)} />)}
-        {view.question ? <View style={styles.assistant}>
-          <Text selectable style={styles.body}>{view.question.question}</Text>
-          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
-            {view.question.options.map(option =>
-              <Action key={option} small label={option} disabled={deciding} onPress={() => void answer(option)} />)}
-          </View>
-          <Text style={styles.listMeta}>{view.question.options.length ? 'Or type your own answer below.' : 'Type your answer below.'}</Text>
-        </View> : null}
-        {view.summary && !view.running ? <Text style={styles.listMeta}>Done · {summaryLine(view.summary)}</Text> : null}
+        {view.summary && !view.running ? <RunReport summary={view.summary} /> : null}
         {unfinished ? <View style={{ gap: 6, alignItems: 'flex-start' }}>
           <Text style={styles.listMeta}>{needsCheck ? 'Check whether the host received your message before sending more.'
             : view.error ? 'This task stopped before it finished.' : 'This task was interrupted before it finished.'}</Text>
@@ -1288,26 +1537,58 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
           {active.runtime_metadata?.redo?.length ?
             <Action small icon={Redo2} label="Redo" quiet onPress={() => void changeFiles('redo')} /> : null}
           <Action small icon={GitFork} label="Fork task" quiet onPress={() => void forkTask()} />
+          {capabilities?.manual_compaction && !unfinished ?
+            <Action small label="Compact context" quiet onPress={() => void compactTask()} /> : null}
         </View> : null}
-        <Queued messages={queued.map(task => task.text)} onSendNow={watch && !watch.stopping ? index => void stop(true, index) : undefined} onRemove={removeQueued} />
-      </ScrollView>
-      {atBottom ? null : <JumpToLatest onPress={() => { followBottom(); scroll.current?.scrollToEnd({ animated: true }); }} />}
+        <Queued messages={queued.map(task => task.images?.length ? [task.text, task.images.length + ' image(s)'].filter(Boolean).join(' · ') : task.text)} onSendNow={watch && !watch.stopping ? index => void stop(true, index) : undefined} onRemove={removeQueued} />
+        {view.approvals.length || view.question ? <View style={{ gap: 12 }}
+          onLayout={({ nativeEvent: { layout } }) => { requestTop.current = Math.max(0, layout.y - 12); }}>
+          {view.approvals.map((approval) =>
+            <ApprovalCard key={approval.id} approval={approval} busy={deciding}
+              reviewNote={view.timeline.findLast(entry =>
+                (entry.approvalId === approval.id || (!entry.approvalId && entry.tool === approval.tool))
+                && (entry.status === 'reviewing' || entry.status === 'awaiting-approval'))?.reviewNote}
+              onDecide={(...args) => void decide(...args)} />)}
+          {view.question ? <View style={styles.assistant}>
+            <Text selectable style={styles.body}>{view.question.question}</Text>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
+              {view.question.options.map(option =>
+                <Action key={option} small label={option} disabled={deciding} onPress={() => void answer(option)} />)}
+            </View>
+            <Text style={styles.listMeta}>{view.question.options.length ? 'Or type your own answer below.' : 'Type your answer below.'}</Text>
+          </View> : null}
+        </View> : null}
+      </Transcript>
+      {atBottom || needsInput ? null : <JumpToLatest onPress={jump} />}
     </View>}
-    {canSubmit && watch && view.running && !view.question && text.trim() && !watch.stopping ?
+    {canSubmit && watch && view.running && !view.question && hasMessage && !watch.stopping ?
       <View style={{ flexDirection: 'row', justifyContent: 'center', paddingVertical: 4 }}><Action small label="Interrupt and send" quiet onPress={() => void stop(true)} /></View> : null}
-    {status ? <Busy inline label={status} /> : null}
-    <Composer input={<TextInput accessibilityLabel="Task" placeholder={view.question ? 'Your answer' : active ? 'Give it more to do' : 'Describe a task'}
+    {needsInput ? <Pressable accessibilityRole="button" accessibilityLiveRegion="polite"
+      accessibilityHint="Scroll to the pending request" hitSlop={4} style={({ pressed }) => [styles.status,
+        { minHeight: 40 }, pressed && { opacity: 0.6 }]} onPress={() => {
+        Keyboard.dismiss();
+        transcript.props.ref.current?.scrollTo({ y: requestTop.current, animated: true });
+      }}>
+      <Glyph icon={ShieldQuestion} size={18} color={palette.accent} />
+      <Text style={[styles.statusText, { color: palette.accent, fontWeight: '600' }]}>
+        {view.approvals.length ? 'Review approval request' : 'View question'}
+      </Text>
+    </Pressable> : status ? <Busy inline label={status} /> : null}
+    {images.length ? <View style={{ marginHorizontal: 16 }}><TaskImages images={images}
+      remove={index => setImages(current => current.filter((_, i) => i !== index))} /></View> : null}
+    <Composer onToolsWidth={setToolsWidth} input={<TextInput accessibilityLabel="Task" placeholder={view.question ? 'Your answer' : active ? 'Give it more to do' : 'Describe a task'}
       style={styles.composeInput} value={text} editable={busy !== 'Loading task…'} onChangeText={setText} multiline />}
       tools={<>
-        {worktree ? chip(`Isolated · ${folderName(worktree.source_path || workspace)}`, `Git worktree, ${workspace}`, 'workspace')
-          : chip(workspace ? folderName(workspace) : 'No folder', workspace ? `Folder, ${workspace}` : 'Choose folder', 'workspace')}
-        {chip(PERMISSION_LABELS[mode].title, `Permissions, ${PERMISSION_LABELS[mode].title}`, 'mode')}
-        {chip(`${enabledCount}`, `Tools, ${enabledCount} of ${offered.length} on`, 'tools')}
+        {!view.question ? <IconButton icon={Images} size={18} label="Attach photos"
+          disabled={!canSubmit || images.length >= maxTaskImages} onPress={() => void attachImages()} /> : null}
+        {chip(folderLabel, isolated ? `Git worktree, ${workspace}` : workspace ? `Folder, ${workspace}` : 'Choose folder', 'workspace')}
+        {chip(modeLabel, `Permissions, ${PERMISSION_LABELS[mode].title}`, 'mode')}
+        {chip(room >= 225 ? `${enabledCount}` : '', `Tools, ${enabledCount} of ${offered.length} on`, 'tools')}
       </>}
       actions={<>
         {voiceHost ? <VoiceButton host={voiceHost} mode="dictate" insert={words => setText(old => [old, words].filter(Boolean).join(' '))} /> : null}
         {view.running && !busy && !stopping ? <StopButton onPress={() => void stop()} /> : null}
-        {!view.running || text.trim() ? <SendButton label={view.question ? 'Answer' : locked ? 'Steer task' : 'Send'} disabled={!canSubmit || !text.trim()} onPress={submit} /> : null}
+        {!view.running || hasMessage ? <SendButton label={view.question ? 'Answer' : locked ? 'Steer task' : 'Send'} disabled={!canSubmit || !hasMessage} onPress={submit} /> : null}
       </>} />
 
     {(() => {
@@ -1366,25 +1647,39 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
     </Sheet>
 
     <Sheet title={worktree ? 'Isolated Git worktree' : 'Folder on the host'} visible={sheet === 'workspace'} onClose={() => setSheet(null)}>
-      {worktree ? <ScrollView contentContainerStyle={styles.sheetBody}>
-        <Text style={styles.listMeta}>This task works in a separate checkout on {hostName}. Manage its changes and isolation on the desktop.</Text>
-        <Group>
-          {worktree.branch ? <Row title="Branch" detail={worktree.branch} /> : null}
-          <Row title="Working folder" detail={workspace} />
-          {worktree.source_path ? <Row title="Source folder" detail={worktree.source_path} /> : null}
-        </Group>
-      </ScrollView> : <FlatList data={folders} keyExtractor={path => path} keyboardShouldPersistTaps="handled"
+      {active && worktree ? <WorktreePanel key={active.id} task={active} api={api} hostName={hostName}
+        visible={visible && sheet === 'workspace'} canReview={!!capabilities?.worktree_review}
+        locked={settled} unfinished={unfinished} busy={busy} apply={applyWorktree} onUnauthorized={onUnauthorized} />
+        : <FlatList data={folders} keyExtractor={path => path} keyboardShouldPersistTaps="handled"
         keyboardDismissMode={dragDismiss} contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 4 }}
         ListHeaderComponent={<View style={{ gap: 12, paddingBottom: 6 }}>
-          <Text style={styles.listMeta}>The agent can edit files and run commands directly in this folder on {hostName}.
-            Choose a folder already opened in Agent on the host.</Text>
-          <TextInput accessibilityLabel="Folder path" placeholder="/Users/you/project"
+          <Text style={styles.listMeta}>Choose a project on {hostName}. The agent can edit files and run commands there.</Text>
+          {!active && capabilities?.worktree_confinement ? <Group>
+            <Row title="Use a separate Git worktree" detail="Keep changes in a new checkout. Requires a Git repository."
+              disabled={!!busy} onPress={() => setIsolateFolder(!isolateFolder)}
+              trailing={<View pointerEvents="none"><SettingSwitch accessible={false} value={isolateFolder} /></View>} />
+          </Group> : null}
+          {listingFolders ? <>
+            <View style={styles.inline}>
+              <Text accessibilityRole="header" style={[styles.listText, styles.flex]}>Available folders</Text>
+              <IconButton icon={RotateCw} label="Refresh folders" disabled={!!busy || (!sharedFolders && !folderError)}
+                onPress={() => setReloadFolders(n => n + 1)} />
+            </View>
+            {folderError ? <ErrorText message={folderError} /> : !sharedFolders ? <Busy inline label="Checking folders…" />
+              : !sharedFolders.length ? <Text style={styles.listMeta}>
+                Ask the host owner to share a folder in Manage → Users &amp; Devices. For the owner’s own account, open a folder in Agent on the host.
+              </Text> : null}
+            {sharedFolders && (sharedFolders.length > 5 || folder) ? <TextInput accessibilityLabel="Find a folder"
+              placeholder="Find a folder" autoCapitalize="none" autoCorrect={false} style={styles.input}
+              value={folder} onChangeText={setFolder} /> : null}
+            {sharedFolders?.length && !folders.length ? <Text style={styles.listMeta}>No matching folders.</Text> : null}
+          </> : <TextInput accessibilityLabel="Folder path" placeholder="/Users/you/project"
             autoCapitalize="none" autoCorrect={false} style={[styles.input, { fontSize: 15 }]} editable={!busy}
-            value={folder} onChangeText={setFolder} onSubmitEditing={() => { if (folder.trim()) void chooseWorkspace(folder); }} />
+            value={folder} onChangeText={setFolder} onSubmitEditing={() => { if (folder.trim()) void chooseWorkspace(folder); }} />}
           {error ? <ErrorText message={error} /> : null}
-          <Action label={busy || 'Use this folder'} disabled={!folder.trim() || !!busy} onPress={() => void chooseWorkspace(folder)} />
+          {!listingFolders ? <Action label={busy || 'Use this folder'} disabled={!folder.trim() || !!busy} onPress={() => void chooseWorkspace(folder)} /> : null}
           {!active && workspace ? <Action label="Use no folder" quiet disabled={!!busy} onPress={() => void chooseWorkspace('')} /> : null}
-          {folders.length ? <Text accessibilityRole="header" style={styles.section}>Used before</Text> : null}
+          {!listingFolders && folders.length ? <Text accessibilityRole="header" style={styles.section}>Used before</Text> : null}
         </View>}
         renderItem={({ item: path }) => <Row icon={Folder} title={folderName(path)} detail={path} checked={path === workspace}
           disabled={!!busy} onPress={() => void chooseWorkspace(path)} />} />}
@@ -1404,16 +1699,35 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
         {!active && runtimes.length > 1 ? <Segmented label="Runtime" disabled={!!busy} options={runtimes.map(({ id, label }) => [id, label] as const)}
           value={runtimes.find(({ id, label }) => id === runtime || label.toLowerCase() === runtime)?.id ?? runtimes[0]!.id}
           onChange={(id) => setDraft(current => ({ ...current, runtime: id,
-            tools: current.tools?.filter(name => selectableTools(catalog, null, id).some(t => t.name === name)) ?? null }))} /> : null}
+            tools: current.tools?.filter(name => selectableTools(catalog, null, id, capabilities).some(t => t.name === name)) ?? null }))} /> : null}
         {runtimes.some(({ label }) => label === 'Heavy') ? <Text style={styles.listMeta}>
           {active && (runtime === 'light' || runtime === 'simple') ? 'Start a new Heavy task to use Git and extra host tools.'
             : 'Heavy tasks add Git and host-enabled extra tools.'}</Text> : null}
         <View style={[styles.row, { flexWrap: 'nowrap' }]}>
           <Text style={[styles.listMeta, styles.flex]}>{enabledCount} of {offered.length} on</Text>
-          <Action small label="All" quiet disabled={!!busy} onPress={() => void setTools(offered.map((tool) => tool.name))} />
-          <Action small label="None" quiet disabled={!!busy} onPress={() => void setTools([])} />
+          <Action small label="All standard" quiet disabled={!!busy} onPress={() => void setTools(editTools(enabled, editableTools, 'all'))} />
+          <Action small label="None" quiet disabled={!!busy} onPress={() => void setTools(editTools(enabled, editableTools, 'none'))} />
+          {readingTools ? <ActivityIndicator accessibilityLabel="Checking host tools" style={{ width: 40, height: 40 }} color={palette.muted} />
+            : <IconButton label="Refresh host tools" icon={RotateCw} disabled={!!busy} onPress={() => setReloadTools(n => n + 1)} />}
         </View>
-        <Group>{offered.map((tool) => <Pressable key={tool.name} accessibilityRole="switch" accessibilityLabel={tool.label || tool.name} disabled={!!busy}
+        {toolsError ? <ErrorText message={'Could not refresh host tools. ' + toolsError} /> : null}
+        {error ? <ErrorText message={error} /> : null}
+        {offered.some(tool => tool.name === 'computer_use') ? <Group title="Computer Use"
+          footer={sandboxOnly ? 'Choose a permission mode with host access to enable Computer Use.'
+            : textOnly ? 'Choose a model with image input so the agent can see screenshots.'
+            : isOn('computer_use') && !targets.length ? 'The saved screens are unavailable on this host. Choose a supported screen.'
+            : 'Screens run on ' + hostName + '. The model receives screenshots. Choose at least one target when enabled.'}>
+          <Row title="Allow screen actions" disabled={!!busy || sandboxOnly || (textOnly && !isOn('computer_use'))}
+            trailing={<View pointerEvents="none"><SettingSwitch accessible={false} value={isOn('computer_use')} /></View>}
+            onPress={() => toggleTool('computer_use')} />
+          {isOn('computer_use') ? screenTargets.map(target =>
+            <Row key={target} title={screenNames[target]} disabled={!!busy || (targets.length === 1 && targets.includes(target))}
+              trailing={<View pointerEvents="none"><SettingSwitch accessible={false} value={targets.includes(target)} /></View>}
+              onPress={() => toggleTarget(target)} />) : null}
+          {isOn('computer_use') && targets.includes('isolated') ? <Row title="Isolated desktop" detail="Enabled on the host" /> : null}
+        </Group> : capabilities?.can_use_computer === false ?
+          <Text style={styles.listMeta}>Ask the host owner to enable “Computer use from paired devices” for your account.</Text> : null}
+        <Group>{offered.filter(tool => tool.name !== 'computer_use').map((tool) => <Pressable key={tool.name} accessibilityRole="switch" accessibilityLabel={tool.label || tool.name} disabled={!!busy}
           accessibilityState={{ checked: isOn(tool.name), disabled: !!busy }} style={({ pressed }) => [styles.groupRow, pressed && styles.raisedCard]}
           onPress={() => toggleTool(tool.name)}>
           <View style={[styles.flex, { gap: 1 }]}>
@@ -1448,16 +1762,22 @@ export function Agent({ chatModel, voiceHost, credential, hostName, visible = tr
           return <Pressable key={session.id} accessibilityRole="button" accessibilityState={{ selected: here, disabled: navLocked }} disabled={navLocked}
             style={({ pressed }) => [{ flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 54, paddingLeft: 12, borderRadius: 13 },
               (here || pressed) && styles.raisedCard, navLocked && styles.disabled]}
-            onPress={() => void openSession(session.id)}>
+            onLongPress={() => setMenu(session)} onPress={() => void openSession(session.id)}>
             <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: /^(Running|Needs )/.test(state) ? palette.accent
               : /Failed|Interrupted|Check delivery/.test(state) ? palette.danger : state === 'Completed' ? palette.success : palette.thumb }} />
             <View style={styles.flex}>
               <Text numberOfLines={1} style={[styles.listText, { flex: 0 }, here && { fontWeight: '600' }]}>{session.title}</Text>
               <Text numberOfLines={1} style={styles.listMeta}>{state}  ·  {path ? folderName(path) : 'No folder'}</Text>
             </View>
-            <IconButton icon={Trash2} size={16} color={palette.muted} label={`Delete ${session.title}`} disabled={navLocked || (here && view.running)} onPress={() => removeSession(session)} />
+            <IconButton icon={Ellipsis} size={17} color={palette.muted} label={`Rename or delete ${session.title}`}
+              disabled={navLocked} onPress={() => setMenu(session)} />
           </Pressable>;
         }} />
     </WorkspaceDrawer>
+    {menu ? <TaskMenu key={menu.id} api={api} task={sessions.find(entry => entry.id === menu.id) ?? menu} hostName={hostName}
+      supportsWorktrees={!!capabilities?.worktree_confinement} running={controller.isRunning(menu.id) ||
+        (active?.id === menu.id && (view.running || runningElsewhere))}
+      onClose={() => setMenu(null)} onUnauthorized={onUnauthorized}
+      onRenamed={name => changedTask(menu.id, name)} onDeleted={() => changedTask(menu.id, null)} /> : null}
   </KeyboardScreen>;
 }

@@ -184,17 +184,49 @@ impl Database {
         Ok(())
     }
 
+    /// Paths only. Never expose another user's workspace prompts to a client.
+    pub async fn agent_workspace_paths(&self, user_id: &str) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT workspace_path FROM agent_workspaces WHERE user_id = ? ORDER BY updated_at DESC, workspace_path",
+        ).bind(user_id).fetch_all(&self.pool).await?)
+    }
+
+    pub async fn member_workspace_paths(&self) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT user_id, workspace_path FROM agent_workspaces WHERE user_id != ? ORDER BY workspace_path",
+        ).bind(crate::users::ADMIN_USER_ID).fetch_all(&self.pool).await?)
+    }
+
+    /// Remove only the exact member grant the owner reviewed, even if the
+    /// folder has since moved. This must never delete workspace settings.
+    pub async fn unshare_member_workspace(
+        &self,
+        user_id: &str,
+        path: &str,
+    ) -> anyhow::Result<bool> {
+        let changed = sqlx::query(
+            "DELETE FROM agent_workspaces WHERE user_id = ? AND user_id != ? AND workspace_path = ? AND system_prompt IS NULL",
+        ).bind(user_id).bind(crate::users::ADMIN_USER_ID).bind(path).execute(&self.pool).await?;
+        Ok(changed.rows_affected() == 1)
+    }
+
+    /// Session paths and managed worktree sources have already been resolved.
+    pub async fn has_agent_workspace(&self, user_id: &str, path: &str) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM agent_workspaces WHERE user_id = ? AND workspace_path = ?)",
+        ).bind(user_id).bind(path).fetch_one(&self.pool).await?)
+    }
+
     pub async fn agent_workspace_is_remembered(
         &self,
         user_id: &str,
         workspace_path: &str,
     ) -> anyhow::Result<bool> {
         let key = canonical_workspace_key(workspace_path);
-        let stored: Vec<String> =
-            sqlx::query_scalar("SELECT workspace_path FROM agent_workspaces WHERE user_id = ?")
-                .bind(user_id)
-                .fetch_all(&self.pool)
-                .await?;
+        if self.has_agent_workspace(user_id, &key).await? {
+            return Ok(true);
+        }
+        let stored = self.agent_workspace_paths(user_id).await?;
         Ok(stored
             .iter()
             .any(|path| path == workspace_path || canonical_workspace_key(path) == key))
@@ -1316,6 +1348,63 @@ mod tests {
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].payload["text"], "inspect");
         assert_eq!(messages[1].payload["text"], "one\n\ntwo");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_recent_report_survives_pruning_but_never_replaces_a_newer_run()
+    -> anyhow::Result<()> {
+        use crate::agent_run_store::RunUpdate;
+        let (_dir, db) = database().await;
+        let session = db.create_agent_session(session_request(None)).await?;
+        let id = &session.id;
+        assert!(db.latest_agent_run_completion(id).await?.is_none());
+        let first = db
+            .create_agent_run(id, &session.user_id, "a", None, None)
+            .await?
+            .unwrap();
+        db.append_agent_run_event(&first, "text-delta", json!({}), None, RunUpdate::Event)
+            .await?;
+        db.append_agent_run_event(
+            &first,
+            "run-completed",
+            json!({"summary":"Done","tool_call_count":2,"tool_calls":[{"args":{"text":"large edit"}}]}),
+            None,
+            RunUpdate::Terminal {
+                status: "completed",
+                error: None,
+            },
+        )
+        .await?;
+        assert_eq!(db.prune_completed_run_streams().await?, 1);
+        let report = db.latest_agent_run_completion(id).await?.unwrap();
+        assert_eq!(report["runId"], "a");
+        assert_eq!(report["tool_call_count"], 2);
+        assert!(report.get("tool_calls").is_none());
+        let second = db
+            .create_agent_run(id, &session.user_id, "b", None, None)
+            .await?
+            .unwrap();
+        // Equal creation timestamps are possible with a fast local tool.
+        sqlx::query("UPDATE agent_runs SET created_at = ? WHERE session_id = ?")
+            .bind(&first.created_at)
+            .bind(id)
+            .execute(&db.pool)
+            .await?;
+        assert_eq!(db.list_agent_runs(id).await?[0].id, "b");
+        assert!(db.latest_agent_run_completion(id).await?.is_none());
+        db.append_agent_run_event(
+            &second,
+            "run-failed",
+            json!({}),
+            None,
+            RunUpdate::Terminal {
+                status: "failed",
+                error: Some("failed"),
+            },
+        )
+        .await?;
+        assert!(db.latest_agent_run_completion(id).await?.is_none());
         Ok(())
     }
 

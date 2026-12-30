@@ -769,7 +769,12 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             "/api/v1/agent/workspaces/prompt",
             get(get_agent_workspace_prompt).put(put_agent_workspace_prompt),
         )
-        .route("/api/v1/agent/workspace", post(validate_agent_workspace))
+        .route(
+            "/api/v1/agent/workspace",
+            get(list_agent_workspaces)
+                .post(validate_agent_workspace)
+                .delete(unshare_agent_workspace),
+        )
         .route("/api/v1/tools", get(list_tools))
         .route("/api/v1/knowledge/sources", get(knowledge_sources))
         .route("/api/v1/knowledge/search", post(knowledge_search))
@@ -1306,7 +1311,11 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
     if let Some(response) = voice_disabled_response(&state, is_voice_session_req).await {
         return response;
     }
-    if request.uri().path().starts_with("/api/v1/computer") && !context.computer_use {
+    let path = request.uri().path();
+    if !context.computer_use
+        && (path.starts_with("/api/v1/computer")
+            || (path.starts_with("/api/v1/agent/sessions/") && path.ends_with("/computer")))
+    {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
@@ -2128,6 +2137,19 @@ async fn list_users(
 ) -> ApiResult<Json<Value>> {
     require_admin(&auth)?;
     let users = state.db.list_users().await.map_err(ApiError::internal)?;
+    // Only the host's own app can open folders to a member. A management
+    // invitation alone must not expose other users' project paths.
+    let mut workspaces = std::collections::HashMap::<String, Vec<String>>::new();
+    if auth.owner {
+        for (user, path) in state
+            .db
+            .member_workspace_paths()
+            .await
+            .map_err(ApiError::internal)?
+        {
+            workspaces.entry(user).or_default().push(path);
+        }
+    }
     let clients = state
         .db
         .list_api_clients()
@@ -2138,6 +2160,9 @@ async fn list_users(
         .map(|user| {
             let mut entry = user_json(user);
             entry["created_at"] = json!(user.created_at);
+            if auth.owner && !user.is_admin() {
+                entry["agent_workspaces"] = json!(workspaces.remove(&user.id).unwrap_or_default());
+            }
             entry["device_count"] = json!(
                 clients
                     .iter()
@@ -4842,6 +4867,22 @@ fn sandbox_is_trusted(state: &AppState) -> bool {
     caps.isolated && caps.sandboxed_execution
 }
 
+/// Absence means inherit. Never turn a malformed explicit restriction into
+/// permission to use every default target.
+fn validated_computer_targets(targets: &[String]) -> ApiResult<Vec<String>> {
+    if targets.is_empty()
+        || targets
+            .iter()
+            .any(|name| !crate::agent_computer::TARGETS.contains(&name.as_str()))
+    {
+        return Err(ApiError::bad_request(format!(
+            "Choose at least one computer_use_targets entry from {}. To turn off Computer Use, remove computer_use from enabled_tools.",
+            crate::agent_computer::TARGETS.join(", ")
+        )));
+    }
+    Ok(crate::agent_computer::sanitize_targets(targets))
+}
+
 async fn load_computer_use_targets_preference(state: &AppState) -> ApiResult<Vec<String>> {
     let stored = state
         .db
@@ -4870,6 +4911,10 @@ async fn load_enabled_power_tools(state: &AppState) -> ApiResult<Vec<String>> {
         .application_preference(AGENT_PREFERENCE_KEY)
         .await
         .map_err(ApiError::internal)?;
+    Ok(enabled_power_tools(stored.as_ref()))
+}
+
+fn enabled_power_tools(stored: Option<&Value>) -> Vec<String> {
     let default = || {
         crate::agent_tools::DEFAULT_POWER_TOOLS
             .iter()
@@ -4877,11 +4922,8 @@ async fn load_enabled_power_tools(state: &AppState) -> ApiResult<Vec<String>> {
             .map(|name| (*name).to_owned())
             .collect()
     };
-    let Some(list) = stored
-        .as_ref()
-        .and_then(|value| value["power_tools"].as_array())
-    else {
-        return Ok(default());
+    let Some(list) = stored.and_then(|value| value["power_tools"].as_array()) else {
+        return default();
     };
     let names: Vec<String> = list
         .iter()
@@ -4897,7 +4939,7 @@ async fn load_enabled_power_tools(state: &AppState) -> ApiResult<Vec<String>> {
             .iter()
             .filter(|name| **name != crate::agent_computer::TOOL_NAME)
             .all(|name| names.iter().any(|saved| saved == name));
-    Ok(if old_default { default() } else { names })
+    if old_default { default() } else { names }
 }
 
 fn agent_prompt_default(stored: Option<&Value>) -> &str {
@@ -5011,17 +5053,7 @@ async fn update_agent_preference(
         && prompt != crate::agent_tools::DEFAULT_SYSTEM_PROMPT_TEMPLATE)
         .then_some(prompt);
     let computer_use_targets = match preference.computer_use_targets {
-        Some(targets) => {
-            let cleaned = crate::agent_computer::sanitize_targets(&targets);
-            if cleaned.is_empty() {
-                crate::agent_computer::DEFAULT_TARGETS
-                    .iter()
-                    .map(|t| (*t).to_owned())
-                    .collect()
-            } else {
-                cleaned
-            }
-        }
+        Some(targets) => validated_computer_targets(&targets)?,
         None => crate::agent_computer::allowed_targets_from_metadata(Some(&stored)),
     };
     state
@@ -5294,6 +5326,7 @@ async fn computer_setup(
         "tier_gb": tier.map(|tier| tier.min_gb),
         "installed_models": installed_models,
         "targets": ["browser", "desktop", "android", "ios_simulator", "isolated"],
+        "supported_targets": crate::agent_computer::supported_targets(),
         "permission_modes": ["ask", "browser-only", "skip-permissions", "allow-all"],
         "adapters": [
             { "id": "auto", "label": "Auto", "dialects": ["fara-xml", "openai-tools", "ui-tars", "prompted-json"] },
@@ -5336,6 +5369,7 @@ async fn list_computer_devices() -> Json<Value> {
         crate::computer_ios::discover(),
     );
     Json(json!({
+        "supported_targets": crate::agent_computer::supported_targets(),
         "browser": {
             "available": crate::computer_browser::chromium_available(),
             "executable": crate::computer_browser::chromium_executable(),
@@ -5389,33 +5423,33 @@ struct ShutdownComputerDevice {
 }
 
 async fn shutdown_computer_device(
+    State(state): State<AppState>,
     Json(body): Json<ShutdownComputerDevice>,
 ) -> ApiResult<Json<Value>> {
-    match body.target.trim() {
+    use crate::computer_types::ComputerTarget;
+    let target = match body.target.trim() {
         "android" => {
             crate::computer_android::shutdown_emulator(&body.id)
                 .await
                 .map_err(ApiError::bad_request)?;
-            Ok(Json(json!({
-                "target": "android",
-                "id": body.id,
-                "stopped": true,
-            })))
+            ComputerTarget::Android
         }
         "ios_simulator" => {
             crate::computer_ios::shutdown_simulator(&body.id)
                 .await
                 .map_err(ApiError::bad_request)?;
-            Ok(Json(json!({
-                "target": "ios_simulator",
-                "id": body.id,
-                "stopped": true,
-            })))
+            ComputerTarget::IosSimulator
         }
-        other => Err(ApiError::bad_request(format!(
-            "Unsupported device target `{other}`. Use `android` or `ios_simulator`."
-        ))),
-    }
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "Unsupported device target `{other}`. Use `android` or `ios_simulator`."
+            )));
+        }
+    };
+    state.computer_broker.device_stopped(target, &body.id).await;
+    Ok(Json(
+        json!({ "target": target, "id": body.id, "stopped": true }),
+    ))
 }
 
 async fn list_agent_computer_sessions(
@@ -5868,8 +5902,23 @@ async fn create_computer_session(
         "isolated" => crate::computer_types::ComputerTarget::Isolated,
         "android" => crate::computer_types::ComputerTarget::Android,
         "ios_simulator" => crate::computer_types::ComputerTarget::IosSimulator,
-        _ => crate::computer_types::ComputerTarget::Browser,
+        "browser" => crate::computer_types::ComputerTarget::Browser,
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "Unknown computer target `{other}`."
+            )));
+        }
     };
+    if !target.is_mobile()
+        && body
+            .device_id
+            .as_ref()
+            .is_some_and(|id| !id.trim().is_empty())
+    {
+        return Err(ApiError::bad_request(
+            "device_id is only valid for Android and iOS Simulator sessions.",
+        ));
+    }
     if cfg!(windows) && target != crate::computer_types::ComputerTarget::Android {
         return Err(ApiError::bad_request(
             "Computer Use is unavailable on Windows in this beta (Android ADB devices are supported; Agent mode remains sandboxed and supported).",
@@ -6202,52 +6251,76 @@ async fn computer_screenshot(
 /// Non-recording viewport capture for live polling. The renderer streams this
 /// while a browser session is idle so the page appears to render in real time;
 /// unlike `computer_screenshot` it never writes a step into the trajectory.
+#[derive(Deserialize)]
+struct ComputerPreviewQuery {
+    /// Empty for the first conditional capture, then the last displayed frame ID.
+    since: Option<String>,
+}
+
 async fn computer_preview(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
+    Query(query): Query<ComputerPreviewQuery>,
 ) -> ApiResult<Json<Value>> {
     authorized_computer_session(&state, &auth, &id).await?;
-    let result = state
+    let mut result = state
         .computer_broker
         .live_screenshot(&id)
         .await
         .map_err(ApiError::bad_request)?;
+    // Phone clients poll while visible. Suppress duplicate image bytes without
+    // keeping a per-client cache, and always check access and capture afresh.
+    if let Some(since) = query.since
+        && let Some(image) = result.screenshot_base64.as_deref()
+    {
+        use sha2::{Digest, Sha256};
+        let frame = format!("{:x}", Sha256::digest(image.as_bytes()));
+        let unchanged = frame == since;
+        if unchanged {
+            result.screenshot_base64 = None;
+        }
+        let mut response = json!(result);
+        response["frame_id"] = json!(frame);
+        response["unchanged"] = json!(unchanged);
+        return Ok(Json(response));
+    }
     Ok(Json(json!(result)))
 }
 
-/// Live browser screencast. Each SSE `data:` line is a base64 JPEG frame of
-/// the current page; the renderer paints the newest frame as it arrives, which
-/// is what makes the viewport feel like a real browser rather than a series of
-/// stills. Nothing here is recorded into the trajectory.
+/// Each SSE data line is one base64 image (JPEG for a browser, PNG for
+/// devices and isolated desktops). Frames never enter the step history.
 async fn computer_stream(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    authorized_computer_session(&state, &auth, &id).await?;
+    let session = authorized_computer_session(&state, &auth, &id).await?;
+    let task_id = session
+        .owner_client_id
+        .strip_prefix("agent-session:")
+        .map(str::to_owned);
     let mut frames = state
         .computer_broker
         .subscribe_screencast(&id)
         .await
         .map_err(ApiError::bad_request)?;
-    let initial_frame = state.computer_broker.cached_screencast_frame(&id).await;
     // A stream outlives the request that opened it, so a paired device's
     // access is checked again while it runs.
     let mut recheck = tokio::time::interval(Duration::from_secs(2));
     let events = stream! {
-        if let Some(data) = initial_frame {
-            yield Ok::<Event, Infallible>(Event::default().data(data));
-        }
         loop {
             tokio::select! {
-                frame = frames.recv() => match frame {
-                    Ok(data) => yield Ok::<Event, Infallible>(Event::default().data(data)),
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(_) => break,
-                },
+                change = frames.changed() => {
+                    if change.is_err() { break }
+                    // Release the watch read guard before yielding to the network.
+                    let event = frames.borrow_and_update().as_deref().map(|data| Event::default().data(data));
+                    if let Some(event) = event {
+                        yield Ok::<Event, Infallible>(event);
+                    }
+                }
                 _ = recheck.tick() => {
-                    if !computer_use_still_allowed(&state, &auth).await {
+                    if !computer_use_still_allowed(&state, &auth, task_id.as_deref()).await {
                         break;
                     }
                 }
@@ -6260,13 +6333,25 @@ async fn computer_stream(
 }
 
 /// Whether a caller that was let into Computer Use may still use it.
-async fn computer_use_still_allowed(state: &AppState, auth: &AuthContext) -> bool {
+async fn computer_use_still_allowed(
+    state: &AppState,
+    auth: &AuthContext,
+    task_id: Option<&str>,
+) -> bool {
     if auth.owner {
         return true;
     }
-    match state.db.get_user(&auth.user_id).await {
-        Ok(Some(user)) => user.remote_computer_use && (user.is_admin() || user.agent_allowed),
-        _ => false,
+    let Ok(current) = agent_runs::current_auth(state, auth).await else {
+        return false;
+    };
+    if !current.computer_use {
+        return false;
+    }
+    // A running task can lose access to its shared folder independently
+    // of a user's permission to open a separate, manual screen.
+    match task_id {
+        Some(id) => authorized_agent_session(state, &current, id).await.is_ok(),
+        None => true,
     }
 }
 
@@ -13985,9 +14070,29 @@ async fn responses(
 // ---------------------------------------------------------------------------
 
 /// Sandbox backend, permission modes, and runtime descriptors for Agent mode.
-async fn agent_capabilities(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+async fn agent_capabilities(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
     let sandbox = state.agent_broker.capabilities();
-    let default_runtime_id = load_default_agent_runtime_id(&state).await?;
+    // A paired Agent client needs the same defaults as the desktop, even
+    // without access to management preferences or the owner's private prompt.
+    let stored = state
+        .db
+        .application_preference(AGENT_PREFERENCE_KEY)
+        .await
+        .map_err(ApiError::internal)?;
+    let default_runtime_id = present_agent_runtime_id(
+        stored
+            .as_ref()
+            .and_then(|prefs| prefs["default_runtime_id"].as_str())
+            .unwrap_or(crate::agent_types::DEFAULT_AGENT_RUNTIME_ID),
+    );
+    let mut power_tools = enabled_power_tools(stored.as_ref());
+    let can_use_computer = auth.computer_use;
+    if !can_use_computer {
+        power_tools.retain(|name| name != crate::agent_computer::TOOL_NAME);
+    }
     Ok(Json(json!({
         "schema_version": 1,
         "sandbox": sandbox,
@@ -13997,6 +14102,15 @@ async fn agent_capabilities(State(state): State<AppState>) -> ApiResult<Json<Val
         "runtimes": agent_runtime_catalog(),
         "default_runtime_id": default_runtime_id,
         "delegation_controls": true,
+        "manual_compaction": true,
+        "worktree_confinement": true,
+        "worktree_review": true,
+        "workspace_listing": true,
+        "can_use_computer": can_use_computer,
+        "computer_use_supported_targets": crate::agent_computer::supported_targets(),
+        "computer_use_targets": crate::agent_computer::allowed_targets_from_metadata(stored.as_ref()),
+        "power_tools": power_tools,
+        "sandbox_trusted": sandbox.isolated && sandbox.sandboxed_execution,
         "tool_output_limit_chars": 24_000,
         // Here as well as in the runtime settings, which a paired client may not read.
         "max_tool_rounds": state.runtime.settings().await.max_tool_rounds,
@@ -14182,6 +14296,14 @@ fn require_agent_session_owner(
     }
 }
 
+fn session_source_path(session: &crate::agent_types::AgentSessionRecord) -> Option<&str> {
+    session
+        .runtime_metadata
+        .as_ref()
+        .and_then(|m| m["worktree"]["source_path"].as_str())
+        .or(session.workspace_path.as_deref())
+}
+
 async fn authorized_agent_session(
     state: &AppState,
     auth: &AuthContext,
@@ -14193,6 +14315,20 @@ async fn authorized_agent_session(
         .await
         .map_err(|error| ApiError::not_found(error.to_string()))?;
     require_agent_session_owner(auth, &session)?;
+    // A saved task must not outlive the member's access to the source
+    // folder. This also covers its delegated tasks and managed checkouts.
+    if !auth.admin
+        && let Some(path) = session_source_path(&session)
+        && !state
+            .db
+            .has_agent_workspace(&auth.user_id, path)
+            .await
+            .map_err(ApiError::internal)?
+    {
+        return Err(ApiError::forbidden(
+            "This task's folder is no longer shared. Ask the host owner to share it again under Users & Devices.",
+        ));
+    }
     Ok(present_agent_session(session))
 }
 
@@ -14223,6 +14359,11 @@ async fn create_agent_session(
     headers: HeaderMap,
     Json(mut request): Json<crate::agent_types::CreateAgentSession>,
 ) -> ApiResult<Json<crate::agent_types::AgentSessionRecord>> {
+    let _account = state
+        .agent_runs
+        .account_lock(&auth.user_id)
+        .lock_owned()
+        .await;
     let confine = request.confine_to_worktree;
     request.confine_to_worktree = false;
     if let Some(workspace) = request.workspace_path.as_deref() {
@@ -14274,7 +14415,8 @@ async fn create_agent_session(
     // (including `computer_use` when the host sandbox is trusted).
     // An explicit per-session list still wins, but must respect the mode.
     let enabled_power_tools = load_enabled_power_tools(&state).await?;
-    let sandbox_trusted = sandbox_is_trusted(&state)
+    let sandbox_trusted = auth.computer_use
+        && sandbox_is_trusted(&state)
         && request.permission_mode != Some(crate::agent_types::AgentPermissionMode::SandboxOnly);
     let requested_computer_targets = request.computer_use_targets.take();
     match request.enabled_tools.as_deref() {
@@ -14290,17 +14432,9 @@ async fn create_agent_session(
             ));
         }
     }
-    let default_computer_targets = load_computer_use_targets_preference(&state).await?;
     let computer_targets = match requested_computer_targets {
-        Some(raw) => {
-            let cleaned = crate::agent_computer::sanitize_targets(&raw);
-            if cleaned.is_empty() {
-                default_computer_targets
-            } else {
-                cleaned
-            }
-        }
-        None => default_computer_targets,
+        Some(raw) => validated_computer_targets(&raw)?,
+        None => load_computer_use_targets_preference(&state).await?,
     };
     request.runtime_id = Some(runtime_id);
     let mut session = state
@@ -14324,7 +14458,7 @@ async fn create_agent_session(
         .await
         .map_err(ApiError::internal)?;
     if confine {
-        match set_worktree_confinement(&state, session.clone(), true, false).await {
+        match set_worktree_confinement(&state, session.clone(), true, false, None).await {
             Ok(confined) => session = confined,
             Err(error) => {
                 if let Err(cleanup) = state.db.delete_agent_session(&session.id).await {
@@ -14357,6 +14491,11 @@ async fn fork_agent_session(
     Path(id): Path<String>,
     Json(request): Json<ForkAgentSession>,
 ) -> ApiResult<Json<crate::agent_types::AgentSessionRecord>> {
+    let _account = state
+        .agent_runs
+        .account_lock(&auth.user_id)
+        .lock_owned()
+        .await;
     let source = authorized_agent_session(&state, &auth, &id).await?;
     if is_subagent_session(source.runtime_metadata.as_ref()) {
         return Err(ApiError::bad_request(
@@ -14382,7 +14521,7 @@ async fn fork_agent_session(
         return Ok(Json(present_agent_session(fork)));
     }
     let result = async {
-        let confined = set_worktree_confinement(&state, fork.clone(), true, false).await?;
+        let confined = set_worktree_confinement(&state, fork.clone(), true, false, None).await?;
         let note = "This task was forked from another one. It has a new worktree made from the \
                     repository's current commit, so file changes described above may be missing. \
                     Check the files before relying on them.";
@@ -14463,8 +14602,18 @@ async fn get_agent_session(
         .session_grants(&id)
         .await
         .map_err(ApiError::internal)?;
+    let completion = if session.last_run_status == "completed" {
+        state
+            .db
+            .latest_agent_run_completion(&id)
+            .await
+            .map_err(ApiError::internal)?
+    } else {
+        None
+    };
     Ok(Json(json!({
         "session": session,
+        "last_run_completion": completion,
         "delegations":delegations,
         "team":team,
         "replay":replay,
@@ -14485,6 +14634,11 @@ async fn patch_agent_session(
     headers: HeaderMap,
     Json(mut update): Json<crate::agent_types::UpdateAgentSession>,
 ) -> ApiResult<Json<crate::agent_types::AgentSessionRecord>> {
+    let _account = state
+        .agent_runs
+        .account_lock(&auth.user_id)
+        .lock_owned()
+        .await;
     let authorized = authorized_agent_session(&state, &auth, &id).await?;
     if is_subagent_session(authorized.runtime_metadata.as_ref())
         && (update.workspace_path.is_some()
@@ -14493,6 +14647,7 @@ async fn patch_agent_session(
             || update.model.is_some()
             || update.enabled_tools.is_some()
             || update.runtime_metadata.is_some()
+            || update.computer_use_targets.is_some()
             || update.confine_to_worktree.is_some())
     {
         return Err(ApiError::conflict(
@@ -14501,8 +14656,13 @@ async fn patch_agent_session(
     }
     let confine = update.confine_to_worktree.take();
     let discard_unapplied = update.discard_unapplied.take().unwrap_or(false);
+    let reviewed = update.expected_cleanup_revision.take();
     let confirm_elevated = update.confirm_elevated_permissions.take().unwrap_or(false);
-    let computer_use_targets = update.computer_use_targets.take();
+    let computer_use_targets = update
+        .computer_use_targets
+        .take()
+        .map(|raw| validated_computer_targets(&raw))
+        .transpose()?;
     let has_other_updates = update.title.is_some()
         || update.workspace_path.is_some()
         || update.model.is_some()
@@ -14521,6 +14681,11 @@ async fn patch_agent_session(
     if discard_unapplied && confine != Some(false) {
         return Err(ApiError::bad_request(
             "discard_unapplied is only valid when turning worktree confinement off",
+        ));
+    }
+    if reviewed.is_some() && confine != Some(false) {
+        return Err(ApiError::bad_request(
+            "expected_cleanup_revision is only valid when turning worktree confinement off",
         ));
     }
     // A folder picker on another device can be stale. Only the confinement
@@ -14546,6 +14711,14 @@ async fn patch_agent_session(
         }
         // Repeating the path should neither authorize another workspace nor reset grants.
         update.workspace_path = None;
+    } else if update
+        .runtime_metadata
+        .as_ref()
+        .is_some_and(|metadata| !metadata["worktree"].is_null())
+    {
+        return Err(ApiError::conflict(
+            "Only the host can create a managed worktree. Use confine_to_worktree.",
+        ));
     }
     if let Some(Some(workspace)) = update.workspace_path.as_ref() {
         let resolved = authorize_agent_workspace(&state, &auth, workspace)
@@ -14562,11 +14735,36 @@ async fn patch_agent_session(
     }
     if let Some(enabled) = confine {
         return Ok(Json(
-            set_worktree_confinement(&state, authorized, enabled, discard_unapplied).await?,
+            set_worktree_confinement(
+                &state,
+                authorized,
+                enabled,
+                discard_unapplied,
+                reviewed.as_deref(),
+            )
+            .await?,
         ));
     }
     let existing = authorized;
-    if let Some(targets) = computer_use_targets {
+    let key = crate::agent_computer::METADATA_TARGETS_KEY;
+    // A client can also update runtime metadata directly. Keep the session's
+    // target restriction when that payload only changes unrelated fields.
+    let targets = match (computer_use_targets, update.runtime_metadata.as_ref()) {
+        (Some(targets), _) => Some(targets),
+        (None, Some(metadata)) if metadata.get(key).is_some() => {
+            let raw: Vec<String> = serde_json::from_value(metadata[key].clone()).map_err(|_| {
+                ApiError::bad_request("computer_use_targets must be a list of screen types.")
+            })?;
+            Some(validated_computer_targets(&raw)?)
+        }
+        (None, Some(_)) => existing
+            .runtime_metadata
+            .as_ref()
+            .filter(|old| old.get(key).is_some())
+            .map(|old| crate::agent_computer::allowed_targets_from_metadata(Some(old))),
+        (None, None) => None,
+    };
+    if let Some(targets) = targets {
         let base = update
             .runtime_metadata
             .take()
@@ -14614,6 +14812,40 @@ async fn patch_agent_session(
 struct DeleteAgentSessionQuery {
     #[serde(default)]
     discard_unapplied: bool,
+    expected_cleanup_revision: Option<String>,
+}
+
+/// Reject stale confirmations before terminating tools or updating the session.
+/// Removal checks the same revision again in case files changed during cleanup.
+async fn check_worktree_cleanup(
+    info: Option<&crate::agent_worktree::WorktreeInfo>,
+    discard: bool,
+    expected: Option<&str>,
+) -> ApiResult<()> {
+    let Some(info) = info else {
+        return if expected.is_some() {
+            Err(ApiError::conflict(
+                "The task no longer has this worktree. Reopen the task.",
+            ))
+        } else {
+            Ok(())
+        };
+    };
+    let status = crate::agent_worktree::inspect_worktree(info)
+        .await
+        .map_err(ApiError::bad_request)?;
+    if expected.is_some_and(|revision| revision != status.cleanup_revision) {
+        return Err(ApiError::conflict(
+            "The worktree changed. Review it again before removing it.",
+        ));
+    }
+    if status.has_discardable_changes && !discard {
+        return Err(ApiError::bad_request(format!(
+            "worktree {} has unapplied changes; apply, commit, or discard them before cleanup",
+            info.path
+        )));
+    }
+    Ok(())
 }
 
 fn is_subagent_session(metadata: Option<&Value>) -> bool {
@@ -14629,6 +14861,11 @@ async fn delete_agent_session(
     Path(id): Path<String>,
     Query(query): Query<DeleteAgentSessionQuery>,
 ) -> ApiResult<Json<Value>> {
+    let _account = state
+        .agent_runs
+        .account_lock(&auth.user_id)
+        .lock_owned()
+        .await;
     let session = authorized_agent_session(&state, &auth, &id).await?;
     // Subagents share their parent's worktree metadata for workspace visibility;
     // the parent owns the worktree lifecycle, never the child.
@@ -14655,21 +14892,12 @@ async fn delete_agent_session(
     }
     // Refuse discardable worktrees before tearing down the agent, so a missing
     // discard flag cannot kill the run and then leave the session behind.
-    if let Some(info) = owned_worktree.as_ref() {
-        let status = crate::agent_worktree::inspect_worktree(info)
-            .await
-            .map_err(|error| ApiError::bad_request(error.to_string()))?;
-        if status.has_discardable_changes && !query.discard_unapplied {
-            return Err(ApiError::bad_request(format!(
-                "worktree {} has unapplied changes; apply, commit, or discard them before cleanup",
-                info.path
-            )));
-        }
-    }
+    let reviewed = query.expected_cleanup_revision.as_deref();
+    check_worktree_cleanup(owned_worktree.as_ref(), query.discard_unapplied, reviewed).await?;
     state.agent_broker.terminate_session_processes(&id).await;
     crate::agent_computer::close(&state.computer_broker, &id).await;
     if let Some(info) = owned_worktree.as_ref() {
-        crate::agent_worktree::remove_worktree(info, query.discard_unapplied)
+        crate::agent_worktree::remove_reviewed_worktree(info, query.discard_unapplied, reviewed)
             .await
             .map_err(|error| ApiError::bad_request(error.to_string()))?;
     }
@@ -14683,10 +14911,17 @@ async fn delete_agent_session(
 }
 
 /// Inspect a session's managed worktree before delete/unconfine confirmation.
+#[derive(Deserialize)]
+struct WorktreeQuery {
+    #[serde(default)]
+    review: bool,
+}
+
 async fn agent_worktree_status(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
+    Query(query): Query<WorktreeQuery>,
 ) -> ApiResult<Json<Value>> {
     let session = authorized_agent_session(&state, &auth, &id).await?;
     let Some(info) =
@@ -14694,11 +14929,17 @@ async fn agent_worktree_status(
     else {
         return Ok(Json(json!({ "worktree": null })));
     };
+    let running = session.last_run_status.as_str().eq("running")
+        || session.last_run_status == "awaiting-approval";
+    if query.review {
+        let review = crate::agent_worktree::review_worktree(&info)
+            .await
+            .map_err(ApiError::bad_request)?;
+        return Ok(Json(json!({ "review": review, "running": running })));
+    }
     let status = crate::agent_worktree::inspect_worktree(&info)
         .await
         .map_err(ApiError::bad_request)?;
-    let running = session.last_run_status.as_str().eq("running")
-        || session.last_run_status == "awaiting-approval";
     Ok(Json(json!({
         "worktree": status,
         "live": {
@@ -14714,12 +14955,23 @@ async fn agent_worktree_status(
     })))
 }
 
+#[derive(Deserialize)]
+struct ApplyWorktreeRequest {
+    expected_revision: Option<crate::agent_worktree::WorktreeRevision>,
+}
+
 /// Copy the task's worktree delta into the source checkout for local testing.
 async fn apply_agent_worktree(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
+    request: Option<Json<ApplyWorktreeRequest>>,
 ) -> ApiResult<Json<Value>> {
+    let _account = state
+        .agent_runs
+        .account_lock(&auth.user_id)
+        .lock_owned()
+        .await;
     let session = authorized_agent_session(&state, &auth, &id).await?;
     if matches!(
         session.last_run_status.as_str(),
@@ -14741,7 +14993,8 @@ async fn apply_agent_worktree(
             "stop the agent before applying its worktree changes",
         ));
     }
-    let applied = crate::agent_worktree::apply_to_source(&info)
+    let expected = request.as_ref().and_then(|r| r.expected_revision.as_ref());
+    let applied = crate::agent_worktree::apply_reviewed_to_source(&info, expected)
         .await
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
     let metadata = crate::agent_worktree::metadata_with_worktree(
@@ -14939,6 +15192,14 @@ async fn agent_system_prompt(
             )
         }
     };
+    let computer_use_targets =
+        crate::agent_computer::effective_targets(session.runtime_metadata.as_ref());
+    if !auth.computer_use
+        || computer_use_targets.is_empty()
+        || session.permission_mode == crate::agent_types::AgentPermissionMode::SandboxOnly
+    {
+        names.retain(|name| name != crate::agent_computer::TOOL_NAME);
+    }
     let controls = crate::agent_tools::SUBAGENT_CONTROLS;
     names.retain(|name| !controls.contains(&name.as_str()));
     if !is_subagent_session(session.runtime_metadata.as_ref())
@@ -14972,8 +15233,6 @@ async fn agent_system_prompt(
         crate::agent_tools::add_global_context(&mut components, &state.data_dir);
     }
     let prompt = crate::agent_tools::render_system_prompt(&template, &components);
-    let computer_use_targets =
-        crate::agent_computer::allowed_targets_from_metadata(session.runtime_metadata.as_ref());
     Ok(Json(json!({
         "system_prompt": prompt,
         "tools": names,
@@ -15101,11 +15360,13 @@ async fn get_agent_workspace_prompt(
         )
     };
     let (workspace_path, session) = session;
-    state
-        .db
-        .remember_agent_workspace(&auth.user_id, &workspace_path)
-        .await
-        .map_err(ApiError::internal)?;
+    if auth.owner {
+        state
+            .db
+            .remember_agent_workspace(&auth.user_id, &workspace_path)
+            .await
+            .map_err(ApiError::internal)?;
+    }
     let custom = state
         .db
         .agent_workspace_system_prompt(&auth.user_id, &workspace_path)
@@ -15566,6 +15827,75 @@ struct WorkspaceRequest {
     user_id: Option<String>,
 }
 
+async fn list_agent_workspaces(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    let paths = state
+        .db
+        .agent_workspace_paths(&auth.user_id)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({ "data": paths })))
+}
+
+async fn unshare_agent_workspace(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(request): Json<WorkspaceRequest>,
+) -> ApiResult<StatusCode> {
+    if !auth.owner {
+        return Err(ApiError::forbidden(
+            "Only the host owner can stop sharing a folder.",
+        ));
+    }
+    let id = request
+        .user_id
+        .as_deref()
+        .ok_or_else(|| ApiError::bad_request("Choose a member."))?;
+    let _account = state.agent_runs.account_lock(id).lock_owned().await;
+    let user = user_or_not_found(&state, id).await?;
+    if user.is_admin() {
+        return Err(ApiError::bad_request("Choose a member."));
+    }
+    let sessions = state
+        .db
+        .agent_history_of(id, true)
+        .await
+        .map_err(ApiError::internal)?;
+    let affected: Vec<_> = sessions
+        .iter()
+        .filter(|session| session_source_path(session) == Some(request.path.as_str()))
+        .map(|session| session.id.as_str())
+        .collect();
+    if !state
+        .db
+        .unshare_member_workspace(id, &request.path)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        return Err(ApiError::conflict(
+            "The shared folder has changed. Refresh Users & Devices.",
+        ));
+    }
+    {
+        let active = state.agent_runs.active.lock().await;
+        for task in &affected {
+            agent_runs::AgentRuns::signal_cancel(&active, task);
+        }
+    }
+    for task in affected {
+        state.agent_broker.terminate_session_processes(task).await;
+        state
+            .db
+            .expire_pending_approvals(Some(task))
+            .await
+            .map_err(ApiError::internal)?;
+    }
+    state.agent_broker.notify_approvals();
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Authorize a folder as an agent workspace before a session uses it.
 async fn validate_agent_workspace(
     State(state): State<AppState>,
@@ -15581,6 +15911,7 @@ async fn validate_agent_workspace(
     // A member starts agent sessions only in folders opened to them here.
     let user =
         user_or_not_found(&state, request.user_id.as_deref().unwrap_or(&auth.user_id)).await?;
+    let _account = state.agent_runs.account_lock(&user.id).lock_owned().await;
     state
         .db
         .remember_agent_workspace(&user.id, &resolved.display().to_string())
@@ -15600,6 +15931,7 @@ async fn set_worktree_confinement(
     session: crate::agent_types::AgentSessionRecord,
     enabled: bool,
     discard_unapplied: bool,
+    reviewed: Option<&str>,
 ) -> ApiResult<crate::agent_types::AgentSessionRecord> {
     let existing = crate::agent_worktree::worktree_from_metadata(session.runtime_metadata.as_ref());
     if matches!(
@@ -15657,6 +15989,18 @@ async fn set_worktree_confinement(
             }
         }
     } else {
+        let _workspace_guard = if let Some(info) = existing.as_ref() {
+            Some(
+                state
+                    .agent_runs
+                    .workspace_lock(&info.source_path)
+                    .lock_owned()
+                    .await,
+            )
+        } else {
+            None
+        };
+        check_worktree_cleanup(existing.as_ref(), discard_unapplied, reviewed).await?;
         let Some(info) = existing else {
             return Ok(session);
         };
@@ -15675,7 +16019,10 @@ async fn set_worktree_confinement(
             )
             .await
             .map_err(ApiError::internal)?;
-        if let Err(error) = crate::agent_worktree::remove_worktree(&info, discard_unapplied).await {
+        if let Err(error) =
+            crate::agent_worktree::remove_reviewed_worktree(&info, discard_unapplied, reviewed)
+                .await
+        {
             let rollback = state
                 .db
                 .update_agent_session(
@@ -19106,6 +19453,7 @@ mod tests {
         .unwrap();
         let events = std::str::from_utf8(&events).unwrap();
         assert!(events.contains("event: compacted"), "{events}");
+        assert!(events.contains(r#""compacted_messages":3"#), "{events}");
         assert!(events.contains("event: run-completed"), "{events}");
         assert!(!events.contains("event: message-committed"), "{events}");
         let messages = state.db.agent_messages(id).await.unwrap();
@@ -19116,6 +19464,62 @@ mod tests {
             Some("Check all cases")
         );
         assert_eq!(messages[6].payload["text"], "message 8");
+    }
+
+    #[tokio::test]
+    async fn a_short_manual_compaction_leaves_the_transcript_and_attachments_in_place() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
+        let (_, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({"model":"gguf:test"}),
+        )
+        .await;
+        let id = session["id"].as_str().unwrap();
+        state.db.append_agent_messages(id, &[crate::agent_types::AppendAgentMessage {
+            role: "user".into(),
+            payload: json!({"role":"user","text":"test","images":["data:image/png;base64,YWJj"]}),
+        }], false).await.unwrap();
+        let prior = state.db.agent_messages(id).await.unwrap();
+        let path = format!("/api/v1/agent/sessions/{id}");
+        let (status, run) = json_request(&app, "POST", &format!("{path}/compact"), json!({})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{run}");
+        let run_id = run["id"].as_str().unwrap();
+        let events = tokio::time::timeout(Duration::from_secs(5), async {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{path}/runs/{run_id}/events"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            response.into_body().collect().await.unwrap().to_bytes()
+        })
+        .await
+        .unwrap();
+        let events = std::str::from_utf8(&events).unwrap();
+        assert!(events.contains("event: run-completed"), "{events}");
+        assert!(events.contains(r#""compacted_messages":0"#), "{events}");
+        assert!(
+            !events.contains("event: compacted") && !events.contains("data:image"),
+            "{events}"
+        );
+        let (status, detail) = json_request(&app, "GET", &path, json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        let completion = &detail["last_run_completion"];
+        assert_eq!(completion["type"], "run-completed");
+        assert_eq!(completion["runId"], run_id);
+        assert_eq!(completion["compacted_messages"], 0);
+        assert!(!completion.to_string().contains("data:image"));
+        let after = state.db.agent_messages(id).await.unwrap();
+        assert_eq!(prior[0].id, after[0].id);
+        assert_eq!(prior[0].payload, after[0].payload);
     }
 
     #[tokio::test]
@@ -19992,6 +20396,62 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{edited}");
         assert_eq!(edited["workspace_path"], tree["path"]);
         assert_eq!(edited["runtime_metadata"]["worktree"], *tree);
+
+        let file = std::path::Path::new(tree["path"].as_str().unwrap()).join("draft.txt");
+        std::fs::write(&file, "one").unwrap();
+        let review_route = format!("{route}/worktree?review=true");
+        let apply_route = format!("{route}/apply-worktree");
+        let (status, reviewed) = get_request(&app, &review_route).await;
+        assert_eq!(status, StatusCode::OK, "{reviewed}");
+        assert_eq!(reviewed["review"]["changed_paths"], json!(["draft.txt"]));
+        assert_eq!(reviewed["review"]["source_clean"], true);
+        let (_, status) = get_request(&app, &format!("{route}/worktree")).await;
+        let cleanup = status["worktree"]["cleanup_revision"].as_str().unwrap();
+        assert_eq!(
+            status["worktree"]["uncommitted_paths"],
+            json!(["draft.txt"])
+        );
+        std::fs::write(&file, "two").unwrap();
+        let (status, error) = json_request(
+            &app,
+            "DELETE",
+            &format!("{route}?discard_unapplied=true&expected_cleanup_revision={cleanup}"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        let (status, error) = json_request(
+            &app,
+            "PATCH",
+            &route,
+            json!({"confine_to_worktree":false, "discard_unapplied":true, "expected_cleanup_revision":cleanup}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "two");
+        let (status, stale) = json_request(
+            &app,
+            "POST",
+            &apply_route,
+            json!({"expected_revision":reviewed["review"]["revision"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{stale}");
+        assert!(!folder.join("draft.txt").exists());
+        let (_, latest) = get_request(&app, &review_route).await;
+        let (status, applied) = json_request(
+            &app,
+            "POST",
+            &apply_route,
+            json!({"expected_revision":latest["review"]["revision"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{applied}");
+        assert_eq!(applied["changed_paths"], json!(["draft.txt"]));
+        assert_eq!(
+            std::fs::read_to_string(folder.join("draft.txt")).unwrap(),
+            "two"
+        );
         let (status, direct) =
             json_request(&app, "PATCH", &route, json!({"confine_to_worktree": false})).await;
         assert_eq!(status, StatusCode::OK, "{direct}");
@@ -20268,7 +20728,8 @@ mod tests {
     #[ignore = "requires a working Chromium and local TCP loopback"]
     async fn computer_session_executes_browser_screenshot() {
         let dir = tempdir().unwrap();
-        let app = router(test_state(dir.path()).await);
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
 
         let (status, session) = json_request(
             &app,
@@ -20293,6 +20754,21 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{result}");
         assert_eq!(result["status"], "ok");
         assert!(result["screenshot_base64"].as_str().unwrap().len() > 10);
+        let steps = state.computer_broker.list_steps(session_id).await.unwrap();
+        assert_eq!(steps.len(), 1);
+        assert!(
+            steps[0]
+                .result
+                .as_ref()
+                .unwrap()
+                .screenshot_base64
+                .is_none()
+        );
+        state
+            .computer_broker
+            .delete_session(session_id)
+            .await
+            .unwrap();
 
         let (status, parsed) = json_request(
             &app,
@@ -22880,6 +23356,46 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let route = "/api/v1/agent/workspace";
+        let folder = workspace.path().canonicalize().unwrap();
+        let grant = json!({"path":folder,"user_id":other.id});
+        let (_, shared) =
+            request_with_api_key(&app, "GET", route, Value::Null, &second.api_key).await;
+        assert_eq!(shared["data"], json!([folder]));
+        let (_, users) =
+            request_with_api_key(&app, "GET", "/api/v1/auth/users", Value::Null, "owner-key").await;
+        assert!(
+            users["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|user| user["id"] == other.id && user["agent_workspaces"] == shared["data"])
+        );
+        for method in ["POST", "DELETE"] {
+            let (status, _) =
+                request_with_api_key(&app, method, route, grant.clone(), &second.api_key).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        let (status, error) =
+            request_with_api_key(&app, "DELETE", route, grant.clone(), "owner-key").await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{error}");
+        let (_, empty) =
+            request_with_api_key(&app, "GET", route, Value::Null, &second.api_key).await;
+        assert_eq!(empty["data"], json!([]));
+        let detail = format!("/api/v1/agent/sessions/{second_agent_id}");
+        let (status, _) =
+            request_with_api_key(&app, "GET", &detail, Value::Null, &second.api_key).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(folder.is_dir());
+        let (_, owner) =
+            request_with_api_key(&app, "GET", route, Value::Null, &first.api_key).await;
+        assert_eq!(owner["data"], json!([folder]));
+        let (status, _) = request_with_api_key(&app, "POST", route, grant, "owner-key").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) =
+            request_with_api_key(&app, "GET", &detail, Value::Null, &second.api_key).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]
@@ -23605,6 +24121,43 @@ mod tests {
             patched["runtime_metadata"]["computer_use_targets"],
             json!(["android", "ios_simulator"])
         );
+
+        for invalid in [json!([]), json!(["mobile"]), json!(["android", "desktop"])] {
+            let (status, body) = json_request(
+                &app,
+                "POST",
+                "/api/v1/agent/sessions",
+                json!({"model":"gguf:test","computer_use_targets":invalid}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            for patch in [
+                json!({"computer_use_targets":invalid}),
+                json!({"runtime_metadata":{"computer_use_targets":invalid}}),
+            ] {
+                let (status, body) = json_request(
+                    &app,
+                    "PATCH",
+                    &format!("/api/v1/agent/sessions/{heavy_id}"),
+                    patch,
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            }
+        }
+        let (status, changed) = json_request(
+            &app,
+            "PATCH",
+            &format!("/api/v1/agent/sessions/{heavy_id}"),
+            json!({"runtime_metadata":{"example":true}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{changed}");
+        assert_eq!(
+            changed["runtime_metadata"]["computer_use_targets"],
+            json!(["android", "ios_simulator"])
+        );
+        assert_eq!(changed["runtime_metadata"]["example"], true);
 
         // Saved agent preference computer_use_targets flows into new sessions.
         let (status, pref) = json_request(
@@ -24654,6 +25207,7 @@ done
             .api_key;
 
         let broker = state.computer_broker.clone();
+        let db = state.db.clone();
         let app = router(state);
 
         // Create an agent session owned by Alice via the real API and attach a
@@ -24759,6 +25313,46 @@ done
         .await;
         assert_eq!(status, StatusCode::OK, "{detail}");
         assert_eq!(detail["id"], computer_session.id);
+
+        // A paired device loses both the viewer and its session inventory
+        // when the owner revokes computer access, even on an existing task.
+        db.set_remote_computer_use(&alice.id, false).await.unwrap();
+        for path in [
+            format!("/api/v1/agent/sessions/{agent_id}/computer"),
+            format!("/api/v1/computer/sessions/{}", computer_session.id),
+            "/api/v1/computer/devices".to_owned(),
+        ] {
+            let (status, body) =
+                request_with_api_key(&app, "GET", &path, Value::Null, &alice_key).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(body["error"]["code"], "remote_computer_use_off");
+        }
+        let (status, caps) = request_with_api_key(
+            &app,
+            "GET",
+            "/api/v1/agent/capabilities",
+            Value::Null,
+            &alice_key,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(caps["can_use_computer"], false);
+        assert!(
+            !caps["power_tools"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("computer_use"))
+        );
+        assert!(caps["manual_compaction"] == true);
+        for body in [
+            json!({"target":"unknown"}),
+            json!({"target":"browser","device_id":"emulator-5554"}),
+        ] {
+            let (status, _) =
+                request_with_api_key(&app, "POST", "/api/v1/computer/sessions", body, &bob_key)
+                    .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
 
         // Bob cannot observe Alice's agent computer sessions or the underlying computer session.
         let (status, _) = request_with_api_key(

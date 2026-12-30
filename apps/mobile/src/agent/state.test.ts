@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  subagentName, agentErrorText, applyEvent, argsPreview, canSendFollowup, followupState, emptyView, permissionModesFor, runWasInterrupted, selectableTools, unsentPrompt, summaryLine,
-  createTaskDrafts, filterTasks, queuedTask, stillQueued, taskFolder, transcriptRows, viewFromDetail,
+  subagentName, approvalFacts, agentErrorText, applyEvent, argsPreview, canSendFollowup, followupState, emptyView, permissionModesFor, runWasInterrupted, selectableTools, unsentPrompt, summaryLine,
+  createTaskDrafts, filterTasks, isTaskImage, taskImageProblem, queuedTask, stillQueued, taskFolder, transcriptRows, viewFromDetail,
   type AgentApproval, type AgentEvent, type AgentSessionSummary, type AgentView,
 } from './state.ts';
 
@@ -54,6 +54,18 @@ const approval = {
   execution_location: { kind: 'daemon', daemon_instance_id: 'i', daemon_display_name: 'Host', platform: 'macos', arch: 'arm64' },
   status: 'pending', created_at: '2026-01-01T00:00:00Z',
 } satisfies AgentApproval;
+
+test('host control approvals never promise workspace or network isolation', () => {
+  const fields = (input: AgentApproval) => Object.fromEntries(approvalFacts(input).facts);
+  const host = { ...approval, environment: 'host' as const };
+  assert.equal(fields(approval).Network, 'Blocked');
+  assert.equal(fields(host).Network, 'Host network');
+  assert.equal(fields(host).Filesystem, 'Host user permissions');
+  const control = { ...host, tool: 'computer_use', arguments: { action: 'screenshot' } };
+  assert.equal(fields(control)['Shared with model'], 'Screen images');
+  assert.equal(fields(control).Filesystem, undefined);
+  assert.equal(fields({ ...control, arguments: { action: 'list_devices' } })['Shared with model'], 'Device list');
+});
 
 test('streams reasoning and text, then replaces them with the committed message', () => {
   const streaming = reduce([
@@ -133,6 +145,19 @@ test('shows "Approve for me" reviewing, approving, declining and escalating', ()
   assert.equal(reduce([start, review('escalated')]).timeline[0]?.status, 'awaiting-approval');
 });
 
+test('compaction replaces a transcript without duplicating the summary or inventing one for short tasks', () => {
+  const older = { role: 'user' as const, text: 'first', timestamp: 'a' };
+  const latest = { ...older, text: 'next', timestamp: 'b' };
+  const summary = { role: 'system' as const, text: 'Earlier work', timestamp: 'c' };
+  const before = { ...emptyView, messages: [older, latest] };
+  const state = { summary: summary.text, compactedAt: summary.timestamp, removedMessages: 1 };
+  const event = { ...base(), type: 'compacted' as const, state };
+  assert.deepEqual(applyEvent(before, { ...event, keptMessages: [summary, latest] }).messages, [summary, latest]);
+  assert.deepEqual(applyEvent(before, event).messages, [summary, latest]);
+  assert.deepEqual(applyEvent(before, { ...event, keptMessages: before.messages, state: { ...state, removedMessages: 0 } }).messages,
+    before.messages);
+});
+
 test('ending a run clears approvals and leaves nothing running', () => {
   const running = reduce([
     { ...base(), type: 'run-started' },
@@ -145,7 +170,7 @@ test('ending a run clears approvals and leaves nothing running', () => {
     [false, 0, '', 'failed']);
 
   const failed = applyEvent(running, { ...base(), type: 'run-failed', error: 'the owner must authorize this workspace before a paired client can use it' });
-  assert.match(failed.error, /has not been opened on the host/);
+  assert.match(failed.error, /Users & Devices/);
 
   const summary = { filesChanged: ['x'], commandsRun: [], toolCalls: 2, failures: [], hostActions: [], approvalsRequested: 1, text: '' };
   const completed = applyEvent(running, { ...base(), type: 'run-completed', summary });
@@ -196,6 +221,39 @@ test('a stored tool call is listed after the message that made it, even when its
   });
   assert.deepEqual(transcriptRows(view).map((row) => row.kind === 'tool' ? row.entry.tool : row.message.role === 'tool' ? '' : row.message.text),
     ['go', 'Reading.', 'read_file', 'Done']);
+});
+
+test('compaction and clock skew keep turns ordered and only the retained occurrence of a reused call ID', () => {
+  const call = { id: 'shared', name: 'read', arguments: {} };
+  const at = (sec: string) => '2026-01-01T00:00:' + sec + 'Z';
+  const entry = { toolCallId: call.id, environment: 'sandbox' as const, args: {}, status: 'completed' as const };
+  const rows = transcriptRows({
+    messages: [
+      { role: 'system', text: 'Earlier in this session (4 messages compacted):', timestamp: at('09') },
+      { role: 'user', text: 'review', timestamp: at('07') },
+      { role: 'assistant', text: '', timestamp: at('04'), toolCalls: [call] },
+      { role: 'assistant', text: 'done', timestamp: at('04') },
+    ],
+    timeline: [
+      { ...entry, tool: 'old', timestamp: at('01') },
+      { ...entry, tool: 'other old', toolCallId: 'prior', timestamp: at('02') },
+      { ...entry, tool: 'kept', timestamp: at('04') },
+      { ...entry, tool: 'now', toolCallId: 'new', status: 'running', timestamp: at('05') },
+    ],
+  });
+  assert.deepEqual(rows.map(row => row.kind === 'tool' ? row.entry.tool : row.message.role),
+    ['system', 'user', 'kept', 'assistant', 'now']);
+});
+
+test('a live tool-only turn anchors its results before a reply with the same timestamp', () => {
+  const call = { id: 'call', name: 'read', arguments: {} };
+  const event = base();
+  const view = reduce([
+    { ...event, type: 'message-committed', message: { role: 'assistant', text: '', timestamp: event.timestamp, toolCalls: [call] } },
+    { ...event, type: 'tool-started', tool: call.name, toolCallId: call.id, environment: 'sandbox', args: {}, sandbox },
+    { ...event, type: 'message-committed', message: { role: 'assistant', text: 'Done', timestamp: event.timestamp } },
+  ]);
+  assert.deepEqual(transcriptRows(view).map(row => row.kind), ['tool', 'message']);
 });
 
 test('offers a paired device only the modes it may use', () => {
@@ -437,4 +495,36 @@ test('a missed task acknowledgement survives navigation and is resolved exactly 
   drafts.unconfirmed('session', task, []);
   drafts.remove('session');
   assert.equal(drafts.needsCheck('session'), false);
+});
+
+test('only inline task photos can render or ship, within the count and upload limits', () => {
+  const photo = 'data:image/jpeg;base64,/9j/';
+  assert.equal(taskImageProblem('', Array(8).fill(photo)), null);
+  assert.match(taskImageProblem('task', Array(9).fill(photo))!, /eight/);
+  assert.match(taskImageProblem('task', [photo + 'x'.repeat(20 * 1024 * 1024)])!, /upload limit/);
+  for (const bad of ['https://example.com/p.jpg', 'data:image/svg+xml;base64,QQ==', 'data:image/png;base64,', 'file:///photo']) {
+    assert.equal(isTaskImage(bad), false);
+    assert.match(taskImageProblem('task', [bad])!, /JPEG/);
+  }
+});
+
+test('image-only drafts and queued follow-ups stay with their own task and run', () => {
+  const photo = 'data:image/png;base64,YQ==', other = 'data:image/webp;base64,Yg==';
+  const drafts = createTaskDrafts();
+  const task = queuedTask('', [photo]);
+  drafts.save('a', '', [task], 'run', [other]);
+  assert.deepEqual(drafts.take('b'), { text: '', queued: [] });
+  assert.deepEqual(drafts.take('a', [], 'run'), { text: '', queued: [task], images: [other] });
+  drafts.save('a', 'Explain', [task], 'run', [other]);
+  assert.deepEqual(drafts.take('a'), { text: 'Explain', queued: [], images: [photo, other] });
+  const saved = { role: 'user' as const, text: '', timestamp: 't', images: [photo], steerId: task.id };
+  drafts.save('a', '', [task], 'run', [other]);
+  assert.deepEqual(drafts.take('a', [saved]), { text: '', queued: [], images: [other] });
+  const different = { ...saved, images: [other], steerId: undefined };
+  drafts.unconfirmed('a', task, []);
+  assert.deepEqual(drafts.checkStart('a', [different], []), { text: '', images: [photo], accepted: false });
+  drafts.unconfirmed('a', task, []);
+  assert.equal(drafts.checkStart('a', [saved], [])?.accepted, true);
+  assert.equal(unsentPrompt([saved], [different]), '');
+  assert.equal(unsentPrompt([saved], [saved]), null);
 });

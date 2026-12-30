@@ -9,14 +9,14 @@ import {
   type WaitNativeModule,
 } from './backgroundWaitCore.ts';
 
-function mockNative() {
+function mockNative(prepare = async () => true) {
   const calls: Array<{ op: string; args: unknown[] }> = [];
   let pendingTap: { screen?: unknown; targetId?: unknown } | null = null;
   let tapListener: ((raw: unknown) => void) | null = null;
   const mod: WaitNativeModule = {
     async prepare() {
       calls.push({ op: 'prepare', args: [] });
-      return true;
+      return prepare();
     },
     async wait(jobId, url, authorization, title, body, screen, targetId, pin) {
       calls.push({ op: 'wait', args: [jobId, url, authorization, title, body, screen, targetId, pin] });
@@ -96,6 +96,55 @@ test('respects completionNotificationsEnabled toggle when scheduling notices', (
   controller.noticeWhenDone('generate:active', { url: 'https://host/active', apiKey: 'k' }, 'Done', 'Ready', { screen: 'generate' });
   assert.equal(calls.length, 1);
   assert.equal(calls[0]?.op, 'wait');
+});
+
+test('a second host job cannot interrupt the task with another permission request', () => {
+  const { calls, controller } = mockNative();
+  controller.allowCompletionNotice();
+  controller.allowCompletionNotice();
+  controller.setCompletionNotificationsEnabled(true);
+  controller.allowCompletionNotice();
+  assert.deepEqual(calls.map(c => c.op), ['prepare']);
+  controller.setCompletionNotificationsEnabled(false);
+  controller.setCompletionNotificationsEnabled(true);
+  controller.allowCompletionNotice();
+  assert.deepEqual(calls.map(c => c.op), ['prepare', 'prepare']);
+});
+
+test('a denied notification stops watches and stays off until the user re-enables alerts', async () => {
+  let saved = true;
+  let granted = false;
+  const { calls, controller } = mockNative(async () => granted);
+  controller.setCompletionNotificationsEnabled(true, () => { saved = false; });
+  assert.equal(await controller.allowCompletionNotice(), false);
+  assert.equal(saved, false);
+  assert.equal(controller.isCompletionNotificationsEnabled(), false);
+  controller.noticeWhenDone('agent:1', { url: 'https://host/agent' }, 'Done', 'Task');
+  await controller.allowCompletionNotice();
+  assert.deepEqual(calls.map(c => c.op), ['prepare', 'cancelAll']);
+  granted = true;
+  controller.setCompletionNotificationsEnabled(true);
+  assert.equal(await controller.allowCompletionNotice(), true);
+  controller.noticeWhenDone('agent:2', { url: 'https://host/agent' }, 'Done', 'Task');
+  assert.deepEqual(calls.map(c => c.op), ['prepare', 'cancelAll', 'prepare', 'wait']);
+});
+
+test('late permission decisions and missing foreground activities do not persist a denial', async () => {
+  let attempt = 0;
+  const { controller } = mockNative(async () => {
+    attempt++;
+    if (attempt === 2) throw new Error('background');
+    return attempt > 2;
+  });
+  const reject = () => assert.fail('unexpected denial');
+  controller.setCompletionNotificationsEnabled(true, reject);
+  const old = controller.allowCompletionNotice();
+  controller.setCompletionNotificationsEnabled(false);
+  controller.setCompletionNotificationsEnabled(true, reject);
+  assert.equal(await old, undefined);
+  assert.equal(await controller.allowCompletionNotice(), undefined);
+  assert.equal(await controller.allowCompletionNotice(), true);
+  assert.equal(controller.isCompletionNotificationsEnabled(), true);
 });
 
 test('consumes pending notification taps and delivers live tap events safely', async () => {

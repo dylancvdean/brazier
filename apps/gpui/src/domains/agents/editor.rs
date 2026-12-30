@@ -57,8 +57,64 @@ pub(crate) struct AgentTools {
     pub(crate) saved: Vec<String>,
     /// Enabled Computer Use subcategories (`browser`, `android`, `ios_simulator`, `isolated`).
     pub(crate) computer_targets: Vec<String>,
+    /// Absent for older hosts. The client's OS does not determine remote support.
+    pub(crate) supported_targets: Option<Vec<String>>,
     pub(crate) saved_computer_targets: Vec<String>,
+    pub(crate) computer_blocked: Option<&'static str>,
     pub(crate) error: Option<String>,
+}
+
+struct WorktreeReview {
+    /// Older hosts only return worktree status, even with the review flag.
+    revision: Option<Value>,
+    paths: Vec<String>,
+    blocked: Option<&'static str>,
+}
+
+impl WorktreeReview {
+    fn read(response: &Value, expected: &Value) -> Result<Self> {
+        let review = &response["review"];
+        let legacy = response.get("review").is_none();
+        let revision = &review["revision"];
+        let target = if legacy { &response["worktree"] } else { &revision["worktree"] };
+        anyhow::ensure!(
+            ["path", "source_path", "branch"].iter().all(|&key|
+                target[key].as_str().is_some_and(|s| !s.is_empty()) && target[key] == expected[key]),
+            "The task’s worktree has changed. Reopen the task to check its folders."
+        );
+        if legacy {
+            anyhow::ensure!(
+                target["exists"] == true && target["ahead_of_source"].is_boolean()
+                    && response["live"]["running"].is_boolean(),
+                "The host could not verify this worktree."
+            );
+            let blocked = if response["live"]["running"] == true {
+                Some("Wait for the task to finish, then refresh.")
+            } else if target["ahead_of_source"] == false {
+                Some("No changes to apply.")
+            } else {
+                None
+            };
+            return Ok(Self { revision: None, paths: Vec::new(), blocked });
+        }
+        anyhow::ensure!(
+            ["base", "tree", "source_head"].iter().all(|&key|
+                revision[key].as_str().is_some_and(|s| !s.is_empty()))
+                && response["running"].is_boolean() && review["source_clean"].is_boolean(),
+            "The host could not verify the worktree revision."
+        );
+        let paths: Vec<String> = serde_json::from_value(review["changed_paths"].clone())?;
+        let blocked = if response["running"] == true {
+            Some("Wait for the task to finish, then refresh.")
+        } else if paths.is_empty() {
+            Some("No changes to apply.")
+        } else if review["source_clean"] == false {
+            Some("Commit or stash local changes in the source checkout, then refresh.")
+        } else {
+            None
+        };
+        Ok(Self { revision: Some(revision.clone()), paths, blocked })
+    }
 }
 
 enum Content {
@@ -66,6 +122,7 @@ enum Content {
     Prompt(Value, Entity<TextareaState>, Entity<InputState>),
     Artifact(String),
     Worktree(Value, bool),
+    Review(WorktreeReview),
 }
 
 pub(super) fn session_patch(id: &str, patch: Value, api: &Daemon) -> Result<reqwest::RequestBuilder> {
@@ -334,6 +391,25 @@ impl Desktop {
         );
     }
 
+    pub(super) fn review_agent_worktree(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_change_agent_model() || self.agent_session_running(&id) || self.agent_is_subagent() {
+            return;
+        }
+        let expected = self.panel["session"]["runtime_metadata"]["worktree"].clone();
+        self.agent_editor.content = None;
+        self.agent_request(
+            window,
+            cx,
+            move |api| async move {
+                let path = format!("{AGENTS}/{}/worktree?review=true", path_segment(&id)?);
+                let response = checked(api.request(Method::GET, &path).timeout(std::time::Duration::from_secs(60)))
+                    .await?.json::<Value>().await?;
+                WorktreeReview::read(&response, &expected)
+            },
+            |view, review, _, _| view.agent_editor.content = Some(Content::Review(review)),
+        );
+    }
+
     pub(super) fn inspect_agent_worktree(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.agent_editor.content = None;
         self.agent_request(
@@ -366,23 +442,19 @@ impl Desktop {
             self.panel["session"]["enabled_tools"].as_array().map(|items| items.iter().map(text).collect())
         };
         let agent_config = self.computer.agent_config.clone();
-        let initial_targets: Vec<String> = if new {
-            self.fields
-                .agent_settings
-                .computer_use_targets
-                .clone()
-                .unwrap_or_else(|| agent_config.ordered_targets())
+        let sandbox_only = if new {
+            self.fields.agent_settings.permission_mode == "sandbox-only"
+        } else {
+            self.panel["session"]["permission_mode"] == "sandbox-only"
+        };
+        let initial_targets = if new {
+            self.fields.agent_settings.computer_use_targets.clone().or_else(|| {
+                agent_config.targets_explicit.then(|| agent_config.ordered_targets())
+            })
         } else {
             self.panel["session"]["runtime_metadata"]["computer_use_targets"]
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect::<Vec<_>>()
-                })
+                .as_array().map(|items| items.iter().map(text).collect::<Vec<_>>())
                 .filter(|items| !items.is_empty())
-                .unwrap_or_else(|| agent_config.ordered_targets())
         };
         self.agent_editor.content = None;
         self.agent_editor.tools = None;
@@ -393,14 +465,38 @@ impl Desktop {
         self.overlay_focus.focus(window, cx);
         self.agent_request(window, cx, move |api| async move {
                 Ok(async {
-                    let catalog = api.list("/api/v1/agent/tools").await?;
+                    let (catalog, caps) = tokio::join!(
+                        api.list("/api/v1/agent/tools"),
+                        crate::workspace::get(&api, "/api/v1/agent/capabilities")
+                    );
+                    let catalog = catalog?;
+                    let mut pref = caps.unwrap_or(Value::Null);
+                    if !pref["power_tools"].is_array()
+                        && let Ok(legacy) = crate::workspace::get(&api, crate::workspace::preferences::AGENT).await
+                    {
+                        pref = legacy;
+                    }
+                    let blocked = if pref["can_use_computer"] == false {
+                        Some("Ask the host owner to allow Remote Computer Use for your account.")
+                    } else if sandbox_only {
+                        Some("Choose a permission mode with host access to use screens.")
+                    } else {
+                        None
+                    };
+                    let supported = pref["computer_use_supported_targets"].as_array()
+                        .map(|items| items.iter().map(text).collect::<Vec<_>>());
+                    let mut initial_targets = initial_targets
+                        .or_else(|| pref["computer_use_targets"].as_array()
+                            .map(|items| items.iter().map(text).collect::<Vec<_>>())
+                            .filter(|items| !items.is_empty()))
+                        .unwrap_or_else(|| agent_config.ordered_targets());
+                    if let Some(host) = &supported {
+                        initial_targets.retain(|target| host.contains(target));
+                    }
                     let selection = if selection.is_none() {
-                        let pref = crate::workspace::get(&api, crate::workspace::preferences::AGENT)
-                            .await
-                            .unwrap_or(Value::Null);
                         let host_tools = entries(&pref["power_tools"]);
                         let sandbox_trusted = pref["sandbox_trusted"] == true;
-                        let cu_enabled = agent_config.enabled_for(
+                        let cu_enabled = blocked.is_none() && agent_config.enabled_for(
                             heavy,
                             sandbox_trusted && host_tools.iter().any(|t| t == "computer_use"),
                         );
@@ -431,7 +527,7 @@ impl Desktop {
                         selection
                     };
                     let (catalog, selected) = tool_selection(catalog, selection, heavy);
-                    anyhow::Ok((catalog, selected, initial_targets))
+                    anyhow::Ok((catalog, selected, initial_targets, supported, blocked))
                 }.await)
             },
             move |view, result, _, _| {
@@ -439,8 +535,10 @@ impl Desktop {
                     return;
                 }
                 view.agent_editor.tools = Some(match result {
-                    Ok((catalog, selected, computer_targets)) => AgentTools {
+                    Ok((catalog, selected, computer_targets, supported_targets, computer_blocked)) => AgentTools {
                         heavy,
+                        computer_blocked,
+                        supported_targets,
                         catalog,
                         saved: selected.clone(),
                         selected,
@@ -507,7 +605,9 @@ impl Desktop {
                 tools.saved = selected.clone();
                 tools.saved_computer_targets = targets.clone();
                 self.fields.agent_settings.enabled_tools = Some(selected);
-                self.fields.agent_settings.computer_use_targets = Some(targets);
+                if !targets.is_empty() {
+                    self.fields.agent_settings.computer_use_targets = Some(targets);
+                }
                 return;
             }
             Page::Agent(id) => id.clone(),
@@ -521,10 +621,9 @@ impl Desktop {
             tools.computer_targets = tools.saved_computer_targets.clone();
             return;
         }
-        let patch = json!({
-            "enabled_tools": &selected,
-            "computer_use_targets": &targets,
-        });
+        let mut patch = json!({});
+        if tools_changed { patch["enabled_tools"] = json!(&selected); }
+        if targets_changed { patch["computer_use_targets"] = json!(&targets); }
         self.agent_request(
             window,
             cx,
@@ -571,15 +670,17 @@ impl Desktop {
         if self.agent_tools_locked() {
             return;
         }
-        let heavy = self
-            .agent_editor
-            .tools
-            .as_ref()
-            .map(|t| t.heavy)
-            .unwrap_or(self.fields.agent_settings.heavy);
-        let (next_cfg, still_enabled) = self.computer.agent_config.with_target(heavy, target, on);
+        let Some(tools) = &self.agent_editor.tools else { return };
+        if tools.computer_blocked.is_some() { return }
+        // A task may have been configured on another client, with a different
+        // subset of targets than this desktop remembers for new tasks.
+        let mut current = self.computer.agent_config.clone();
+        current.targets = tools.computer_targets.iter().cloned().collect();
+        let (next_cfg, still_enabled) = current.with_target(tools.heavy, target, on);
         let ordered = next_cfg.ordered_targets();
-        let _ = self.computer.set_agent_config(next_cfg);
+        if self.page == Page::Agents && let Err(error) = self.computer.set_agent_config(next_cfg) {
+            self.notice = format!("Could not remember Computer Use settings · {error:#}");
+        }
         if let Some(tools) = &mut self.agent_editor.tools {
             tools.computer_targets = ordered;
             if !still_enabled {
@@ -659,15 +760,18 @@ impl Desktop {
             for (index, tool) in rows {
                 let name = text(&tool["name"]);
                 let is_computer = name == "computer_use";
-                let enabled = tools.selected.contains(&name);
+                let blocked = tools.computer_blocked.filter(|_| is_computer);
+                let enabled = tools.selected.contains(&name) && blocked.is_none();
                 let blind = tool["needs_vision"] == true && !vision;
-                let description = if blind { NEEDS_VISION.to_owned() } else { tool_summary(tool) };
+                let description = if let Some(reason) = blocked {
+                    reason.to_owned()
+                } else if blind { NEEDS_VISION.to_owned() } else { tool_summary(tool) };
                 let heavy = tools.heavy;
                 let toggle = crate::ember::toggle(("agent-tool-toggle", index))
                     .label(tool_label(tool))
                     .checked(enabled)
                     // A tool the model cannot use can still be turned off.
-                    .disabled(locked || (blind && !enabled))
+                    .disabled(locked || blocked.is_some() || (blind && !enabled))
                     .tooltip(if locked {
                         "Wait for the current run to finish.".to_owned()
                     } else {
@@ -675,9 +779,11 @@ impl Desktop {
                     })
                     .on_change(cx.listener(move |view, on: &bool, window, cx| {
                         let on = *on;
-                        if is_computer {
+                        if is_computer && view.page == Page::Agents {
                             let next_cfg = view.computer.agent_config.with_enabled(heavy, on);
-                            let _ = view.computer.set_agent_config(next_cfg);
+                            if let Err(error) = view.computer.set_agent_config(next_cfg) {
+                                view.notice = format!("Could not remember Computer Use settings · {error:#}");
+                            }
                         }
                         view.change_agent_tools(|selected| {
                             selected.retain(|tool| *tool != name);
@@ -703,6 +809,8 @@ impl Desktop {
                     ]
                     .into_iter()
                     .chain(local_linux.then_some(("isolated", "Isolated Desktop")))
+                    .filter(|(target, _)| tools.supported_targets.as_ref()
+                        .is_none_or(|host| host.iter().any(|name| name == target)))
                     .map(|(target, label)| {
                         crate::ember::toggle(format!("agent-computer-{target}"))
                             .label(label)
@@ -720,7 +828,7 @@ impl Desktop {
                             .child(row().gap(px(space::MD)).flex_wrap().children(sub_toggles))
                             .child(
                                 crate::ember::toggle("agent-computer-without-asking")
-                                    .label("Allow without asking")
+                                    .label("Allow without asking on this host")
                                     .checked(self.computer.agent_without_asking)
                                     .disabled(locked)
                                     .on_change(cx.listener(|view, on: &bool, _, cx| {
@@ -735,7 +843,13 @@ impl Desktop {
                                     })),
                             )
                             .child(hint(
-                                "Simulators are subcategories of Computer Use and are remembered for future tasks.",
+                                if active_targets.is_empty() {
+                                    "The saved screens are unavailable on this host. Choose a supported screen."
+                                } else if self.page == Page::Agents {
+                                    "These screen choices are remembered for new tasks on this host."
+                                } else {
+                                    "Screen choices apply to this task. Automatic approvals apply to all tasks on this host."
+                                },
                                 cx,
                             )),
                     );
@@ -1061,6 +1175,54 @@ impl Desktop {
                         ),
                 );
             }
+            Some(Content::Review(review)) => {
+                let Page::Agent(id) = &self.page else { return None };
+                let key = id.clone();
+                let refresh = key.clone();
+                let worktree = &self.panel["session"]["runtime_metadata"]["worktree"];
+                let count = review.paths.len();
+                let files = if count == 1 { "1 file".to_owned() } else { format!("{count} files") };
+                let disabled = !self.can_change_agent_model() || self.agent_session_running(id);
+                body = body
+                    .child(heading(format!("Changes on {}", text(&worktree["branch"]))))
+                    .child(caption(format!("Apply to {} on {}. Files stay unstaged. The task keeps its separate checkout.",
+                        text(&worktree["source_path"]), self.host_name()), cx));
+                if review.revision.is_some() && count > 0 {
+                    body = body.child(
+                        div().id("worktree-file-list").max_h(px(210.)).overflow_y_scroll()
+                            .rounded(px(radius::GROUP)).bg(cx.theme().background.opacity(0.55)).p_2()
+                            .child(review.paths.join("\n"))
+                    );
+                } else if review.revision.is_none() {
+                    body = body.child(notice("This older host applies the latest changes without verifying a file list. Update Brazier on the host for revision checks.", cx));
+                }
+                if let Some(message) = review.blocked {
+                    body = body.child(caption(message, cx));
+                }
+                let label = if review.revision.is_some() { format!("Apply {files}") } else { "Apply latest changes".into() };
+                body = body.child(row().gap(px(space::SM)).flex_wrap()
+                    .when(review.blocked.is_none(), |row| row.child(
+                        control("confirm-apply-agent-worktree", label, false, cx)
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if !view.can_change_agent_model() || view.agent_session_running(&key)
+                                    || !view.agent_editor.scope.as_ref().is_some_and(|scope| scope.current(view, cx))
+                                {
+                                    return;
+                                }
+                                let Some(Content::Review(review)) = &view.agent_editor.content else { return };
+                                if review.blocked.is_some() { return }
+                                let revision = review.revision.clone();
+                                view.agent_editor = Editor::default();
+                                view.start(Job::Work(A::ApplyAgentWorktree(key.clone(), revision)));
+                                cx.notify();
+                            }))))
+                    .child(control("refresh-agent-worktree", "Refresh", false, cx)
+                        .disabled(disabled)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.review_agent_worktree(refresh.clone(), window, cx);
+                        }))));
+            }
             Some(Content::Worktree(tree, confirm_discard)) => {
                 let Page::Agent(key) = &self.page else { return None };
                 let key = key.clone();
@@ -1076,22 +1238,20 @@ impl Desktop {
                     .child(caption(format!("Worktree: {}", text(&tree["path"])), cx))
                     .child(caption(if !exists {
                         "The managed worktree checkout no longer exists.".to_owned()
-                    } else if dirty && ahead {
-                        format!("This worktree has uncommitted changes not yet reflected in the source checkout. Committed work stays on branch {branch}.")
+                    } else if discardable {
+                        format!("Removing this worktree will discard unapplied changes, including any staged versions. Commits stay on branch {branch}.")
                     } else if ahead {
                         format!("The worktree has committed work not yet applied to the source checkout. It stays recoverable on branch {branch}.")
                     } else if dirty {
-                        "The worktree has changes already reflected in the source checkout.".to_owned()
+                        "The files match the last version applied to the source checkout.".to_owned()
                     } else {
                         "No unapplied changes.".to_owned()
                     }, cx))
                     .child(row().gap(px(space::SM)).flex_wrap()
-                        .child(control("apply-worktree-details", "Apply to source checkout", false, cx)
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.agent_editor.content = None;
-                                view.start(Job::Work(A::ApplyAgentWorktree(key.clone())));
-                                cx.notify();
+                        .child(control("apply-worktree-details", "Review changes", false, cx)
+                            .disabled(!exists || !self.can_change_agent_model() || self.agent_session_running(&key))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.review_agent_worktree(key.clone(), window, cx);
                             })))
                         .child(control("leave-agent-worktree", if *confirm_discard {
                             "Discard unapplied changes and switch"
@@ -1100,7 +1260,7 @@ impl Desktop {
                         } else {
                             "Switch to source checkout"
                         }, false, cx)
-                            .disabled(self.busy)
+                            .disabled(self.busy || self.agent_session_running(&discard_key))
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 if let Some(Content::Worktree(tree, confirm)) = &mut view.agent_editor.content {
                                     let dirty = tree["has_discardable_changes"] == true;
@@ -1108,7 +1268,11 @@ impl Desktop {
                                         *confirm = true;
                                         cx.notify();
                                     } else {
-                                        view.patch_agent_session(discard_key.clone(), json!({"confine_to_worktree":false,"discard_unapplied":dirty}), window, cx);
+                                        let mut patch = json!({"confine_to_worktree":false,"discard_unapplied":dirty});
+                                        if tree["cleanup_revision"].is_string() {
+                                            patch["expected_cleanup_revision"] = tree["cleanup_revision"].clone();
+                                        }
+                                        view.patch_agent_session(discard_key.clone(), patch, window, cx);
                                     }
                                 }
                             }))));
@@ -1252,6 +1416,28 @@ mod tests {
             assert!(tools.iter().any(|tool| tool["name"] == "computer_use"));
             assert!(!selected.contains(&"computer_use".to_owned()));
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn worktree_review_checks_the_source_and_carries_only_the_reviewed_revision() -> Result<()> {
+        let expected = json!({"path":"/task","branch":"fix","source_path":"/repo"});
+        let revision = json!({"worktree":expected,"tree":"tree","base":"base","source_head":"head"});
+        let mut response = json!({"running":false, "review":{
+            "revision": revision, "changed_paths":["one", "two"], "source_clean":true
+        }});
+        let ready = WorktreeReview::read(&response, &expected)?;
+        assert_eq!(ready.paths, ["one", "two"]);
+        assert!(ready.blocked.is_none());
+        assert_eq!(ready.revision, Some(revision));
+        response["review"]["source_clean"] = json!(false);
+        assert!(WorktreeReview::read(&response, &expected)?.blocked.is_some());
+        response["review"]["revision"]["worktree"]["path"] = json!("/elsewhere");
+        assert!(WorktreeReview::read(&response, &expected).is_err());
+        let legacy = json!({"worktree":{"path":"/task","branch":"fix","source_path":"/repo",
+            "exists":true,"ahead_of_source":true},"live":{"running":false}});
+        assert!(WorktreeReview::read(&legacy, &expected)?.revision.is_none());
+        assert!(WorktreeReview::read(&json!({"review":null}), &expected).is_err());
+        Ok(())
     }
 
     #[::core::prelude::v1::test]

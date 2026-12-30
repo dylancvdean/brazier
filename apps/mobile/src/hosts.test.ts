@@ -1,8 +1,26 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  DEVICE_ID, emptyIndex, followHostName, hostId, identifyHost, identityName, locationChoices, userKey, parseIndex, parsePreferences, removeHost, renameHost, selectHost, unnameHost, upsertHost,
+  DEVICE_ID, conflictingTrust, pairingTarget, emptyIndex, followHostName, hostId, identifyHost, identityName, locationChoices, userKey, parseIndex, parsePreferences, removeHost, renameHost, selectHost, unnameHost, upsertHost,
 } from './hosts.ts';
+
+test('a rejected or manual invite cannot silently change trust for a saved address', () => {
+  const origin = 'https://desktop.local:7614';
+  const manual = { origin, code: 'code', pairingId: 'pair' };
+  const stored = { origin, certificateSha256: 'a'.repeat(64) };
+  const full = { ...manual, ...stored };
+  const changed = { ...full, certificateSha256: 'b'.repeat(64) };
+  const saved = { one: stored, two: { origin: 'https://proxy.example' } };
+  assert.deepEqual(pairingTarget(manual, saved), full);
+  assert.deepEqual(pairingTarget(full, saved), full);
+  assert.throws(() => pairingTarget(changed, saved), /certificate differs/);
+  assert.throws(() => pairingTarget({ ...full, origin: saved.two.origin }, saved), /certificate differs/);
+  assert.equal(conflictingTrust(stored, { ...saved, conflict: changed }), true);
+  assert.equal(conflictingTrust(stored, saved), false);
+  const otherPort = { ...changed, origin: 'https://desktop.local:7615' };
+  assert.deepEqual(pairingTarget(otherPort, saved), otherPort);
+  assert.deepEqual(pairingTarget(changed, {}), changed);
+});
 
 test('pairing a host adds it and makes it active; pairing it again replaces it', () => {
   const one = upsertHost(emptyIndex, { id: 'a', name: 'Desk' });

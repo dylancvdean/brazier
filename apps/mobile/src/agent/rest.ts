@@ -1,12 +1,76 @@
 /** Agent routes of a paired host. Every one of them needs the key's `agent` scope. */
-import { consumeEventStream, CHAT_STALL_MS, DaemonError, UnreachableError, type Credential } from '../api.ts';
+import { checkFrame, deviceFromBoot, screenNames, usableScreen, type BootedDevice, type Devices,
+  type DeviceTarget, type ScreenAction, type ScreenFrame, type ScreenSession, type ScreenTarget } from './computer.ts';
+import { connectionError, consumeEventStream, CHAT_STALL_MS, DaemonError, UnreachableError, type Credential } from '../api.ts';
 import {
-  agentErrorText, runIsActive, type AgentEvent, type AgentApproval, type AgentCapabilities, type AgentPermissionMode, type AgentSessionDetail,
+  agentErrorText, runIsActive, type AgentEvent, type AgentRunSummary, type AgentApproval, type AgentCapabilities, type AgentPermissionMode, type AgentSessionDetail,
   type AgentSessionSummary, type AgentTool, type QueuedTask,
 } from './state.ts';
 
+export type WorktreeReview = {
+  revision: {
+    worktree: { source_path: string; path: string; branch: string };
+    tree: string; base: string; source_head: string;
+  };
+  changed_paths: string[];
+  source_clean: boolean;
+};
+
+export type WorktreeCleanup = {
+  taskId: string; path: string; branch: string; exists: boolean;
+  has_discardable_changes: boolean; cleanup_revision?: string;
+  uncommitted_paths?: string[]; uncommitted_count?: number;
+};
+
 type HostRun = { canResume?: boolean; id: string; status: string; error?: string | null };
 type RunEvent = AgentEvent & { sequence: number };
+// Desktop sends flat counts and a plain text summary. The older runtime
+// supplies a nested report. Normalize once at the API boundary.
+type HostCompletion = Omit<Extract<RunEvent, { type: 'run-completed' }>, 'summary'> & {
+  approvals?: Record<string, unknown>[];
+  summary?: string | AgentRunSummary; tool_call_count?: number; tool_calls?: unknown[];
+  files_changed?: string[]; commands_run?: string[]; host_actions?: string[]; failures?: string[];
+  approvals_requested?: number; approvals_auto_approved?: number; compacted_messages?: number;
+};
+type HostEvent = Exclude<RunEvent, { type: 'run-completed' }> | HostCompletion;
+
+function approvalResults(entries: HostCompletion['approvals']) {
+  const byId = new Map<string, { tool: string; decision: string }>();
+  if (!Array.isArray(entries)) return [];
+  for (const row of entries) {
+    if (!row || typeof row.approval_id !== 'string') continue;
+    const tool = typeof row.tool === 'string' ? row.tool.replaceAll('_', ' ')
+      : byId.get(row.approval_id)?.tool || 'Tool';
+    const decision = row.auto_approved === true ? 'auto-approved' : row.status ?? row.decision ?? row.phase;
+    if (typeof decision === 'string') byId.set(row.approval_id, { tool, decision });
+  }
+  return [...byId.values()].map(({ tool, decision }) => tool + ' · ' + decision.replaceAll('_', ' '));
+}
+
+function runSummary(event: HostCompletion): AgentRunSummary {
+  const strings = (value: unknown) => Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
+  if (event.summary && typeof event.summary === 'object') {
+    const report = event.summary;
+    return { ...report, text: typeof report.text === 'string' ? report.text : '',
+      toolCalls: report.toolCalls ?? 0, approvalsRequested: report.approvalsRequested ?? 0,
+      filesChanged: strings(report.filesChanged), commandsRun: strings(report.commandsRun),
+      hostActions: strings(report.hostActions), failures: strings(report.failures),
+      ...(report.approvals ? { approvals: strings(report.approvals) } : {}) };
+  }
+  return {
+    text: event.summary ?? '', toolCalls: event.tool_call_count ?? event.tool_calls?.length ?? 0,
+    filesChanged: strings(event.files_changed), commandsRun: strings(event.commands_run),
+    hostActions: strings(event.host_actions), failures: strings(event.failures),
+    approvals: approvalResults(event.approvals),
+    approvalsRequested: event.approvals_requested ?? 0, approvalsAutoApproved: event.approvals_auto_approved ?? 0,
+    compactedMessages: event.compacted_messages,
+  };
+}
+
+function runEvent(event: HostEvent): RunEvent {
+  return event.type === 'run-completed' ? { ...event, summary: runSummary(event) } : event;
+}
+
 type Init = { signal?: AbortSignal; method?: string; body?: string; headers?: Record<string, string>; credentials?: 'omit'; redirect?: 'error' };
 export type AgentFetch = (url: string, init: Init) => Promise<Pick<Response, 'ok' | 'status' | 'json'> & { body?: ReadableStream<Uint8Array> | null }>;
 
@@ -14,6 +78,8 @@ export type SessionDraft = {
   runtime_id?: 'light' | 'heavy' | 'simple' | 'powerful';
   title: string; workspace_path: string | null; model: string; permission_mode: AgentPermissionMode;
   enabled_tools?: string[];
+  computer_use_targets?: string[];
+  confine_to_worktree?: boolean;
 };
 
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -41,8 +107,8 @@ function timedSignal(parent?: AbortSignal, ms = REQUEST_TIMEOUT_MS) {
 }
 
 export function agentApi(fetch: AgentFetch, credential: Credential) {
-  async function call<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
-    const request = timedSignal(signal);
+  async function call<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal, timeout = REQUEST_TIMEOUT_MS): Promise<T> {
+    const request = timedSignal(signal, timeout);
     try {
       const response = await fetch(credential.origin + path, {
         method, signal: request.signal, credentials: 'omit', redirect: 'error',
@@ -62,14 +128,24 @@ export function agentApi(fetch: AgentFetch, credential: Credential) {
         throw new UnreachableError('The host did not answer. Check the network and that Brazier is running there.');
       }
       if (error instanceof SyntaxError) throw new DaemonError('The host returned an invalid task response.');
-      throw UnreachableError.from(error);
+      throw connectionError(error);
     } finally {
       request.clear();
     }
   }
 
+  const screens = '/api/v1/computer/sessions';
+  const screenPath = (id: string) => screens + '/' + encodeURIComponent(id);
   const sessionPath = (id: string) => `/api/v1/agent/sessions/${encodeURIComponent(id)}`;
-  const session = (id: string, signal?: AbortSignal) => call<AgentSessionDetail>(sessionPath(id), 'GET', undefined, signal);
+  const session = async (id: string, signal?: AbortSignal): Promise<AgentSessionDetail> => {
+    const { last_run_completion: report, ...detail } = await call<
+      Omit<AgentSessionDetail, 'lastRunSummary'> & { last_run_completion?: HostCompletion | null }
+    >(sessionPath(id), 'GET', undefined, signal);
+    if (report === undefined) return detail;
+    const current = detail.session.last_run_status === 'completed' && report?.type === 'run-completed'
+      && report.sessionId === id && detail.session.id === id;
+    return { ...detail, lastRunSummary: current ? runSummary(report) : null };
+  };
   const runPath = (id: string, run: string) => sessionPath(id) + '/runs/' + encodeURIComponent(run);
   const runs = async (id: string, signal?: AbortSignal) => (await call<{ data: HostRun[] }>(sessionPath(id) + '/runs', 'GET', undefined, signal)).data;
 
@@ -85,10 +161,76 @@ export function agentApi(fetch: AgentFetch, credential: Credential) {
   }
 
   return {
-    capabilities: () => call<AgentCapabilities>('/api/v1/agent/capabilities'),
-    // Computer use is not offered from a phone.
-    tools: async () => (await call<{ data: (AgentTool & { opt_in?: boolean })[] }>('/api/v1/agent/tools'))
-      .data.filter((tool) => tool.opt_in !== true),
+    capabilities: (signal?: AbortSignal) => call<AgentCapabilities>('/api/v1/agent/capabilities', 'GET', undefined, signal),
+    workspaces: async (signal?: AbortSignal) => {
+      const { data } = await call<{ data: string[] }>('/api/v1/agent/workspace', 'GET', undefined, signal);
+      if (!Array.isArray(data) || !data.every(path => typeof path === 'string' && path)) {
+        throw new DaemonError('The host returned an invalid folder list.');
+      }
+      return [...new Set(data)];
+    },
+    tools: async (signal?: AbortSignal) => (await call<{ data: AgentTool[] }>('/api/v1/agent/tools', 'GET', undefined, signal)).data,
+    async reviewWorktree(task: AgentSessionSummary, signal?: AbortSignal) {
+      const { review, running } = await call<{ review?: WorktreeReview; running?: boolean }>(
+        sessionPath(task.id) + '/worktree?review=true', 'GET', undefined, signal, 60_000);
+      const saved = task.runtime_metadata?.worktree;
+      const target = review?.revision?.worktree;
+      if (!review || !saved?.source_path || !target?.path || target.path !== task.workspace_path ||
+          target.source_path !== saved.source_path || target.branch !== saved.branch ||
+          !review.revision.tree || !review.revision.base || !review.revision.source_head ||
+          !Array.isArray(review.changed_paths) || review.changed_paths.some(path => typeof path !== 'string') ||
+          typeof review.source_clean !== 'boolean' || typeof running !== 'boolean') {
+        throw new DaemonError('The host could not verify this worktree. Reopen the task before applying changes.');
+      }
+      return { review, running };
+    },
+    applyWorktree: (id: string, expected: WorktreeReview['revision']) =>
+      call<{ session: AgentSessionSummary; changed_paths: string[]; already_up_to_date: boolean }>(
+        sessionPath(id) + '/apply-worktree', 'POST', { expected_revision: expected }, undefined, 60_000),
+    compact: (id: string) => call<HostRun>(sessionPath(id) + '/compact', 'POST', {}),
+    async devices(signal?: AbortSignal) {
+      const list = await call<Devices>('/api/v1/computer/devices', 'GET', undefined, signal, 30_000);
+      if (!list?.android && !list?.browser && !list?.ios_simulator) {
+        throw new DaemonError('The host did not return a device list. Refresh or update Brazier on the host.');
+      }
+      // Older hosts can omit the lists for unavailable SDKs.
+      if (list.android) {
+        const { devices, avds } = list.android;
+        list.android.devices = Array.isArray(devices) ? devices.filter(d => typeof d?.serial === 'string' && d.serial) : [];
+        list.android.avds = Array.isArray(avds) ? avds.filter(name => typeof name === 'string' && name) : [];
+      }
+      if (list.ios_simulator) {
+        const { devices } = list.ios_simulator;
+        list.ios_simulator.devices = Array.isArray(devices) ? devices.filter(d => typeof d?.udid === 'string' && d.udid) : [];
+      }
+      if (!Array.isArray(list.supported_targets)) delete list.supported_targets;
+      return list;
+    },
+    async agentScreens(id: string, signal?: AbortSignal) {
+      const result = await call<{ sessions: ScreenSession[] }>(sessionPath(id) + '/computer', 'GET', undefined, signal);
+      if (!Array.isArray(result?.sessions)) throw new DaemonError('The host did not return this task’s screens. Refresh to try again.');
+      return result.sessions.filter(usableScreen);
+    },
+    boot: async (target: DeviceTarget, id: string, signal?: AbortSignal) =>
+      deviceFromBoot(await call<BootedDevice>('/api/v1/computer/devices/boot', 'POST',
+        { target, id, headless: true }, signal, 150_000), target),
+    shutdown: (target: DeviceTarget, id: string, signal?: AbortSignal) =>
+      call<unknown>('/api/v1/computer/devices/shutdown', 'POST', { target, id }, signal, 45_000),
+    createScreen: async (target: ScreenTarget, device_id?: string) => {
+      if (target !== 'browser' && !device_id) throw new DaemonError('Choose a running device.');
+      const session = await call<ScreenSession>(screens, 'POST', {
+        title: screenNames[target] + ' Live', permission_mode: 'ask', target, ...(device_id ? { device_id } : {}),
+      }, undefined, 45_000);
+      if (!usableScreen(session) || session.target !== target || (device_id && session.device_id !== device_id)) {
+        throw new DaemonError('The host returned a different screen. Refresh the list.');
+      }
+      return session;
+    },
+    preview: (id: string, signal: AbortSignal, since = '') => call<ScreenFrame>(
+      screenPath(id) + '/preview?since=' + encodeURIComponent(since), 'POST', {}, signal),
+    interact: async (id: string, action: ScreenAction, signal?: AbortSignal) => checkFrame(await call<ScreenFrame>(
+      '/api/v1/computer/exec', 'POST', { session_id: id, action, user_initiated: true, settle_delay_ms: 80 }, signal, 30_000)),
+    closeScreen: (id: string) => call<void>(screenPath(id), 'DELETE'),
     /** Sessions visible to this paired user (excluding delegated subagent sessions). */
     sessions: async (signal?: AbortSignal) => (await call<{ data: AgentSessionSummary[] }>('/api/v1/agent/sessions?summary=true', 'GET', undefined, signal)).data
       .filter(session => session.runtime_metadata?.kind !== 'subagent'),
@@ -97,9 +239,11 @@ export function agentApi(fetch: AgentFetch, credential: Credential) {
       | { action: 'stop'; childRunId?: string }) =>
       call<unknown>(runPath(session, run) + '/delegations/' + encodeURIComponent(child), 'POST', action),
     session, runs, snapshot,
-    start: (id: string, text: string, runId?: string) =>
-      call<HostRun>(sessionPath(id) + '/runs', 'POST', { text, ...(runId ? { runId } : {}) }),
-    steer: (id: string, run: string, task: QueuedTask) => call<unknown>(runPath(id, run) + '/steer', 'POST', task),
+    start: (id: string, text: string, runId?: string, images?: string[]) =>
+      call<HostRun>(sessionPath(id) + '/runs', 'POST', { text, ...(runId ? { runId } : {}),
+        ...(images?.length ? { images } : {}) }, undefined, images?.length ? 60_000 : REQUEST_TIMEOUT_MS),
+    steer: (id: string, run: string, task: QueuedTask) => call<unknown>(runPath(id, run) + '/steer', 'POST', task, undefined,
+      task.images?.length ? 60_000 : REQUEST_TIMEOUT_MS),
     unsteer: (id: string, run: string, task: string) =>
       call<unknown>(runPath(id, run) + '/steer/' + encodeURIComponent(task), 'DELETE'),
     answer: (id: string, run: string, question: string, answer: string) =>
@@ -127,7 +271,7 @@ export function agentApi(fetch: AgentFetch, credential: Credential) {
           throw new UnreachableError('The host did not answer. Check the network and that Brazier is running there.');
         }
         if (signal.aborted) throw new DaemonError('Stream stopped.');
-        throw UnreachableError.from(error);
+        throw connectionError(error);
       } finally {
         connect.clear();
       }
@@ -135,8 +279,8 @@ export function agentApi(fetch: AgentFetch, credential: Credential) {
       onConnected?.();
       // An already-terminal run with no newer events closes immediately; some mobile stacks yield a null body.
       if (!response.body) return;
-      await consumeEventStream<RunEvent>(response.body, signal, event => {
-        if (!signal.aborted && event.sequence > after) receive(event);
+      await consumeEventStream<HostEvent>(response.body, signal, event => {
+        if (!signal.aborted && event.sequence > after) receive(runEvent(event));
         return false;
       }, CHAT_STALL_MS);
     },
@@ -169,15 +313,47 @@ export function agentApi(fetch: AgentFetch, credential: Credential) {
     patchSession: (
       id: string,
       patch: {
+        title?: string;
         model?: string;
         permission_mode?: AgentPermissionMode;
         enabled_tools?: string[];
+        computer_use_targets?: string[];
         workspace_path?: string;
       },
     ) => call<AgentSessionSummary>(`/api/v1/agent/sessions/${encodeURIComponent(id)}`, 'PATCH', patch),
     setWorkspace: (id: string, workspace_path: string) =>
       call<AgentSessionSummary>(`/api/v1/agent/sessions/${encodeURIComponent(id)}`, 'PATCH', { workspace_path }),
-    deleteSession: (id: string) => call<void>(`/api/v1/agent/sessions/${encodeURIComponent(id)}`, 'DELETE'),
+    async reviewCleanup(task: AgentSessionSummary, signal?: AbortSignal): Promise<WorktreeCleanup | null> {
+      const saved = task.runtime_metadata?.worktree;
+      const { worktree, live } = await call<{
+        worktree: Omit<WorktreeCleanup, 'taskId'> & { source_path: string } | null;
+        live?: { session_id?: string; running?: boolean };
+      }>(sessionPath(task.id) + '/worktree', 'GET', undefined, signal, 60_000);
+      if (worktree === null && !saved) return null;
+      if (!worktree?.path || !saved || worktree.path !== task.workspace_path || worktree.branch !== saved.branch ||
+          worktree.source_path !== saved.source_path || typeof worktree.branch !== 'string' || typeof worktree.exists !== 'boolean' ||
+          (worktree.cleanup_revision != null && typeof worktree.cleanup_revision !== 'string') ||
+          (worktree.uncommitted_paths != null && (!Array.isArray(worktree.uncommitted_paths) ||
+            worktree.uncommitted_paths.some(path => typeof path !== 'string'))) ||
+          typeof worktree.has_discardable_changes !== 'boolean' || live?.session_id !== task.id) {
+        throw new DaemonError('This task’s worktree changed. Reopen the task before deleting it.');
+      }
+      if (live.running) throw new DaemonError('Stop this task before deleting it.');
+      if (worktree.has_discardable_changes && !worktree.cleanup_revision) {
+        throw new DaemonError('This task has unapplied changes. Review them on the host or update Brazier there before discarding them.');
+      }
+      return { ...worktree, taskId: task.id };
+    },
+    async deleteSession(id: string, reviewed?: WorktreeCleanup | null, discard = false) {
+      if ((reviewed && reviewed.taskId !== id) ||
+          (discard && (!reviewed?.cleanup_revision || !reviewed.has_discardable_changes))) {
+        throw new DaemonError('Review this task’s worktree before discarding changes.');
+      }
+      const revision = reviewed?.cleanup_revision;
+      const query = revision ? '?expected_cleanup_revision=' + encodeURIComponent(revision) +
+        (discard ? '&discard_unapplied=true' : '') : '';
+      return call<void>(sessionPath(id) + query, 'DELETE', undefined, undefined, 60_000);
+    },
     /** Copies a task and its history so another direction can be tried. */
     fork: async (id: string) => {
       try {

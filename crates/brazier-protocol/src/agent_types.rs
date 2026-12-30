@@ -455,6 +455,9 @@ pub struct UpdateAgentSession {
     /// confirmation; ignored when enabling confinement.
     #[serde(default)]
     pub discard_unapplied: Option<bool>,
+    /// If present when leaving a worktree, refuse to remove a different snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_cleanup_revision: Option<String>,
     /// Required when elevating to skip-permissions or host auto-approval.
     #[serde(default)]
     pub confirm_elevated_permissions: Option<bool>,

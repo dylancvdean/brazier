@@ -43,10 +43,35 @@ Each summary includes workspace, model, status and worktree metadata. It omits
 compaction text and file undo and redo records. Open a session with
 `GET /api/v1/agent/sessions/{session_id}` to load its full details.
 
+The detail response includes `last_run_completion` so a client can restore the
+run report without replaying the event stream. It contains the latest run’s
+`run-completed` event, omitting `tool_calls` because the transcript already
+contains those details. A missing, unfinished, failed or cancelled run returns
+`null` in this field. Older hosts may omit the field. Clear the previous report
+when a new run starts.
+
+If `workspace_listing` is enabled in `GET /api/v1/agent/capabilities`,
+`GET /api/v1/agent/workspace` lists the signed-in user's authorized paths in
+`data`, including folders without any tasks. Only the host owner key can
+`POST` to that route with `{"path":"/project","user_id":"member-id"}` to
+share a project. Omit `user_id` for the owner's own account. The owner
+can send `DELETE` with the member ID and exact shared path to stop sharing.
+This cancels runs and suspends access to these sessions, preserving files
+and history. See [Sharing a project](remote-access.md#share-a-project-with-a-paired-member).
+
 While a session uses a managed Git worktree, changing its folder or removing
 its worktree metadata with a regular `PATCH` returns `409`. Use a separate
 `PATCH` with `{"confine_to_worktree":false}` to return to the source folder.
 The host checks for unapplied changes before removing the worktree.
+
+`GET /api/v1/agent/sessions/{session_id}/worktree` returns a `worktree`
+object or `null`. For a managed checkout, use `has_discardable_changes`
+to warn about losing edits, including staged versions. `uncommitted_count`
+counts pending paths and `uncommitted_paths` previews the first 20. Send
+`cleanup_revision` back as `expected_cleanup_revision` in the session
+`DELETE` query or the `PATCH` body when disabling isolation. A stale
+review returns `409`. Only send `discard_unapplied=true` if the user
+confirmed discarding those changes. Older hosts can omit the revision.
 
 Create a session first with `POST /api/v1/agent/sessions`. For example:
 `{"model":"gguf:my-model","title":"Example","workspace_path":"/path/on/daemon"}`.
@@ -77,8 +102,11 @@ the same session yields `409`, without appending another user message.
 `images` can contain up to eight base64 data URLs (PNG, JPEG, WebP or GIF),
 subject to a 20 MiB request limit and the model's own image support.
 Manual compaction requires Agent and Inference scopes. Follow the returned
-run's SSE stream for `compacted` and its terminal event. It does not add a
-user prompt or assistant reply, and is not resumable.
+run's SSE stream through the terminal event. The `run-completed` event reports
+`compacted_messages`. When this is zero the transcript stays in place and the
+host skips the `compacted` event. Otherwise replace the transcript with
+`keptMessages`, which already includes the summary. A compact run adds no
+user prompt or assistant reply and cannot be resumed.
 
 Automatic compaction starts when the transcript has at least nine messages
 and estimated input reaches 75% of the known context window. The estimate
@@ -87,6 +115,54 @@ four bytes per token. Prefill events can update the context size. Compaction
 keeps roughly six recent messages together with their tool calls, summarizes
 earlier work and records a factual digest. A context overflow before streamed
 output can trigger one retry with oversized tool outputs clipped.
+
+### Reviewing an isolated checkout
+
+Set `confine_to_worktree` to true on creation to work in a separate Git
+checkout. Hosts with `worktree_review` in `GET /api/v1/agent/capabilities`
+accept `GET /api/v1/agent/sessions/{session_id}/worktree?review=true`.
+The result contains `running` and a `review` with `changed_paths`,
+`source_clean` and `revision`. A task without a managed checkout returns
+`{"worktree":null}`.
+
+After confirmation, send the unmodified revision object as
+`expected_revision` to `POST /api/v1/agent/sessions/{session_id}/apply-worktree`.
+The host compares the worktree, base tree, new tree and source HEAD again.
+A stale review, dirty source or active run prevents the apply. Successful
+changes remain unstaged. Older clients may still send `{}` without a review.
+
+### Computer Use from paired clients
+
+`GET /api/v1/agent/capabilities` reports `can_use_computer`, `power_tools`,
+`sandbox_trusted`, `computer_use_targets`, `computer_use_supported_targets`, `manual_compaction`,
+`worktree_confinement` and `worktree_review`. These session defaults are
+available with the Agent scope. For the host prerequisites and account
+settings see [Live View](remote-access.md#live-view-and-mobile-devices).
+
+Use `enabled_tools` to opt into `computer_use`. A supplied
+`computer_use_targets` list on creation or update must be nonempty and
+contain known targets. Omitting it on creation inherits the host defaults.
+The daemon intersects the selection with its platform support before
+advertising the tool. An empty intersection disables it. Use
+`GET /api/v1/computer/devices` to check installed software and devices.
+To disable screen actions, remove `computer_use` from the enabled tools.
+Mobile targets are `android` and `ios_simulator`. Pass the exact serial
+or UDID as `device_id` when several devices are online. Direct desktop
+control and starting an isolated desktop have separate local restrictions.
+
+| Route under `/api/v1` | Purpose |
+| --- | --- |
+| `GET /computer/devices` | List browser availability, Android serials and AVD names, and iOS Simulator UDIDs on the execution host. |
+| `POST /computer/devices/boot` | Pass `target`, `id` (AVD name or simulator UDID) and optional `headless`. Wait for the returned `device.serial` or `device.udid`. |
+| `POST /computer/devices/shutdown` | Pass `target` and the running emulator serial or simulator UDID as `id`. This stops matching sessions. |
+| `GET /agent/sessions/{session_id}/computer` | Return the owned task’s active `sessions` for attachment. |
+| `GET /computer/sessions/{id}/stream` | Follow base64-encoded image frames over SSE. Close the connection when hidden. |
+| `POST /computer/sessions/{id}/preview` | Capture one frame. Start with `?since=` and pass back the last `frame_id` to omit duplicate images. An unchanged response has `unchanged: true`. Older hosts send the full image. |
+
+Both preview routes check the caller’s access. Live frames stay out of
+step history. Direct input and model actions can still appear in history.
+Coordinates use 0–1000 on each axis relative to the current screen.
+Refresh after a lost input response before deciding whether to repeat it.
 
 ### Main agent goals
 
@@ -382,7 +458,7 @@ data: {"type":"text-delta","sessionId":"session-id","runId":"client-run","timest
 | `approval-resolved` | `toolCallId`, `approvalId`, `status`, `decidedBy` (`user`, `model-review`, `system`) |
 | `tool-completed` | `toolCallId`, `tool`, `environment`, `sandbox`, `output`, `truncated`, `changedPaths`, `durationMs`; optional or null `artifactId`, `exitCode`, `executionId` |
 | `tool-failed` | `toolCallId`, `tool`, `environment`, `sandbox`, `error`, `denied`, `durationMs` |
-| `run-completed` | `summary` (observed tool calls, changed files, command and approval counts, host actions and failures) |
+| `run-completed` | `summary` (text), `tool_call_count`, `tool_calls`, `files_changed`, `commands_run`, `approvals_requested`, `approvals_auto_approved`, `approvals`, `host_actions`, `failures`. Manual compactions also include `compacted_messages`. |
 | `run-failed` | `error` |
 
 Track the highest sequence actually applied, not merely received, and send it
