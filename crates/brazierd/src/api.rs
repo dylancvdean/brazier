@@ -21591,6 +21591,104 @@ mod tests {
         assert!(reserved.next_run_at_ms.is_some_and(|next| next > later));
     }
 
+    // A one-off job has no later occurrence to move to, so one whose only run
+    // was interrupted must not stay due at a taken key forever: like a
+    // recurring job's interrupted occurrence, it is not run again, and it is
+    // switched off and shown as interrupted.
+    #[tokio::test]
+    async fn a_one_off_job_whose_run_was_interrupted_is_not_left_due() {
+        use brazier_protocol::automations::CreateScheduledJob;
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let due = brazier_storage::automation_store::now_ms() + 60_000;
+        let job = state
+            .db
+            .create_scheduled_job(
+                ADMIN,
+                CreateScheduledJob {
+                    name: "Send the report".into(),
+                    agent_id: None,
+                    kind: "agent_prompt".into(),
+                    prompt: "Send".into(),
+                    model: None,
+                    allowed_tools: Vec::new(),
+                    schedule_kind: "once".into(),
+                    interval_minutes: None,
+                    daily_hour: None,
+                    daily_minute: None,
+                    run_at_ms: Some(due),
+                    missed_policy: "coalesce".into(),
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(job.next_run_at_ms, Some(due));
+        // The occurrence was taken by a run the daemon never finished.
+        state
+            .db
+            .enqueue_automation_task(
+                ADMIN,
+                &format!("job:{}:{}:{due}", job.id, job.revision),
+                "scheduled_job",
+                None,
+                None,
+                Some(&job.id),
+            )
+            .await
+            .unwrap();
+        state.db.interrupt_running_automation_tasks().await.unwrap();
+
+        let now = due + 1_000;
+        let started = crate::automations::dispatch_due_job(&state, ADMIN, &job, due, now, 0)
+            .await
+            .unwrap();
+        assert!(!started);
+        let after = state.db.get_scheduled_job(ADMIN, &job.id).await.unwrap();
+        assert_eq!(after.next_run_at_ms, None);
+        assert!(!after.enabled);
+        assert_eq!(after.last_status.as_deref(), Some("interrupted"));
+    }
+
+    // A one-off job leaves the due list as soon as its run is taken.
+    #[tokio::test]
+    async fn a_one_off_job_is_reserved_before_it_runs() {
+        use brazier_protocol::automations::CreateScheduledJob;
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let due = brazier_storage::automation_store::now_ms() + 60_000;
+        let job = state
+            .db
+            .create_scheduled_job(
+                ADMIN,
+                CreateScheduledJob {
+                    name: "Send the report".into(),
+                    agent_id: None,
+                    kind: "agent_prompt".into(),
+                    prompt: "Send".into(),
+                    model: None,
+                    allowed_tools: Vec::new(),
+                    schedule_kind: "once".into(),
+                    interval_minutes: None,
+                    daily_hour: None,
+                    daily_minute: None,
+                    run_at_ms: Some(due),
+                    missed_policy: "coalesce".into(),
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+        let started = crate::automations::dispatch_due_job(&state, ADMIN, &job, due, due + 1, 0)
+            .await
+            .unwrap();
+        assert!(started);
+        let reserved = state.db.get_scheduled_job(ADMIN, &job.id).await.unwrap();
+        assert_eq!(reserved.next_run_at_ms, None);
+        assert!(reserved.enabled);
+        assert_eq!(reserved.last_status, None);
+    }
+
     // A daily job's next run is a local time, so moving the time zone moves it.
     #[tokio::test]
     async fn changing_the_time_zone_moves_daily_jobs() {

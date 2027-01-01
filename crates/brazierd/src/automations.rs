@@ -251,9 +251,11 @@ pub(crate) async fn dispatch_due_job(
             .await?,
         EnqueueOutcome::Created(_)
     );
-    // A one-off job has no later occurrence to move to.
-    if job.schedule_kind != "once" {
-        let next = compute_next_run_ms(
+    // A one-off job has no later occurrence, so it is reserved to none.
+    let next = if job.schedule_kind == "once" {
+        None
+    } else {
+        compute_next_run_ms(
             &job.schedule_kind,
             job.interval_minutes,
             job.daily_hour,
@@ -261,10 +263,27 @@ pub(crate) async fn dispatch_due_job(
             job.run_at_ms,
             utc_offset_minutes,
             now,
-        );
+        )
+    };
+    let reserved = state
+        .db
+        .reserve_scheduled_job_run(user_id, &job.id, due, next)
+        .await?;
+    // Still due at a key already taken: its only run never finished. Like a
+    // recurring job's interrupted occurrence it is not run again, and with
+    // nothing left to run it is switched off and shown as interrupted.
+    if job.schedule_kind == "once" && reserved && !created {
         state
             .db
-            .reserve_scheduled_job_run(user_id, &job.id, due, next)
+            .record_scheduled_job_outcome(
+                user_id,
+                &job.id,
+                "interrupted",
+                Some("The run was interrupted before it finished."),
+                None,
+                None,
+                true,
+            )
             .await?;
     }
     Ok(created)
