@@ -1172,6 +1172,21 @@ async fn voice_disabled_response(state: &AppState, is_voice_session_req: bool) -
     None
 }
 
+/// Marks a request served as the owner only because "Require API key" is off
+/// for this computer. Any local program can send one, so it gets the model and
+/// nothing of the owner's: no memories, conversations or host tools.
+#[derive(Clone, Copy)]
+struct KeylessLoopback;
+
+impl KeylessLoopback {
+    fn restrict(request: &mut ChatCompletionRequest) {
+        request.brazier_memory = None;
+        request.builtin_tools = None;
+        request.builtin_tool_names = None;
+        request.brazier_mode = None;
+    }
+}
+
 async fn require_auth(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
     let is_voice_session_req = request.uri().path().starts_with("/api/v1/voice/sessions")
         && request.method() != axum::http::Method::DELETE;
@@ -1204,6 +1219,9 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
     if state.api_keys.is_empty() || direct_no_key {
         if let Some(response) = voice_disabled_response(&state, is_voice_session_req).await {
             return response;
+        }
+        if direct_no_key {
+            request.extensions_mut().insert(KeylessLoopback);
         }
         request
             .extensions_mut()
@@ -12851,6 +12869,7 @@ fn openai_usage(usage: &llama::StreamUsage) -> Value {
 async fn chat_completions(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    keyless: Option<Extension<KeylessLoopback>>,
     headers: HeaderMap,
     Json(mut request): Json<ChatCompletionRequest>,
 ) -> ApiResult<Response> {
@@ -12863,6 +12882,9 @@ async fn chat_completions(
         .and_then(|value| value.to_str().ok())
     {
         request.brazier_mode = Some(mode.to_owned());
+    }
+    if keyless.is_some() {
+        KeylessLoopback::restrict(&mut request);
     }
     if let Some(raw) = headers
         .get("x-brazier-slot")
@@ -12925,7 +12947,7 @@ async fn chat_completions(
         .stream_options
         .as_ref()
         .is_some_and(|options| options.include_usage);
-    let persisted = match persisted_turn(&headers) {
+    let persisted = match persisted_turn(&headers).filter(|_| keyless.is_none()) {
         Some((conversation_id, parent_id)) => {
             // Another user's conversation is "not found" here, before anything runs.
             if conversation_is_incognito(&state, &auth, &conversation_id).await? {
@@ -13844,9 +13866,10 @@ fn responses_failed_event(response_id: &str, error: &str) -> Value {
 async fn responses(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    keyless: Option<Extension<KeylessLoopback>>,
     Json(request): Json<ResponsesRequest>,
 ) -> ApiResult<Response> {
-    let chat_request = ChatCompletionRequest {
+    let mut chat_request = ChatCompletionRequest {
         model: request.model.clone(),
         messages: responses_input_to_messages(&request.input),
         stream: request.stream,
@@ -13868,6 +13891,9 @@ async fn responses(
         stream_options: None,
         prompt_cache_user: None,
     };
+    if keyless.is_some() {
+        KeylessLoopback::restrict(&mut chat_request);
+    }
     if chat_request.messages.is_empty() {
         return Err(ApiError::bad_request("input must not be empty"));
     }
@@ -17215,6 +17241,144 @@ mod tests {
             assert_ne!(saw_error, success);
         }
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+        mock.abort();
+    }
+
+    /// A keyless local request is served as the owner, so it must not get the
+    /// owner's memories or the host's own tools.
+    #[tokio::test]
+    async fn keyless_local_requests_get_no_memory_or_server_tools() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (received, mut requests) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let inference = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"plain-name"}]})) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |Json(request): Json<Value>| {
+                    let received = received.clone();
+                    async move {
+                        received.send(request).unwrap();
+                        (
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                        )
+                    }
+                }),
+            );
+        let mock = tokio::spawn(async move { axum::serve(listener, inference).await.unwrap() });
+        remote::upsert(
+            &state.data_dir,
+            remote::StoredConnection {
+                id: "lab".into(),
+                label: "Lab".into(),
+                base_url: format!("http://{address}"),
+                api_key: None,
+                enabled: true,
+                llama_cpp_compatible: false,
+                certificate_sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        let controller = crate::remote_access::RemoteAccess::new(
+            dir.path().into(),
+            router(state.clone()),
+            None,
+            None,
+        );
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        controller
+            .configure_server(
+                &state.db,
+                crate::remote_access::OpenAiServer {
+                    enabled: true,
+                    localhost_only: true,
+                    require_api_key: false,
+                    port,
+                    allow_insecure_remote: false,
+                },
+            )
+            .await
+            .unwrap();
+        let body = json!({
+            "model": "remote:lab/plain-name",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "stream": true,
+            "builtin_tools": true,
+            "brazier_memory": {},
+            "brazier_mode": "agent",
+        });
+        let tool_names = |sent: &Value| -> Vec<String> {
+            sent["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|tool| tool.pointer("/function/name")?.as_str().map(str::to_owned))
+                .collect()
+        };
+        // The app's own connection still gets memory.
+        let (status, _) = json_request(
+            &router(state.clone()),
+            "POST",
+            "/v1/chat/completions",
+            body.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let sent = requests.recv().await.unwrap();
+        assert!(
+            tool_names(&sent).iter().any(|name| name == "save_memory"),
+            "{sent}"
+        );
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+            .header("x-brazier-mode", "agent")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.bytes().await.unwrap();
+        let sent = requests.recv().await.unwrap();
+        assert_eq!(tool_names(&sent), Vec::<String>::new(), "{sent}");
+        // Nor may it write into one of the owner's conversations.
+        let (status, conversation) = json_request(
+            &router(state.clone()),
+            "POST",
+            "/api/v1/conversations",
+            json!({"title": "Private"}),
+        )
+        .await;
+        assert!(status.is_success(), "{conversation}");
+        let id = conversation["id"].as_str().unwrap();
+        let response = client
+            .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+            .header("x-brazier-conversation", id)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.bytes().await.unwrap();
+        assert!(
+            state
+                .db
+                .user(ADMIN)
+                .list_messages(id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         mock.abort();
     }
 
