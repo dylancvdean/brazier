@@ -250,6 +250,14 @@ impl Daemon {
             _owner: None,
         }
     }
+    #[cfg(test)]
+    pub fn test_daemon_at(origin: String) -> Self {
+        Self {
+            origin,
+            client: Client::builder().no_proxy().build().unwrap(),
+            ..Self::test_daemon(None)
+        }
+    }
     pub fn local_control_request(&self, method: Method, path: &str) -> Result<RequestBuilder> {
         let proof = self
             .local_control

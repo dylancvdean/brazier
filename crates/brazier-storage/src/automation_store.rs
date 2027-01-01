@@ -805,15 +805,24 @@ impl Database {
     /// Increment the user's memory revision after any direct memory mutation so
     /// an in-flight dreaming pass will detect concurrent user edits.
     pub(crate) async fn bump_memory_revision(&self, user_id: &str) -> anyhow::Result<()> {
+        let mut conn = self.pool.acquire().await?;
+        Self::bump_memory_revision_in(&mut conn, user_id).await
+    }
+
+    /// The same bump, inside a caller's transaction.
+    pub(crate) async fn bump_memory_revision_in(
+        conn: &mut sqlx::SqliteConnection,
+        user_id: &str,
+    ) -> anyhow::Result<()> {
         sqlx::query("INSERT OR IGNORE INTO automation_settings(user_id) VALUES (?)")
             .bind(user_id)
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await?;
         sqlx::query(
             "UPDATE automation_settings SET memory_revision = memory_revision + 1, updated_at = datetime('now') WHERE user_id = ?",
         )
         .bind(user_id)
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         Ok(())
     }
@@ -1156,6 +1165,7 @@ impl Database {
         patch: UpdateAutomationSettings,
     ) -> anyhow::Result<AutomationSettings> {
         let mut current = self.automation_settings(user_id).await?;
+        let previous_offset = current.utc_offset_minutes;
         if let Some(enabled) = patch.enabled {
             current.enabled = enabled;
             if enabled {
@@ -1302,6 +1312,41 @@ impl Database {
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
+
+        // A daily job's next run was worked out from the old offset, so it
+        // would fire at the old local time until it had run once.
+        if current.utc_offset_minutes != previous_offset {
+            let now = now_ms();
+            let daily: Vec<(String, Option<i64>, Option<i64>)> = sqlx::query_as(
+                "SELECT id, daily_hour, daily_minute FROM scheduled_jobs
+                 WHERE user_id = ? AND enabled = 1 AND schedule_kind = 'daily'",
+            )
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            for (id, hour, minute) in daily {
+                let hour = hour.and_then(|h| u8::try_from(h).ok());
+                let minute = minute.and_then(|m| u8::try_from(m).ok());
+                let next = compute_next_run_ms(
+                    "daily",
+                    None,
+                    hour,
+                    minute,
+                    None,
+                    current.utc_offset_minutes,
+                    now,
+                );
+                sqlx::query(
+                    "UPDATE scheduled_jobs SET next_run_at_ms = ?, updated_at = datetime('now')
+                     WHERE id = ? AND user_id = ?",
+                )
+                .bind(next)
+                .bind(&id)
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
 
         // Provision primary personal agent (Zot) automatically when the user enables it.
         if current.persistent_agent_enabled {

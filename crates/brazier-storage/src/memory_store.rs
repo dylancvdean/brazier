@@ -289,89 +289,81 @@ impl Database {
     }
 
     /// Apply a partial update to a memory. Absent fields are left alone.
+    ///
+    /// Only the supplied columns are written, in one transaction with the
+    /// revision bump, so an edit racing another (a pin from the editor while
+    /// dreaming rewrites the text) cannot write back a stale copy of the
+    /// other's field.
     pub(crate) async fn update_memory(
         &self,
         id: &str,
         update: UpdateMemory,
     ) -> anyhow::Result<Memory> {
-        let existing = self.get_memory(id).await?;
-        let mut next = existing.clone();
-        if let Some(text) = update
+        let text = update
             .text
             .as_deref()
             .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            next.text = text.to_owned();
-        }
-        if let Some(kind) = update
+            .filter(|t| !t.is_empty());
+        let kind = update
             .kind
             .as_deref()
             .map(str::trim)
-            .filter(|k| !k.is_empty())
-        {
-            next.kind = kind.to_owned();
-        }
-        if let Some(pinned) = update.pinned {
-            next.pinned = pinned;
-        }
-        if let Some(tags) = update.tags {
-            next.tags = tags
-                .into_iter()
-                .map(|tag| tag.trim().to_owned())
-                .filter(|tag| !tag.is_empty())
-                .collect();
-        }
-        if let Some(source) = update
+            .filter(|k| !k.is_empty());
+        let source = update
             .source
             .as_deref()
             .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            next.source = source.to_owned();
-        }
-        let tags_json = serde_json::to_string(&next.tags)?;
-        sqlx::query(
-            r#"UPDATE memories SET text = ?, kind = ?, pinned = ?, tags_json = ?, source = ?,
-                   updated_at = datetime('now')
-               WHERE id = ?"#,
+            .filter(|value| !value.is_empty());
+        let tags_json = update
+            .tags
+            .map(|tags| {
+                serde_json::to_string(
+                    &tags
+                        .into_iter()
+                        .map(|tag| tag.trim().to_owned())
+                        .filter(|tag| !tag.is_empty())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .transpose()?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let owner: Option<String> = sqlx::query_scalar(
+            r#"UPDATE memories SET text = COALESCE(?, text), kind = COALESCE(?, kind),
+                   pinned = COALESCE(?, pinned), tags_json = COALESCE(?, tags_json),
+                   source = COALESCE(?, source), updated_at = datetime('now')
+               WHERE id = ?
+               RETURNING user_id"#,
         )
-        .bind(&next.text)
-        .bind(&next.kind)
-        .bind(i64::from(next.pinned))
+        .bind(text)
+        .bind(kind)
+        .bind(update.pinned.map(i64::from))
         .bind(tags_json)
-        .bind(&next.source)
+        .bind(source)
         .bind(id)
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        if let Ok(Some(owner)) =
-            sqlx::query_scalar::<_, String>("SELECT user_id FROM memories WHERE id = ?")
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await
-        {
-            let _ = self.bump_memory_revision(&owner).await;
-        }
+        let Some(owner) = owner else {
+            anyhow::bail!("memory {id} not found");
+        };
+        Self::bump_memory_revision_in(&mut tx, &owner).await?;
+        tx.commit().await?;
         self.get_memory(id).await
     }
 
     /// Delete a memory, returning whether a row was actually removed.
     pub(crate) async fn delete_memory(&self, id: &str) -> anyhow::Result<bool> {
-        let owner = sqlx::query_scalar::<_, String>("SELECT user_id FROM memories WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?;
-        let result = sqlx::query("DELETE FROM memories WHERE id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        if result.rows_affected() > 0 {
-            if let Some(owner) = owner {
-                let _ = self.bump_memory_revision(&owner).await;
-            }
-            return Ok(true);
-        }
-        Ok(false)
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let owner: Option<String> =
+            sqlx::query_scalar("DELETE FROM memories WHERE id = ? RETURNING user_id")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(owner) = owner else {
+            return Ok(false);
+        };
+        Self::bump_memory_revision_in(&mut tx, &owner).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// The most recently updated `limit` memories, for recall when there is no
@@ -470,6 +462,37 @@ mod tests {
         assert!(db.delete_memory(&created.id).await.unwrap());
         assert!(!db.delete_memory(&created.id).await.unwrap());
         assert!(db.get_memory(&created.id).await.is_err());
+    }
+
+    // Pinning in the editor while dreaming rewrites the text must keep both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_edits_to_different_fields_both_survive() {
+        let (_dir, db) = open().await;
+        for round in 0..50 {
+            let created = db.create_memory(memory("User likes tea.")).await.unwrap();
+            let text = format!("User prefers coffee now ({round}).");
+            let (pinned, edited) = tokio::join!(
+                db.update_memory(
+                    &created.id,
+                    UpdateMemory {
+                        pinned: Some(true),
+                        ..UpdateMemory::default()
+                    },
+                ),
+                db.update_memory(
+                    &created.id,
+                    UpdateMemory {
+                        text: Some(text.clone()),
+                        ..UpdateMemory::default()
+                    },
+                ),
+            );
+            pinned.unwrap();
+            edited.unwrap();
+            let kept = db.get_memory(&created.id).await.unwrap();
+            assert!(kept.pinned, "round {round}: the pin was lost");
+            assert_eq!(kept.text, text, "round {round}: the edit was lost");
+        }
     }
 
     #[tokio::test]

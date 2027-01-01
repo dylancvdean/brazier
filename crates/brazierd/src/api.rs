@@ -1174,6 +1174,21 @@ async fn voice_disabled_response(state: &AppState, is_voice_session_req: bool) -
     None
 }
 
+/// Marks a request served as the owner only because "Require API key" is off
+/// for this computer. Any local program can send one, so it gets the model and
+/// nothing of the owner's: no memories, conversations or host tools.
+#[derive(Clone, Copy)]
+struct KeylessLoopback;
+
+impl KeylessLoopback {
+    fn restrict(request: &mut ChatCompletionRequest) {
+        request.brazier_memory = None;
+        request.builtin_tools = None;
+        request.builtin_tool_names = None;
+        request.brazier_mode = None;
+    }
+}
+
 async fn require_auth(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
     let is_voice_session_req = request.uri().path().starts_with("/api/v1/voice/sessions")
         && request.method() != axum::http::Method::DELETE;
@@ -1206,6 +1221,9 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
     if state.api_keys.is_empty() || direct_no_key {
         if let Some(response) = voice_disabled_response(&state, is_voice_session_req).await {
             return response;
+        }
+        if direct_no_key {
+            request.extensions_mut().insert(KeylessLoopback);
         }
         request
             .extensions_mut()
@@ -12938,6 +12956,7 @@ fn openai_usage(usage: &llama::StreamUsage) -> Value {
 async fn chat_completions(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    keyless: Option<Extension<KeylessLoopback>>,
     headers: HeaderMap,
     Json(mut request): Json<ChatCompletionRequest>,
 ) -> ApiResult<Response> {
@@ -12950,6 +12969,9 @@ async fn chat_completions(
         .and_then(|value| value.to_str().ok())
     {
         request.brazier_mode = Some(mode.to_owned());
+    }
+    if keyless.is_some() {
+        KeylessLoopback::restrict(&mut request);
     }
     if let Some(raw) = headers
         .get("x-brazier-slot")
@@ -13012,7 +13034,7 @@ async fn chat_completions(
         .stream_options
         .as_ref()
         .is_some_and(|options| options.include_usage);
-    let persisted = match persisted_turn(&headers) {
+    let persisted = match persisted_turn(&headers).filter(|_| keyless.is_none()) {
         Some((conversation_id, parent_id)) => {
             // Another user's conversation is "not found" here, before anything runs.
             if conversation_is_incognito(&state, &auth, &conversation_id).await? {
@@ -13931,9 +13953,10 @@ fn responses_failed_event(response_id: &str, error: &str) -> Value {
 async fn responses(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    keyless: Option<Extension<KeylessLoopback>>,
     Json(request): Json<ResponsesRequest>,
 ) -> ApiResult<Response> {
-    let chat_request = ChatCompletionRequest {
+    let mut chat_request = ChatCompletionRequest {
         model: request.model.clone(),
         messages: responses_input_to_messages(&request.input),
         stream: request.stream,
@@ -13955,6 +13978,9 @@ async fn responses(
         stream_options: None,
         prompt_cache_user: None,
     };
+    if keyless.is_some() {
+        KeylessLoopback::restrict(&mut chat_request);
+    }
     if chat_request.messages.is_empty() {
         return Err(ApiError::bad_request("input must not be empty"));
     }
@@ -17302,6 +17328,144 @@ mod tests {
             assert_ne!(saw_error, success);
         }
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+        mock.abort();
+    }
+
+    /// A keyless local request is served as the owner, so it must not get the
+    /// owner's memories or the host's own tools.
+    #[tokio::test]
+    async fn keyless_local_requests_get_no_memory_or_server_tools() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (received, mut requests) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let inference = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"plain-name"}]})) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |Json(request): Json<Value>| {
+                    let received = received.clone();
+                    async move {
+                        received.send(request).unwrap();
+                        (
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                        )
+                    }
+                }),
+            );
+        let mock = tokio::spawn(async move { axum::serve(listener, inference).await.unwrap() });
+        remote::upsert(
+            &state.data_dir,
+            remote::StoredConnection {
+                id: "lab".into(),
+                label: "Lab".into(),
+                base_url: format!("http://{address}"),
+                api_key: None,
+                enabled: true,
+                llama_cpp_compatible: false,
+                certificate_sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        let controller = crate::remote_access::RemoteAccess::new(
+            dir.path().into(),
+            router(state.clone()),
+            None,
+            None,
+        );
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        controller
+            .configure_server(
+                &state.db,
+                crate::remote_access::OpenAiServer {
+                    enabled: true,
+                    localhost_only: true,
+                    require_api_key: false,
+                    port,
+                    allow_insecure_remote: false,
+                },
+            )
+            .await
+            .unwrap();
+        let body = json!({
+            "model": "remote:lab/plain-name",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "stream": true,
+            "builtin_tools": true,
+            "brazier_memory": {},
+            "brazier_mode": "agent",
+        });
+        let tool_names = |sent: &Value| -> Vec<String> {
+            sent["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|tool| tool.pointer("/function/name")?.as_str().map(str::to_owned))
+                .collect()
+        };
+        // The app's own connection still gets memory.
+        let (status, _) = json_request(
+            &router(state.clone()),
+            "POST",
+            "/v1/chat/completions",
+            body.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let sent = requests.recv().await.unwrap();
+        assert!(
+            tool_names(&sent).iter().any(|name| name == "save_memory"),
+            "{sent}"
+        );
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+            .header("x-brazier-mode", "agent")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.bytes().await.unwrap();
+        let sent = requests.recv().await.unwrap();
+        assert_eq!(tool_names(&sent), Vec::<String>::new(), "{sent}");
+        // Nor may it write into one of the owner's conversations.
+        let (status, conversation) = json_request(
+            &router(state.clone()),
+            "POST",
+            "/api/v1/conversations",
+            json!({"title": "Private"}),
+        )
+        .await;
+        assert!(status.is_success(), "{conversation}");
+        let id = conversation["id"].as_str().unwrap();
+        let response = client
+            .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+            .header("x-brazier-conversation", id)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.bytes().await.unwrap();
+        assert!(
+            state
+                .db
+                .user(ADMIN)
+                .list_messages(id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         mock.abort();
     }
 
@@ -21624,6 +21788,236 @@ mod tests {
         assert!(started);
         let reserved = state.db.get_scheduled_job(ADMIN, &job.id).await.unwrap();
         assert!(reserved.next_run_at_ms.is_some_and(|next| next > later));
+    }
+
+    // A one-off job has no later occurrence to move to, so one whose only run
+    // was interrupted must not stay due at a taken key forever: like a
+    // recurring job's interrupted occurrence, it is not run again, and it is
+    // switched off and shown as interrupted.
+    #[tokio::test]
+    async fn a_one_off_job_whose_run_was_interrupted_is_not_left_due() {
+        use brazier_protocol::automations::CreateScheduledJob;
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let due = brazier_storage::automation_store::now_ms() + 60_000;
+        let job = state
+            .db
+            .create_scheduled_job(
+                ADMIN,
+                CreateScheduledJob {
+                    name: "Send the report".into(),
+                    agent_id: None,
+                    kind: "agent_prompt".into(),
+                    prompt: "Send".into(),
+                    model: None,
+                    allowed_tools: Vec::new(),
+                    schedule_kind: "once".into(),
+                    interval_minutes: None,
+                    daily_hour: None,
+                    daily_minute: None,
+                    run_at_ms: Some(due),
+                    missed_policy: "coalesce".into(),
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(job.next_run_at_ms, Some(due));
+        // The occurrence was taken by a run the daemon never finished.
+        state
+            .db
+            .enqueue_automation_task(
+                ADMIN,
+                &format!("job:{}:{}:{due}", job.id, job.revision),
+                "scheduled_job",
+                None,
+                None,
+                Some(&job.id),
+            )
+            .await
+            .unwrap();
+        state.db.interrupt_running_automation_tasks().await.unwrap();
+
+        let now = due + 1_000;
+        let started = crate::automations::dispatch_due_job(&state, ADMIN, &job, due, now, 0)
+            .await
+            .unwrap();
+        assert!(!started);
+        let after = state.db.get_scheduled_job(ADMIN, &job.id).await.unwrap();
+        assert_eq!(after.next_run_at_ms, None);
+        assert!(!after.enabled);
+        assert_eq!(after.last_status.as_deref(), Some("interrupted"));
+    }
+
+    // A one-off job leaves the due list as soon as its run is taken.
+    #[tokio::test]
+    async fn a_one_off_job_is_reserved_before_it_runs() {
+        use brazier_protocol::automations::CreateScheduledJob;
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let due = brazier_storage::automation_store::now_ms() + 60_000;
+        let job = state
+            .db
+            .create_scheduled_job(
+                ADMIN,
+                CreateScheduledJob {
+                    name: "Send the report".into(),
+                    agent_id: None,
+                    kind: "agent_prompt".into(),
+                    prompt: "Send".into(),
+                    model: None,
+                    allowed_tools: Vec::new(),
+                    schedule_kind: "once".into(),
+                    interval_minutes: None,
+                    daily_hour: None,
+                    daily_minute: None,
+                    run_at_ms: Some(due),
+                    missed_policy: "coalesce".into(),
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+        let started = crate::automations::dispatch_due_job(&state, ADMIN, &job, due, due + 1, 0)
+            .await
+            .unwrap();
+        assert!(started);
+        let reserved = state.db.get_scheduled_job(ADMIN, &job.id).await.unwrap();
+        assert_eq!(reserved.next_run_at_ms, None);
+        assert!(reserved.enabled);
+        assert_eq!(reserved.last_status, None);
+    }
+
+    // A Zot reply that fails while streaming is reported once.
+    #[tokio::test]
+    async fn a_zot_reply_that_fails_mid_stream_sends_one_error() {
+        use brazier_protocol::automations::UpdateAutomationSettings;
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        // A server that is gone by the time the reply starts.
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = probe.local_addr().unwrap();
+        drop(probe);
+        remote::upsert(
+            &state.data_dir,
+            remote::StoredConnection {
+                id: "lab".into(),
+                label: "Lab".into(),
+                base_url: format!("http://{address}"),
+                api_key: None,
+                enabled: true,
+                llama_cpp_compatible: false,
+                certificate_sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        state
+            .db
+            .update_automation_settings(
+                ADMIN,
+                UpdateAutomationSettings {
+                    enabled: Some(true),
+                    persistent_agent_enabled: Some(true),
+                    model_selection_policy: Some("configured_only".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let agent = state.db.list_persistent_agents(ADMIN).await.unwrap()[0]
+            .id
+            .clone();
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/automations/agents/{agent}/messages/stream"
+                    ))
+                    .header("content-type", "application/json")
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 42_000))))
+                    .body(Body::from(
+                        json!({"content": "Hi", "model": "remote:lab/plain-name"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let events: Vec<Value> = String::from_utf8_lossy(&body)
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        assert!(
+            events.iter().any(|event| event["type"] == "user_message"),
+            "the reply must have started: {events:?}"
+        );
+        let errors = events
+            .iter()
+            .filter(|event| event["type"] == "error")
+            .count();
+        assert_eq!(errors, 1, "{events:?}");
+    }
+
+    // A daily job's next run is a local time, so moving the time zone moves it.
+    #[tokio::test]
+    async fn changing_the_time_zone_moves_daily_jobs() {
+        use brazier_protocol::automations::{CreateScheduledJob, UpdateAutomationSettings};
+        use brazier_storage::automation_store::compute_next_run_ms;
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let job = |schedule_kind: &str| CreateScheduledJob {
+            name: format!("{schedule_kind} check"),
+            agent_id: None,
+            kind: "agent_prompt".into(),
+            prompt: "Check".into(),
+            model: None,
+            allowed_tools: Vec::new(),
+            schedule_kind: schedule_kind.into(),
+            interval_minutes: Some(60),
+            daily_hour: Some(9),
+            daily_minute: Some(0),
+            run_at_ms: None,
+            missed_policy: "coalesce".into(),
+            enabled: true,
+        };
+        let daily = state
+            .db
+            .create_scheduled_job(ADMIN, job("daily"))
+            .await
+            .unwrap();
+        let interval = state
+            .db
+            .create_scheduled_job(ADMIN, job("interval"))
+            .await
+            .unwrap();
+        state
+            .db
+            .update_automation_settings(
+                ADMIN,
+                UpdateAutomationSettings {
+                    timezone: Some("America/Denver".into()),
+                    utc_offset_minutes: Some(-420),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let now = brazier_storage::automation_store::now_ms();
+        let moved = state.db.get_scheduled_job(ADMIN, &daily.id).await.unwrap();
+        assert_eq!(
+            moved.next_run_at_ms,
+            compute_next_run_ms("daily", None, Some(9), Some(0), None, -420, now)
+        );
+        let kept = state
+            .db
+            .get_scheduled_job(ADMIN, &interval.id)
+            .await
+            .unwrap();
+        assert_eq!(kept.next_run_at_ms, interval.next_run_at_ms);
     }
 
     // A daemon listening on `::` sees a local client that dialled 127.0.0.1

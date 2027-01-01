@@ -8386,6 +8386,34 @@ async fn saved_chat_appears_immediately_and_keeps_its_live_reply_across_navigati
     .await;
 }
 
+// A reasoning card opened during one turn starts the next turn closed.
+#[gpui_kit::test]
+async fn an_opened_live_reasoning_card_closes_for_the_next_turn(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        start_chat_turn(view, requests, w, cx, "", "Question");
+        view.update(cx, |v, cx| {
+            v.receive(Event::Reasoning("First thought".into()), w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("copy-reasoning-button-live-0").is_none());
+        w.click("reasoning-toggle-live-0", cx);
+        w.render_frame(cx);
+        w.click("copy-reasoning-button-live-0", cx);
+        view.update(cx, |v, cx| {
+            assert!(v.copy_feedback_is_copied("copy-reasoning-live-0"));
+            v.clear_stream_output();
+            assert!(!v.copy_feedback_is_copied("copy-reasoning-live-0"));
+            v.receive(Event::Reasoning("Next thought".into()), w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("reasoning-toggle-live-0").is_some());
+        assert!(w.try_find("copy-reasoning-button-live-0").is_none());
+    })
+    .await;
+}
+
 #[gpui_kit::test]
 async fn follow_up_controls_are_scoped_to_the_visible_stream(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {

@@ -58,7 +58,10 @@ pub fn blobs_root(data_dir: &Path) -> PathBuf {
 
 pub fn blob_path(data_dir: &Path, sha256: &str) -> anyhow::Result<PathBuf> {
     validate_sha256(sha256)?;
-    Ok(blobs_root(data_dir).join(&sha256[..2]).join(sha256))
+    // Files are written under the lowercase digest; a digest in capitals must
+    // find the same file on a case-sensitive filesystem too.
+    let sha256 = sha256.to_ascii_lowercase();
+    Ok(blobs_root(data_dir).join(&sha256[..2]).join(&sha256))
 }
 
 pub fn validate_sha256(value: &str) -> anyhow::Result<()> {
@@ -205,7 +208,18 @@ fn mime_type_from_bytes(bytes: &[u8]) -> Option<String> {
     } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
         "audio/wav"
     } else if bytes.get(4..8) == Some(b"ftyp") {
-        "video/mp4"
+        // The major brand tells HEIC photos, AVIF images and M4A audio apart
+        // from MP4 video, which share this box layout.
+        match bytes.get(8..12).unwrap_or_default() {
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"mif1" | b"msf1" => {
+                "image/heic"
+            }
+            b"avif" | b"avis" => "image/avif",
+            b"M4A " | b"M4B " => "audio/mp4",
+            b"qt  " => "video/quicktime",
+            [b'3', b'g', b'p', _] => "video/3gpp",
+            _ => "video/mp4",
+        }
     } else if bytes.starts_with(b"\x1a\x45\xdf\xa3") {
         "video/webm"
     } else {
@@ -238,7 +252,8 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Collect blob digests referenced in a message content value.
+/// Collect blob digests referenced in a message content value, lowercased so
+/// that the attachment index and the ownership checks agree on one key.
 pub fn blob_refs_in_content(content: &serde_json::Value) -> Vec<String> {
     let mut refs = Vec::new();
     if let serde_json::Value::Array(parts) = content {
@@ -248,7 +263,7 @@ pub fn blob_refs_in_content(content: &serde_json::Value) -> Vec<String> {
                 .and_then(|blob| blob.get("sha256"))
                 .and_then(serde_json::Value::as_str)
             {
-                refs.push(sha256.to_owned());
+                refs.push(sha256.to_ascii_lowercase());
             }
         }
     }
@@ -292,6 +307,23 @@ mod tests {
             mime_type_from_bytes(b"\0\0\0\x18ftypisom").as_deref(),
             Some("video/mp4")
         );
+        // Photos, voice memos and phone videos share the ISO box layout.
+        for (brand, mime) in [
+            (b"heic", "image/heic"),
+            (b"heix", "image/heic"),
+            (b"mif1", "image/heic"),
+            (b"avif", "image/avif"),
+            (b"avis", "image/avif"),
+            (b"M4A ", "audio/mp4"),
+            (b"M4B ", "audio/mp4"),
+            (b"qt  ", "video/quicktime"),
+            (b"3gp5", "video/3gpp"),
+            (b"mp42", "video/mp4"),
+        ] {
+            let mut bytes = b"\0\0\0\x18ftyp".to_vec();
+            bytes.extend_from_slice(brand);
+            assert_eq!(mime_type_from_bytes(&bytes).as_deref(), Some(mime));
+        }
     }
 
     #[tokio::test]
