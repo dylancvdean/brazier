@@ -3070,14 +3070,14 @@ async fn git_owned(
     } else {
         Vec::new()
     };
-    let command_line = std::iter::once("git".to_owned())
+    let command_line = std::iter::once(Ok("git".to_owned()))
         .chain(
             hardening
                 .iter()
                 .chain(git_args)
                 .map(|argument| shell_quote(argument)),
         )
-        .collect::<Vec<_>>()
+        .collect::<anyhow::Result<Vec<_>>>()?
         .join(" ");
     let mut merged = arguments.clone();
     if let Value::Object(map) = &mut merged {
@@ -3085,6 +3085,10 @@ async fn git_owned(
     }
     shell_run(context, plan, workspace, &merged, None).await
 }
+
+const GIT_LOG_FORMAT: &str = "--format=%h %ad %an %d %s";
+const GIT_TAGS_FORMAT: &str =
+    "--format=%(refname:short) %(objectname:short) %(creatordate:short) %(subject)";
 
 async fn git_log(
     context: &BrokerContext<'_>,
@@ -3103,7 +3107,7 @@ async fn git_log(
         format!("-{max_count}"),
         "--decorate".to_owned(),
         "--date=short".to_owned(),
-        "--format=%h %ad %an %d %s".to_owned(),
+        GIT_LOG_FORMAT.to_owned(),
     ];
     if arguments.get("path").is_some() {
         let checked = checked_path(context, plan, workspace, arguments, "path", false)?;
@@ -3239,7 +3243,7 @@ async fn git_tags(
         "for-each-ref".to_owned(),
         format!("--count={max_count}"),
         "--sort=-creatordate".to_owned(),
-        "--format=%(refname:short) %(objectname:short) %(creatordate:short) %(subject)".to_owned(),
+        GIT_TAGS_FORMAT.to_owned(),
         "refs/tags".to_owned(),
     ];
     git_owned(context, plan, workspace, arguments, &args).await
@@ -3314,10 +3318,50 @@ fn redact_remote_credentials(line: &str) -> String {
     redacted
 }
 
-/// Single-quote an argument for `sh -c`. Used only for arguments the daemon
-/// itself supplies to git.
-fn shell_quote(argument: &str) -> String {
-    format!("'{}'", argument.replace('\'', "'\\''"))
+/// The shell [`shell_program`] runs a command line with.
+#[derive(Clone, Copy)]
+enum ShellKind {
+    Posix,
+    Cmd,
+}
+
+impl ShellKind {
+    fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::Cmd
+        } else {
+            Self::Posix
+        }
+    }
+}
+
+/// Quote one argument the daemon builds into a command line for the shell
+/// [`shell_program`] runs, so that the shell passes it on as one word.
+fn shell_quote(argument: &str) -> anyhow::Result<String> {
+    quote_for(ShellKind::current(), argument)
+}
+
+fn quote_for(shell: ShellKind, argument: &str) -> anyhow::Result<String> {
+    match shell {
+        ShellKind::Posix => Ok(format!("'{}'", argument.replace('\'', "'\\''"))),
+        ShellKind::Cmd => {
+            // Inside double quotes cmd leaves `&`, `|`, `<`, `>` and `^`
+            // alone, but it still expands `%` and has no way to escape a
+            // quote, and a line break ends the command.
+            // Brazier's own formats are the exception: no `%...%` span in
+            // them is a variable name.
+            let percent_is_safe = [GIT_LOG_FORMAT, GIT_TAGS_FORMAT].contains(&argument);
+            anyhow::ensure!(
+                !argument.contains(['"', '\r', '\n'])
+                    && (percent_is_safe || !argument.contains('%')),
+                "this argument cannot be passed safely through cmd.exe: {argument:?}"
+            );
+            // The program then reads `\"` as an escaped quote, so backslashes
+            // right before the closing quote are doubled.
+            let trailing = argument.len() - argument.trim_end_matches('\\').len();
+            Ok(format!("\"{argument}{}\"", "\\".repeat(trailing)))
+        }
+    }
 }
 
 async fn project_check(
@@ -3985,10 +4029,10 @@ async fn lsp_diagnostics(
         .get("include_warnings")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let mut command_line = shell_quote(&binary_path.display().to_string());
+    let mut command_line = shell_quote(&binary_path.display().to_string())?;
     for argument in args {
         command_line.push(' ');
-        command_line.push_str(&shell_quote(argument));
+        command_line.push_str(&shell_quote(argument)?);
     }
     let (mut command, _) = build_command(context, plan, workspace, arguments, &command_line)
         .await
@@ -5676,8 +5720,31 @@ startxref
 
     #[test]
     fn shell_quoting_survives_embedded_quotes() {
-        assert_eq!(shell_quote("simple"), "'simple'");
-        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert_eq!(quote_for(ShellKind::Posix, "simple").unwrap(), "'simple'");
+        assert_eq!(quote_for(ShellKind::Posix, "it's").unwrap(), "'it'\\''s'");
+    }
+
+    /// `cmd /C` does not know single quotes, so a revision like `HEAD & calc`
+    /// must not reach it bare.
+    #[test]
+    fn cmd_quoting_keeps_arguments_whole_or_refuses_them() {
+        assert_eq!(
+            quote_for(ShellKind::Cmd, "HEAD & calc").unwrap(),
+            "\"HEAD & calc\""
+        );
+        assert_eq!(quote_for(ShellKind::Cmd, "log").unwrap(), "\"log\"");
+        // A closing quote after backslashes would be read as an escaped quote.
+        assert_eq!(
+            quote_for(ShellKind::Cmd, "dir\\").unwrap(),
+            "\"dir\\\\\""
+        );
+        assert!(quote_for(ShellKind::Cmd, GIT_LOG_FORMAT).is_ok());
+        for unsafe_argument in ["%PATH%", "a\"b", "a\rb", "a\nb"] {
+            assert!(
+                quote_for(ShellKind::Cmd, unsafe_argument).is_err(),
+                "{unsafe_argument:?}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------
