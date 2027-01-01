@@ -2678,16 +2678,8 @@ pub async fn send_zot_chat_message(
                     messages.push(tm);
                 }
                 Ok(_) => {}
-                Err(err) => {
-                    if let Some(ref tx) = stream_tx {
-                        let _ = tx
-                            .send(ZotChatStreamEvent::Error {
-                                message: err.to_string(),
-                            })
-                            .await;
-                    }
-                    return Err(err);
-                }
+                // The caller reports every failure, this one included.
+                Err(err) => return Err(err),
             }
         }
 

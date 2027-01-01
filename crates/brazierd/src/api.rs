@@ -21689,6 +21689,80 @@ mod tests {
         assert_eq!(reserved.last_status, None);
     }
 
+    // A Zot reply that fails while streaming is reported once.
+    #[tokio::test]
+    async fn a_zot_reply_that_fails_mid_stream_sends_one_error() {
+        use brazier_protocol::automations::UpdateAutomationSettings;
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        // A server that is gone by the time the reply starts.
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = probe.local_addr().unwrap();
+        drop(probe);
+        remote::upsert(
+            &state.data_dir,
+            remote::StoredConnection {
+                id: "lab".into(),
+                label: "Lab".into(),
+                base_url: format!("http://{address}"),
+                api_key: None,
+                enabled: true,
+                llama_cpp_compatible: false,
+                certificate_sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        state
+            .db
+            .update_automation_settings(
+                ADMIN,
+                UpdateAutomationSettings {
+                    enabled: Some(true),
+                    persistent_agent_enabled: Some(true),
+                    model_selection_policy: Some("configured_only".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let agent = state.db.list_persistent_agents(ADMIN).await.unwrap()[0]
+            .id
+            .clone();
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/automations/agents/{agent}/messages/stream"
+                    ))
+                    .header("content-type", "application/json")
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 42_000))))
+                    .body(Body::from(
+                        json!({"content": "Hi", "model": "remote:lab/plain-name"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let events: Vec<Value> = String::from_utf8_lossy(&body)
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        assert!(
+            events.iter().any(|event| event["type"] == "user_message"),
+            "the reply must have started: {events:?}"
+        );
+        let errors = events
+            .iter()
+            .filter(|event| event["type"] == "error")
+            .count();
+        assert_eq!(errors, 1, "{events:?}");
+    }
+
     // A daily job's next run is a local time, so moving the time zone moves it.
     #[tokio::test]
     async fn changing_the_time_zone_moves_daily_jobs() {
