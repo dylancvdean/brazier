@@ -3120,9 +3120,12 @@ mod tests {
         computer.abort();
     }
 
+    /// The status line and body a test host sends for a request line.
+    type Reply = fn(&str) -> (&'static str, &'static str);
+
     /// A host that answers each request by its request line, counting them.
     async fn answering(
-        reply: fn(&str) -> (&'static str, &'static str),
+        reply: Reply,
     ) -> Result<(String, std::sync::Arc<std::sync::atomic::AtomicUsize>)> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -3159,7 +3162,7 @@ mod tests {
     // A deleted run, or a key the host no longer accepts, is not retried.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn an_agent_stream_stops_when_its_run_is_gone() -> Result<()> {
-        let refusals: [fn(&str) -> (&'static str, &'static str); 3] = [
+        let refusals: [Reply; 3] = [
             |_| ("404 Not Found", r#"{"error":{"message":"no such run"}}"#),
             |_| ("401 Unauthorized", r#"{"error":{"message":"bad key"}}"#),
             |_| ("403 Forbidden", r#"{"error":{"message":"not yours"}}"#),
