@@ -188,6 +188,9 @@ async fn proxy_connection(mut inbound: TcpStream) -> Result<()> {
         None => host.to_owned(),
     };
     let mut rewritten = format!("{method} {path} {version}\r\nHost: {authority}\r\n");
+    // One request per connection: the browser's next request on it may name
+    // another host, and only this one's address was checked.
+    let mut body_length = Some(0_u64);
     for line in header.lines().skip(1) {
         if line.is_empty() {
             break;
@@ -196,19 +199,68 @@ async fn proxy_connection(mut inbound: TcpStream) -> Result<()> {
         if lower.starts_with("host:")
             || lower.starts_with("proxy-authorization:")
             || lower.starts_with("proxy-connection:")
+            || lower.starts_with("connection:")
+            || lower.starts_with("keep-alive:")
         {
             continue;
+        }
+        if let Some(value) = lower.strip_prefix("content-length:") {
+            body_length = Some(
+                value
+                    .trim()
+                    .parse()
+                    .context("invalid proxy request Content-Length")?,
+            );
+        } else if lower.starts_with("transfer-encoding:") {
+            // A chunked body has no length up front. `Connection: close`
+            // keeps the origin from reading a request after it.
+            body_length = None;
         }
         rewritten.push_str(line);
         rewritten.push_str("\r\n");
     }
-    rewritten.push_str("\r\n");
+    rewritten.push_str("Connection: close\r\n\r\n");
     outbound.write_all(rewritten.as_bytes()).await?;
-    if header_end < request.len() {
-        outbound.write_all(&request[header_end..]).await?;
+    let early_body = &request[header_end..];
+    let early_body = match body_length {
+        Some(length) => &early_body[..early_body.len().min(length as usize)],
+        None => early_body,
+    };
+    outbound.write_all(early_body).await?;
+    let remaining = body_length.map(|length| length - early_body.len() as u64);
+
+    let (mut client_read, mut client_write) = inbound.split();
+    let (mut origin_read, mut origin_write) = outbound.split();
+    let upload = async {
+        match remaining {
+            Some(0) => {}
+            Some(length) => {
+                tokio::io::copy(&mut (&mut client_read).take(length), &mut origin_write).await?;
+            }
+            None => {
+                tokio::io::copy(&mut client_read, &mut origin_write).await?;
+            }
+        }
+        std::io::Result::Ok(())
+    };
+    let download = async {
+        tokio::io::copy(&mut origin_read, &mut client_write).await?;
+        client_write.shutdown().await
+    };
+    tokio::pin!(upload, download);
+    let mut uploading = true;
+    loop {
+        tokio::select! {
+            uploaded = &mut upload, if uploading => {
+                uploaded?;
+                uploading = false;
+            }
+            downloaded = &mut download => {
+                downloaded?;
+                return Ok(());
+            }
+        }
     }
-    tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await?;
-    Ok(())
 }
 
 /// Cooperative cancel signal for an in-flight computer action (Esc / stop).
@@ -1572,6 +1624,90 @@ mod tests {
         assert!(navigation_ip_is_public(
             "2606:4700:4700::1111".parse().unwrap()
         ));
+    }
+
+    /// A keep-alive origin: it answers every request on a connection with its
+    /// own name until the client asks to close.
+    async fn keep_alive_origin(name: &'static str) -> SocketAddr {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut pending = Vec::new();
+                    let mut chunk = [0_u8; 1024];
+                    loop {
+                        while let Some(end) =
+                            pending.windows(4).position(|window| window == b"\r\n\r\n")
+                        {
+                            let head = String::from_utf8_lossy(&pending[..end]).to_lowercase();
+                            pending.drain(..end + 4);
+                            let close = head.contains("connection: close");
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{}\r\n{name}",
+                                name.len(),
+                                if close { "Connection: close\r\n" } else { "" }
+                            );
+                            if stream.write_all(response.as_bytes()).await.is_err() || close {
+                                return;
+                            }
+                        }
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(count) => pending.extend_from_slice(&chunk[..count]),
+                        }
+                    }
+                });
+            }
+        });
+        address
+    }
+
+    /// A browser reuses a proxy connection for its next plain-HTTP request,
+    /// which may be for another host. That request must never reach the first
+    /// host's connection, where no address check happens.
+    #[tokio::test]
+    async fn egress_proxy_never_sends_a_second_request_to_the_first_host() {
+        let first = keep_alive_origin("first").await;
+        let second = keep_alive_origin("second").await;
+        let proxy = PublicEgressProxy::launch().await.unwrap();
+        let mut client = TcpStream::connect(proxy.address).await.unwrap();
+        let request = |target: SocketAddr| {
+            format!(
+                "GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\nProxy-Connection: keep-alive\r\n\
+                 Connection: keep-alive\r\n\r\n"
+            )
+        };
+        client.write_all(request(first).as_bytes()).await.unwrap();
+        let mut received = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        while !received.ends_with(b"first") {
+            let count = timeout(Duration::from_secs(5), client.read(&mut chunk))
+                .await
+                .expect("first response")
+                .unwrap();
+            assert!(count > 0, "closed before the first response");
+            received.extend_from_slice(&chunk[..count]);
+        }
+        // The proxy may close the connection at once; a write can then fail.
+        let _ = client.write_all(request(second).as_bytes()).await;
+        let mut rest = Vec::new();
+        while !rest.ends_with(b"first") && !rest.ends_with(b"second") {
+            let read = timeout(Duration::from_secs(5), client.read(&mut chunk))
+                .await
+                .expect("the proxy neither answered nor closed");
+            match read {
+                Ok(0) | Err(_) => break,
+                Ok(count) => rest.extend_from_slice(&chunk[..count]),
+            }
+        }
+        let rest = String::from_utf8_lossy(&rest);
+        assert!(
+            !rest.contains("first"),
+            "the second host's request was served by the first host: {rest}"
+        );
     }
 
     #[tokio::test]
