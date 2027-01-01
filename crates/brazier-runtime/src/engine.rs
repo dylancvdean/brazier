@@ -1290,7 +1290,7 @@ impl Runtime {
             path.display()
         );
         anyhow::ensure!(
-            vllm::python_appears_runnable(&path),
+            vllm::python_provides_vllm(&path).await,
             "{} failed an import check for vLLM",
             path.display()
         );

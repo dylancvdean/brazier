@@ -69,6 +69,15 @@ fn tail_lines(text: &str, count: usize) -> &str {
     text[start..].trim_start_matches('\n')
 }
 
+/// [`python_appears_runnable`] off the async runtime: `import vllm` loads
+/// torch and can take seconds, stalling every task on the calling thread.
+pub async fn python_provides_vllm(python: &Path) -> bool {
+    let python = python.to_path_buf();
+    tokio::task::spawn_blocking(move || python_appears_runnable(&python))
+        .await
+        .unwrap_or(false)
+}
+
 pub struct Server {
     child: Child,
     pub base_url: String,
@@ -151,7 +160,7 @@ impl Server {
             python.display()
         );
         anyhow::ensure!(
-            python_appears_runnable(python),
+            python_provides_vllm(python).await,
             "{} does not provide vLLM",
             python.display()
         );
@@ -326,6 +335,32 @@ mod tests {
         assert_eq!(model_id("Qwen/Qwen3-8B").unwrap(), "vllm:Qwen/Qwen3-8B");
         assert!(model_ref("vllm:../../etc").is_err());
         assert!(model_ref("mlx:Qwen/Qwen3").is_err());
+    }
+
+    /// `import vllm` pulls in torch and takes seconds; run inline it stalls
+    /// every other task on the runtime thread.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_import_check_does_not_block_the_runtime() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let python = dir.path().join("python3");
+        std::fs::write(&python, "#!/bin/sh\nsleep 0.5\nexit 0\n").unwrap();
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ticks = std::sync::Arc::new(AtomicU32::new(0));
+        let ticker = {
+            let ticks = std::sync::Arc::clone(&ticks);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    ticks.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        };
+        assert!(python_provides_vllm(&python).await);
+        ticker.abort();
+        assert!(ticks.load(Ordering::Relaxed) > 5, "the runtime was blocked");
     }
 
     #[test]
