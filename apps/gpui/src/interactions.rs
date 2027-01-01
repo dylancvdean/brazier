@@ -2153,6 +2153,19 @@ async fn a_steered_message_leaves_the_queue_once_the_run_reads_it(cx: &mut TestA
 }
 
 #[gpui_kit::test]
+async fn a_tool_warning_from_an_agent_run_is_shown_as_a_notice(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, _, cx| {
+        view.update(cx, |v, cx| {
+            let event = json!({"type":"tool-warning","sequence":3,"toolCallId":"c1",
+                "tool":"bash","message":"Warning: an agent command left Git settings"});
+            v.observe_agent_event("session", "run", &event, cx);
+            assert_eq!(v.notice, "Warning: an agent command left Git settings");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn an_agent_question_is_answered_from_an_option_or_the_composer(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         let ask = |v: &mut Desktop, sequence: i64, cx: &mut gpui_kit::Context<Desktop>| {

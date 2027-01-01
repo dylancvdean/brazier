@@ -2460,6 +2460,14 @@ impl Desktop {
             "question-answered" => {
                 self.set_agent_session_status(session, "running");
             }
+            // The daemon found Git settings a command left that the user's own
+            // Git would run; the model is told in the tool output.
+            "tool-warning" => {
+                let message = text(&event["message"]);
+                if !message.is_empty() {
+                    self.notice = message;
+                }
+            }
             "tool-started" | "tool-completed" => {
                 if event["tool"] == "computer_use" && self.page == Page::Agent(session.to_owned()) {
                     self.check_agent_live_computer(session, true, cx);

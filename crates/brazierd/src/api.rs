@@ -18621,6 +18621,117 @@ mod tests {
         mock.abort();
     }
 
+    /// Git settings a sandboxed command leaves for the user's own Git reach
+    /// the run's event stream as a `tool-warning`, and the model's tool output.
+    #[tokio::test]
+    async fn git_settings_a_command_leaves_become_a_tool_warning() {
+        let dir = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        if !state.agent_broker.capabilities().isolated {
+            return;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let inference = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(request): Json<Value>| async move {
+                let messages = request["messages"].as_array().unwrap();
+                let delta = match messages.iter().find(|message| message["role"] == "tool") {
+                    Some(tool) => {
+                        assert!(
+                            tool["content"]
+                                .as_str()
+                                .is_some_and(|text| text.contains("sub/.git/config sets core.fsmonitor")),
+                            "{tool}"
+                        );
+                        json!({"content":"Done."})
+                    }
+                    None => json!({"tool_calls":[{
+                        "index":0,"id":"call-bash","type":"function",
+                        "function":{"name":"bash","arguments":
+                            "{\"command\":\"git init -q sub && git -C sub config core.fsmonitor x\"}"}
+                    }]}),
+                };
+                let reason = if delta.get("tool_calls").is_some() { "tool_calls" } else { "stop" };
+                let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                )
+            }),
+        );
+        let mock = tokio::spawn(async move { axum::serve(listener, inference).await.unwrap() });
+        remote::upsert(
+            &state.data_dir,
+            remote::StoredConnection {
+                id: "test".into(),
+                label: "Test".into(),
+                base_url: format!("http://{address}/v1"),
+                api_key: None,
+                enabled: true,
+                llama_cpp_compatible: false,
+                certificate_sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        let app = router(state.clone());
+        let (status, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "workspace_path": workspace.path().display().to_string(),
+                "model": remote::model_id("test", "dummy"),
+                "permission_mode": "approve-for-me"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        let session_id = session["id"].as_str().unwrap();
+        let runs = format!("/api/v1/agent/sessions/{session_id}/runs");
+        let (status, started) = json_request(
+            &app,
+            "POST",
+            &runs,
+            json!({"runId":"warn-run","text":"Make a nested repository"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        let events = tokio::time::timeout(Duration::from_secs(10), async {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{runs}/warn-run/events"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            response.into_body().collect().await.unwrap().to_bytes()
+        })
+        .await
+        .unwrap();
+        let events = std::str::from_utf8(&events).unwrap();
+        assert!(events.contains("event: run-completed"), "{events}");
+        assert_eq!(events.matches("event: tool-warning").count(), 1, "{events}");
+        let warning = events
+            .lines()
+            .skip_while(|line| *line != "event: tool-warning")
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        let warning: Value = serde_json::from_str(warning).unwrap();
+        assert_eq!(warning["toolCallId"], "call-bash");
+        assert!(
+            warning["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("sub/.git/config sets core.fsmonitor = x")),
+            "{warning}"
+        );
+        mock.abort();
+    }
+
     #[tokio::test]
     async fn approve_for_me_shows_the_review_and_lets_the_user_decide_first() {
         let dir = tempdir().unwrap();
