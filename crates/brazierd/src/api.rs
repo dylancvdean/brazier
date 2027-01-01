@@ -22131,6 +22131,67 @@ mod tests {
         assert_eq!(kept.next_run_at_ms, interval.next_run_at_ms);
     }
 
+    // The scheduler follows the host's clock: when the host's offset moves
+    // (daylight saving, or a new time zone) the saved one follows it and
+    // daily jobs move to the same local time.
+    #[tokio::test]
+    async fn scheduler_tick_follows_the_host_clock() {
+        use brazier_protocol::automations::{CreateScheduledJob, UpdateAutomationSettings};
+        use brazier_storage::automation_store::{compute_next_run_ms, now_ms};
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        state
+            .db
+            .update_automation_settings(
+                ADMIN,
+                UpdateAutomationSettings {
+                    timezone: Some("MST".into()),
+                    utc_offset_minutes: Some(-420),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let job = state
+            .db
+            .create_scheduled_job(
+                ADMIN,
+                CreateScheduledJob {
+                    name: "Morning check".into(),
+                    agent_id: None,
+                    kind: "agent_prompt".into(),
+                    prompt: "Check".into(),
+                    model: None,
+                    allowed_tools: Vec::new(),
+                    schedule_kind: "daily".into(),
+                    interval_minutes: None,
+                    daily_hour: Some(9),
+                    daily_minute: Some(0),
+                    run_at_ms: None,
+                    missed_policy: "coalesce".into(),
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+        let before = now_ms();
+        crate::automations::tick_user(&state, ADMIN, -360)
+            .await
+            .unwrap();
+        let after = now_ms();
+        let settings = state.db.automation_settings(ADMIN).await.unwrap();
+        assert_eq!(settings.utc_offset_minutes, -360);
+        assert_ne!(settings.timezone, "MST");
+        let moved = state.db.get_scheduled_job(ADMIN, &job.id).await.unwrap();
+        let expected = |now| compute_next_run_ms("daily", None, Some(9), Some(0), None, -360, now);
+        assert!(
+            [expected(before), expected(after)].contains(&moved.next_run_at_ms),
+            "{:?} was not moved to 09:00 at UTC-6",
+            moved.next_run_at_ms
+        );
+        assert_ne!(moved.next_run_at_ms, job.next_run_at_ms);
+    }
+
     // A daemon listening on `::` sees a local client that dialled 127.0.0.1
     // as an IPv4-mapped IPv6 peer.
     #[test]

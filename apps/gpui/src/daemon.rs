@@ -5,6 +5,7 @@ use std::{
     fs::OpenOptions,
     path::Path,
     process::{Child, Stdio},
+    sync::{Mutex, PoisonError},
     time::Duration,
 };
 
@@ -24,22 +25,72 @@ pub struct Daemon {
     _owner: Option<Owner>,
 }
 
-struct Owner(Child);
+struct Owner(Option<Child>);
+
+/// How long a dropped daemon gets to finish its own shutdown (prompt cache
+/// flush, agents, runtime) before it is killed.
+const SHUTDOWN_LIMIT: Duration = Duration::from_secs(25);
+
+/// Threads waiting for dropped daemons to exit.
+static SHUTDOWNS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+impl Owner {
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match &mut self.0 {
+            Some(child) => child.try_wait(),
+            None => Ok(None),
+        }
+    }
+}
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        if self.0.try_wait().is_ok_and(|status| status.is_some()) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        if child.try_wait().is_ok_and(|status| status.is_some()) {
             return;
         }
-        drop(self.0.stdin.take());
-        for _ in 0..60 {
-            if let Ok(Some(_)) = self.0.try_wait() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        // Closing stdin asks the daemon to shut down; it takes SIGTERM as the
+        // same request.
+        drop(child.stdin.take());
+        #[cfg(unix)]
+        if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+            // SAFETY: the child has not been reaped, so the pid is still ours.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
         }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        // Its shutdown can take SHUTDOWN_LIMIT, so it is waited for on a
+        // thread of its own: a drop while the app runs (a lost connection)
+        // must not stall the session worker. A restart and quitting wait for
+        // these threads with wait_for_shutdowns. If the app exits before one
+        // finishes, the daemon still shuts down on its own because its stdin
+        // is closed; the kill is only a backstop for one that hangs.
+        let waiter = std::thread::Builder::new()
+            .name("brazierd-shutdown".into())
+            .spawn(move || {
+                let started = std::time::Instant::now();
+                while started.elapsed() < SHUTDOWN_LIMIT {
+                    if !matches!(child.try_wait(), Ok(None)) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            });
+        if let Ok(waiter) = waiter {
+            let mut waiters = SHUTDOWNS.lock().unwrap_or_else(PoisonError::into_inner);
+            waiters.retain(|waiter| !waiter.is_finished());
+            waiters.push(waiter);
+        }
+    }
+}
+
+/// Wait for dropped daemons to exit, each for at most SHUTDOWN_LIMIT.
+pub fn wait_for_shutdowns() {
+    let waiters = std::mem::take(&mut *SHUTDOWNS.lock().unwrap_or_else(PoisonError::into_inner));
+    for waiter in waiters {
+        let _ = waiter.join();
     }
 }
 
@@ -219,10 +270,10 @@ impl Daemon {
                     .stdout(Stdio::null())
                     .spawn()
                     .with_context(|| format!("Start {}", binary.display()))?;
-                owner = Some(Owner(child));
+                owner = Some(Owner(Some(child)));
                 started = true;
             } else if let Some(child) = &mut owner
-                && let Some(status) = child.0.try_wait()?
+                && let Some(status) = child.try_wait()?
             {
                 ensure!(status.code() == Some(73), "Daemon exited with {status}");
                 owner = None;
@@ -377,6 +428,43 @@ mod tests {
                 .unwrap();
         assert!(output.status.success(), "{output:?}");
         assert!(String::from_utf8_lossy(&output.stdout).contains("console probe passed"));
+    }
+
+    // The daemon flushes its prompt cache and stops its agents when asked to
+    // shut down, which can take longer than the old 3 s before it was killed.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_the_owner_lets_the_daemon_finish_shutting_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("finished");
+        let ready = dir.path().join("ready");
+        // Like the daemon, it shuts down when stdin closes and takes SIGTERM
+        // as the same request rather than dying.
+        let child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "trap '' TERM; touch \"$2\"; cat >/dev/null; sleep 5; touch \"$1\"",
+                "_",
+            ])
+            .arg(&marker)
+            .arg(&ready)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        while !ready.exists() {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(Owner(Some(child)));
+        let dropped = std::time::Instant::now();
+        while !marker.exists() {
+            assert!(
+                dropped.elapsed() < Duration::from_secs(15),
+                "the daemon was stopped before it finished shutting down"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[test]

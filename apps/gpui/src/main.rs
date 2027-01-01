@@ -7941,6 +7941,10 @@ fn main() {
     runtime.block_on(async {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(8), worker).await;
     });
+    // The session drops the daemon it owns as it ends. Let that daemon finish
+    // shutting down (and be killed if it hangs) before the app exits, and
+    // before an update relaunches it.
+    daemon::wait_for_shutdowns();
     #[cfg(target_os = "linux")]
     updates::restart_after_shutdown();
 }

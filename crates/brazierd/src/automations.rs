@@ -12,14 +12,15 @@ use brazier_protocol::{
     automations::{
         AutomationActivity, AutomationSettings, CreatePersistentGoal, DEFAULT_DREAM_PROMPT,
         DreamRunRecord, HostResources, PersistentAgent, PersistentGoal, ScheduledJob,
-        SendZotMessageResponse, UpdatePersistentGoal, ZotMessage, ZotToolEvent,
+        SendZotMessageResponse, UpdateAutomationSettings, UpdatePersistentGoal, ZotMessage,
+        ZotToolEvent,
     },
     types::{ChatCompletionRequest, Memory, MemoryTurn, ModelDescriptor, OpenAiMessage},
 };
 use brazier_runtime::engine::StreamEvent;
 use brazier_storage::automation_store::{
-    EnqueueOutcome, GoalReview, ValidatedDreamProposal, compute_next_run_ms, now_ms,
-    within_execution_window,
+    EnqueueOutcome, GoalReview, ValidatedDreamProposal, compute_next_run_ms,
+    host_utc_offset_minutes, now_ms, within_execution_window,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, watch};
@@ -205,12 +206,50 @@ pub fn spawn_scheduler(state: AppState) -> tokio::task::JoinHandle<()> {
 
 async fn tick_all_users(state: &AppState) -> anyhow::Result<()> {
     let users = state.db.list_enabled_automation_users().await?;
+    let host_offset = host_utc_offset_minutes(now_ms());
     for user_id in users {
-        if let Err(error) = tick_user(state, &user_id).await {
+        if let Err(error) = tick_user(state, &user_id, host_offset).await {
             tracing::warn!(%user_id, %error, "automation scheduler tick for user failed");
         }
     }
     Ok(())
+}
+
+/// The host's local time zone name and current UTC offset in minutes. The
+/// offset is the one the scheduler follows; the OS `date` command only names
+/// the zone, and a plain `UTC+hh:mm` label stands in when it gives no name for
+/// that offset.
+pub fn system_timezone_info() -> (String, i32) {
+    let offset = host_utc_offset_minutes(now_ms());
+    (host_zone_name(offset), offset)
+}
+
+fn host_zone_name(offset: i32) -> String {
+    if let Ok(output) = brazier_protocol::desktop::background_command("date")
+        .args(["+%Z|%z"])
+        .output()
+        && output.status.success()
+    {
+        let raw = String::from_utf8_lossy(&output.stdout);
+        if let Some((name, date_offset)) = raw.trim().split_once('|') {
+            let sign = if date_offset.starts_with('-') { -1 } else { 1 };
+            let digits: String = date_offset.chars().filter(|c| c.is_ascii_digit()).collect();
+            if digits.len() == 4 && !name.trim().is_empty() {
+                let hours: i32 = digits[..2].parse().unwrap_or(0);
+                let minutes: i32 = digits[2..].parse().unwrap_or(0);
+                if sign * (hours * 60 + minutes) == offset {
+                    return name.trim().to_owned();
+                }
+            }
+        }
+    }
+    format_utc_offset(offset)
+}
+
+pub fn format_utc_offset(minutes: i32) -> String {
+    let sign = if minutes < 0 { '-' } else { '+' };
+    let absolute = minutes.abs();
+    format!("UTC{sign}{:02}:{:02}", absolute / 60, absolute % 60)
 }
 
 /// Whether interactive inference holds the GPU queue. Another user's chat
@@ -289,8 +328,32 @@ pub(crate) async fn dispatch_due_job(
     Ok(created)
 }
 
-async fn tick_user(state: &AppState, user_id: &str) -> anyhow::Result<()> {
-    let settings = state.db.automation_settings(user_id).await?;
+pub(crate) async fn tick_user(
+    state: &AppState,
+    user_id: &str,
+    host_offset: i32,
+) -> anyhow::Result<()> {
+    let mut settings = state.db.automation_settings(user_id).await?;
+    // Schedules follow the host's clock, so when its offset moves (daylight
+    // saving, or a new time zone) the saved one follows and daily jobs move
+    // to the same local time. This is checked first because the execution
+    // window below reads the saved offset too.
+    if settings.utc_offset_minutes != host_offset {
+        let timezone = tokio::task::spawn_blocking(move || host_zone_name(host_offset))
+            .await
+            .unwrap_or_else(|_| format_utc_offset(host_offset));
+        settings = state
+            .db
+            .update_automation_settings(
+                user_id,
+                UpdateAutomationSettings {
+                    timezone: Some(timezone),
+                    utc_offset_minutes: Some(host_offset),
+                    ..Default::default()
+                },
+            )
+            .await?;
+    }
     if !settings.enabled || settings.paused || settings.stopped_at.is_some() {
         return Ok(());
     }
