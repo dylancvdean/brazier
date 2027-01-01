@@ -50,6 +50,10 @@ fn flash_attention_was_disabled(log: &str) -> bool {
 const STARTUP_STDERR_LIMIT: usize = 4_000;
 const STARTUP_TELEMETRY_LIMIT: usize = 256 * 1024;
 
+/// How long a stopping llama-server with a disk prompt cache may spend saving
+/// its slots after SIGTERM before it is killed.
+pub(crate) const PROMPT_CACHE_SAVE_GRACE: Duration = Duration::from_secs(15);
+
 /// Allocations llama.cpp reports while loading a model.
 ///
 /// Backends use slightly different prefixes (CUDA0, Vulkan0, Metal, CPU,
@@ -2992,7 +2996,7 @@ impl LlamaServer {
                 // SAFETY: this is the unreaped child owned by this handle.
                 if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == 0
                     && let Ok(status) =
-                        tokio::time::timeout(Duration::from_secs(15), self.child.wait()).await
+                        tokio::time::timeout(PROMPT_CACHE_SAVE_GRACE, self.child.wait()).await
                 {
                     status?;
                     return Ok(());
