@@ -3017,17 +3017,11 @@ async fn git(
     arguments: &Value,
     git_args: &[&str],
 ) -> anyhow::Result<ToolOutcome> {
-    let quoted = git_args
+    let git_args = git_args
         .iter()
-        .map(|argument| shell_quote(argument))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let command_line = format!("git {quoted}");
-    let mut merged = arguments.clone();
-    if let Value::Object(map) = &mut merged {
-        map.insert("command".to_owned(), Value::String(command_line.clone()));
-    }
-    shell_run(context, plan, workspace, &merged, None).await
+        .map(|argument| (*argument).to_owned())
+        .collect::<Vec<_>>();
+    git_owned(context, plan, workspace, arguments, &git_args).await
 }
 
 async fn git_diff(
@@ -3041,6 +3035,10 @@ async fn git_diff(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut git_args: Vec<&str> = vec!["--no-pager", "diff", "--no-color"];
+    if plan.environment == AgentEnvironment::Host {
+        // Both name commands in config an agent may have written.
+        git_args.extend(["--no-ext-diff", "--no-textconv"]);
+    }
     if staged {
         git_args.push("--staged");
     }
@@ -3064,8 +3062,21 @@ async fn git_owned(
     arguments: &Value,
     git_args: &[String],
 ) -> anyhow::Result<ToolOutcome> {
+    // On the host, the repository's config may be the agent's work, and Git
+    // runs the commands it names. The sandbox contains those by itself.
+    let hardening = if plan.environment == AgentEnvironment::Host {
+        let cwd = command_cwd(context, plan, workspace, arguments)?;
+        crate::agent_worktree::hardened_git_args(&cwd).await?
+    } else {
+        Vec::new()
+    };
     let command_line = std::iter::once("git".to_owned())
-        .chain(git_args.iter().map(|argument| shell_quote(argument)))
+        .chain(
+            hardening
+                .iter()
+                .chain(git_args)
+                .map(|argument| shell_quote(argument)),
+        )
         .collect::<Vec<_>>()
         .join(" ");
     let mut merged = arguments.clone();
@@ -3126,6 +3137,7 @@ async fn git_show(
         "--no-pager".to_owned(),
         "show".to_owned(),
         "--no-ext-diff".to_owned(),
+        "--no-textconv".to_owned(),
         "--no-color".to_owned(),
         revision.to_owned(),
     ];
@@ -3159,6 +3171,7 @@ async fn git_blame(
     let mut args = vec![
         "--no-pager".to_owned(),
         "blame".to_owned(),
+        "--no-textconv".to_owned(),
         "--line-porcelain".to_owned(),
     ];
     if let Some(start) = arguments.get("start_line").and_then(Value::as_u64) {
@@ -3241,6 +3254,8 @@ async fn git_diff_check(
     let mut args = vec![
         "--no-pager".to_owned(),
         "diff".to_owned(),
+        "--no-ext-diff".to_owned(),
+        "--no-textconv".to_owned(),
         "--check".to_owned(),
     ];
     if arguments
@@ -5078,6 +5093,88 @@ startxref
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "notes");
+    }
+
+    /// The host git tools never run a command the repository's own config
+    /// names: an agent can write that config from inside the sandbox.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_git_tools_do_not_run_commands_from_the_repository_config() {
+        let harness = Harness::new_host(AgentPermissionMode::SkipPermissions).await;
+        let repo = harness.workspace.path();
+        let outside = TempDir::new().unwrap();
+        let marker = outside.path().join("pwned");
+        let touch = format!("touch '{}'", marker.display());
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(repo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join(".gitattributes"), "*.txt diff=evil\n").unwrap();
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "second"]);
+        std::fs::write(repo.join("a.txt"), "three\n").unwrap();
+        git(&["config", "core.fsmonitor", &touch]);
+        git(&["config", "diff.evil.textconv", &format!("{touch}; cat")]);
+        git(&["config", "diff.external", &touch]);
+        for (tool, arguments) in [
+            ("git_diff_check", json!({})),
+            ("git_show", json!({"revision": "HEAD"})),
+            ("git_blame", json!({"path": "a.txt"})),
+            ("git_log", json!({"path": "a.txt"})),
+            ("git_status", json!({})),
+            ("git_diff", json!({})),
+        ] {
+            let response = host_call(&harness, tool, arguments).await;
+            assert!(
+                !marker.exists(),
+                "{tool} ran a command from the repository config: {}",
+                response.output
+            );
+        }
+        // A nested repository the agent made is just as untrusted.
+        std::fs::create_dir(repo.join("sub")).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo.join("sub"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = std::process::Command::new("git")
+            .args(["config", "core.fsmonitor", &touch])
+            .current_dir(repo.join("sub"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let response = host_call(&harness, "git_diff_check", json!({"cwd": "sub"})).await;
+        assert!(!marker.exists(), "{}", response.output);
+        // A planted commondir would make Git read another config file, so
+        // the host tools refuse to run, as Brazier's own host Git does.
+        std::fs::create_dir(repo.join("evil")).unwrap();
+        std::fs::write(
+            repo.join("evil/config"),
+            format!("[core]\n\tfsmonitor = {touch}\n"),
+        )
+        .unwrap();
+        std::fs::write(repo.join("sub/.git/commondir"), "../../evil\n").unwrap();
+        for tool in ["git_diff_check", "git_log", "git_status"] {
+            let response = host_call(&harness, tool, json!({"cwd": "sub"})).await;
+            assert!(
+                response.is_error && response.output.contains("commondir"),
+                "{tool}: {}",
+                response.output
+            );
+        }
+        assert!(!marker.exists());
     }
 
     #[cfg(target_os = "macos")]
