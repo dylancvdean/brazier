@@ -515,7 +515,7 @@ pub async fn download_gguf_with_progress(
         Some(StopReason::Pause) => anyhow::bail!("download paused"),
         None => {}
     }
-    tokio::fs::rename(&partial, &destination)
+    promote_partial(&partial, &destination)
         .await
         .context("promote partial download")?;
     let model_id = installed_download_model_id(data_dir, &destination, &request)?;
@@ -865,7 +865,7 @@ async fn download_file_to_partial(
             if checksum_matches {
                 // A previous attempt may have finished writing this file but
                 // been interrupted before the final rename.
-                tokio::fs::rename(&partial, destination)
+                promote_partial(&partial, destination)
                     .await
                     .context("promote completed partial download")?;
                 emit_file_download_progress(progress, snapshot, existing, Some(expected), job);
@@ -1054,10 +1054,54 @@ async fn download_file_to_partial(
         }
     }
 
-    tokio::fs::rename(&partial, destination)
+    promote_partial(&partial, destination)
         .await
         .context("promote partial download")?;
     Ok(written)
+}
+
+/// Move a finished partial into place.
+///
+/// Partials live in the data directory, but a destination can be on another
+/// filesystem (a projector beside a model in an extra library folder), where
+/// `rename` fails with EXDEV every time and a retry only reaches the same
+/// rename again. Across devices the bytes are copied to a temporary file in the
+/// destination directory and renamed there, so a reader never sees half a file.
+pub(crate) async fn promote_partial(from: &Path, to: &Path) -> std::io::Result<()> {
+    match tokio::fs::rename(from, to).await {
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {}
+        other => return other,
+    }
+    let (Some(directory), Some(name)) = (to.parent(), to.file_name()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "download destination has no parent directory",
+        ));
+    };
+    let mut staging_name = std::ffi::OsString::from(".");
+    staging_name.push(name);
+    staging_name.push(".brazier-promote");
+    let staging = directory.join(staging_name);
+    let copied = async {
+        tokio::fs::copy(from, &staging).await?;
+        OpenOptions::new()
+            .write(true)
+            .open(&staging)
+            .await?
+            .sync_all()
+            .await?;
+        tokio::fs::rename(&staging, to).await
+    }
+    .await;
+    if let Err(error) = copied {
+        let _ = tokio::fs::remove_file(&staging).await;
+        return Err(error);
+    }
+    if let Err(error) = tokio::fs::remove_file(from).await {
+        // The file is installed; a stale partial only costs disk space.
+        tracing::warn!(%error, partial = %from.display(), "could not remove promoted partial");
+    }
+    Ok(())
 }
 
 fn note_job_message(job: Option<(&Database, &str)>, message: &str) {
@@ -1994,6 +2038,39 @@ mod tests {
             error.to_string().contains("no longer queued or running"),
             "{error:#}"
         );
+    }
+
+    /// Partials live in the data directory, but a projector lands beside its
+    /// model, which may be in a library folder on another disk.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_partial_is_promoted_onto_another_filesystem() {
+        use std::os::unix::fs::MetadataExt;
+        let source = tempdir().unwrap();
+        let Ok(target) = tempfile::tempdir_in("/dev/shm") else {
+            eprintln!("skipped: /dev/shm is not available");
+            return;
+        };
+        let source_dev = std::fs::metadata(source.path()).unwrap().dev();
+        if source_dev == std::fs::metadata(target.path()).unwrap().dev() {
+            eprintln!("skipped: /dev/shm is on the same filesystem as the temp dir");
+            return;
+        }
+        let partial = source.path().join("mmproj.gguf.partial");
+        let destination = target.path().join("mmproj-f16.gguf");
+        std::fs::write(&partial, b"projector-bytes").unwrap();
+
+        promote_partial(&partial, &destination).await.unwrap();
+
+        assert_eq!(std::fs::read(&destination).unwrap(), b"projector-bytes");
+        assert!(!partial.exists(), "the source partial was left behind");
+        let leftovers: Vec<_> = std::fs::read_dir(target.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| name != "mmproj-f16.gguf")
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[tokio::test]
