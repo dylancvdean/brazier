@@ -554,16 +554,17 @@ pub fn display_rows(path: Vec<Value>) -> Vec<DisplayRow> {
                     }
                     let before = row.trace.reasoning.len();
                     merge_reasoning(&mut row.trace.reasoning, &reasoning);
-                    // Only what this call adds, so a model that repeats its
-                    // earlier reasoning does not show it twice.
+                    // A model that sends its reasoning so far with each call
+                    // shows only what this call adds. One that thinks the
+                    // same thing again before another call still shows it
+                    // there; only the copy-all text keeps it once.
                     let added = row.trace.reasoning[before..].trim();
-                    if !added.is_empty() {
-                        row.segments.push(TurnSegment::Reasoning {
-                            message_id: message_id.clone(),
-                            text: added.to_owned(),
-                            ms,
-                        });
-                    }
+                    let text = if added.is_empty() { &reasoning } else { added };
+                    row.segments.push(TurnSegment::Reasoning {
+                        message_id: message_id.clone(),
+                        text: text.to_owned(),
+                        ms,
+                    });
                 }
                 let content = &message["content"];
                 if let Some(parts) = content.as_array() {
@@ -1712,7 +1713,12 @@ mod tests {
                 "metadata":{"reasoning_content":"The menu closed. Reopen it.","reasoning_ms":3000},
                 "tool_calls":call("c2", 2)}),
             json!({"id":"t2","role":"tool","tool_call_id":"c2","content":"Done."}),
-            json!({"id":"a3","role":"assistant","parent_id":"t2","content":"Opened."}),
+            // The same thought again still leads to its own call.
+            json!({"id":"a3","role":"assistant","parent_id":"t2","content":"",
+                "metadata":{"reasoning_content":"Open the Start menu.","reasoning_ms":1000},
+                "tool_calls":call("c3", 3)}),
+            json!({"id":"t3","role":"tool","tool_call_id":"c3","content":"Done."}),
+            json!({"id":"a4","role":"assistant","parent_id":"t3","content":"Opened."}),
         ];
         let rows = super::display_rows(path);
         let order: Vec<String> = rows[1]
@@ -1732,8 +1738,15 @@ mod tests {
                 "tool 0",
                 "think The menu closed. Reopen it. Some(3000)",
                 "tool 1",
+                "think Open the Start menu. Some(1000)",
+                "tool 2",
                 "text Opened.",
             ]
+        );
+        // Copying the whole reasoning still gives each thought once.
+        assert_eq!(
+            rows[1].trace.reasoning,
+            "Open the Start menu.\nThe menu closed. Reopen it."
         );
     }
 
