@@ -205,7 +205,18 @@ fn mime_type_from_bytes(bytes: &[u8]) -> Option<String> {
     } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
         "audio/wav"
     } else if bytes.get(4..8) == Some(b"ftyp") {
-        "video/mp4"
+        // The major brand tells HEIC photos, AVIF images and M4A audio apart
+        // from MP4 video, which share this box layout.
+        match bytes.get(8..12).unwrap_or_default() {
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"mif1" | b"msf1" => {
+                "image/heic"
+            }
+            b"avif" | b"avis" => "image/avif",
+            b"M4A " | b"M4B " => "audio/mp4",
+            b"qt  " => "video/quicktime",
+            [b'3', b'g', b'p', _] => "video/3gpp",
+            _ => "video/mp4",
+        }
     } else if bytes.starts_with(b"\x1a\x45\xdf\xa3") {
         "video/webm"
     } else {
@@ -292,6 +303,23 @@ mod tests {
             mime_type_from_bytes(b"\0\0\0\x18ftypisom").as_deref(),
             Some("video/mp4")
         );
+        // Photos, voice memos and phone videos share the ISO box layout.
+        for (brand, mime) in [
+            (b"heic", "image/heic"),
+            (b"heix", "image/heic"),
+            (b"mif1", "image/heic"),
+            (b"avif", "image/avif"),
+            (b"avis", "image/avif"),
+            (b"M4A ", "audio/mp4"),
+            (b"M4B ", "audio/mp4"),
+            (b"qt  ", "video/quicktime"),
+            (b"3gp5", "video/3gpp"),
+            (b"mp42", "video/mp4"),
+        ] {
+            let mut bytes = b"\0\0\0\x18ftyp".to_vec();
+            bytes.extend_from_slice(brand);
+            assert_eq!(mime_type_from_bytes(&bytes).as_deref(), Some(mime));
+        }
     }
 
     #[tokio::test]
