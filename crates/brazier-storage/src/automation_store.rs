@@ -805,15 +805,24 @@ impl Database {
     /// Increment the user's memory revision after any direct memory mutation so
     /// an in-flight dreaming pass will detect concurrent user edits.
     pub(crate) async fn bump_memory_revision(&self, user_id: &str) -> anyhow::Result<()> {
+        let mut conn = self.pool.acquire().await?;
+        Self::bump_memory_revision_in(&mut conn, user_id).await
+    }
+
+    /// The same bump, inside a caller's transaction.
+    pub(crate) async fn bump_memory_revision_in(
+        conn: &mut sqlx::SqliteConnection,
+        user_id: &str,
+    ) -> anyhow::Result<()> {
         sqlx::query("INSERT OR IGNORE INTO automation_settings(user_id) VALUES (?)")
             .bind(user_id)
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await?;
         sqlx::query(
             "UPDATE automation_settings SET memory_revision = memory_revision + 1, updated_at = datetime('now') WHERE user_id = ?",
         )
         .bind(user_id)
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         Ok(())
     }
