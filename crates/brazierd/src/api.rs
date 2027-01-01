@@ -21591,6 +21591,64 @@ mod tests {
         assert!(reserved.next_run_at_ms.is_some_and(|next| next > later));
     }
 
+    // A daily job's next run is a local time, so moving the time zone moves it.
+    #[tokio::test]
+    async fn changing_the_time_zone_moves_daily_jobs() {
+        use brazier_protocol::automations::{CreateScheduledJob, UpdateAutomationSettings};
+        use brazier_storage::automation_store::compute_next_run_ms;
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let job = |schedule_kind: &str| CreateScheduledJob {
+            name: format!("{schedule_kind} check"),
+            agent_id: None,
+            kind: "agent_prompt".into(),
+            prompt: "Check".into(),
+            model: None,
+            allowed_tools: Vec::new(),
+            schedule_kind: schedule_kind.into(),
+            interval_minutes: Some(60),
+            daily_hour: Some(9),
+            daily_minute: Some(0),
+            run_at_ms: None,
+            missed_policy: "coalesce".into(),
+            enabled: true,
+        };
+        let daily = state
+            .db
+            .create_scheduled_job(ADMIN, job("daily"))
+            .await
+            .unwrap();
+        let interval = state
+            .db
+            .create_scheduled_job(ADMIN, job("interval"))
+            .await
+            .unwrap();
+        state
+            .db
+            .update_automation_settings(
+                ADMIN,
+                UpdateAutomationSettings {
+                    timezone: Some("America/Denver".into()),
+                    utc_offset_minutes: Some(-420),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let now = brazier_storage::automation_store::now_ms();
+        let moved = state.db.get_scheduled_job(ADMIN, &daily.id).await.unwrap();
+        assert_eq!(
+            moved.next_run_at_ms,
+            compute_next_run_ms("daily", None, Some(9), Some(0), None, -420, now)
+        );
+        let kept = state
+            .db
+            .get_scheduled_job(ADMIN, &interval.id)
+            .await
+            .unwrap();
+        assert_eq!(kept.next_run_at_ms, interval.next_run_at_ms);
+    }
+
     // A daemon listening on `::` sees a local client that dialled 127.0.0.1
     // as an IPv4-mapped IPv6 peer.
     #[test]
