@@ -16,7 +16,7 @@ use brazier_protocol::automations::{
 use futures::stream::Stream;
 
 use super::*;
-use crate::automations as worker;
+use crate::automations::{self as worker, format_utc_offset, system_timezone_info};
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -134,61 +134,10 @@ fn require_admin(auth: &AuthContext) -> ApiResult<()> {
     Ok(())
 }
 
-/// Host-derived local timezone name and UTC offset in minutes. Uses the OS
-/// `date` command so the daemon does not need a new dependency; falls back to
-/// UTC when unavailable.
-pub(super) fn system_timezone_info() -> (String, i32) {
-    if let Ok(output) = brazier_protocol::desktop::background_command("date")
-        .args(["+%Z|%z"])
-        .output()
-        && output.status.success()
-    {
-        let raw = String::from_utf8_lossy(&output.stdout);
-        let raw = raw.trim();
-        if let Some((name, offset)) = raw.split_once('|') {
-            let sign = if offset.starts_with('-') { -1 } else { 1 };
-            let digits: String = offset.chars().filter(|c| c.is_ascii_digit()).collect();
-            if digits.len() == 4 {
-                let hours: i32 = digits[..2].parse().unwrap_or(0);
-                let minutes: i32 = digits[2..].parse().unwrap_or(0);
-                let total = sign * (hours * 60 + minutes);
-                let name = if name.trim().is_empty() {
-                    format_utc_offset(total)
-                } else {
-                    name.trim().to_owned()
-                };
-                return (name, total);
-            }
-        }
-    }
-    if cfg!(windows)
-        && let Ok(output) = brazier_protocol::desktop::background_command("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "[int][System.TimeZoneInfo]::Local.GetUtcOffset([DateTime]::Now).TotalMinutes",
-            ])
-            .output()
-        && output.status.success()
-        && let Ok(minutes) = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse::<i32>()
-    {
-        return (format_utc_offset(minutes), minutes);
-    }
-    ("UTC".to_owned(), 0)
-}
-
 async fn system_timezone_info_async() -> (String, i32) {
     tokio::task::spawn_blocking(system_timezone_info)
         .await
         .unwrap_or_else(|_| ("UTC".to_owned(), 0))
-}
-
-pub(super) fn format_utc_offset(minutes: i32) -> String {
-    let sign = if minutes < 0 { '-' } else { '+' };
-    let absolute = minutes.abs();
-    format!("UTC{sign}{:02}:{:02}", absolute / 60, absolute % 60)
 }
 
 fn civil_timestamp_local(epoch_ms: i64, offset_minutes: i32) -> String {
