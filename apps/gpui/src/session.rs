@@ -770,7 +770,11 @@ pub fn follow_agent_stream(
                 interruption: None,
             };
             let mut catchup = Vec::new();
+            let mut failures: u32 = 0;
             loop {
+                if events.is_closed() {
+                    return;
+                }
                 let path = match crate::workspace::segment(&session).and_then(|s| {
                     crate::workspace::segment(&run)
                         .map(|r| format!("{}/{s}/runs/{r}/events", crate::workspace::AGENTS))
@@ -784,12 +788,18 @@ pub fn follow_agent_stream(
                         .header("accept", "text/event-stream"),
                 )
                 .await;
-                let Ok(mut response) = response else {
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    continue;
+                let mut response = match response {
+                    Ok(response) => response,
+                    Err(error) if run_gone(&error) => return,
+                    Err(_) => {
+                        failures = failures.saturating_add(1);
+                        tokio::time::sleep(retry_delay(failures)).await;
+                        continue;
+                    }
                 };
                 let mut buffer = StreamLines::default();
                 let mut data = String::new();
+                let mut received = false;
 
                 // Daemons send a heartbeat every ten seconds. Resume from the
                 // last complete event when a remote connection silently stalls.
@@ -801,6 +811,7 @@ pub fn follow_agent_stream(
                         let Some(value) = replay.line(&mut data, &line) else {
                             continue;
                         };
+                        received = true;
                         if replay.after <= through {
                             merge_agent_replay(&mut catchup, value);
                             if replay.after < through {
@@ -842,12 +853,38 @@ pub fn follow_agent_stream(
                         events.unbounded_send(Event::AgentEvent(host, session, run, event.clone()));
                     return;
                 }
+                if received {
+                    failures = 0;
+                } else {
+                    // Nothing new: a run that has finished, or is gone, has
+                    // nothing more to send.
+                    match crate::workspace::get(&api, &status_path).await {
+                        Ok(status) if !occupied_run(&status) => return,
+                        Ok(_) => failures = 0,
+                        Err(error) if run_gone(&error) => return,
+                        Err(_) => failures = failures.saturating_add(1),
+                    }
+                }
                 // A dropped connection may have lost the final event. Replay from
                 // the last complete sequence even when the host already finished.
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                tokio::time::sleep(retry_delay(failures.max(1))).await;
             }
         })
         .abort_handle()
+}
+
+/// The run was deleted, or this app's key is no longer accepted: asking
+/// again will not change the answer.
+fn run_gone(error: &anyhow::Error) -> bool {
+    let message = format!("{error:#}");
+    ["401 ", "403 ", "404 "]
+        .iter()
+        .any(|status| message.starts_with(status))
+}
+
+/// One second, doubling with each failure in a row, up to thirty.
+fn retry_delay(failures: u32) -> std::time::Duration {
+    std::time::Duration::from_secs((1u64 << failures.saturating_sub(1).min(5)).min(30))
 }
 
 pub fn follow_computer_stream(
@@ -3081,6 +3118,127 @@ mod tests {
         let computer = follow_computer_stream(&client, 0, "session".into(), events);
         agent.abort();
         computer.abort();
+    }
+
+    /// A host that answers each request by its request line, counting them.
+    async fn answering(
+        reply: fn(&str) -> (&'static str, &'static str),
+    ) -> Result<(String, std::sync::Arc<std::sync::atomic::AtomicUsize>)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    if client.read_buf(&mut request).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                }
+                let line = String::from_utf8_lossy(&request);
+                let (status, body) = reply(line.lines().next().unwrap_or_default());
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = client.write_all(reply.as_bytes()).await;
+            }
+        });
+        Ok((origin, requests))
+    }
+
+    fn client_at(origin: String) -> Box<QueueClient> {
+        let mut client = QueueClient::fixture(0, tokio::runtime::Handle::current());
+        client.api = std::sync::Arc::new(Daemon::test_daemon_at(origin));
+        client
+    }
+
+    // A deleted run, or a key the host no longer accepts, is not retried.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn an_agent_stream_stops_when_its_run_is_gone() -> Result<()> {
+        let refusals: [fn(&str) -> (&'static str, &'static str); 3] = [
+            |_| ("404 Not Found", r#"{"error":{"message":"no such run"}}"#),
+            |_| ("401 Unauthorized", r#"{"error":{"message":"bad key"}}"#),
+            |_| ("403 Forbidden", r#"{"error":{"message":"not yours"}}"#),
+        ];
+        for reply in refusals {
+            let status = reply("").0;
+            let (origin, requests) = answering(reply).await?;
+            let (events, _rx) = futures::channel::mpsc::unbounded();
+            let stream = follow_agent_stream(
+                &client_at(origin),
+                0,
+                0,
+                0,
+                "session".into(),
+                "run".into(),
+                events,
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+            let seen = requests.load(std::sync::atomic::Ordering::SeqCst);
+            stream.abort();
+            assert_eq!(seen, 1, "{status}");
+            assert!(stream.is_finished(), "{status}");
+        }
+        Ok(())
+    }
+
+    // A finished run whose stream has nothing new to send is not polled again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn an_agent_stream_stops_when_a_finished_run_has_nothing_new() -> Result<()> {
+        let (origin, requests) = answering(|line| {
+            if line.contains("/events") {
+                ("200 OK", "")
+            } else {
+                ("200 OK", r#"{"status":"completed"}"#)
+            }
+        })
+        .await?;
+        let (events, _rx) = futures::channel::mpsc::unbounded();
+        let stream = follow_agent_stream(
+            &client_at(origin),
+            0,
+            0,
+            0,
+            "session".into(),
+            "run".into(),
+            events,
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+        let seen = requests.load(std::sync::atomic::Ordering::SeqCst);
+        let finished = stream.is_finished();
+        stream.abort();
+        assert_eq!(seen, 2, "the events and then the run's status");
+        assert!(finished);
+        Ok(())
+    }
+
+    // Nobody is listening once the chat that opened the stream is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn an_agent_stream_stops_when_nobody_listens() -> Result<()> {
+        let (origin, requests) =
+            answering(|_| ("503 Service Unavailable", r#"{"error":{"message":"busy"}}"#)).await?;
+        let (events, rx) = futures::channel::mpsc::unbounded();
+        drop(rx);
+        let stream = follow_agent_stream(
+            &client_at(origin),
+            0,
+            0,
+            0,
+            "session".into(),
+            "run".into(),
+            events,
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+        let seen = requests.load(std::sync::atomic::Ordering::SeqCst);
+        let finished = stream.is_finished();
+        stream.abort();
+        assert!(seen <= 1, "{seen} requests");
+        assert!(finished);
+        Ok(())
     }
 
     #[test]
