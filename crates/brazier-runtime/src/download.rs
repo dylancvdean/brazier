@@ -1155,6 +1155,24 @@ pub async fn download_external_file(
     .await
 }
 
+/// Mark a snapshot directory unfinished before its first file lands.
+///
+/// Files are promoted into the model directory as each one completes, so
+/// without the marker a half-downloaded snapshot is listed as installed. A
+/// directory that already holds a complete model is left unmarked: it stays
+/// usable while it is refreshed, and a cancel must not delete it.
+pub(crate) async fn begin_mlx_snapshot(root: &Path) -> anyhow::Result<()> {
+    if models_store::directory_is_mlx_model(root) {
+        return Ok(());
+    }
+    tokio::fs::create_dir_all(root)
+        .await
+        .context("create model directory")?;
+    tokio::fs::write(root.join(models_store::INCOMPLETE_SNAPSHOT_MARKER), b"")
+        .await
+        .context("mark model directory incomplete")
+}
+
 /// Download the files required for a local MLX model snapshot.
 pub async fn download_mlx_snapshot_with_progress(
     client: &reqwest::Client,
@@ -1195,6 +1213,8 @@ pub async fn download_mlx_snapshot_with_progress(
     if let Some((db, job_id)) = &job {
         db.start_download_job(job_id).await?;
     }
+    let root = models_store::mlx_download_root(data_dir, &request.repo_id)?;
+    begin_mlx_snapshot(&root).await?;
     let overall_total = files.iter().try_fold(0_u64, |total, file| {
         file.size.and_then(|size| total.checked_add(size))
     });
@@ -1234,7 +1254,12 @@ pub async fn download_mlx_snapshot_with_progress(
         .await?;
         total_bytes += bytes;
     }
-    let root = models_store::mlx_download_root(data_dir, &request.repo_id)?;
+    match tokio::fs::remove_file(root.join(models_store::INCOMPLETE_SNAPSHOT_MARKER)).await {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error).context("mark model directory complete");
+        }
+        _ => {}
+    }
     let detected = models_store::detect_mlx_kind(&root);
     let notice = if detected != requested {
         Some(format!(

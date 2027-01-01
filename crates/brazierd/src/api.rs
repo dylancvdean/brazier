@@ -91,6 +91,7 @@ async fn track_resumable_download(
 
 async fn finalize_direct_download(
     db: &crate::db::Database,
+    data_dir: &std::path::Path,
     active_downloads: &crate::active_downloads::ActiveDownloads,
     job_id: &str,
     cancel: &std::sync::Arc<crate::active_downloads::StopFlag>,
@@ -104,6 +105,7 @@ async fn finalize_direct_download(
             }
             Some(crate::active_downloads::StopReason::Cancel) => {
                 let _ = db.cancel_download_job(job_id).await;
+                discard_job_partials(db, data_dir, job_id).await;
             }
             None => {
                 let _ = db.fail_download_job(job_id, &error.to_string()).await;
@@ -11095,6 +11097,7 @@ async fn download_model(
         .await;
         finalize_direct_download(
             &state.db,
+            &state.data_dir,
             &state.active_downloads,
             &job_id,
             &cancel,
@@ -11141,6 +11144,7 @@ async fn download_model(
         .await;
         finalize_direct_download(
             &db,
+            &data_dir,
             &active_downloads,
             &job_id,
             &cancel,
@@ -11220,6 +11224,7 @@ async fn download_mlx_model(
         .await;
         finalize_direct_download(
             &db,
+            &data_dir,
             &active_downloads,
             &job_id,
             &cancel,
@@ -11261,7 +11266,7 @@ async fn cancel_model_download(
     let signalled = state.active_downloads.cancel(&request.job_id);
     if !signalled {
         // A paused or still-queued job has no worker to delete its partial.
-        discard_job_partials(&state, &request.job_id).await;
+        discard_job_partials(&state.db, &state.data_dir, &request.job_id).await;
     }
     Ok(Json(json!({
         "cancelled": request.job_id,
@@ -11269,8 +11274,8 @@ async fn cancel_model_download(
     })))
 }
 
-async fn discard_job_partials(state: &AppState, job_id: &str) {
-    let Ok(job) = state.db.get_download_job_public(job_id).await else {
+async fn discard_job_partials(db: &crate::db::Database, data_dir: &std::path::Path, job_id: &str) {
+    let Ok(job) = db.get_download_job_public(job_id).await else {
         return;
     };
     let work = match job.payload.as_deref().map(serde_json::from_str) {
@@ -11288,7 +11293,7 @@ async fn discard_job_partials(state: &AppState, job_id: &str) {
         }
         _ => return,
     };
-    crate::download_queue::discard_partials(&state.data_dir, &work).await;
+    crate::download_queue::discard_partials(data_dir, &work).await;
 }
 
 /// Add work to the download queue.
@@ -12451,6 +12456,7 @@ async fn download_streaming_asr_model(
         .await;
         finalize_direct_download(
             &db,
+            &data_dir,
             &active_downloads,
             &job_id,
             &cancel,
@@ -12789,6 +12795,7 @@ async fn install_sdcpp_bundle(
         .await;
         finalize_direct_download(
             &db,
+            &data_dir,
             &active_downloads,
             &job_id,
             &cancel,

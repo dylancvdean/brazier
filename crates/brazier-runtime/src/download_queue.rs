@@ -208,9 +208,19 @@ pub async fn discard_partials(data_dir: &Path, work: &QueuedWork) {
             let partial = download::partial_path(data_dir, &request.repo_id, &request.filename);
             let _ = tokio::fs::remove_file(partial).await;
         }
-        QueuedWork::Mlx(request)
-        | QueuedWork::Voice(request)
-        | QueuedWork::StreamingAsr(request) => {
+        QueuedWork::Mlx(request) => {
+            download::discard_snapshot_partials(data_dir, &request.repo_id).await;
+            // Only a directory this download started carries the marker; one
+            // that held a complete model before stays.
+            if let Ok(root) = models_store::mlx_download_root(data_dir, &request.repo_id)
+                && root
+                    .join(models_store::INCOMPLETE_SNAPSHOT_MARKER)
+                    .is_file()
+            {
+                let _ = tokio::fs::remove_dir_all(root).await;
+            }
+        }
+        QueuedWork::Voice(request) | QueuedWork::StreamingAsr(request) => {
             download::discard_snapshot_partials(data_dir, &request.repo_id).await;
         }
         QueuedWork::SdcppBundle(bundle) => {
@@ -734,6 +744,38 @@ mod tests {
             "a single-file download of the repo may be paused"
         );
         assert!(other.exists());
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_mlx_snapshot_removes_only_the_directory_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = |repo_id: &str| {
+            QueuedWork::Mlx(MlxDownloadRequest {
+                repo_id: repo_id.into(),
+                engine: "mlx-lm".into(),
+                revision: "main".into(),
+            })
+        };
+        let started = models_store::mlx_download_root(dir.path(), "acme/new").unwrap();
+        download::begin_mlx_snapshot(&started).await.unwrap();
+        std::fs::write(started.join("config.json"), b"{}").unwrap();
+        let installed = models_store::mlx_download_root(dir.path(), "acme/installed").unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(installed.join("config.json"), b"{}").unwrap();
+        std::fs::write(installed.join("model.safetensors"), b"mlx").unwrap();
+        download::begin_mlx_snapshot(&installed).await.unwrap();
+
+        discard_partials(dir.path(), &work("acme/new")).await;
+        discard_partials(dir.path(), &work("acme/installed")).await;
+
+        assert!(
+            !started.exists(),
+            "the half-filled snapshot was left behind"
+        );
+        assert!(
+            models_store::directory_is_mlx_model(&installed),
+            "an update over an installed model must not delete it"
+        );
     }
 
     #[test]
