@@ -339,7 +339,16 @@ async fn execute_inner(
     // Bubblewrap cannot stop a sandboxed command from creating a file that does
     // not exist yet, and `.git/commondir` would move where Git reads config
     // from. It never belongs in a checkout's own `.git`, so one that appears
-    // during a sandboxed command is removed when the command ends.
+    // during a sandboxed command is removed when the command ends. A
+    // background command can still write one later, so any call first removes
+    // one it finds, before anything runs.
+    let earlier_commondir = workspace
+        .as_deref()
+        .map(|root| root.join(".git"))
+        .filter(|git| std::fs::symlink_metadata(git).is_ok_and(|m| m.is_dir()))
+        .map(|git| git.join("commondir"))
+        .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        .map(|path| remove_planted_commondir(&path));
     let planted_commondir = (plan.environment == AgentEnvironment::Sandbox && spec.executes)
         .then(|| {
             workspace
@@ -372,29 +381,20 @@ async fn execute_inner(
             ))
         })
     };
-    let outcome = match (outcome, planted_commondir) {
-        (outcome, Some(path)) if std::fs::symlink_metadata(&path).is_ok() => {
-            let removed = if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
-                std::fs::remove_dir_all(&path)
-            } else {
-                std::fs::remove_file(&path)
-            };
-            let note = match removed {
-                Ok(()) => "[Brazier removed .git/commondir: it would change where Git reads this \
-                           repository's config. Use git_config for config changes.]"
-                    .to_owned(),
-                Err(error) => format!(
-                    "[.git/commondir was created and could not be removed ({error}). Git may \
-                     now read config from elsewhere; tell the user.]"
-                ),
-            };
-            outcome.map(|mut outcome| {
-                outcome.output.push_str("\n\n");
-                outcome.output.push_str(&note);
-                outcome
-            })
-        }
-        (outcome, _) => outcome,
+    let planted_commondir = planted_commondir
+        .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        .map(|path| remove_planted_commondir(&path));
+    let outcome = match earlier_commondir
+        .into_iter()
+        .chain(planted_commondir)
+        .next()
+    {
+        Some(note) => outcome.map(|mut outcome| {
+            outcome.output.push_str("\n\n");
+            outcome.output.push_str(&note);
+            outcome
+        }),
+        None => outcome,
     };
     let mut response = match outcome {
         Ok(mut outcome) => {
@@ -2425,6 +2425,24 @@ async fn fs_delete(
         format!("Deleted {display}."),
         vec![display],
     ))
+}
+
+/// Remove a `.git/commondir` a command planted, and say so to the model.
+fn remove_planted_commondir(path: &Path) -> String {
+    let removed = if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    match removed {
+        Ok(()) => "[Brazier removed .git/commondir: it would change where Git reads this \
+                   repository's config. Use git_config for config changes.]"
+            .to_owned(),
+        Err(error) => format!(
+            "[.git/commondir was created and could not be removed ({error}). Git may \
+             now read config from elsewhere; tell the user.]"
+        ),
+    }
 }
 
 /// Scratch directory for a session: writable inside the sandbox, and the
@@ -5401,6 +5419,42 @@ startxref
             );
         }
         assert!(!marker.exists());
+    }
+
+    /// A background command can plant `.git/commondir` after its call has
+    /// returned. The next call removes it before anything runs.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_commondir_planted_in_the_background_is_removed_by_the_next_call() {
+        let harness = Harness::new(AgentPermissionMode::ApproveForMe).await;
+        if !require_usable_sandbox(&harness.broker) {
+            return;
+        }
+        let repo = harness.workspace.path();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let commondir = repo.join(".git/commondir");
+        let started = harness
+            .call(
+                "shell_start",
+                json!({"command": "sleep 1; printf ../evil > .git/commondir"}),
+            )
+            .await;
+        assert!(!started.is_error, "{}", started.output);
+        for _ in 0..100 {
+            if commondir.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(commondir.exists(), "the background command planted nothing");
+        let listed = harness.call("fs_list", json!({"path": "."})).await;
+        assert!(!commondir.exists(), "{}", listed.output);
+        assert!(listed.output.contains("commondir"), "{}", listed.output);
     }
 
     #[cfg(target_os = "macos")]
