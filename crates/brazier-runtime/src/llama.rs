@@ -3309,6 +3309,12 @@ type StderrDrain = (
     tokio::task::JoinHandle<std::io::Result<()>>,
 );
 
+type CountedStderrDrain = (
+    Arc<StdMutex<Vec<u8>>>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+    Arc<std::sync::atomic::AtomicU64>,
+);
+
 /// Continuously drain a child server's stderr pipe so it can never deadlock
 /// on a full OS pipe buffer, while retaining a bounded tail for startup errors.
 pub(crate) fn spawn_stderr_drain(stderr_pipe: tokio::process::ChildStderr) -> StderrDrain {
@@ -3321,11 +3327,7 @@ pub(crate) fn spawn_stderr_drain(stderr_pipe: tokio::process::ChildStderr) -> St
 /// server is still writing.
 pub(crate) fn spawn_counted_stderr_drain(
     mut stderr_pipe: tokio::process::ChildStderr,
-) -> (
-    Arc<StdMutex<Vec<u8>>>,
-    tokio::task::JoinHandle<std::io::Result<()>>,
-    Arc<std::sync::atomic::AtomicU64>,
-) {
+) -> CountedStderrDrain {
     let stderr_output = Arc::new(StdMutex::new(Vec::new()));
     let stderr_capture = Arc::clone(&stderr_output);
     let bytes_read = Arc::new(std::sync::atomic::AtomicU64::new(0));
