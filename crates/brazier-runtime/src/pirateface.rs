@@ -1332,8 +1332,6 @@ impl Client {
         job: &Job,
         flag: &crate::active_downloads::StopFlag,
     ) -> anyhow::Result<()> {
-        use futures::StreamExt;
-        use tokio::io::AsyncWriteExt;
         let bytes = self.metadata(&job.listing).await?;
         let listing = self
             .api
@@ -1412,42 +1410,26 @@ impl Client {
                 response = request.send() => response?.error_for_status()?,
             };
             let temporary = self.root.join(format!("http-{hash}.partial"));
-            let mut dest = tokio::fs::File::create(&temporary).await?;
-            let mut stream = response.bytes_stream();
-            let mut digest = Sha256::new();
-            let mut written = 0u64;
-            while let Some(chunk) = tokio::select! {
-                _ = flag.wait_stopped() => anyhow::bail!("paused"),
-                chunk = stream.next() => chunk,
-            } {
-                let chunk = chunk?;
-                ensure!(
-                    written.saturating_add(chunk.len() as u64) <= file.length,
-                    "source exceeds torrent file size"
-                );
-                let started = tokio::time::Instant::now();
-                dest.write_all(&chunk).await?;
-                digest.update(&chunk);
-                written += chunk.len() as u64;
-                report(complete + written);
-                if let Some(bps) = self.api.session().ratelimits.get_download_bps() {
-                    let delay = Duration::from_secs_f64(chunk.len() as f64 / bps.get() as f64);
-                    tokio::select! {
-                        _ = flag.wait_stopped() => anyhow::bail!("paused"),
-                        _ = tokio::time::sleep_until(started + delay) => {},
-                    }
-                }
-            }
-            ensure!(
-                written == file.length
-                    && hex::encode(digest.finalize()).eq_ignore_ascii_case(&expected.sha256),
-                "HTTP source checksum or size mismatch for {path}"
-            );
-            dest.flush().await?;
-            drop(dest);
-            ensure!(!flag.should_stop(), "paused");
-            tokio::fs::create_dir_all(target.parent().context("file has no parent")?).await?;
-            tokio::fs::rename(&temporary, target).await?;
+            stream_verified_file(
+                response,
+                VerifiedFile {
+                    temporary: &temporary,
+                    target: &target,
+                    path: &path,
+                    length: file.length,
+                    sha256: &expected.sha256,
+                },
+                flag,
+                || {
+                    self.api
+                        .session()
+                        .ratelimits
+                        .get_download_bps()
+                        .map(|bps| u64::from(bps.get()))
+                },
+                |written| report(complete + written),
+            )
+            .await?;
             complete += file.length;
         }
         Ok(())
@@ -1686,9 +1668,177 @@ fn repo_path(name: &str, listing: &Listing) -> String {
     name.to_owned()
 }
 
+/// Where one HTTP fallback file goes and what it must hash to.
+struct VerifiedFile<'a> {
+    temporary: &'a Path,
+    target: &'a Path,
+    path: &'a str,
+    length: u64,
+    sha256: &'a str,
+}
+
+/// Stream one Hugging Face file into its temporary, check its size and
+/// SHA-256 against the torrent listing, and move it into place.
+async fn stream_verified_file(
+    response: reqwest::Response,
+    file: VerifiedFile<'_>,
+    flag: &crate::active_downloads::StopFlag,
+    download_bps: impl Fn() -> Option<u64>,
+    mut report: impl FnMut(u64),
+) -> anyhow::Result<()> {
+    use futures::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let VerifiedFile {
+        temporary,
+        target,
+        path,
+        length,
+        sha256,
+    } = file;
+    // The temporary is recreated from scratch on every attempt, so nothing is
+    // lost by deleting it on a pause, a network error, or a bad checksum, and
+    // keeping it would leave a model-sized file behind each time.
+    let mut cleanup = RemoveOnDrop(Some(temporary));
+    let mut dest = tokio::fs::File::create(temporary).await?;
+    let mut stream = response.bytes_stream();
+    let mut digest = Sha256::new();
+    let mut written = 0u64;
+    while let Some(chunk) = tokio::select! {
+        _ = flag.wait_stopped() => anyhow::bail!("paused"),
+        chunk = stream.next() => chunk,
+    } {
+        let chunk = chunk?;
+        ensure!(
+            written.saturating_add(chunk.len() as u64) <= length,
+            "source exceeds torrent file size"
+        );
+        let started = tokio::time::Instant::now();
+        dest.write_all(&chunk).await?;
+        digest.update(&chunk);
+        written += chunk.len() as u64;
+        report(written);
+        if let Some(bps) = download_bps() {
+            let delay = Duration::from_secs_f64(chunk.len() as f64 / bps as f64);
+            tokio::select! {
+                _ = flag.wait_stopped() => anyhow::bail!("paused"),
+                _ = tokio::time::sleep_until(started + delay) => {},
+            }
+        }
+    }
+    ensure!(
+        written == length && hex::encode(digest.finalize()).eq_ignore_ascii_case(sha256),
+        "HTTP source checksum or size mismatch for {path}"
+    );
+    dest.flush().await?;
+    drop(dest);
+    ensure!(!flag.should_stop(), "paused");
+    tokio::fs::create_dir_all(target.parent().context("file has no parent")?).await?;
+    tokio::fs::rename(temporary, target).await?;
+    cleanup.0 = None;
+    Ok(())
+}
+
+struct RemoveOnDrop<'a>(Option<&'a Path>);
+
+impl Drop for RemoveOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn serve_body(body: &'static [u8]) -> reqwest::Response {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0_u8; 4096];
+            let _ = socket.read(&mut buffer).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(body).await;
+            let _ = socket.shutdown().await;
+        });
+        reqwest::Client::new()
+            .get(format!("http://{address}/file"))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    // Every early exit from the HTTP fallback used to leave its temporary.
+    #[tokio::test]
+    async fn a_rejected_http_fallback_file_leaves_no_temporary() {
+        let dir = tempfile::tempdir().unwrap();
+        let temporary = dir.path().join("http-abc.partial");
+        let target = dir.path().join("data").join("model.safetensors");
+        let expected = hex::encode(Sha256::digest(b"good bytes"));
+        for (body, length) in [(&b"bad! bytes"[..], 10), (&b"good bytes and more"[..], 10)] {
+            let error = stream_verified_file(
+                serve_body(body).await,
+                VerifiedFile {
+                    temporary: &temporary,
+                    target: &target,
+                    path: "model.safetensors",
+                    length,
+                    sha256: &expected,
+                },
+                &crate::active_downloads::StopFlag::default(),
+                || None,
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+            assert!(!temporary.exists(), "{error:#} left its temporary");
+            assert!(!target.exists());
+        }
+
+        let stopped = crate::active_downloads::StopFlag::default();
+        stopped.request(crate::active_downloads::StopReason::Pause);
+        let error = stream_verified_file(
+            serve_body(b"good bytes").await,
+            VerifiedFile {
+                temporary: &temporary,
+                target: &target,
+                path: "model.safetensors",
+                length: 10,
+                sha256: &expected,
+            },
+            &stopped,
+            || None,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(!temporary.exists(), "{error:#} left its temporary");
+
+        stream_verified_file(
+            serve_body(b"good bytes").await,
+            VerifiedFile {
+                temporary: &temporary,
+                target: &target,
+                path: "model.safetensors",
+                length: 10,
+                sha256: &expected,
+            },
+            &crate::active_downloads::StopFlag::default(),
+            || None,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"good bytes");
+        assert!(!temporary.exists());
+    }
 
     // The session Pirate Face really starts, with its DHT and listener, must
     // come up on a host whatever its IPv6 support.
