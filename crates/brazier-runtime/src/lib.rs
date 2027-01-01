@@ -54,6 +54,7 @@ pub mod wikipedia;
 pub mod zim;
 
 mod persistence;
+mod server_startup;
 
 pub use brazier_formats::{gguf_meta, wav};
 pub use brazier_protocol::{message_format, progress, types};

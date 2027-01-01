@@ -2153,6 +2153,19 @@ async fn a_steered_message_leaves_the_queue_once_the_run_reads_it(cx: &mut TestA
 }
 
 #[gpui_kit::test]
+async fn a_tool_warning_from_an_agent_run_is_shown_as_a_notice(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, _, cx| {
+        view.update(cx, |v, cx| {
+            let event = json!({"type":"tool-warning","sequence":3,"toolCallId":"c1",
+                "tool":"bash","message":"Warning: an agent command left Git settings"});
+            v.observe_agent_event("session", "run", &event, cx);
+            assert_eq!(v.notice, "Warning: an agent command left Git settings");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn an_agent_question_is_answered_from_an_option_or_the_composer(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         let ask = |v: &mut Desktop, sequence: i64, cx: &mut gpui_kit::Context<Desktop>| {
@@ -8382,6 +8395,34 @@ async fn saved_chat_appears_immediately_and_keeps_its_live_reply_across_navigati
             assert!(v.reply.is_empty());
             assert!(v.live_segments.is_empty());
         });
+    })
+    .await;
+}
+
+// A reasoning card opened during one turn starts the next turn closed.
+#[gpui_kit::test]
+async fn an_opened_live_reasoning_card_closes_for_the_next_turn(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        start_chat_turn(view, requests, w, cx, "", "Question");
+        view.update(cx, |v, cx| {
+            v.receive(Event::Reasoning("First thought".into()), w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("copy-reasoning-button-live-0").is_none());
+        w.click("reasoning-toggle-live-0", cx);
+        w.render_frame(cx);
+        w.click("copy-reasoning-button-live-0", cx);
+        view.update(cx, |v, cx| {
+            assert!(v.copy_feedback_is_copied("copy-reasoning-live-0"));
+            v.clear_stream_output();
+            assert!(!v.copy_feedback_is_copied("copy-reasoning-live-0"));
+            v.receive(Event::Reasoning("Next thought".into()), w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("reasoning-toggle-live-0").is_some());
+        assert!(w.try_find("copy-reasoning-button-live-0").is_none());
     })
     .await;
 }

@@ -52,6 +52,12 @@ pub async fn run(
     invite: Invite,
 ) -> anyhow::Result<()> {
     let (address, key) = running(data_dir, configured_key)?;
+    let body = request_invitation(&address, &key, &invite).await?;
+    print!("{}", instructions(&body)?);
+    Ok(())
+}
+
+async fn request_invitation(address: &str, key: &str, invite: &Invite) -> anyhow::Result<Value> {
     let response = reqwest::Client::builder()
         .no_proxy()
         .build()?
@@ -63,17 +69,41 @@ pub async fn run(
         .await
         .context("reach the Brazier host; is it still running?")?;
     let status = response.status();
-    let body: Value = response.json().await.unwrap_or_default();
-    if !status.is_success() {
+    if status.is_success() {
+        return response.json().await.context("read the host's invitation");
+    }
+    // A refusal is JSON from the API, but plain text from the listener itself
+    // (426 when plain HTTP arrives from what it sees as another device).
+    let text = response.text().await.unwrap_or_default();
+    let host = reqwest::Url::parse(address).ok().and_then(|url| {
+        let name = url
+            .host_str()?
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let loopback = name.eq_ignore_ascii_case("localhost")
+            || name
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.to_canonical().is_loopback());
+        Some((name.to_owned(), loopback))
+    });
+    if let Some((ip, loopback)) = host
+        && (status == reqwest::StatusCode::UPGRADE_REQUIRED || !loopback)
+    {
         bail!(
-            "{}",
-            body["error"]["message"]
-                .as_str()
-                .unwrap_or("the host refused to create an invitation")
+            "the Brazier host listens only on {ip}, so this terminal reaches it as another device ({status}: {}); restart it with --host 0.0.0.0 or --host 127.0.0.1 to pair from this terminal",
+            text.trim()
         );
     }
-    print!("{}", instructions(&body)?);
-    Ok(())
+    let message = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|body| body["error"]["message"].as_str().map(str::to_owned));
+    bail!(
+        "{}",
+        message.unwrap_or_else(|| format!(
+            "the host refused to create an invitation ({status}): {}",
+            text.trim()
+        ))
+    );
 }
 
 fn instructions(body: &Value) -> anyhow::Result<String> {
@@ -127,6 +157,39 @@ mod tests {
         assert!(text.contains("Agent can run commands.") && !text.contains("LONG-SECRET"));
         body["preview_reachability"]["listening"] = json!(false);
         assert!(instructions(&body).is_err());
+    }
+
+    // A daemon bound to a LAN address sees this terminal as another device
+    // and answers plain HTTP with a text/plain 426, not the API's JSON.
+    #[tokio::test]
+    async fn explains_a_lan_only_bind_instead_of_a_generic_refusal() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let body = "This Brazier daemon requires HTTPS from other devices.\n";
+            let response = format!(
+                "HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+        let invite = Invite {
+            name: "Tablet".into(),
+            scopes: vec![ClientScope::Inference],
+        };
+        let error = request_invitation(&address, "owner", &invite)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("listens only on 127.0.0.1"), "{error}");
+        assert!(error.contains("--host 0.0.0.0"), "{error}");
+        assert!(error.contains("requires HTTPS"), "{error}");
+        server.await.unwrap();
     }
 
     #[test]

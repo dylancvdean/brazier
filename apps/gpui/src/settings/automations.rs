@@ -11,8 +11,8 @@ fn schedule_defaults() -> Value {
     })
 }
 
-/// The scheduler uses the saved offset, which can differ from both the host
-/// system clock and the client editing a remote host.
+/// The scheduler uses the saved offset. The daemon keeps it on the host's
+/// clock, which can differ from the client editing a remote host.
 pub(super) fn schedule_offset(data: &Value) -> i32 {
     data["settings"]["utc_offset_minutes"]
         .as_i64()

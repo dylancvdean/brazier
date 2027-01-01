@@ -888,6 +888,78 @@ pub(crate) const HOME_TOOLCHAIN_PATHS: &[&str] = &[
     "Library/Caches/ort.pyke.io",
 ];
 
+/// Mach services any sandboxed command may look up. Looking a service up
+/// hands the command a channel to a daemon that acts outside the sandbox with
+/// its own rights, so only services that ordinary command-line tools need are
+/// listed. Not listed on purpose: LaunchServices (`launchservicesd`, `lsd.*`,
+/// `coreservicesd`), which `open` uses to start apps outside the jail; Apple
+/// Events (`osascript`); the pasteboard; the keychain (`SecurityServer`);
+/// the window server; and TCC.
+const SEATBELT_MACH_SERVICES: &[&str] = &[
+    // User and group lookups (`getpwuid`, `getgrouplist`): `id`, `whoami`,
+    // `~` expansion, Git's author default, Node's `os.userInfo()`.
+    "com.apple.system.opendirectoryd.libinfo",
+    "com.apple.system.opendirectoryd.membership",
+    // The same lookups under their older names, still used by some binaries.
+    "com.apple.system.DirectoryService.libinfo_v1",
+    "com.apple.system.DirectoryService.membership_v1",
+    // notify(3): libc uses it to learn that caches (time zone, directory
+    // lookups) changed. It carries no data.
+    "com.apple.system.notification_center",
+    // Logging. os_log and ASL calls stall or print errors without these.
+    "com.apple.system.logger",
+    "com.apple.logd",
+    "com.apple.logd.events",
+    "com.apple.diagnosticd",
+    // CoreFoundation preferences, which xcrun and many Apple tools read at
+    // startup. cfprefsd checks the caller's profile itself, and
+    // `(deny default)` denies `user-preference-write`, so `defaults write`
+    // still fails.
+    "com.apple.cfprefsd.daemon",
+    "com.apple.cfprefsd.agent",
+    // Creates and names the per-user temporary and cache directories
+    // (`confstr(_CS_DARWIN_USER_TEMP_DIR)`), which clang and xcrun ask for.
+    "com.apple.bsd.dirhelper",
+    // File watchers: cargo-watch, Node's `fs.watch`, test runners in watch
+    // mode. Events only; reading the files is still up to the profile.
+    "com.apple.FSEvents",
+];
+
+/// Mach services only a profile with network access may look up. Without
+/// them, name resolution and certificate checks fail, which is what an
+/// offline profile wants: DNS through `mDNSResponder` would otherwise leave
+/// the machine even under `(deny network*)`.
+const SEATBELT_NETWORK_MACH_SERVICES: &[&str] = &[
+    // DNS (`getaddrinfo`).
+    "com.apple.mDNSResponder",
+    "com.apple.dnssd.service",
+    // TLS certificate trust and revocation checks (Security.framework, as
+    // used by the system curl, Git over HTTPS, and Swift package fetches).
+    "com.apple.trustd",
+    "com.apple.trustd.agent",
+    "com.apple.ocspd",
+    // Proxy and resolver configuration.
+    "com.apple.SystemConfiguration.configd",
+    "com.apple.SystemConfiguration.DNSConfiguration",
+    // Network path state, which libnetwork-based resolvers consult.
+    "com.apple.networkd",
+];
+
+/// The profile's one `mach-lookup` rule, as an allow-list of global names.
+fn seatbelt_mach_lookup(network: bool) -> String {
+    let mut rule = String::from("(allow mach-lookup");
+    let network_services = if network {
+        SEATBELT_NETWORK_MACH_SERVICES
+    } else {
+        &[]
+    };
+    for service in SEATBELT_MACH_SERVICES.iter().chain(network_services) {
+        rule.push_str(&format!("\n    (global-name \"{service}\")"));
+    }
+    rule.push_str(")\n");
+    rule
+}
+
 /// Generate a Seatbelt profile.
 ///
 /// Rule order is the whole security argument, because the last matching SBPL
@@ -909,7 +981,8 @@ pub fn seatbelt_profile(request: &SandboxRequest<'_>) -> String {
     let mut profile = String::from("(version 1)\n(deny default)\n");
     profile.push_str("(allow process-fork)\n(allow process-exec)\n");
     profile.push_str("(allow signal)\n(allow sysctl-read)\n");
-    profile.push_str("(allow mach-lookup)\n(allow ipc-posix-shm)\n");
+    profile.push_str(&seatbelt_mach_lookup(request.profile.allows_network()));
+    profile.push_str("(allow ipc-posix-shm)\n");
     profile.push_str("(allow file-read-metadata)\n");
     // macOS `/bin/sh` reads the root directory itself during startup and
     // aborts (rather than returning an ordinary permission error) when that
@@ -982,8 +1055,16 @@ pub fn seatbelt_profile(request: &SandboxRequest<'_>) -> String {
         // replaced; files inside it (objects, refs, index) stay writable.
         // Seatbelt can deny paths that do not exist yet, so `commondir`
         // cannot be created either.
-        let git = request.workspace.join(".git");
-        if std::fs::symlink_metadata(&git).is_ok_and(|metadata| metadata.is_dir()) {
+        if let Some(git) = workspace_git_directory(request.workspace) {
+            // A `.git` link or `gitdir:` file may not be changed to name
+            // another directory either.
+            let dot_git = request.workspace.join(".git");
+            if dot_git != git {
+                profile.push_str(&format!(
+                    "(deny file-write* (literal {}))\n",
+                    sbpl_quote(&dot_git)
+                ));
+            }
             profile.push_str(&format!(
                 "(deny file-write-create file-write-unlink (literal {}))\n",
                 sbpl_quote(&git)
@@ -1314,20 +1395,65 @@ fn bubblewrap_args_with_git(
     args
 }
 
-/// The parts of a checkout's `.git` that name commands Git runs: config
-/// (filters, fsmonitor, sshCommand), hooks, info (attributes) and commondir
-/// (which moves where config is read from). They are read-only in the
-/// sandbox, and `.git` is bound onto itself so it cannot be renamed and
-/// replaced. Objects, refs, the index and logs stay writable, so commits work.
-///
-/// Only a `.git` directory at the workspace root is covered: a linked
-/// worktree's metadata is outside the workspace and already read-only.
-pub(crate) fn protected_git_metadata(workspace: &Path) -> Vec<(&'static str, bool)> {
+/// The Git directory of a checkout at the workspace root, when it is inside
+/// the workspace: `.git` itself, or the directory a `.git` link or a
+/// `gitdir:` file names. A linked worktree's is left out.
+pub(crate) fn workspace_git_directory(workspace: &Path) -> Option<PathBuf> {
+    use std::io::Read as _;
+
     let git = workspace.join(".git");
-    if !std::fs::symlink_metadata(&git).is_ok_and(|metadata| metadata.is_dir()) {
-        return Vec::new();
+    let metadata = std::fs::symlink_metadata(&git).ok()?;
+    if metadata.is_dir() {
+        return Some(git);
     }
-    let mut parts = vec![(".git", false)];
+    let named = if metadata.file_type().is_symlink() {
+        git
+    } else if metadata.is_file() {
+        let mut text = String::new();
+        std::fs::File::open(&git)
+            .ok()?
+            .take(4096)
+            .read_to_string(&mut text)
+            .ok()?;
+        workspace.join(text.lines().next()?.strip_prefix("gitdir:")?.trim())
+    } else {
+        return None;
+    };
+    let real = std::fs::canonicalize(named).ok()?;
+    let root = std::fs::canonicalize(workspace).ok()?;
+    let relative = real.strip_prefix(&root).ok()?;
+    // A linked worktree's own directory, `<git>/worktrees/<name>`, holds a
+    // commondir of right; it is left as it was.
+    let linked_worktree = real
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "worktrees");
+    (!relative.as_os_str().is_empty() && !linked_worktree && real.is_dir())
+        .then(|| workspace.join(relative))
+}
+
+/// The parts of a checkout's Git directory that name commands Git runs:
+/// config (filters, fsmonitor, sshCommand), hooks, info (attributes) and
+/// commondir (which moves where config is read from), as paths relative to the
+/// workspace. They are read-only in the sandbox, and the Git directory is
+/// bound onto itself so it cannot be renamed and replaced; a `gitdir:` file
+/// is read-only too. Objects, refs, the index and logs stay writable, so
+/// commits work.
+///
+/// Only a Git directory inside the workspace is covered: a linked worktree's
+/// metadata is outside the workspace and already read-only.
+pub(crate) fn protected_git_metadata(workspace: &Path) -> Vec<(PathBuf, bool)> {
+    let Some(git) = workspace_git_directory(workspace) else {
+        return Vec::new();
+    };
+    let Ok(relative) = git.strip_prefix(workspace) else {
+        return Vec::new();
+    };
+    let mut parts = vec![(relative.to_path_buf(), false)];
+    // A link itself cannot be bound; the directory it names is.
+    if std::fs::symlink_metadata(workspace.join(".git")).is_ok_and(|metadata| metadata.is_file()) {
+        parts.push((PathBuf::from(".git"), true));
+    }
     for (name, directory) in [
         ("config", false),
         ("hooks", true),
@@ -1344,7 +1470,7 @@ pub(crate) fn protected_git_metadata(workspace: &Path) -> Vec<(&'static str, boo
         // A symlink would make the bind follow it somewhere else.
         if std::fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.file_type().is_symlink())
         {
-            parts.push((name, true));
+            parts.push((relative.join(name), true));
         }
     }
     parts
@@ -1352,21 +1478,16 @@ pub(crate) fn protected_git_metadata(workspace: &Path) -> Vec<(&'static str, boo
 
 fn git_metadata_binds(workspace: &Path) -> Vec<String> {
     let mut args = Vec::new();
-    for (name, read_only) in protected_git_metadata(workspace) {
+    for (relative, read_only) in protected_git_metadata(workspace) {
         // The jailed side is always a Linux path, whatever this host is.
-        let (host, jailed) = if name == ".git" {
-            (
-                workspace.join(".git"),
-                "/tmp/brazier-workspace/.git".to_owned(),
-            )
-        } else {
-            (
-                workspace.join(".git").join(name),
-                format!("/tmp/brazier-workspace/.git/{name}"),
-            )
-        };
+        let jailed = relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .fold("/tmp/brazier-workspace".to_owned(), |path, part| {
+                format!("{path}/{part}")
+            });
         args.push(if read_only { "--ro-bind" } else { "--bind" }.into());
-        args.push(host.display().to_string());
+        args.push(workspace.join(&relative).display().to_string());
         args.push(jailed);
     }
     args
@@ -1451,6 +1572,69 @@ mod tests {
             sandbox_workspace_path(&request),
             Path::new("/tmp/brazier-workspace/sub")
         );
+    }
+
+    /// A `.git` that is a link or a gitfile naming a directory inside the
+    /// workspace gets the same protection as a `.git` directory.
+    #[cfg(unix)]
+    #[test]
+    fn git_metadata_behind_a_link_or_gitfile_is_read_only_in_the_sandbox() {
+        #[derive(Debug)]
+        enum Kind {
+            Link,
+            Gitfile,
+        }
+        for kind in [Kind::Link, Kind::Gitfile] {
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = std::fs::canonicalize(dir.path()).unwrap();
+            let data = workspace.join(".gitdata");
+            std::fs::create_dir_all(data.join("objects")).unwrap();
+            std::fs::write(data.join("config"), "[core]\n").unwrap();
+            match kind {
+                Kind::Link => {
+                    std::os::unix::fs::symlink(".gitdata", workspace.join(".git")).unwrap()
+                }
+                Kind::Gitfile => {
+                    std::fs::write(workspace.join(".git"), "gitdir: .gitdata\n").unwrap()
+                }
+            }
+            let scratch = workspace.join("scratch");
+            let args = bubblewrap_args_with_git(
+                &request(SandboxProfile::Workspace, &workspace, &scratch),
+                true,
+                &[],
+            );
+            let has = |kind: &str, host: &Path, jailed: &str| {
+                args.windows(3).any(|window| {
+                    window[0] == kind
+                        && window[1] == host.display().to_string()
+                        && window[2] == jailed
+                })
+            };
+            assert!(
+                has("--bind", &data, "/tmp/brazier-workspace/.gitdata"),
+                "{kind:?}: {args:?}"
+            );
+            for name in ["config", "hooks", "info"] {
+                assert!(
+                    has(
+                        "--ro-bind",
+                        &data.join(name),
+                        &format!("/tmp/brazier-workspace/.gitdata/{name}")
+                    ),
+                    "{kind:?} {name}: {args:?}"
+                );
+            }
+            let profile =
+                seatbelt_profile(&request(SandboxProfile::Workspace, &workspace, &scratch));
+            assert!(
+                profile.contains(&format!(
+                    "(deny file-write* (literal {}))",
+                    sbpl_quote(&data.join("config"))
+                )),
+                "{kind:?}: {profile}"
+            );
+        }
     }
 
     #[test]
@@ -1648,6 +1832,73 @@ mod tests {
             .find("(deny file-read* file-write* (subpath")
             .unwrap_or(usize::MAX);
         assert!(deny_secret > read_usr, "secret denials must override reads");
+    }
+
+    /// Mach services are an allow-list: a blanket `mach-lookup` lets a
+    /// command ask LaunchServices to open an app outside the jail or read
+    /// the pasteboard, and lets an offline command resolve names.
+    #[test]
+    fn seatbelt_mach_lookups_are_an_allow_list_scoped_by_network() {
+        let workspace = PathBuf::from("/tmp/ws");
+        let scratch = PathBuf::from("/tmp/scratch");
+        let network_only = [
+            "com.apple.mDNSResponder",
+            "com.apple.dnssd.service",
+            "com.apple.trustd",
+            "com.apple.trustd.agent",
+            "com.apple.ocspd",
+            "com.apple.SystemConfiguration.configd",
+            "com.apple.SystemConfiguration.DNSConfiguration",
+        ];
+        for profile in [
+            SandboxProfile::Workspace,
+            SandboxProfile::WorkspaceNetwork,
+            SandboxProfile::ReadOnly,
+            SandboxProfile::Diagnostics,
+        ] {
+            let text = seatbelt_profile(&request(profile, &workspace, &scratch));
+            assert!(!text.contains("(allow mach-lookup)"), "{profile:?}: {text}");
+            assert!(
+                !text.lines().any(|line| line.trim() == "(allow mach*)"),
+                "{profile:?}: {text}"
+            );
+            // Exactly one mach-lookup rule, and every name in it is global.
+            assert_eq!(text.matches("mach-lookup").count(), 1, "{profile:?}");
+            for name in [
+                "com.apple.system.opendirectoryd.libinfo",
+                "com.apple.cfprefsd.daemon",
+                "com.apple.bsd.dirhelper",
+            ] {
+                assert!(
+                    text.contains(&format!("(global-name \"{name}\")")),
+                    "{profile:?} lacks {name}"
+                );
+            }
+            for denied in [
+                "launchservicesd",
+                "com.apple.lsd",
+                "coreservicesd",
+                "pasteboard",
+                "SecurityServer",
+                "securityd",
+                "windowserver",
+                "tccd",
+                "appleevents",
+                "com.apple.xpc.launchd",
+            ] {
+                assert!(
+                    !text.to_lowercase().contains(&denied.to_lowercase()),
+                    "{profile:?} allows {denied}"
+                );
+            }
+            for name in network_only {
+                assert_eq!(
+                    text.contains(&format!("(global-name \"{name}\")")),
+                    profile.allows_network(),
+                    "{profile:?}: {name}"
+                );
+            }
+        }
     }
 
     #[test]

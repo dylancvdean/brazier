@@ -959,8 +959,9 @@ fn bash_program() -> (&'static str, &'static str) {
 
 async fn read_merged<R>(
     mut pipe: R,
-    collected: Arc<StdMutex<Vec<u8>>>,
+    collected: Arc<StdMutex<BoundedOutput>>,
     output: Option<mpsc::UnboundedSender<String>>,
+    stream: Arc<StreamBudget>,
 ) -> anyhow::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -974,9 +975,11 @@ where
         collected
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .extend_from_slice(&buffer[..count]);
-        if let Some(sender) = &output {
-            let _ = sender.send(String::from_utf8_lossy(&buffer[..count]).to_string());
+            .push(&buffer[..count]);
+        if let Some(sender) = &output
+            && let Some(chunk) = stream.admit(String::from_utf8_lossy(&buffer[..count]).to_string())
+        {
+            let _ = sender.send(chunk);
         }
     }
 }
@@ -1066,9 +1069,12 @@ pub(super) async fn bash(
         bash_program(),
     )
     .await?;
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("cannot start `{command_line}`"))?;
+    let mut running = RunningCommand::new(
+        command
+            .spawn()
+            .with_context(|| format!("cannot start `{command_line}`"))?,
+    );
+    let child = &mut running.child;
     drop(child.stdin.take());
     let stdout = child
         .stdout
@@ -1078,14 +1084,27 @@ pub(super) async fn bash(
         .stderr
         .take()
         .context("cannot capture command stderr")?;
-    let collected = Arc::new(StdMutex::new(Vec::new()));
-    let stdout_task = tokio::spawn(read_merged(stdout, collected.clone(), output.cloned()));
-    let stderr_task = tokio::spawn(read_merged(stderr, collected.clone(), output.cloned()));
+    let collected = Arc::new(StdMutex::new(BoundedOutput::new(OUTPUT_KEEP_BYTES)));
+    let stream = StreamBudget::new();
+    let stdout_task = tokio::spawn(read_merged(
+        stdout,
+        collected.clone(),
+        output.cloned(),
+        stream.clone(),
+    ));
+    let stderr_task = tokio::spawn(read_merged(
+        stderr,
+        collected.clone(),
+        output.cloned(),
+        stream,
+    ));
+    running.readers = vec![stdout_task.abort_handle(), stderr_task.abort_handle()];
+    let child = &mut running.child;
     let snapshot = || {
         collected
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .to_bytes()
     };
     let failed = |output: String, exit_code: Option<i32>| ToolOutcome {
         output,
@@ -1108,7 +1127,7 @@ pub(super) async fn bash(
     let status = match tokio::time::timeout_at(deadline, child.wait()).await {
         Ok(result) => result?,
         Err(_) => {
-            kill_process_tree(&mut child);
+            kill_process_tree(child);
             let _ = child.wait().await;
             let _ = stdout_task.await;
             let _ = stderr_task.await;

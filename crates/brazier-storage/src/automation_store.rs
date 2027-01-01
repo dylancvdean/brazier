@@ -725,6 +725,10 @@ fn validate_schedule_kind(
 
 /// Next scheduled run timestamp calculation (UTC epoch ms), coalescing missed occurrences
 /// into a single future tick after `now`.
+///
+/// A saved offset that is the host's current one follows the host's zone
+/// rules, so a daily run on the far side of a daylight saving change keeps its
+/// local time. Any other offset is taken as fixed.
 pub fn compute_next_run_ms(
     schedule_kind: &str,
     interval_minutes: Option<i64>,
@@ -734,6 +738,47 @@ pub fn compute_next_run_ms(
     utc_offset_minutes: i32,
     now: i64,
 ) -> Option<i64> {
+    let follows_host = !matches!(schedule_kind, "once" | "interval")
+        && utc_offset_minutes == host_utc_offset_minutes(now);
+    let offset_at = |at: i64| {
+        if follows_host {
+            host_utc_offset_minutes(at)
+        } else {
+            utc_offset_minutes
+        }
+    };
+    compute_next_run_ms_with(
+        schedule_kind,
+        interval_minutes,
+        daily_hour,
+        daily_minute,
+        run_at_ms,
+        &offset_at,
+        now,
+    )
+}
+
+/// The host clock's UTC offset in minutes at `utc_ms`, by its own time zone
+/// rules, daylight saving included.
+pub fn host_utc_offset_minutes(utc_ms: i64) -> i32 {
+    use chrono::{Local, TimeZone};
+    Local
+        .timestamp_millis_opt(utc_ms)
+        .single()
+        .map_or(0, |at| at.offset().local_minus_utc() / 60)
+}
+
+/// [`compute_next_run_ms`] with the zone given as the UTC offset in minutes
+/// at each UTC instant.
+pub fn compute_next_run_ms_with(
+    schedule_kind: &str,
+    interval_minutes: Option<i64>,
+    daily_hour: Option<u8>,
+    daily_minute: Option<u8>,
+    run_at_ms: Option<i64>,
+    offset_at: &dyn Fn(i64) -> i32,
+    now: i64,
+) -> Option<i64> {
     match schedule_kind {
         "once" => run_at_ms.filter(|t| *t > now),
         "interval" => {
@@ -741,20 +786,35 @@ pub fn compute_next_run_ms(
             Some(now + mins * 60 * 1000)
         }
         _ => {
-            // Daily at local (hour:minute) given utc_offset_minutes.
+            // Daily at local (hour:minute).
             let hour = i64::from(daily_hour.unwrap_or(9).min(23));
             let minute = i64::from(daily_minute.unwrap_or(0).min(59));
-            let offset_ms = i64::from(utc_offset_minutes) * 60 * 1000;
-            let day_ms: i64 = 24 * 60 * 60 * 1000;
-            let local_now = now + offset_ms;
-            let local_day_start = local_now.div_euclid(day_ms) * day_ms;
-            let mut candidate_local = local_day_start + (hour * 60 + minute) * 60 * 1000;
-            if candidate_local <= local_now {
-                candidate_local += day_ms;
-            }
-            Some(candidate_local - offset_ms)
+            let local_now = now + i64::from(offset_at(now)) * 60 * 1000;
+            let local_day_start = local_now.div_euclid(DAY_MS) * DAY_MS;
+            let time_of_day = (hour * 60 + minute) * 60 * 1000;
+            (0..3)
+                .map(|day| local_to_utc_ms(local_day_start + day * DAY_MS + time_of_day, offset_at))
+                .find(|candidate| *candidate > now)
         }
     }
+}
+
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// The UTC instant of a local wall time. A time that happens twice when the
+/// clocks go back is its first occurrence, so a daily job runs once; a time
+/// skipped when they go forward is read with the offset from before the jump
+/// (02:30 becomes 03:30).
+fn local_to_utc_ms(local_ms: i64, offset_at: &dyn Fn(i64) -> i32) -> i64 {
+    let shift = |offset: i32| local_ms - i64::from(offset) * 60 * 1000;
+    let before = offset_at(local_ms - DAY_MS);
+    let after = offset_at(local_ms + DAY_MS);
+    [before, after]
+        .into_iter()
+        .filter(|offset| offset_at(shift(*offset)) == *offset)
+        .map(shift)
+        .min()
+        .unwrap_or_else(|| shift(before))
 }
 
 /// Whether `now` (UTC ms) falls inside the user's configured local execution window.
@@ -805,15 +865,24 @@ impl Database {
     /// Increment the user's memory revision after any direct memory mutation so
     /// an in-flight dreaming pass will detect concurrent user edits.
     pub(crate) async fn bump_memory_revision(&self, user_id: &str) -> anyhow::Result<()> {
+        let mut conn = self.pool.acquire().await?;
+        Self::bump_memory_revision_in(&mut conn, user_id).await
+    }
+
+    /// The same bump, inside a caller's transaction.
+    pub(crate) async fn bump_memory_revision_in(
+        conn: &mut sqlx::SqliteConnection,
+        user_id: &str,
+    ) -> anyhow::Result<()> {
         sqlx::query("INSERT OR IGNORE INTO automation_settings(user_id) VALUES (?)")
             .bind(user_id)
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await?;
         sqlx::query(
             "UPDATE automation_settings SET memory_revision = memory_revision + 1, updated_at = datetime('now') WHERE user_id = ?",
         )
         .bind(user_id)
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         Ok(())
     }
@@ -1156,6 +1225,7 @@ impl Database {
         patch: UpdateAutomationSettings,
     ) -> anyhow::Result<AutomationSettings> {
         let mut current = self.automation_settings(user_id).await?;
+        let previous_offset = current.utc_offset_minutes;
         if let Some(enabled) = patch.enabled {
             current.enabled = enabled;
             if enabled {
@@ -1302,6 +1372,41 @@ impl Database {
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
+
+        // A daily job's next run was worked out from the old offset, so it
+        // would fire at the old local time until it had run once.
+        if current.utc_offset_minutes != previous_offset {
+            let now = now_ms();
+            let daily: Vec<(String, Option<i64>, Option<i64>)> = sqlx::query_as(
+                "SELECT id, daily_hour, daily_minute FROM scheduled_jobs
+                 WHERE user_id = ? AND enabled = 1 AND schedule_kind = 'daily'",
+            )
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            for (id, hour, minute) in daily {
+                let hour = hour.and_then(|h| u8::try_from(h).ok());
+                let minute = minute.and_then(|m| u8::try_from(m).ok());
+                let next = compute_next_run_ms(
+                    "daily",
+                    None,
+                    hour,
+                    minute,
+                    None,
+                    current.utc_offset_minutes,
+                    now,
+                );
+                sqlx::query(
+                    "UPDATE scheduled_jobs SET next_run_at_ms = ?, updated_at = datetime('now')
+                     WHERE id = ? AND user_id = ?",
+                )
+                .bind(next)
+                .bind(&id)
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
 
         // Provision primary personal agent (Zot) automatically when the user enables it.
         if current.persistent_agent_enabled {
@@ -3129,5 +3234,92 @@ impl From<ZotMessageRow> for ZotMessage {
             created_at_ms: r.created_at_ms,
             created_at: r.created_at,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utc_ms(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> i64 {
+        chrono::NaiveDate::from_ymd_opt(y, mo, d)
+            .and_then(|day| day.and_hms_opt(h, mi, 0))
+            .map(|t| t.and_utc().timestamp_millis())
+            .unwrap()
+    }
+
+    // America/Denver in 2027: MDT (UTC-6) from Mar 14 09:00Z to Nov 7 08:00Z,
+    // MST (UTC-7) otherwise.
+    fn denver_2027(at: i64) -> i32 {
+        if (utc_ms(2027, 3, 14, 9, 0)..utc_ms(2027, 11, 7, 8, 0)).contains(&at) {
+            -360
+        } else {
+            -420
+        }
+    }
+
+    fn daily(hour: u8, minute: u8, now: i64) -> Option<i64> {
+        compute_next_run_ms_with(
+            "daily",
+            None,
+            Some(hour),
+            Some(minute),
+            None,
+            &denver_2027,
+            now,
+        )
+    }
+
+    #[test]
+    fn daily_runs_keep_their_local_time_across_daylight_saving() {
+        // Computed on Mar 13 (MST) for 09:00 on Mar 14 (MDT).
+        let noon_mar_13 = utc_ms(2027, 3, 13, 19, 0);
+        assert_eq!(daily(9, 0, noon_mar_13), Some(utc_ms(2027, 3, 14, 15, 0)));
+        // And from the run itself on to the next day.
+        assert_eq!(
+            daily(9, 0, utc_ms(2027, 3, 14, 15, 0)),
+            Some(utc_ms(2027, 3, 15, 15, 0))
+        );
+        // 02:30 does not exist on Mar 14; it runs at 03:30 MDT.
+        assert_eq!(daily(2, 30, noon_mar_13), Some(utc_ms(2027, 3, 14, 9, 30)));
+        // Back to MST in November.
+        let noon_nov_6 = utc_ms(2027, 11, 6, 18, 0);
+        assert_eq!(daily(9, 0, noon_nov_6), Some(utc_ms(2027, 11, 7, 16, 0)));
+        // 01:30 happens twice on Nov 7; the job runs at the first and not again.
+        assert_eq!(daily(1, 30, noon_nov_6), Some(utc_ms(2027, 11, 7, 7, 30)));
+        assert_eq!(
+            daily(1, 30, utc_ms(2027, 11, 7, 7, 30)),
+            Some(utc_ms(2027, 11, 8, 8, 30))
+        );
+        assert_eq!(
+            daily(1, 30, utc_ms(2027, 11, 7, 8, 10)),
+            Some(utc_ms(2027, 11, 8, 8, 30))
+        );
+    }
+
+    // The host's zone, set for a child test process so the test does not
+    // depend on the machine's own.
+    #[cfg(unix)]
+    #[test]
+    fn saved_host_offset_follows_the_host_zone_rules() {
+        const NAME: &str = "automation_store::tests::saved_host_offset_follows_the_host_zone_rules";
+        if std::env::var_os("BRAZIER_TZ_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--test-threads=1"])
+                .env("TZ", "MST7MDT,M3.2.0,M11.1.0")
+                .env("BRAZIER_TZ_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let noon_mar_13 = utc_ms(2027, 3, 13, 19, 0);
+        assert_eq!(host_utc_offset_minutes(noon_mar_13), -420);
+        let next = |offset| {
+            compute_next_run_ms("daily", None, Some(9), Some(0), None, offset, noon_mar_13)
+        };
+        assert_eq!(next(-420), Some(utc_ms(2027, 3, 14, 15, 0)));
+        // An offset the host is not on stays fixed.
+        assert_eq!(next(-300), Some(utc_ms(2027, 3, 14, 14, 0)));
     }
 }

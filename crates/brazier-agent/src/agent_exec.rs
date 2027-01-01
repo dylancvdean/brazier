@@ -52,6 +52,11 @@ const MAX_MODEL_OUTPUT_CHARS: usize = 24_000;
 const MAX_READ_BYTES: usize = 512 * 1024;
 /// Bytes of output retained per background process.
 const MAX_PROCESS_BUFFER_BYTES: usize = 1024 * 1024;
+/// A command's output is kept up to this many bytes from its start and as many
+/// from its end; what lies between is dropped.
+const OUTPUT_KEEP_BYTES: usize = 4 * 1024 * 1024;
+/// Streaming a command's output to the run stops after this many bytes.
+const OUTPUT_STREAM_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_SHELL_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_SHELL_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_SEARCH_RESULTS: usize = 200;
@@ -78,6 +83,9 @@ pub struct AgentBroker {
     processes: Mutex<HashMap<String, BackgroundProcess>>,
     /// Signalled whenever any approval is decided, so long-polls return fast.
     approvals_changed: Arc<Notify>,
+    /// What made Git run programs in each session's workspace when its last
+    /// command ended, to catch what a background command changes later.
+    git_baselines: std::sync::Mutex<HashMap<(String, PathBuf), crate::agent_git_watch::Snapshot>>,
 }
 
 struct BackgroundProcess {
@@ -95,6 +103,7 @@ impl AgentBroker {
             backend: SandboxBackend::detect(),
             processes: Mutex::new(HashMap::new()),
             approvals_changed: Arc::new(Notify::new()),
+            git_baselines: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -288,6 +297,7 @@ async fn execute_inner(
                     duration_ms: started.elapsed().as_millis() as u64,
                     approval: Some(approval),
                     denied_reason: None,
+                    warnings: Vec::new(),
                     is_error: false,
                 });
             }
@@ -334,18 +344,60 @@ async fn execute_inner(
     // Bubblewrap cannot stop a sandboxed command from creating a file that does
     // not exist yet, and `.git/commondir` would move where Git reads config
     // from. It never belongs in a checkout's own `.git`, so one that appears
-    // during a sandboxed command is removed when the command ends.
+    // during a sandboxed command is removed when the command ends, also behind
+    // a `.git` link or `gitdir:` file. A background command can still write
+    // one later, so any call first removes one it finds, before anything runs.
+    let git_directory = workspace
+        .as_deref()
+        .and_then(crate::agent_sandbox::workspace_git_directory);
+    let earlier_commondir = git_directory
+        .as_ref()
+        .map(|git| git.join("commondir"))
+        .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        .map(|path| remove_planted_commondir(&path));
     let planted_commondir = (plan.environment == AgentEnvironment::Sandbox && spec.executes)
-        .then(|| {
-            workspace
-                .as_deref()
-                .map(|root| root.join(".git").join("commondir"))
-        })
+        .then_some(git_directory)
         .flatten()
-        .filter(|path| {
-            std::fs::symlink_metadata(path.parent().unwrap_or(path)).is_ok_and(|m| m.is_dir())
-                && std::fs::symlink_metadata(path).is_err()
-        });
+        .map(|git| git.join("commondir"))
+        .filter(|path| std::fs::symlink_metadata(path).is_err());
+    // The sandbox keeps the top-level `.git` config and hooks read-only, but a
+    // command can still leave Git settings the user's own Git would run: a
+    // nested repository's config, a submodule's, or a hook in a workspace
+    // directory `core.hooksPath` names. Those are the user's to judge, so they
+    // are reported, never removed.
+    let git_watch = (plan.environment == AgentEnvironment::Sandbox
+        && plan.profile.allows_workspace_writes()
+        && (spec.executes || spec.risk == ToolRiskLevel::Write))
+        .then_some(workspace.clone())
+        .flatten();
+    let mut git_changes = GitChanges::default();
+    let git_before = match &git_watch {
+        Some(root) => {
+            let before = scan_git_programs(root).await;
+            let key = (context.session.id.clone(), root.clone());
+            let baseline = context
+                .broker
+                .git_baselines
+                .lock()
+                .ok()
+                .and_then(|mut baselines| baselines.remove(&key));
+            // Only a background command of this session could have changed
+            // anything since its last command ended; otherwise it was the
+            // user, whose changes are not reported.
+            let background = context
+                .broker
+                .processes
+                .lock()
+                .await
+                .values()
+                .any(|process| process.session_id == context.session.id);
+            if let Some(baseline) = baseline.filter(|_| background) {
+                git_changes.earlier = crate::agent_git_watch::changes(&baseline, &before);
+            }
+            Some(before)
+        }
+        None => None,
+    };
 
     // A panic inside a tool is reported to the model like any other failure;
     // it must not take the request, and with it the agent's turn, down.
@@ -367,29 +419,27 @@ async fn execute_inner(
             ))
         })
     };
-    let outcome = match (outcome, planted_commondir) {
-        (outcome, Some(path)) if std::fs::symlink_metadata(&path).is_ok() => {
-            let removed = if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
-                std::fs::remove_dir_all(&path)
-            } else {
-                std::fs::remove_file(&path)
-            };
-            let note = match removed {
-                Ok(()) => "[Brazier removed .git/commondir: it would change where Git reads this \
-                           repository's config. Use git_config for config changes.]"
-                    .to_owned(),
-                Err(error) => format!(
-                    "[.git/commondir was created and could not be removed ({error}). Git may \
-                     now read config from elsewhere; tell the user.]"
-                ),
-            };
-            outcome.map(|mut outcome| {
-                outcome.output.push_str("\n\n");
-                outcome.output.push_str(&note);
-                outcome
-            })
+    let planted_commondir = planted_commondir
+        .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        .map(|path| remove_planted_commondir(&path));
+    if let (Some(root), Some(before)) = (git_watch, git_before) {
+        let after = scan_git_programs(&root).await;
+        git_changes.now = crate::agent_git_watch::changes(&before, &after);
+        if let Ok(mut baselines) = context.broker.git_baselines.lock() {
+            baselines.insert((context.session.id.clone(), root), after);
         }
-        (outcome, _) => outcome,
+    }
+    let outcome = match earlier_commondir
+        .into_iter()
+        .chain(planted_commondir)
+        .next()
+    {
+        Some(note) => outcome.map(|mut outcome| {
+            outcome.output.push_str("\n\n");
+            outcome.output.push_str(&note);
+            outcome
+        }),
+        None => outcome,
     };
     let mut response = match outcome {
         Ok(mut outcome) => {
@@ -442,6 +492,7 @@ async fn execute_inner(
                 duration_ms: started.elapsed().as_millis() as u64,
                 approval: None,
                 denied_reason: None,
+                warnings: Vec::new(),
                 is_error: outcome.is_error,
             }
         }
@@ -462,9 +513,16 @@ async fn execute_inner(
             duration_ms: started.elapsed().as_millis() as u64,
             approval: None,
             denied_reason: None,
+            warnings: Vec::new(),
             is_error: true,
         },
     };
+
+    if let Some((note, warning)) = git_changes.messages() {
+        response.output.push_str("\n\n");
+        response.output.push_str(&note);
+        response.warnings.push(warning);
+    }
 
     let record = record(context, request, &response, spec.risk).await?;
     response.execution_id = Some(record);
@@ -560,6 +618,7 @@ fn denied(
         duration_ms: started.elapsed().as_millis() as u64,
         approval: None,
         denied_reason: Some(reason),
+        warnings: Vec::new(),
         is_error: true,
     }
 }
@@ -2375,6 +2434,27 @@ async fn fs_delete(
             root.display()
         );
     }
+    // Opening the path refuses a final link, so a link is removed as itself.
+    // Its target is neither followed nor touched.
+    if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        if plan.environment == AgentEnvironment::Sandbox {
+            let root = workspace.context("this session has no workspace")?;
+            let parent = path.parent().unwrap_or(&path);
+            let parent_real = agent_policy::canonical_ancestor(parent);
+            anyhow::ensure!(
+                is_inside(&parent_real, root)
+                    || is_inside(&parent_real, &agent_policy::canonical_ancestor(root)),
+                "{} is outside the workspace",
+                path.display()
+            );
+        }
+        secure_remove(&path, false)?;
+        let display = relative_display(workspace, &path);
+        return Ok(ToolOutcome::changed(
+            format!("Deleted the link {display}."),
+            vec![display],
+        ));
+    }
     let opened =
         secure_open_read(&path).with_context(|| format!("{} does not exist", path.display()))?;
     let metadata = opened.metadata()?;
@@ -2399,6 +2479,79 @@ async fn fs_delete(
         format!("Deleted {display}."),
         vec![display],
     ))
+}
+
+/// Git settings that run programs, found after a command ends.
+#[derive(Default)]
+struct GitChanges {
+    /// Made between this session's last command and this one, while a
+    /// background command of it was running.
+    earlier: Vec<String>,
+    /// Made while this command ran.
+    now: Vec<String>,
+}
+
+impl GitChanges {
+    /// A note for the model and a warning for the user, if anything changed.
+    fn messages(&self) -> Option<(String, String)> {
+        if self.earlier.is_empty() && self.now.is_empty() {
+            return None;
+        }
+        let mut lines = Vec::new();
+        let mut note = String::from(
+            "[Brazier warning: Git settings that run programs were added or changed. The \
+             user's own Git would run them the next time they use Git in that repository:",
+        );
+        for change in &self.now {
+            lines.push(change.clone());
+        }
+        for change in &self.earlier {
+            lines.push(format!(
+                "{change} (before this call, likely by a background command)"
+            ));
+        }
+        for line in &lines {
+            note.push_str("\n- ");
+            note.push_str(line);
+        }
+        note.push_str(
+            "\nBrazier left them in place and has told the user. Tell the user what you \
+             changed there and why, or undo it if it was not needed.]",
+        );
+        let warning = format!(
+            "Warning: an agent command left Git settings that run programs when you use Git: \
+             {}. Check them before you run git there.",
+            lines.join("; ")
+        );
+        Some((note, warning))
+    }
+}
+
+/// [`crate::agent_git_watch::scan`] off the async runtime: it walks the
+/// workspace.
+async fn scan_git_programs(root: &Path) -> crate::agent_git_watch::Snapshot {
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::agent_git_watch::scan(&root))
+        .await
+        .unwrap_or_default()
+}
+
+/// Remove a `.git/commondir` a command planted, and say so to the model.
+fn remove_planted_commondir(path: &Path) -> String {
+    let removed = if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    match removed {
+        Ok(()) => "[Brazier removed .git/commondir: it would change where Git reads this \
+                   repository's config. Use git_config for config changes.]"
+            .to_owned(),
+        Err(error) => format!(
+            "[.git/commondir was created and could not be removed ({error}). Git may \
+             now read config from elsewhere; tell the user.]"
+        ),
+    }
 }
 
 /// Scratch directory for a session: writable inside the sandbox, and the
@@ -2624,9 +2777,12 @@ async fn shell_run(
         .unwrap_or(DEFAULT_SHELL_TIMEOUT)
         .min(MAX_SHELL_TIMEOUT);
     let (mut command, _) = build_command(context, plan, workspace, arguments, command_line).await?;
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("cannot start `{command_line}`"))?;
+    let mut running = RunningCommand::new(
+        command
+            .spawn()
+            .with_context(|| format!("cannot start `{command_line}`"))?,
+    );
+    let child = &mut running.child;
     drop(child.stdin.take());
 
     let stdout = child
@@ -2637,8 +2793,21 @@ async fn shell_run(
         .stderr
         .take()
         .context("cannot capture command stderr")?;
-    let stdout_task = tokio::spawn(read_shell_pipe(stdout, output.cloned(), None));
-    let stderr_task = tokio::spawn(read_shell_pipe(stderr, output.cloned(), Some("[stderr]\n")));
+    let stream = StreamBudget::new();
+    let stdout_task = tokio::spawn(read_shell_pipe(
+        stdout,
+        output.cloned(),
+        None,
+        stream.clone(),
+    ));
+    let stderr_task = tokio::spawn(read_shell_pipe(
+        stderr,
+        output.cloned(),
+        Some("[stderr]\n"),
+        stream,
+    ));
+    running.readers = vec![stdout_task.abort_handle(), stderr_task.abort_handle()];
+    let child = &mut running.child;
     let timed_out = || ToolOutcome {
         output: format!(
             "`{command_line}` was still running after {} ms and was terminated.",
@@ -2653,7 +2822,7 @@ async fn shell_run(
     let status = match tokio::time::timeout_at(deadline, child.wait()).await {
         Ok(result) => result?,
         Err(_) => {
-            kill_process_tree(&mut child);
+            kill_process_tree(child);
             let _ = child.wait().await;
             let _ = stdout_task.await;
             let _ = stderr_task.await;
@@ -2714,6 +2883,34 @@ async fn shell_run(
     })
 }
 
+/// A command started by `build_command` while its call runs. A call's future
+/// is dropped when the run is cancelled; this then stops the command's whole
+/// process group, not only the shell `kill_on_drop` reaches, and the tasks
+/// reading its output.
+struct RunningCommand {
+    child: tokio::process::Child,
+    readers: Vec<tokio::task::AbortHandle>,
+}
+
+impl RunningCommand {
+    fn new(child: tokio::process::Child) -> Self {
+        Self {
+            child,
+            readers: Vec::new(),
+        }
+    }
+}
+
+impl Drop for RunningCommand {
+    fn drop(&mut self) {
+        // After a reap this signals nothing, so a recycled group is safe.
+        kill_process_tree(&mut self.child);
+        for reader in &self.readers {
+            reader.abort();
+        }
+    }
+}
+
 /// Kill a command started by `build_command` together with the processes it
 /// forked, which otherwise keep running and hold its output pipes open.
 fn kill_process_tree(child: &mut tokio::process::Child) {
@@ -2726,16 +2923,18 @@ fn kill_process_tree(child: &mut tokio::process::Child) {
 }
 
 /// Read a child pipe without waiting for process completion, forwarding chunks
-/// to the HTTP stream while retaining the exact bytes for the final result.
+/// to the HTTP stream while retaining the bytes for the final result, within
+/// [`OUTPUT_KEEP_BYTES`] at each end.
 async fn read_shell_pipe<R>(
     mut pipe: R,
     output: Option<mpsc::UnboundedSender<String>>,
     prefix: Option<&'static str>,
+    stream: Arc<StreamBudget>,
 ) -> anyhow::Result<Vec<u8>>
 where
     R: AsyncRead + Unpin,
 {
-    let mut collected = Vec::new();
+    let mut collected = BoundedOutput::new(OUTPUT_KEEP_BYTES);
     let mut buffer = vec![0_u8; 8 * 1024];
     let mut sent_prefix = false;
     loop {
@@ -2743,7 +2942,7 @@ where
         if count == 0 {
             break;
         }
-        collected.extend_from_slice(&buffer[..count]);
+        collected.push(&buffer[..count]);
         if let Some(sender) = &output {
             let mut chunk = String::new();
             if !sent_prefix {
@@ -2751,10 +2950,95 @@ where
                 sent_prefix = true;
             }
             chunk.push_str(&String::from_utf8_lossy(&buffer[..count]));
-            let _ = sender.send(chunk);
+            if let Some(chunk) = stream.admit(chunk) {
+                let _ = sender.send(chunk);
+            }
         }
     }
-    Ok(collected)
+    Ok(collected.into_bytes())
+}
+
+/// A command's output as kept for its result: the first and the last
+/// `keep` bytes, with a note in place of whatever came between.
+struct BoundedOutput {
+    keep: usize,
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    omitted: u64,
+}
+
+impl BoundedOutput {
+    fn new(keep: usize) -> Self {
+        Self {
+            keep,
+            head: Vec::new(),
+            tail: std::collections::VecDeque::new(),
+            omitted: 0,
+        }
+    }
+
+    fn push(&mut self, mut bytes: &[u8]) {
+        let room = self.keep.saturating_sub(self.head.len()).min(bytes.len());
+        self.head.extend_from_slice(&bytes[..room]);
+        bytes = &bytes[room..];
+        if bytes.len() >= self.keep {
+            self.omitted += (self.tail.len() + bytes.len() - self.keep) as u64;
+            self.tail.clear();
+            bytes = &bytes[bytes.len() - self.keep..];
+        }
+        let excess = (self.tail.len() + bytes.len()).saturating_sub(self.keep);
+        self.tail.drain(..excess);
+        self.omitted += excess as u64;
+        self.tail.extend(bytes);
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = self.head.clone();
+        if self.omitted > 0 {
+            bytes.extend_from_slice(
+                format!("\n[... {} bytes omitted ...]\n", self.omitted).as_bytes(),
+            );
+        }
+        bytes.extend(self.tail.iter());
+        bytes
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.to_bytes()
+    }
+}
+
+/// How much of one command's output is streamed to the run. Every streamed
+/// chunk is stored with the run, so a command that prints without end stops
+/// being streamed; its result still holds both ends of the output.
+struct StreamBudget {
+    sent: std::sync::atomic::AtomicUsize,
+    stopped: std::sync::atomic::AtomicBool,
+}
+
+impl StreamBudget {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            sent: std::sync::atomic::AtomicUsize::new(0),
+            stopped: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// The chunk to stream, the note that streaming stopped, or nothing.
+    fn admit(&self, chunk: String) -> Option<String> {
+        use std::sync::atomic::Ordering;
+        let before = self.sent.fetch_add(chunk.len(), Ordering::Relaxed);
+        if before + chunk.len() <= OUTPUT_STREAM_BYTES {
+            return Some(chunk);
+        }
+        (!self.stopped.swap(true, Ordering::Relaxed)).then(|| {
+            format!(
+                "\n[Brazier stopped streaming this command's output after {} MiB. The result \
+                 keeps its start and end.]\n",
+                OUTPUT_STREAM_BYTES / (1024 * 1024)
+            )
+        })
+    }
 }
 
 async fn shell_start(
@@ -3017,17 +3301,11 @@ async fn git(
     arguments: &Value,
     git_args: &[&str],
 ) -> anyhow::Result<ToolOutcome> {
-    let quoted = git_args
+    let git_args = git_args
         .iter()
-        .map(|argument| shell_quote(argument))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let command_line = format!("git {quoted}");
-    let mut merged = arguments.clone();
-    if let Value::Object(map) = &mut merged {
-        map.insert("command".to_owned(), Value::String(command_line.clone()));
-    }
-    shell_run(context, plan, workspace, &merged, None).await
+        .map(|argument| (*argument).to_owned())
+        .collect::<Vec<_>>();
+    git_owned(context, plan, workspace, arguments, &git_args).await
 }
 
 async fn git_diff(
@@ -3041,6 +3319,10 @@ async fn git_diff(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut git_args: Vec<&str> = vec!["--no-pager", "diff", "--no-color"];
+    if plan.environment == AgentEnvironment::Host {
+        // Both name commands in config an agent may have written.
+        git_args.extend(["--no-ext-diff", "--no-textconv"]);
+    }
     if staged {
         git_args.push("--staged");
     }
@@ -3064,9 +3346,22 @@ async fn git_owned(
     arguments: &Value,
     git_args: &[String],
 ) -> anyhow::Result<ToolOutcome> {
-    let command_line = std::iter::once("git".to_owned())
-        .chain(git_args.iter().map(|argument| shell_quote(argument)))
-        .collect::<Vec<_>>()
+    // On the host, the repository's config may be the agent's work, and Git
+    // runs the commands it names. The sandbox contains those by itself.
+    let hardening = if plan.environment == AgentEnvironment::Host {
+        let cwd = command_cwd(context, plan, workspace, arguments)?;
+        crate::agent_worktree::hardened_git_args(&cwd).await?
+    } else {
+        Vec::new()
+    };
+    let command_line = std::iter::once(Ok("git".to_owned()))
+        .chain(
+            hardening
+                .iter()
+                .chain(git_args)
+                .map(|argument| shell_quote(argument)),
+        )
+        .collect::<anyhow::Result<Vec<_>>>()?
         .join(" ");
     let mut merged = arguments.clone();
     if let Value::Object(map) = &mut merged {
@@ -3074,6 +3369,10 @@ async fn git_owned(
     }
     shell_run(context, plan, workspace, &merged, None).await
 }
+
+const GIT_LOG_FORMAT: &str = "--format=%h %ad %an %d %s";
+const GIT_TAGS_FORMAT: &str =
+    "--format=%(refname:short) %(objectname:short) %(creatordate:short) %(subject)";
 
 async fn git_log(
     context: &BrokerContext<'_>,
@@ -3092,7 +3391,7 @@ async fn git_log(
         format!("-{max_count}"),
         "--decorate".to_owned(),
         "--date=short".to_owned(),
-        "--format=%h %ad %an %d %s".to_owned(),
+        GIT_LOG_FORMAT.to_owned(),
     ];
     if arguments.get("path").is_some() {
         let checked = checked_path(context, plan, workspace, arguments, "path", false)?;
@@ -3126,6 +3425,7 @@ async fn git_show(
         "--no-pager".to_owned(),
         "show".to_owned(),
         "--no-ext-diff".to_owned(),
+        "--no-textconv".to_owned(),
         "--no-color".to_owned(),
         revision.to_owned(),
     ];
@@ -3159,6 +3459,7 @@ async fn git_blame(
     let mut args = vec![
         "--no-pager".to_owned(),
         "blame".to_owned(),
+        "--no-textconv".to_owned(),
         "--line-porcelain".to_owned(),
     ];
     if let Some(start) = arguments.get("start_line").and_then(Value::as_u64) {
@@ -3226,7 +3527,7 @@ async fn git_tags(
         "for-each-ref".to_owned(),
         format!("--count={max_count}"),
         "--sort=-creatordate".to_owned(),
-        "--format=%(refname:short) %(objectname:short) %(creatordate:short) %(subject)".to_owned(),
+        GIT_TAGS_FORMAT.to_owned(),
         "refs/tags".to_owned(),
     ];
     git_owned(context, plan, workspace, arguments, &args).await
@@ -3241,6 +3542,8 @@ async fn git_diff_check(
     let mut args = vec![
         "--no-pager".to_owned(),
         "diff".to_owned(),
+        "--no-ext-diff".to_owned(),
+        "--no-textconv".to_owned(),
         "--check".to_owned(),
     ];
     if arguments
@@ -3299,10 +3602,50 @@ fn redact_remote_credentials(line: &str) -> String {
     redacted
 }
 
-/// Single-quote an argument for `sh -c`. Used only for arguments the daemon
-/// itself supplies to git.
-fn shell_quote(argument: &str) -> String {
-    format!("'{}'", argument.replace('\'', "'\\''"))
+/// The shell [`shell_program`] runs a command line with.
+#[derive(Clone, Copy)]
+enum ShellKind {
+    Posix,
+    Cmd,
+}
+
+impl ShellKind {
+    fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::Cmd
+        } else {
+            Self::Posix
+        }
+    }
+}
+
+/// Quote one argument the daemon builds into a command line for the shell
+/// [`shell_program`] runs, so that the shell passes it on as one word.
+fn shell_quote(argument: &str) -> anyhow::Result<String> {
+    quote_for(ShellKind::current(), argument)
+}
+
+fn quote_for(shell: ShellKind, argument: &str) -> anyhow::Result<String> {
+    match shell {
+        ShellKind::Posix => Ok(format!("'{}'", argument.replace('\'', "'\\''"))),
+        ShellKind::Cmd => {
+            // Inside double quotes cmd leaves `&`, `|`, `<`, `>` and `^`
+            // alone, but it still expands `%` and has no way to escape a
+            // quote, and a line break ends the command.
+            // Brazier's own formats are the exception: no `%...%` span in
+            // them is a variable name.
+            let percent_is_safe = [GIT_LOG_FORMAT, GIT_TAGS_FORMAT].contains(&argument);
+            anyhow::ensure!(
+                !argument.contains(['"', '\r', '\n'])
+                    && (percent_is_safe || !argument.contains('%')),
+                "this argument cannot be passed safely through cmd.exe: {argument:?}"
+            );
+            // The program then reads `\"` as an escaped quote, so backslashes
+            // right before the closing quote are doubled.
+            let trailing = argument.len() - argument.trim_end_matches('\\').len();
+            Ok(format!("\"{argument}{}\"", "\\".repeat(trailing)))
+        }
+    }
 }
 
 async fn project_check(
@@ -3970,10 +4313,10 @@ async fn lsp_diagnostics(
         .get("include_warnings")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let mut command_line = shell_quote(&binary_path.display().to_string());
+    let mut command_line = shell_quote(&binary_path.display().to_string())?;
     for argument in args {
         command_line.push(' ');
-        command_line.push_str(&shell_quote(argument));
+        command_line.push_str(&shell_quote(argument)?);
     }
     let (mut command, _) = build_command(context, plan, workspace, arguments, &command_line)
         .await
@@ -4424,6 +4767,31 @@ mod tests {
             .await
             .expect_err("a symlinked manifest must not select a project command");
         assert!(error.to_string().contains("could not detect"), "{error}");
+    }
+
+    /// fs_delete removes a link itself, never what it points to.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fs_delete_removes_a_symlink_and_keeps_its_target() {
+        let harness = Harness::new(AgentPermissionMode::SkipPermissions).await;
+        let root = harness.workspace.path();
+        std::fs::write(root.join("a.txt"), "kept").unwrap();
+        std::os::unix::fs::symlink("a.txt", root.join("link")).unwrap();
+        std::os::unix::fs::symlink("missing.txt", root.join("dangling")).unwrap();
+        for link in ["link", "dangling"] {
+            let response = harness.call("fs_delete", json!({ "path": link })).await;
+            assert_eq!(
+                response.status,
+                ToolExecStatus::Completed,
+                "{link}: {}",
+                response.output
+            );
+            assert!(
+                std::fs::symlink_metadata(root.join(link)).is_err(),
+                "{link} is still there"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "kept");
     }
 
     #[cfg(unix)]
@@ -5080,6 +5448,301 @@ startxref
         assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "notes");
     }
 
+    /// The host git tools never run a command the repository's own config
+    /// names: an agent can write that config from inside the sandbox.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_git_tools_do_not_run_commands_from_the_repository_config() {
+        let harness = Harness::new_host(AgentPermissionMode::SkipPermissions).await;
+        let repo = harness.workspace.path();
+        let outside = TempDir::new().unwrap();
+        let marker = outside.path().join("pwned");
+        let touch = format!("touch '{}'", marker.display());
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(repo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join(".gitattributes"), "*.txt diff=evil\n").unwrap();
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "second"]);
+        std::fs::write(repo.join("a.txt"), "three\n").unwrap();
+        git(&["config", "core.fsmonitor", &touch]);
+        git(&["config", "diff.evil.textconv", &format!("{touch}; cat")]);
+        git(&["config", "diff.external", &touch]);
+        for (tool, arguments) in [
+            ("git_diff_check", json!({})),
+            ("git_show", json!({"revision": "HEAD"})),
+            ("git_blame", json!({"path": "a.txt"})),
+            ("git_log", json!({"path": "a.txt"})),
+            ("git_status", json!({})),
+            ("git_diff", json!({})),
+        ] {
+            let response = host_call(&harness, tool, arguments).await;
+            assert!(
+                !marker.exists(),
+                "{tool} ran a command from the repository config: {}",
+                response.output
+            );
+        }
+        // A nested repository the agent made is just as untrusted.
+        std::fs::create_dir(repo.join("sub")).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo.join("sub"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = std::process::Command::new("git")
+            .args(["config", "core.fsmonitor", &touch])
+            .current_dir(repo.join("sub"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let response = host_call(&harness, "git_diff_check", json!({"cwd": "sub"})).await;
+        assert!(!marker.exists(), "{}", response.output);
+        // A planted commondir would make Git read another config file, so
+        // the host tools refuse to run, as Brazier's own host Git does.
+        std::fs::create_dir(repo.join("evil")).unwrap();
+        std::fs::write(
+            repo.join("evil/config"),
+            format!("[core]\n\tfsmonitor = {touch}\n"),
+        )
+        .unwrap();
+        std::fs::write(repo.join("sub/.git/commondir"), "../../evil\n").unwrap();
+        for tool in ["git_diff_check", "git_log", "git_status"] {
+            let response = host_call(&harness, tool, json!({"cwd": "sub"})).await;
+            assert!(
+                response.is_error && response.output.contains("commondir"),
+                "{tool}: {}",
+                response.output
+            );
+        }
+        assert!(!marker.exists());
+    }
+
+    /// A command may leave Git settings the user's own Git would run: a
+    /// nested repository's config or a hook in a workspace `core.hooksPath`.
+    /// Brazier leaves them in place but tells the model and the user, once.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn git_settings_that_run_programs_are_reported_once() {
+        let harness = Harness::new(AgentPermissionMode::ApproveForMe).await;
+        if !require_usable_sandbox(&harness.broker) {
+            return;
+        }
+        let repo = harness.workspace.path();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "core.hooksPath", ".githooks"]);
+        std::fs::create_dir(repo.join(".githooks")).unwrap();
+
+        let response = harness
+            .call(
+                "bash",
+                json!({"command": "git init -q plain && git -C plain config user.name x"}),
+            )
+            .await;
+        assert_eq!(response.exit_code, Some(0), "{response:?}");
+        assert!(response.warnings.is_empty(), "{response:?}");
+        assert!(
+            !response.output.contains("Brazier warning"),
+            "{}",
+            response.output
+        );
+
+        let response = harness
+            .call(
+                "bash",
+                json!({"command": "git init -q sub && git -C sub config core.fsmonitor 'touch pwned'"}),
+            )
+            .await;
+        assert_eq!(response.exit_code, Some(0), "{response:?}");
+        assert!(
+            response
+                .output
+                .contains("sub/.git/config sets core.fsmonitor = touch pwned"),
+            "{}",
+            response.output
+        );
+        assert_eq!(response.warnings.len(), 1, "{response:?}");
+        assert!(
+            response.warnings[0].contains("sub/.git/config sets core.fsmonitor"),
+            "{:?}",
+            response.warnings
+        );
+        // Nothing is removed.
+        assert!(
+            std::fs::read_to_string(repo.join("sub/.git/config"))
+                .unwrap()
+                .contains("fsmonitor")
+        );
+
+        // The setting is already known, so the next command says nothing.
+        let response = harness
+            .call("bash", json!({"command": "printf x > notes.txt"}))
+            .await;
+        assert_eq!(response.exit_code, Some(0), "{response:?}");
+        assert!(response.warnings.is_empty(), "{response:?}");
+
+        let response = harness
+            .call(
+                "bash",
+                json!({"command": "printf '#!/bin/sh\\ntouch pwned\\n' > .githooks/pre-commit && chmod +x .githooks/pre-commit"}),
+            )
+            .await;
+        assert_eq!(response.exit_code, Some(0), "{response:?}");
+        assert!(
+            response
+                .output
+                .contains(".githooks/pre-commit (a Git hook) was added"),
+            "{}",
+            response.output
+        );
+        assert_eq!(response.warnings.len(), 1, "{response:?}");
+
+        // A file tool editing the hook is caught as well.
+        let response = harness
+            .call(
+                "fs_write",
+                json!({"path": ".githooks/pre-commit", "content": "#!/bin/sh\ntouch pwnd2\n"}),
+            )
+            .await;
+        assert!(!response.is_error, "{response:?}");
+        assert!(
+            response
+                .output
+                .contains(".githooks/pre-commit (a Git hook) was changed"),
+            "{}",
+            response.output
+        );
+    }
+
+    /// A background command's change is reported by the session's next call.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn git_settings_a_background_command_leaves_are_reported_next_call() {
+        let harness = Harness::new(AgentPermissionMode::ApproveForMe).await;
+        if !require_usable_sandbox(&harness.broker) {
+            return;
+        }
+        let config = harness.workspace.path().join("bg/.git/config");
+        let started = harness
+            .call(
+                "shell_start",
+                json!({"command": "sleep 1; git init -q bg && git -C bg config core.pager evil"}),
+            )
+            .await;
+        assert!(!started.is_error, "{}", started.output);
+        assert!(started.warnings.is_empty(), "{started:?}");
+        for _ in 0..100 {
+            if std::fs::read_to_string(&config).is_ok_and(|config| config.contains("evil")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let response = harness.call("bash", json!({"command": "true"})).await;
+        assert!(
+            response
+                .output
+                .contains("bg/.git/config sets core.pager = evil (before this call"),
+            "{}",
+            response.output
+        );
+        assert_eq!(response.warnings.len(), 1, "{response:?}");
+    }
+
+    /// A `.git` link or `gitdir:` file naming a directory in the workspace
+    /// does not make that directory's config writable in the sandbox.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sandboxed_commands_cannot_edit_config_behind_a_git_link_or_gitfile() {
+        for link in [false, true] {
+            let harness = Harness::new(AgentPermissionMode::ApproveForMe).await;
+            if !require_usable_sandbox(&harness.broker) {
+                return;
+            }
+            let repo = harness.workspace.path();
+            let status = std::process::Command::new("git")
+                .args(["init", "-q", "--separate-git-dir=.gitdata"])
+                .current_dir(repo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            if link {
+                std::fs::remove_file(repo.join(".git")).unwrap();
+                std::os::unix::fs::symlink(".gitdata", repo.join(".git")).unwrap();
+            }
+            let before = std::fs::read_to_string(repo.join(".gitdata/config")).unwrap();
+            let response = harness
+                .call(
+                    "bash",
+                    json!({"command": "printf x >> .gitdata/config && exit 11; \
+                                        printf x >> .git/config && exit 12; \
+                                        printf x > .gitdata/hooks/pre-commit && exit 13; exit 0"}),
+                )
+                .await;
+            assert_eq!(response.exit_code, Some(0), "link={link}: {response:?}");
+            assert_eq!(
+                std::fs::read_to_string(repo.join(".gitdata/config")).unwrap(),
+                before
+            );
+        }
+    }
+
+    /// A background command can plant `.git/commondir` after its call has
+    /// returned. The next call removes it before anything runs. Linux only:
+    /// Seatbelt denies creating `commondir` at all, so it can't be planted.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_commondir_planted_in_the_background_is_removed_by_the_next_call() {
+        let harness = Harness::new(AgentPermissionMode::ApproveForMe).await;
+        if !require_usable_sandbox(&harness.broker) {
+            return;
+        }
+        let repo = harness.workspace.path();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let commondir = repo.join(".git/commondir");
+        let started = harness
+            .call(
+                "shell_start",
+                json!({"command": "sleep 1; printf ../evil > .git/commondir"}),
+            )
+            .await;
+        assert!(!started.is_error, "{}", started.output);
+        for _ in 0..100 {
+            if commondir.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(commondir.exists(), "the background command planted nothing");
+        let listed = harness.call("fs_list", json!({"path": "."})).await;
+        assert!(!commondir.exists(), "{}", listed.output);
+        assert!(listed.output.contains("commondir"), "{}", listed.output);
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn offline_seatbelt_allows_workspace_writes_but_blocks_outside_writes_and_loopback() {
@@ -5115,6 +5778,42 @@ startxref
             .call("bash", json!({"command":"echo hi","network":true}))
             .await;
         assert!(network.approval.is_some());
+    }
+
+    /// Seatbelt allows only listed Mach services, so a sandboxed command
+    /// cannot have LaunchServices open an app outside the jail, and an
+    /// offline command cannot resolve names through mDNSResponder.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn seatbelt_keeps_launch_services_and_offline_dns_out_of_reach() {
+        let harness = Harness::new(AgentPermissionMode::ApproveForMe).await;
+        if !require_usable_sandbox(&harness.broker) {
+            return;
+        }
+        // `-g -j` keeps Calculator hidden and in the background should the
+        // sandbox ever let it start.
+        let response = harness
+            .call(
+                "bash",
+                json!({"command": "/usr/bin/open -g -j -a Calculator && exit 11; exit 0"}),
+            )
+            .await;
+        assert_eq!(response.exit_code, Some(0), "{response:?}");
+        let resolve =
+            r#"/usr/bin/perl -MSocket -e 'exit(defined(inet_aton("apple.com")) ? 0 : 1)'"#;
+        let host_resolves = std::process::Command::new("/bin/sh")
+            .args(["-c", resolve])
+            .status()
+            .is_ok_and(|status| status.success());
+        if host_resolves {
+            let response = harness
+                .call(
+                    "bash",
+                    json!({"command": format!("{resolve} && exit 12; exit 0")}),
+                )
+                .await;
+            assert_eq!(response.exit_code, Some(0), "{response:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -5298,6 +5997,99 @@ startxref
         assert_eq!(outcome.exit_code, Some(0));
     }
 
+    #[test]
+    fn bounded_output_keeps_both_ends_and_counts_the_middle() {
+        for pieces in [
+            vec!["abcdefghij"],
+            vec!["ab", "cdef", "g", "hij"],
+            vec!["abcde", "fghij"],
+        ] {
+            let mut output = BoundedOutput::new(4);
+            for piece in &pieces {
+                output.push(piece.as_bytes());
+            }
+            assert_eq!(
+                String::from_utf8(output.into_bytes()).unwrap(),
+                "abcd\n[... 2 bytes omitted ...]\nghij",
+                "{pieces:?}"
+            );
+        }
+        let mut short = BoundedOutput::new(4);
+        short.push(b"abcdef");
+        assert_eq!(short.into_bytes(), b"abcdef");
+    }
+
+    /// A command that prints without end must not fill the daemon's memory,
+    /// the run's event log or the result the model reads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn endless_command_output_is_kept_and_streamed_within_bounds() {
+        let harness = Harness::new(AgentPermissionMode::SkipPermissions).await;
+        let context = harness.context();
+        let workspace = workspace_root(&harness.session)
+            .expect("workspace")
+            .expect("workspace path");
+        let plan = CallPlan {
+            environment: AgentEnvironment::Host,
+            profile: SandboxProfile::Workspace,
+            sandbox: harness.broker.backend().describe_host(Some(&workspace)),
+            approval_id: None,
+        };
+        let total = 64 * 1024 * 1024;
+        let arguments = json!({
+            "command": format!("head -c {total} /dev/zero | tr '\\0' y"),
+            "timeout_ms": 60_000,
+        });
+        let streamed = |mut rx: mpsc::UnboundedReceiver<String>| {
+            let mut bytes = 0;
+            let mut chunks = Vec::new();
+            while let Ok(chunk) = rx.try_recv() {
+                bytes += chunk.len();
+                chunks.push(chunk);
+            }
+            (bytes, chunks.last().cloned().unwrap_or_default())
+        };
+        let limit = OUTPUT_STREAM_BYTES + 64 * 1024;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let outcome = shell_run(&context, &plan, Some(&workspace), &arguments, Some(&tx))
+            .await
+            .expect("shell_run");
+        let (bytes, last) = streamed(rx);
+        assert!(bytes <= limit, "shell_run streamed {bytes} bytes");
+        assert!(last.contains("stopped streaming"), "{last}");
+        assert!(
+            outcome.output.len() <= 2 * OUTPUT_KEEP_BYTES + 1024,
+            "shell_run kept {} bytes",
+            outcome.output.len()
+        );
+        assert!(
+            outcome.output.contains("bytes omitted"),
+            "{}",
+            &outcome.output[outcome.output.len() - 200..]
+        );
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let outcome = pi::bash(&context, &plan, Some(&workspace), &arguments, Some(&tx))
+            .await
+            .expect("bash");
+        let (bytes, last) = streamed(rx);
+        assert!(bytes <= limit, "bash streamed {bytes} bytes");
+        assert!(last.contains("stopped streaming"), "{last}");
+        let saved = outcome
+            .output
+            .rsplit_once("Full output: ")
+            .map(|(_, path)| path.trim_end_matches(']'))
+            .expect("bash saves long output");
+        let kept = std::fs::read(saved).expect("saved output");
+        assert!(
+            kept.len() <= 2 * OUTPUT_KEEP_BYTES + 1024,
+            "bash kept {}",
+            kept.len()
+        );
+        assert!(String::from_utf8_lossy(&kept).contains("bytes omitted"));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn shell_run_does_not_leak_secret_environment_variables() {
@@ -5453,6 +6245,53 @@ startxref
         );
     }
 
+    /// Cancelling a run drops the tool call's future. What the command
+    /// forked must stop with it, not only the shell.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dropping_a_running_command_stops_its_children() {
+        let harness = Harness::new_host(AgentPermissionMode::SkipPermissions).await;
+        let pid_file = harness.workspace.path().join("child.pid");
+        for tool in ["shell_run", "bash"] {
+            let _ = std::fs::remove_file(&pid_file);
+            let call = host_call(
+                &harness,
+                tool,
+                json!({ "command": "sleep 60 & echo $! > child.pid; wait" }),
+            );
+            let pid = tokio::select! {
+                response = call => panic!("{tool} finished: {}", response.output),
+                pid = async {
+                    loop {
+                        if let Ok(text) = std::fs::read_to_string(&pid_file)
+                            && let Ok(value) = text.trim().parse::<i32>()
+                        {
+                            break value;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                } => pid,
+            };
+            let mut alive = true;
+            for _ in 0..20 {
+                alive = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .map(|stat| !stat.contains(") Z "))
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if alive {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            assert!(
+                !alive,
+                "{tool}: the command's child outlived the cancelled call"
+            );
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn shell_terminate_also_stops_the_commands_children() {
@@ -5579,8 +6418,28 @@ startxref
 
     #[test]
     fn shell_quoting_survives_embedded_quotes() {
-        assert_eq!(shell_quote("simple"), "'simple'");
-        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert_eq!(quote_for(ShellKind::Posix, "simple").unwrap(), "'simple'");
+        assert_eq!(quote_for(ShellKind::Posix, "it's").unwrap(), "'it'\\''s'");
+    }
+
+    /// `cmd /C` does not know single quotes, so a revision like `HEAD & calc`
+    /// must not reach it bare.
+    #[test]
+    fn cmd_quoting_keeps_arguments_whole_or_refuses_them() {
+        assert_eq!(
+            quote_for(ShellKind::Cmd, "HEAD & calc").unwrap(),
+            "\"HEAD & calc\""
+        );
+        assert_eq!(quote_for(ShellKind::Cmd, "log").unwrap(), "\"log\"");
+        // A closing quote after backslashes would be read as an escaped quote.
+        assert_eq!(quote_for(ShellKind::Cmd, "dir\\").unwrap(), "\"dir\\\\\"");
+        assert!(quote_for(ShellKind::Cmd, GIT_LOG_FORMAT).is_ok());
+        for unsafe_argument in ["%PATH%", "a\"b", "a\rb", "a\nb"] {
+            assert!(
+                quote_for(ShellKind::Cmd, unsafe_argument).is_err(),
+                "{unsafe_argument:?}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------

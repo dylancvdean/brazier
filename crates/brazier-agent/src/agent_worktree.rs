@@ -144,6 +144,14 @@ fn git_path_argument(path: &Path) -> anyhow::Result<String> {
 /// filter driver the config defines is emptied, so no clean, smudge or
 /// process filter runs. Snapshots then store files as they are on disk.
 async fn host_git(cwd: &Path) -> anyhow::Result<Command> {
+    let mut command = Command::new("git");
+    command.args(hardened_git_args(cwd).await?).current_dir(cwd);
+    Ok(command)
+}
+
+/// The options [`host_git`] puts before a Git command run on the host in
+/// `cwd`, for callers that build the command line themselves.
+pub(crate) async fn hardened_git_args(cwd: &Path) -> anyhow::Result<Vec<String>> {
     // A checkout's own `.git` never has a commondir. One there was planted
     // (a background command can outlive the sandbox's cleanup) and would make
     // Git read config from another place.
@@ -159,17 +167,16 @@ async fn host_git(cwd: &Path) -> anyhow::Result<Command> {
             git.display()
         );
     }
-    let mut command = Command::new("git");
-    command.args(host_git_hardening()).current_dir(cwd);
+    let mut args = host_git_hardening();
     for name in filter_drivers(cwd).await? {
         for variable in ["clean", "smudge", "process"] {
-            command.arg("-c").arg(format!("filter.{name}.{variable}="));
+            args.push("-c".to_owned());
+            args.push(format!("filter.{name}.{variable}="));
         }
-        command
-            .arg("-c")
-            .arg(format!("filter.{name}.required=false"));
+        args.push("-c".to_owned());
+        args.push(format!("filter.{name}.required=false"));
     }
-    Ok(command)
+    Ok(args)
 }
 
 fn host_git_hardening() -> Vec<String> {

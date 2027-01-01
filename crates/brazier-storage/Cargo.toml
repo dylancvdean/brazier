@@ -9,6 +9,7 @@ description = "SQLite repositories and content-addressed blob storage for Brazie
 [dependencies]
 anyhow.workspace = true
 base64 = "0.22"
+chrono = "0.4"
 brazier-protocol = { path = "../brazier-protocol", features = ["sqlx"] }
 futures.workspace = true
 hex.workspace = true

@@ -91,6 +91,7 @@ async fn track_resumable_download(
 
 async fn finalize_direct_download(
     db: &crate::db::Database,
+    data_dir: &std::path::Path,
     active_downloads: &crate::active_downloads::ActiveDownloads,
     job_id: &str,
     cancel: &std::sync::Arc<crate::active_downloads::StopFlag>,
@@ -104,6 +105,7 @@ async fn finalize_direct_download(
             }
             Some(crate::active_downloads::StopReason::Cancel) => {
                 let _ = db.cancel_download_job(job_id).await;
+                discard_job_partials(db, data_dir, job_id).await;
             }
             None => {
                 let _ = db.fail_download_job(job_id, &error.to_string()).await;
@@ -1172,6 +1174,21 @@ async fn voice_disabled_response(state: &AppState, is_voice_session_req: bool) -
     None
 }
 
+/// Marks a request served as the owner only because "Require API key" is off
+/// for this computer. Any local program can send one, so it gets the model and
+/// nothing of the owner's: no memories, conversations or host tools.
+#[derive(Clone, Copy)]
+struct KeylessLoopback;
+
+impl KeylessLoopback {
+    fn restrict(request: &mut ChatCompletionRequest) {
+        request.brazier_memory = None;
+        request.builtin_tools = None;
+        request.builtin_tool_names = None;
+        request.brazier_mode = None;
+    }
+}
+
 async fn require_auth(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
     let is_voice_session_req = request.uri().path().starts_with("/api/v1/voice/sessions")
         && request.method() != axum::http::Method::DELETE;
@@ -1204,6 +1221,9 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
     if state.api_keys.is_empty() || direct_no_key {
         if let Some(response) = voice_disabled_response(&state, is_voice_session_req).await {
             return response;
+        }
+        if direct_no_key {
+            request.extensions_mut().insert(KeylessLoopback);
         }
         request
             .extensions_mut()
@@ -11074,12 +11094,7 @@ async fn download_model(
         // Keep the original request on the job row even for the older
         // synchronous endpoint. The download tray can pause these jobs, and
         // resume needs the engine as well as the repository and filename.
-        let tracked = match track_resumable_download(
-            &state,
-            &crate::download_queue::QueuedWork::Gguf(request.clone()),
-        )
-        .await
-        {
+        let tracked = match track_gguf_download(&state, &request).await {
             Ok(tracked) => tracked,
             Err(error) => return error.into_response(),
         };
@@ -11095,6 +11110,7 @@ async fn download_model(
         .await;
         finalize_direct_download(
             &state.db,
+            &state.data_dir,
             &state.active_downloads,
             &job_id,
             &cancel,
@@ -11116,12 +11132,7 @@ async fn download_model(
     let db = state.db.clone();
     let active_downloads = state.active_downloads.clone();
     let cache_state = state.clone();
-    let tracked = match track_resumable_download(
-        &state,
-        &crate::download_queue::QueuedWork::Gguf(request.clone()),
-    )
-    .await
-    {
+    let tracked = match track_gguf_download(&state, &request).await {
         Ok(tracked) => tracked,
         Err(error) => return error.into_response(),
     };
@@ -11141,6 +11152,7 @@ async fn download_model(
         .await;
         finalize_direct_download(
             &db,
+            &data_dir,
             &active_downloads,
             &job_id,
             &cancel,
@@ -11220,6 +11232,7 @@ async fn download_mlx_model(
         .await;
         finalize_direct_download(
             &db,
+            &data_dir,
             &active_downloads,
             &job_id,
             &cancel,
@@ -11259,10 +11272,36 @@ async fn cancel_model_download(
         .await
         .map_err(ApiError::bad_request)?;
     let signalled = state.active_downloads.cancel(&request.job_id);
+    if !signalled {
+        // A paused or still-queued job has no worker to delete its partial.
+        discard_job_partials(&state.db, &state.data_dir, &request.job_id).await;
+    }
     Ok(Json(json!({
         "cancelled": request.job_id,
         "queued_only": !signalled
     })))
+}
+
+async fn discard_job_partials(db: &crate::db::Database, data_dir: &std::path::Path, job_id: &str) {
+    let Ok(job) = db.get_download_job_public(job_id).await else {
+        return;
+    };
+    let work = match job.payload.as_deref().map(serde_json::from_str) {
+        Some(Ok(work)) => work,
+        // Rows from before the queue stored their request were single GGUF files.
+        None if job.kind == "gguf" => {
+            crate::download_queue::QueuedWork::Gguf(download::DownloadRequest {
+                repo_id: job.repo_id,
+                filename: job.filename,
+                revision: job.revision,
+                engine: "llama.cpp".to_owned(),
+                beside_model_id: None,
+                download_group: None,
+            })
+        }
+        _ => return,
+    };
+    crate::download_queue::discard_partials(data_dir, &work).await;
 }
 
 /// Add work to the download queue.
@@ -11604,8 +11643,72 @@ async fn queue_model_download(
         )
         .map_err(ApiError::bad_request)?;
     }
+    let _creating = GGUF_JOB_LOCK.lock().await;
+    if let Some(job) = active_gguf_job(&state, &request, true).await? {
+        let placed_beside = match job.payload.as_deref().map(serde_json::from_str) {
+            Some(Ok(crate::download_queue::QueuedWork::Gguf(existing))) => existing.beside_model_id,
+            _ => None,
+        };
+        let same_placement = placed_beside == request.beside_model_id;
+        if !same_placement {
+            return Err(ApiError::conflict(
+                "that file is already downloading for another model; try again when it finishes",
+            ));
+        }
+        return Ok((
+            StatusCode::OK,
+            Json(json!({ "job_id": job.id, "status": job.status })),
+        ));
+    }
     let body = enqueue_work(&state, crate::download_queue::QueuedWork::Gguf(request)).await?;
     Ok((StatusCode::ACCEPTED, body))
+}
+
+/// Held while checking for an active download of a GGUF file and creating its
+/// job, so two quick requests cannot both find none and both start.
+static GGUF_JOB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A queued, running or (with `include_paused`) paused job for the same file.
+/// Every download of a file writes the same partial, so a second transfer
+/// would interleave its bytes with the first.
+async fn active_gguf_job(
+    state: &AppState,
+    request: &download::DownloadRequest,
+    include_paused: bool,
+) -> ApiResult<Option<crate::db::DownloadJob>> {
+    let jobs = state
+        .db
+        .list_download_jobs(500)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(jobs.into_iter().find(|job| {
+        job.kind == "gguf"
+            && job.repo_id == request.repo_id
+            && job.filename == request.filename
+            && job.revision == request.revision
+            && match job.status.as_str() {
+                "pending" | "downloading" => true,
+                "paused" => include_paused,
+                _ => false,
+            }
+    }))
+}
+
+async fn track_gguf_download(
+    state: &AppState,
+    request: &download::DownloadRequest,
+) -> ApiResult<(String, std::sync::Arc<crate::active_downloads::StopFlag>)> {
+    let _creating = GGUF_JOB_LOCK.lock().await;
+    if active_gguf_job(state, request, false).await?.is_some() {
+        return Err(ApiError::conflict(
+            "that file is already downloading; follow it in the downloads list",
+        ));
+    }
+    track_resumable_download(
+        state,
+        &crate::download_queue::QueuedWork::Gguf(request.clone()),
+    )
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -12425,6 +12528,7 @@ async fn download_streaming_asr_model(
         .await;
         finalize_direct_download(
             &db,
+            &data_dir,
             &active_downloads,
             &job_id,
             &cancel,
@@ -12763,6 +12867,7 @@ async fn install_sdcpp_bundle(
         .await;
         finalize_direct_download(
             &db,
+            &data_dir,
             &active_downloads,
             &job_id,
             &cancel,
@@ -12851,6 +12956,7 @@ fn openai_usage(usage: &llama::StreamUsage) -> Value {
 async fn chat_completions(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    keyless: Option<Extension<KeylessLoopback>>,
     headers: HeaderMap,
     Json(mut request): Json<ChatCompletionRequest>,
 ) -> ApiResult<Response> {
@@ -12863,6 +12969,9 @@ async fn chat_completions(
         .and_then(|value| value.to_str().ok())
     {
         request.brazier_mode = Some(mode.to_owned());
+    }
+    if keyless.is_some() {
+        KeylessLoopback::restrict(&mut request);
     }
     if let Some(raw) = headers
         .get("x-brazier-slot")
@@ -12925,7 +13034,7 @@ async fn chat_completions(
         .stream_options
         .as_ref()
         .is_some_and(|options| options.include_usage);
-    let persisted = match persisted_turn(&headers) {
+    let persisted = match persisted_turn(&headers).filter(|_| keyless.is_none()) {
         Some((conversation_id, parent_id)) => {
             // Another user's conversation is "not found" here, before anything runs.
             if conversation_is_incognito(&state, &auth, &conversation_id).await? {
@@ -13844,9 +13953,10 @@ fn responses_failed_event(response_id: &str, error: &str) -> Value {
 async fn responses(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    keyless: Option<Extension<KeylessLoopback>>,
     Json(request): Json<ResponsesRequest>,
 ) -> ApiResult<Response> {
-    let chat_request = ChatCompletionRequest {
+    let mut chat_request = ChatCompletionRequest {
         model: request.model.clone(),
         messages: responses_input_to_messages(&request.input),
         stream: request.stream,
@@ -13868,6 +13978,9 @@ async fn responses(
         stream_options: None,
         prompt_cache_user: None,
     };
+    if keyless.is_some() {
+        KeylessLoopback::restrict(&mut chat_request);
+    }
     if chat_request.messages.is_empty() {
         return Err(ApiError::bad_request("input must not be empty"));
     }
@@ -17218,6 +17331,144 @@ mod tests {
         mock.abort();
     }
 
+    /// A keyless local request is served as the owner, so it must not get the
+    /// owner's memories or the host's own tools.
+    #[tokio::test]
+    async fn keyless_local_requests_get_no_memory_or_server_tools() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (received, mut requests) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let inference = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"plain-name"}]})) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |Json(request): Json<Value>| {
+                    let received = received.clone();
+                    async move {
+                        received.send(request).unwrap();
+                        (
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                        )
+                    }
+                }),
+            );
+        let mock = tokio::spawn(async move { axum::serve(listener, inference).await.unwrap() });
+        remote::upsert(
+            &state.data_dir,
+            remote::StoredConnection {
+                id: "lab".into(),
+                label: "Lab".into(),
+                base_url: format!("http://{address}"),
+                api_key: None,
+                enabled: true,
+                llama_cpp_compatible: false,
+                certificate_sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        let controller = crate::remote_access::RemoteAccess::new(
+            dir.path().into(),
+            router(state.clone()),
+            None,
+            None,
+        );
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        controller
+            .configure_server(
+                &state.db,
+                crate::remote_access::OpenAiServer {
+                    enabled: true,
+                    localhost_only: true,
+                    require_api_key: false,
+                    port,
+                    allow_insecure_remote: false,
+                },
+            )
+            .await
+            .unwrap();
+        let body = json!({
+            "model": "remote:lab/plain-name",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "stream": true,
+            "builtin_tools": true,
+            "brazier_memory": {},
+            "brazier_mode": "agent",
+        });
+        let tool_names = |sent: &Value| -> Vec<String> {
+            sent["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|tool| tool.pointer("/function/name")?.as_str().map(str::to_owned))
+                .collect()
+        };
+        // The app's own connection still gets memory.
+        let (status, _) = json_request(
+            &router(state.clone()),
+            "POST",
+            "/v1/chat/completions",
+            body.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let sent = requests.recv().await.unwrap();
+        assert!(
+            tool_names(&sent).iter().any(|name| name == "save_memory"),
+            "{sent}"
+        );
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+            .header("x-brazier-mode", "agent")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.bytes().await.unwrap();
+        let sent = requests.recv().await.unwrap();
+        assert_eq!(tool_names(&sent), Vec::<String>::new(), "{sent}");
+        // Nor may it write into one of the owner's conversations.
+        let (status, conversation) = json_request(
+            &router(state.clone()),
+            "POST",
+            "/api/v1/conversations",
+            json!({"title": "Private"}),
+        )
+        .await;
+        assert!(status.is_success(), "{conversation}");
+        let id = conversation["id"].as_str().unwrap();
+        let response = client
+            .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+            .header("x-brazier-conversation", id)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.bytes().await.unwrap();
+        assert!(
+            state
+                .db
+                .user(ADMIN)
+                .list_messages(id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        mock.abort();
+    }
+
     /// The Vision switch decides what a remote server is sent, whatever the
     /// client: the server itself never says whether its model can see.
     #[tokio::test]
@@ -18367,6 +18618,117 @@ mod tests {
         let executions = executions["data"].as_array().unwrap();
         assert_eq!(executions.len(), 1, "{executions:?}");
         assert!(executions[0]["approval_id"].is_null());
+        mock.abort();
+    }
+
+    /// Git settings a sandboxed command leaves for the user's own Git reach
+    /// the run's event stream as a `tool-warning`, and the model's tool output.
+    #[tokio::test]
+    async fn git_settings_a_command_leaves_become_a_tool_warning() {
+        let dir = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        if !state.agent_broker.capabilities().isolated {
+            return;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let inference = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(request): Json<Value>| async move {
+                let messages = request["messages"].as_array().unwrap();
+                let delta = match messages.iter().find(|message| message["role"] == "tool") {
+                    Some(tool) => {
+                        assert!(
+                            tool["content"]
+                                .as_str()
+                                .is_some_and(|text| text.contains("sub/.git/config sets core.fsmonitor")),
+                            "{tool}"
+                        );
+                        json!({"content":"Done."})
+                    }
+                    None => json!({"tool_calls":[{
+                        "index":0,"id":"call-bash","type":"function",
+                        "function":{"name":"bash","arguments":
+                            "{\"command\":\"git init -q sub && git -C sub config core.fsmonitor x\"}"}
+                    }]}),
+                };
+                let reason = if delta.get("tool_calls").is_some() { "tool_calls" } else { "stop" };
+                let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                )
+            }),
+        );
+        let mock = tokio::spawn(async move { axum::serve(listener, inference).await.unwrap() });
+        remote::upsert(
+            &state.data_dir,
+            remote::StoredConnection {
+                id: "test".into(),
+                label: "Test".into(),
+                base_url: format!("http://{address}/v1"),
+                api_key: None,
+                enabled: true,
+                llama_cpp_compatible: false,
+                certificate_sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        let app = router(state.clone());
+        let (status, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "workspace_path": workspace.path().display().to_string(),
+                "model": remote::model_id("test", "dummy"),
+                "permission_mode": "approve-for-me"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        let session_id = session["id"].as_str().unwrap();
+        let runs = format!("/api/v1/agent/sessions/{session_id}/runs");
+        let (status, started) = json_request(
+            &app,
+            "POST",
+            &runs,
+            json!({"runId":"warn-run","text":"Make a nested repository"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        let events = tokio::time::timeout(Duration::from_secs(10), async {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{runs}/warn-run/events"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            response.into_body().collect().await.unwrap().to_bytes()
+        })
+        .await
+        .unwrap();
+        let events = std::str::from_utf8(&events).unwrap();
+        assert!(events.contains("event: run-completed"), "{events}");
+        assert_eq!(events.matches("event: tool-warning").count(), 1, "{events}");
+        let warning = events
+            .lines()
+            .skip_while(|line| *line != "event: tool-warning")
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        let warning: Value = serde_json::from_str(warning).unwrap();
+        assert_eq!(warning["toolCallId"], "call-bash");
+        assert!(
+            warning["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("sub/.git/config sets core.fsmonitor = x")),
+            "{warning}"
+        );
         mock.abort();
     }
 
@@ -19877,6 +20239,118 @@ mod tests {
                 json_request(&app, "POST", route, json!({ "job_id": "does-not-exist" })).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{route}");
         }
+
+        // A paused job has no worker to clean up after it, so cancelling it
+        // must discard the partial file itself.
+        let work = crate::download_queue::QueuedWork::Gguf(download::DownloadRequest {
+            repo_id: "acme/models".into(),
+            filename: "paused.gguf".into(),
+            revision: "main".into(),
+            engine: "llama.cpp".into(),
+            beside_model_id: None,
+            download_group: None,
+        });
+        let payload = serde_json::to_string(&work).unwrap();
+        let paused = state
+            .db
+            .create_queued_download_job(crate::db::QueuedDownloadJobInput {
+                repo_id: &work.repo_id(),
+                filename: &work.filename(),
+                revision: &work.revision(),
+                kind: work.kind(),
+                payload: Some(&payload),
+                label: Some(&work.label()),
+                status: "pending",
+            })
+            .await
+            .unwrap();
+        let partial = download::partial_path(&state.data_dir, "acme/models", "paused.gguf");
+        std::fs::create_dir_all(partial.parent().unwrap()).unwrap();
+        std::fs::write(&partial, b"half a model").unwrap();
+        for route in [
+            "/api/v1/models/download/pause",
+            "/api/v1/models/download/cancel",
+        ] {
+            let (status, body) =
+                json_request(&app, "POST", route, json!({ "job_id": &paused.id })).await;
+            assert_eq!(status, StatusCode::OK, "{route}: {body}");
+        }
+        assert!(
+            !partial.exists(),
+            "the cancelled job's partial was left behind"
+        );
+    }
+
+    /// A client whose every request waits on a loopback proxy that never
+    /// answers, so a queued transfer stays in flight without any network.
+    async fn silent_http_client() -> reqwest::Client {
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = proxy.accept().await {
+                held.push(socket);
+            }
+        });
+        reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(&proxy_url).unwrap())
+            .build()
+            .unwrap()
+    }
+
+    /// Two downloads of one file write the same partial, and a file assembled
+    /// by both can be promoted when no checksum is available.
+    #[tokio::test]
+    async fn queueing_the_same_file_twice_reuses_the_active_job() {
+        let dir = tempdir().unwrap();
+        let mut state = test_state(dir.path()).await;
+        state.http = silent_http_client().await;
+        state.download_queue = DownloadQueue::spawn(
+            state.http.clone(),
+            dir.path().to_path_buf(),
+            state.db.clone(),
+            Arc::clone(&state.active_downloads),
+            Arc::clone(&state.runtime),
+        );
+        let app = router(state.clone());
+        let body = json!({ "repo_id": "acme/models", "filename": "model-q4.gguf" });
+
+        let (status, first) =
+            json_request(&app, "POST", "/api/v1/models/download/queue", body.clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+        let (status, second) =
+            json_request(&app, "POST", "/api/v1/models/download/queue", body.clone()).await;
+        assert!(status.is_success(), "{second}");
+        assert_eq!(first["job_id"], second["job_id"]);
+        let active = state
+            .db
+            .list_download_jobs(50)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|job| matches!(job.status.as_str(), "pending" | "downloading" | "paused"))
+            .count();
+        assert_eq!(active, 1);
+
+        // Another revision is another file.
+        let (status, other) = json_request(
+            &app,
+            "POST",
+            "/api/v1/models/download/queue",
+            json!({ "repo_id": "acme/models", "filename": "model-q4.gguf", "revision": "v2" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{other}");
+        assert_ne!(first["job_id"], other["job_id"]);
+
+        // The direct endpoint would write the queued job's partial too.
+        let direct = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            json_request(&app, "POST", "/api/v1/models/download", body),
+        )
+        .await
+        .expect("a direct download of a queued file must not start");
+        assert_eq!(direct.0, StatusCode::CONFLICT, "{}", direct.1);
     }
 
     #[tokio::test]
@@ -21425,6 +21899,297 @@ mod tests {
         assert!(started);
         let reserved = state.db.get_scheduled_job(ADMIN, &job.id).await.unwrap();
         assert!(reserved.next_run_at_ms.is_some_and(|next| next > later));
+    }
+
+    // A one-off job has no later occurrence to move to, so one whose only run
+    // was interrupted must not stay due at a taken key forever: like a
+    // recurring job's interrupted occurrence, it is not run again, and it is
+    // switched off and shown as interrupted.
+    #[tokio::test]
+    async fn a_one_off_job_whose_run_was_interrupted_is_not_left_due() {
+        use brazier_protocol::automations::CreateScheduledJob;
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let due = brazier_storage::automation_store::now_ms() + 60_000;
+        let job = state
+            .db
+            .create_scheduled_job(
+                ADMIN,
+                CreateScheduledJob {
+                    name: "Send the report".into(),
+                    agent_id: None,
+                    kind: "agent_prompt".into(),
+                    prompt: "Send".into(),
+                    model: None,
+                    allowed_tools: Vec::new(),
+                    schedule_kind: "once".into(),
+                    interval_minutes: None,
+                    daily_hour: None,
+                    daily_minute: None,
+                    run_at_ms: Some(due),
+                    missed_policy: "coalesce".into(),
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(job.next_run_at_ms, Some(due));
+        // The occurrence was taken by a run the daemon never finished.
+        state
+            .db
+            .enqueue_automation_task(
+                ADMIN,
+                &format!("job:{}:{}:{due}", job.id, job.revision),
+                "scheduled_job",
+                None,
+                None,
+                Some(&job.id),
+            )
+            .await
+            .unwrap();
+        state.db.interrupt_running_automation_tasks().await.unwrap();
+
+        let now = due + 1_000;
+        let started = crate::automations::dispatch_due_job(&state, ADMIN, &job, due, now, 0)
+            .await
+            .unwrap();
+        assert!(!started);
+        let after = state.db.get_scheduled_job(ADMIN, &job.id).await.unwrap();
+        assert_eq!(after.next_run_at_ms, None);
+        assert!(!after.enabled);
+        assert_eq!(after.last_status.as_deref(), Some("interrupted"));
+    }
+
+    // A one-off job leaves the due list as soon as its run is taken.
+    #[tokio::test]
+    async fn a_one_off_job_is_reserved_before_it_runs() {
+        use brazier_protocol::automations::CreateScheduledJob;
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let due = brazier_storage::automation_store::now_ms() + 60_000;
+        let job = state
+            .db
+            .create_scheduled_job(
+                ADMIN,
+                CreateScheduledJob {
+                    name: "Send the report".into(),
+                    agent_id: None,
+                    kind: "agent_prompt".into(),
+                    prompt: "Send".into(),
+                    model: None,
+                    allowed_tools: Vec::new(),
+                    schedule_kind: "once".into(),
+                    interval_minutes: None,
+                    daily_hour: None,
+                    daily_minute: None,
+                    run_at_ms: Some(due),
+                    missed_policy: "coalesce".into(),
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+        let started = crate::automations::dispatch_due_job(&state, ADMIN, &job, due, due + 1, 0)
+            .await
+            .unwrap();
+        assert!(started);
+        let reserved = state.db.get_scheduled_job(ADMIN, &job.id).await.unwrap();
+        assert_eq!(reserved.next_run_at_ms, None);
+        assert!(reserved.enabled);
+        assert_eq!(reserved.last_status, None);
+    }
+
+    // A Zot reply that fails while streaming is reported once.
+    #[tokio::test]
+    async fn a_zot_reply_that_fails_mid_stream_sends_one_error() {
+        use brazier_protocol::automations::UpdateAutomationSettings;
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        // A server that is gone by the time the reply starts.
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = probe.local_addr().unwrap();
+        drop(probe);
+        remote::upsert(
+            &state.data_dir,
+            remote::StoredConnection {
+                id: "lab".into(),
+                label: "Lab".into(),
+                base_url: format!("http://{address}"),
+                api_key: None,
+                enabled: true,
+                llama_cpp_compatible: false,
+                certificate_sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        state
+            .db
+            .update_automation_settings(
+                ADMIN,
+                UpdateAutomationSettings {
+                    enabled: Some(true),
+                    persistent_agent_enabled: Some(true),
+                    model_selection_policy: Some("configured_only".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let agent = state.db.list_persistent_agents(ADMIN).await.unwrap()[0]
+            .id
+            .clone();
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/automations/agents/{agent}/messages/stream"
+                    ))
+                    .header("content-type", "application/json")
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 42_000))))
+                    .body(Body::from(
+                        json!({"content": "Hi", "model": "remote:lab/plain-name"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let events: Vec<Value> = String::from_utf8_lossy(&body)
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        assert!(
+            events.iter().any(|event| event["type"] == "user_message"),
+            "the reply must have started: {events:?}"
+        );
+        let errors = events
+            .iter()
+            .filter(|event| event["type"] == "error")
+            .count();
+        assert_eq!(errors, 1, "{events:?}");
+    }
+
+    // A daily job's next run is a local time, so moving the time zone moves it.
+    #[tokio::test]
+    async fn changing_the_time_zone_moves_daily_jobs() {
+        use brazier_protocol::automations::{CreateScheduledJob, UpdateAutomationSettings};
+        use brazier_storage::automation_store::compute_next_run_ms;
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let job = |schedule_kind: &str| CreateScheduledJob {
+            name: format!("{schedule_kind} check"),
+            agent_id: None,
+            kind: "agent_prompt".into(),
+            prompt: "Check".into(),
+            model: None,
+            allowed_tools: Vec::new(),
+            schedule_kind: schedule_kind.into(),
+            interval_minutes: Some(60),
+            daily_hour: Some(9),
+            daily_minute: Some(0),
+            run_at_ms: None,
+            missed_policy: "coalesce".into(),
+            enabled: true,
+        };
+        let daily = state
+            .db
+            .create_scheduled_job(ADMIN, job("daily"))
+            .await
+            .unwrap();
+        let interval = state
+            .db
+            .create_scheduled_job(ADMIN, job("interval"))
+            .await
+            .unwrap();
+        state
+            .db
+            .update_automation_settings(
+                ADMIN,
+                UpdateAutomationSettings {
+                    timezone: Some("America/Denver".into()),
+                    utc_offset_minutes: Some(-420),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let now = brazier_storage::automation_store::now_ms();
+        let moved = state.db.get_scheduled_job(ADMIN, &daily.id).await.unwrap();
+        assert_eq!(
+            moved.next_run_at_ms,
+            compute_next_run_ms("daily", None, Some(9), Some(0), None, -420, now)
+        );
+        let kept = state
+            .db
+            .get_scheduled_job(ADMIN, &interval.id)
+            .await
+            .unwrap();
+        assert_eq!(kept.next_run_at_ms, interval.next_run_at_ms);
+    }
+
+    // The scheduler follows the host's clock: when the host's offset moves
+    // (daylight saving, or a new time zone) the saved one follows it and
+    // daily jobs move to the same local time.
+    #[tokio::test]
+    async fn scheduler_tick_follows_the_host_clock() {
+        use brazier_protocol::automations::{CreateScheduledJob, UpdateAutomationSettings};
+        use brazier_storage::automation_store::{compute_next_run_ms, now_ms};
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        state
+            .db
+            .update_automation_settings(
+                ADMIN,
+                UpdateAutomationSettings {
+                    timezone: Some("MST".into()),
+                    utc_offset_minutes: Some(-420),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let job = state
+            .db
+            .create_scheduled_job(
+                ADMIN,
+                CreateScheduledJob {
+                    name: "Morning check".into(),
+                    agent_id: None,
+                    kind: "agent_prompt".into(),
+                    prompt: "Check".into(),
+                    model: None,
+                    allowed_tools: Vec::new(),
+                    schedule_kind: "daily".into(),
+                    interval_minutes: None,
+                    daily_hour: Some(9),
+                    daily_minute: Some(0),
+                    run_at_ms: None,
+                    missed_policy: "coalesce".into(),
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+        let before = now_ms();
+        crate::automations::tick_user(&state, ADMIN, -360)
+            .await
+            .unwrap();
+        let after = now_ms();
+        let settings = state.db.automation_settings(ADMIN).await.unwrap();
+        assert_eq!(settings.utc_offset_minutes, -360);
+        assert_ne!(settings.timezone, "MST");
+        let moved = state.db.get_scheduled_job(ADMIN, &job.id).await.unwrap();
+        let expected = |now| compute_next_run_ms("daily", None, Some(9), Some(0), None, -360, now);
+        assert!(
+            [expected(before), expected(after)].contains(&moved.next_run_at_ms),
+            "{:?} was not moved to 09:00 at UTC-6",
+            moved.next_run_at_ms
+        );
+        assert_ne!(moved.next_run_at_ms, job.next_run_at_ms);
     }
 
     // A daemon listening on `::` sees a local client that dialled 127.0.0.1

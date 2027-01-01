@@ -540,6 +540,10 @@ impl CopyFeedback {
         self.tokens.remove(key);
     }
 
+    pub fn clear_prefix(&mut self, prefix: &str) {
+        self.tokens.retain(|key, _| !key.starts_with(prefix));
+    }
+
     /// Clear the copied state when the timer still owns the latest token.
     pub fn expire(&mut self, key: &str, token: u64) -> bool {
         if self.tokens.get(key) == Some(&token) {

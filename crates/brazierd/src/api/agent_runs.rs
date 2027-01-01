@@ -2269,6 +2269,15 @@ impl Runner<'_> {
             };
             response = self.exec_tool(&session, &request, &mut fields).await;
         }
+        if let Ok(response) = &response {
+            for warning in &response.warnings {
+                self.emit_event(
+                    "tool-warning",
+                    json!({"toolCallId":call.id,"tool":call.name,"message":warning}),
+                )
+                .await?;
+            }
+        }
         match response {
             Ok(response) if response.status == ToolExecStatus::Completed && !response.is_error => {
                 if !response.images.is_empty() {

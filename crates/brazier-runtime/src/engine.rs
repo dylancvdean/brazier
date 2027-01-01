@@ -1290,7 +1290,7 @@ impl Runtime {
             path.display()
         );
         anyhow::ensure!(
-            vllm::python_appears_runnable(&path),
+            vllm::python_provides_vllm(&path).await,
             "{} failed an import check for vLLM",
             path.display()
         );
@@ -3645,7 +3645,11 @@ impl Runtime {
             return;
         };
         if let Some(server) = guard.server.as_mut().filter(|s| s.disk_cache_enabled) {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server.stop()).await;
+            // `stop` already bounds the save with its own grace and then kills
+            // the server. A shorter limit here cut the save off mid-write, and
+            // the children are killed outright right after this returns.
+            let limit = crate::llama::PROMPT_CACHE_SAVE_GRACE + std::time::Duration::from_secs(5);
+            let _ = tokio::time::timeout(limit, server.stop()).await;
         }
     }
 

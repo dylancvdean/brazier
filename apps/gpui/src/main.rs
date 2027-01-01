@@ -532,7 +532,11 @@ impl Desktop {
     fn clear_thinking(&mut self) {
         self.reasoning.clear();
         self.thinking_timer = Default::default();
-        self.details.remove("reasoning-open-live");
+        // Live cards are keyed by their place in the turn, so the next
+        // turn's cards would reuse this one's open and copied state.
+        self.details
+            .retain(|key| !key.starts_with("reasoning-open-live-"));
+        self.copy_feedback.clear_prefix("copy-reasoning-live-");
     }
 
     fn clear_stream_output(&mut self) {
@@ -2455,6 +2459,14 @@ impl Desktop {
             }
             "question-answered" => {
                 self.set_agent_session_status(session, "running");
+            }
+            // The daemon found Git settings a command left that the user's own
+            // Git would run; the model is told in the tool output.
+            "tool-warning" => {
+                let message = text(&event["message"]);
+                if !message.is_empty() {
+                    self.notice = message;
+                }
             }
             "tool-started" | "tool-completed" => {
                 if event["tool"] == "computer_use" && self.page == Page::Agent(session.to_owned()) {
@@ -7929,6 +7941,10 @@ fn main() {
     runtime.block_on(async {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(8), worker).await;
     });
+    // The session drops the daemon it owns as it ends. Let that daemon finish
+    // shutting down (and be killed if it hangs) before the app exits, and
+    // before an update relaunches it.
+    daemon::wait_for_shutdowns();
     #[cfg(target_os = "linux")]
     updates::restart_after_shutdown();
 }
