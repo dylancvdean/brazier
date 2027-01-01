@@ -532,7 +532,11 @@ impl Desktop {
     fn clear_thinking(&mut self) {
         self.reasoning.clear();
         self.thinking_timer = Default::default();
-        self.details.remove("reasoning-open-live");
+        // Live cards are keyed by their place in the turn, so the next
+        // turn's cards would reuse this one's open and copied state.
+        self.details
+            .retain(|key| !key.starts_with("reasoning-open-live-"));
+        self.copy_feedback.clear_prefix("copy-reasoning-live-");
     }
 
     fn clear_stream_output(&mut self) {
