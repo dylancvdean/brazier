@@ -2899,6 +2899,8 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                 // Only dropping our own child can stop a daemon. A daemon
                 // started by another app is reconnected, never terminated.
                 drop(api.take());
+                // The old daemon must be gone before a new one can start.
+                tokio::task::spawn_blocking(crate::daemon::wait_for_shutdowns).await?;
                 let mut candidate = local().await?;
                 candidate.generation = generation;
                 let candidate = api.insert(candidate);
