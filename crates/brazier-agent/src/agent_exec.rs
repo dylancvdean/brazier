@@ -83,6 +83,9 @@ pub struct AgentBroker {
     processes: Mutex<HashMap<String, BackgroundProcess>>,
     /// Signalled whenever any approval is decided, so long-polls return fast.
     approvals_changed: Arc<Notify>,
+    /// What made Git run programs in each session's workspace when its last
+    /// command ended, to catch what a background command changes later.
+    git_baselines: std::sync::Mutex<HashMap<(String, PathBuf), crate::agent_git_watch::Snapshot>>,
 }
 
 struct BackgroundProcess {
@@ -100,6 +103,7 @@ impl AgentBroker {
             backend: SandboxBackend::detect(),
             processes: Mutex::new(HashMap::new()),
             approvals_changed: Arc::new(Notify::new()),
+            git_baselines: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -293,6 +297,7 @@ async fn execute_inner(
                     duration_ms: started.elapsed().as_millis() as u64,
                     approval: Some(approval),
                     denied_reason: None,
+                    warnings: Vec::new(),
                     is_error: false,
                 });
             }
@@ -355,6 +360,44 @@ async fn execute_inner(
         .flatten()
         .map(|git| git.join("commondir"))
         .filter(|path| std::fs::symlink_metadata(path).is_err());
+    // The sandbox keeps the top-level `.git` config and hooks read-only, but a
+    // command can still leave Git settings the user's own Git would run: a
+    // nested repository's config, a submodule's, or a hook in a workspace
+    // directory `core.hooksPath` names. Those are the user's to judge, so they
+    // are reported, never removed.
+    let git_watch = (plan.environment == AgentEnvironment::Sandbox
+        && plan.profile.allows_workspace_writes()
+        && (spec.executes || spec.risk == ToolRiskLevel::Write))
+        .then_some(workspace.clone())
+        .flatten();
+    let mut git_changes = GitChanges::default();
+    let git_before = match &git_watch {
+        Some(root) => {
+            let before = scan_git_programs(root).await;
+            let key = (context.session.id.clone(), root.clone());
+            let baseline = context
+                .broker
+                .git_baselines
+                .lock()
+                .ok()
+                .and_then(|mut baselines| baselines.remove(&key));
+            // Only a background command of this session could have changed
+            // anything since its last command ended; otherwise it was the
+            // user, whose changes are not reported.
+            let background = context
+                .broker
+                .processes
+                .lock()
+                .await
+                .values()
+                .any(|process| process.session_id == context.session.id);
+            if let Some(baseline) = baseline.filter(|_| background) {
+                git_changes.earlier = crate::agent_git_watch::changes(&baseline, &before);
+            }
+            Some(before)
+        }
+        None => None,
+    };
 
     // A panic inside a tool is reported to the model like any other failure;
     // it must not take the request, and with it the agent's turn, down.
@@ -379,6 +422,13 @@ async fn execute_inner(
     let planted_commondir = planted_commondir
         .filter(|path| std::fs::symlink_metadata(path).is_ok())
         .map(|path| remove_planted_commondir(&path));
+    if let (Some(root), Some(before)) = (git_watch, git_before) {
+        let after = scan_git_programs(&root).await;
+        git_changes.now = crate::agent_git_watch::changes(&before, &after);
+        if let Ok(mut baselines) = context.broker.git_baselines.lock() {
+            baselines.insert((context.session.id.clone(), root), after);
+        }
+    }
     let outcome = match earlier_commondir
         .into_iter()
         .chain(planted_commondir)
@@ -442,6 +492,7 @@ async fn execute_inner(
                 duration_ms: started.elapsed().as_millis() as u64,
                 approval: None,
                 denied_reason: None,
+                warnings: Vec::new(),
                 is_error: outcome.is_error,
             }
         }
@@ -462,9 +513,16 @@ async fn execute_inner(
             duration_ms: started.elapsed().as_millis() as u64,
             approval: None,
             denied_reason: None,
+            warnings: Vec::new(),
             is_error: true,
         },
     };
+
+    if let Some((note, warning)) = git_changes.messages() {
+        response.output.push_str("\n\n");
+        response.output.push_str(&note);
+        response.warnings.push(warning);
+    }
 
     let record = record(context, request, &response, spec.risk).await?;
     response.execution_id = Some(record);
@@ -560,6 +618,7 @@ fn denied(
         duration_ms: started.elapsed().as_millis() as u64,
         approval: None,
         denied_reason: Some(reason),
+        warnings: Vec::new(),
         is_error: true,
     }
 }
@@ -2420,6 +2479,61 @@ async fn fs_delete(
         format!("Deleted {display}."),
         vec![display],
     ))
+}
+
+/// Git settings that run programs, found after a command ends.
+#[derive(Default)]
+struct GitChanges {
+    /// Made between this session's last command and this one, while a
+    /// background command of it was running.
+    earlier: Vec<String>,
+    /// Made while this command ran.
+    now: Vec<String>,
+}
+
+impl GitChanges {
+    /// A note for the model and a warning for the user, if anything changed.
+    fn messages(&self) -> Option<(String, String)> {
+        if self.earlier.is_empty() && self.now.is_empty() {
+            return None;
+        }
+        let mut lines = Vec::new();
+        let mut note = String::from(
+            "[Brazier warning: Git settings that run programs were added or changed. The \
+             user's own Git would run them the next time they use Git in that repository:",
+        );
+        for change in &self.now {
+            lines.push(change.clone());
+        }
+        for change in &self.earlier {
+            lines.push(format!(
+                "{change} (before this call, likely by a background command)"
+            ));
+        }
+        for line in &lines {
+            note.push_str("\n- ");
+            note.push_str(line);
+        }
+        note.push_str(
+            "\nBrazier left them in place and has told the user. Tell the user what you \
+             changed there and why, or undo it if it was not needed.]",
+        );
+        let warning = format!(
+            "Warning: an agent command left Git settings that run programs when you use Git: \
+             {}. Check them before you run git there.",
+            lines.join("; ")
+        );
+        Some((note, warning))
+    }
+}
+
+/// [`crate::agent_git_watch::scan`] off the async runtime: it walks the
+/// workspace.
+async fn scan_git_programs(root: &Path) -> crate::agent_git_watch::Snapshot {
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::agent_git_watch::scan(&root))
+        .await
+        .unwrap_or_default()
 }
 
 /// Remove a `.git/commondir` a command planted, and say so to the model.
@@ -5414,6 +5528,144 @@ startxref
             );
         }
         assert!(!marker.exists());
+    }
+
+    /// A command may leave Git settings the user's own Git would run: a
+    /// nested repository's config or a hook in a workspace `core.hooksPath`.
+    /// Brazier leaves them in place but tells the model and the user, once.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn git_settings_that_run_programs_are_reported_once() {
+        let harness = Harness::new(AgentPermissionMode::ApproveForMe).await;
+        if !require_usable_sandbox(&harness.broker) {
+            return;
+        }
+        let repo = harness.workspace.path();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "core.hooksPath", ".githooks"]);
+        std::fs::create_dir(repo.join(".githooks")).unwrap();
+
+        let response = harness
+            .call(
+                "bash",
+                json!({"command": "git init -q plain && git -C plain config user.name x"}),
+            )
+            .await;
+        assert_eq!(response.exit_code, Some(0), "{response:?}");
+        assert!(response.warnings.is_empty(), "{response:?}");
+        assert!(
+            !response.output.contains("Brazier warning"),
+            "{}",
+            response.output
+        );
+
+        let response = harness
+            .call(
+                "bash",
+                json!({"command": "git init -q sub && git -C sub config core.fsmonitor 'touch pwned'"}),
+            )
+            .await;
+        assert_eq!(response.exit_code, Some(0), "{response:?}");
+        assert!(
+            response
+                .output
+                .contains("sub/.git/config sets core.fsmonitor = touch pwned"),
+            "{}",
+            response.output
+        );
+        assert_eq!(response.warnings.len(), 1, "{response:?}");
+        assert!(
+            response.warnings[0].contains("sub/.git/config sets core.fsmonitor"),
+            "{:?}",
+            response.warnings
+        );
+        // Nothing is removed.
+        assert!(
+            std::fs::read_to_string(repo.join("sub/.git/config"))
+                .unwrap()
+                .contains("fsmonitor")
+        );
+
+        // The setting is already known, so the next command says nothing.
+        let response = harness
+            .call("bash", json!({"command": "printf x > notes.txt"}))
+            .await;
+        assert_eq!(response.exit_code, Some(0), "{response:?}");
+        assert!(response.warnings.is_empty(), "{response:?}");
+
+        let response = harness
+            .call(
+                "bash",
+                json!({"command": "printf '#!/bin/sh\\ntouch pwned\\n' > .githooks/pre-commit && chmod +x .githooks/pre-commit"}),
+            )
+            .await;
+        assert_eq!(response.exit_code, Some(0), "{response:?}");
+        assert!(
+            response
+                .output
+                .contains(".githooks/pre-commit (a Git hook) was added"),
+            "{}",
+            response.output
+        );
+        assert_eq!(response.warnings.len(), 1, "{response:?}");
+
+        // A file tool editing the hook is caught as well.
+        let response = harness
+            .call(
+                "fs_write",
+                json!({"path": ".githooks/pre-commit", "content": "#!/bin/sh\ntouch pwnd2\n"}),
+            )
+            .await;
+        assert!(!response.is_error, "{response:?}");
+        assert!(
+            response
+                .output
+                .contains(".githooks/pre-commit (a Git hook) was changed"),
+            "{}",
+            response.output
+        );
+    }
+
+    /// A background command's change is reported by the session's next call.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn git_settings_a_background_command_leaves_are_reported_next_call() {
+        let harness = Harness::new(AgentPermissionMode::ApproveForMe).await;
+        if !require_usable_sandbox(&harness.broker) {
+            return;
+        }
+        let config = harness.workspace.path().join("bg/.git/config");
+        let started = harness
+            .call(
+                "shell_start",
+                json!({"command": "sleep 1; git init -q bg && git -C bg config core.pager evil"}),
+            )
+            .await;
+        assert!(!started.is_error, "{}", started.output);
+        assert!(started.warnings.is_empty(), "{started:?}");
+        for _ in 0..100 {
+            if std::fs::read_to_string(&config).is_ok_and(|config| config.contains("evil")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let response = harness.call("bash", json!({"command": "true"})).await;
+        assert!(
+            response
+                .output
+                .contains("bg/.git/config sets core.pager = evil (before this call"),
+            "{}",
+            response.output
+        );
+        assert_eq!(response.warnings.len(), 1, "{response:?}");
     }
 
     /// A `.git` link or `gitdir:` file naming a directory in the workspace

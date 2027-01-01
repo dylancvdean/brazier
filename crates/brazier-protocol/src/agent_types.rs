@@ -336,6 +336,10 @@ pub struct ToolExecResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub denied_reason: Option<String>,
     pub is_error: bool,
+    /// Warnings for the user, apart from the output the model reads: Git
+    /// settings a command left that make the user's own Git run programs.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub warnings: Vec<String>,
 }
 
 /// Session record as the UI and the runtime adapter see it.
