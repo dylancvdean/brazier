@@ -982,8 +982,16 @@ pub fn seatbelt_profile(request: &SandboxRequest<'_>) -> String {
         // replaced; files inside it (objects, refs, index) stay writable.
         // Seatbelt can deny paths that do not exist yet, so `commondir`
         // cannot be created either.
-        let git = request.workspace.join(".git");
-        if std::fs::symlink_metadata(&git).is_ok_and(|metadata| metadata.is_dir()) {
+        if let Some(git) = workspace_git_directory(request.workspace) {
+            // A `.git` link or `gitdir:` file may not be changed to name
+            // another directory either.
+            let dot_git = request.workspace.join(".git");
+            if dot_git != git {
+                profile.push_str(&format!(
+                    "(deny file-write* (literal {}))\n",
+                    sbpl_quote(&dot_git)
+                ));
+            }
             profile.push_str(&format!(
                 "(deny file-write-create file-write-unlink (literal {}))\n",
                 sbpl_quote(&git)
@@ -1314,20 +1322,65 @@ fn bubblewrap_args_with_git(
     args
 }
 
-/// The parts of a checkout's `.git` that name commands Git runs: config
-/// (filters, fsmonitor, sshCommand), hooks, info (attributes) and commondir
-/// (which moves where config is read from). They are read-only in the
-/// sandbox, and `.git` is bound onto itself so it cannot be renamed and
-/// replaced. Objects, refs, the index and logs stay writable, so commits work.
-///
-/// Only a `.git` directory at the workspace root is covered: a linked
-/// worktree's metadata is outside the workspace and already read-only.
-pub(crate) fn protected_git_metadata(workspace: &Path) -> Vec<(&'static str, bool)> {
+/// The Git directory of a checkout at the workspace root, when it is inside
+/// the workspace: `.git` itself, or the directory a `.git` link or a
+/// `gitdir:` file names. A linked worktree's is left out.
+pub(crate) fn workspace_git_directory(workspace: &Path) -> Option<PathBuf> {
+    use std::io::Read as _;
+
     let git = workspace.join(".git");
-    if !std::fs::symlink_metadata(&git).is_ok_and(|metadata| metadata.is_dir()) {
-        return Vec::new();
+    let metadata = std::fs::symlink_metadata(&git).ok()?;
+    if metadata.is_dir() {
+        return Some(git);
     }
-    let mut parts = vec![(".git", false)];
+    let named = if metadata.file_type().is_symlink() {
+        git
+    } else if metadata.is_file() {
+        let mut text = String::new();
+        std::fs::File::open(&git)
+            .ok()?
+            .take(4096)
+            .read_to_string(&mut text)
+            .ok()?;
+        workspace.join(text.lines().next()?.strip_prefix("gitdir:")?.trim())
+    } else {
+        return None;
+    };
+    let real = std::fs::canonicalize(named).ok()?;
+    let root = std::fs::canonicalize(workspace).ok()?;
+    let relative = real.strip_prefix(&root).ok()?;
+    // A linked worktree's own directory, `<git>/worktrees/<name>`, holds a
+    // commondir of right; it is left as it was.
+    let linked_worktree = real
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "worktrees");
+    (!relative.as_os_str().is_empty() && !linked_worktree && real.is_dir())
+        .then(|| workspace.join(relative))
+}
+
+/// The parts of a checkout's Git directory that name commands Git runs:
+/// config (filters, fsmonitor, sshCommand), hooks, info (attributes) and
+/// commondir (which moves where config is read from), as paths relative to the
+/// workspace. They are read-only in the sandbox, and the Git directory is
+/// bound onto itself so it cannot be renamed and replaced; a `gitdir:` file
+/// is read-only too. Objects, refs, the index and logs stay writable, so
+/// commits work.
+///
+/// Only a Git directory inside the workspace is covered: a linked worktree's
+/// metadata is outside the workspace and already read-only.
+pub(crate) fn protected_git_metadata(workspace: &Path) -> Vec<(PathBuf, bool)> {
+    let Some(git) = workspace_git_directory(workspace) else {
+        return Vec::new();
+    };
+    let Ok(relative) = git.strip_prefix(workspace) else {
+        return Vec::new();
+    };
+    let mut parts = vec![(relative.to_path_buf(), false)];
+    // A link itself cannot be bound; the directory it names is.
+    if std::fs::symlink_metadata(workspace.join(".git")).is_ok_and(|metadata| metadata.is_file()) {
+        parts.push((PathBuf::from(".git"), true));
+    }
     for (name, directory) in [
         ("config", false),
         ("hooks", true),
@@ -1344,7 +1397,7 @@ pub(crate) fn protected_git_metadata(workspace: &Path) -> Vec<(&'static str, boo
         // A symlink would make the bind follow it somewhere else.
         if std::fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.file_type().is_symlink())
         {
-            parts.push((name, true));
+            parts.push((relative.join(name), true));
         }
     }
     parts
@@ -1352,21 +1405,16 @@ pub(crate) fn protected_git_metadata(workspace: &Path) -> Vec<(&'static str, boo
 
 fn git_metadata_binds(workspace: &Path) -> Vec<String> {
     let mut args = Vec::new();
-    for (name, read_only) in protected_git_metadata(workspace) {
+    for (relative, read_only) in protected_git_metadata(workspace) {
         // The jailed side is always a Linux path, whatever this host is.
-        let (host, jailed) = if name == ".git" {
-            (
-                workspace.join(".git"),
-                "/tmp/brazier-workspace/.git".to_owned(),
-            )
-        } else {
-            (
-                workspace.join(".git").join(name),
-                format!("/tmp/brazier-workspace/.git/{name}"),
-            )
-        };
+        let jailed = relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .fold("/tmp/brazier-workspace".to_owned(), |path, part| {
+                format!("{path}/{part}")
+            });
         args.push(if read_only { "--ro-bind" } else { "--bind" }.into());
-        args.push(host.display().to_string());
+        args.push(workspace.join(&relative).display().to_string());
         args.push(jailed);
     }
     args
@@ -1451,6 +1499,69 @@ mod tests {
             sandbox_workspace_path(&request),
             Path::new("/tmp/brazier-workspace/sub")
         );
+    }
+
+    /// A `.git` that is a link or a gitfile naming a directory inside the
+    /// workspace gets the same protection as a `.git` directory.
+    #[cfg(unix)]
+    #[test]
+    fn git_metadata_behind_a_link_or_gitfile_is_read_only_in_the_sandbox() {
+        #[derive(Debug)]
+        enum Kind {
+            Link,
+            Gitfile,
+        }
+        for kind in [Kind::Link, Kind::Gitfile] {
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = std::fs::canonicalize(dir.path()).unwrap();
+            let data = workspace.join(".gitdata");
+            std::fs::create_dir_all(data.join("objects")).unwrap();
+            std::fs::write(data.join("config"), "[core]\n").unwrap();
+            match kind {
+                Kind::Link => {
+                    std::os::unix::fs::symlink(".gitdata", workspace.join(".git")).unwrap()
+                }
+                Kind::Gitfile => {
+                    std::fs::write(workspace.join(".git"), "gitdir: .gitdata\n").unwrap()
+                }
+            }
+            let scratch = workspace.join("scratch");
+            let args = bubblewrap_args_with_git(
+                &request(SandboxProfile::Workspace, &workspace, &scratch),
+                true,
+                &[],
+            );
+            let has = |kind: &str, host: &Path, jailed: &str| {
+                args.windows(3).any(|window| {
+                    window[0] == kind
+                        && window[1] == host.display().to_string()
+                        && window[2] == jailed
+                })
+            };
+            assert!(
+                has("--bind", &data, "/tmp/brazier-workspace/.gitdata"),
+                "{kind:?}: {args:?}"
+            );
+            for name in ["config", "hooks", "info"] {
+                assert!(
+                    has(
+                        "--ro-bind",
+                        &data.join(name),
+                        &format!("/tmp/brazier-workspace/.gitdata/{name}")
+                    ),
+                    "{kind:?} {name}: {args:?}"
+                );
+            }
+            let profile =
+                seatbelt_profile(&request(SandboxProfile::Workspace, &workspace, &scratch));
+            assert!(
+                profile.contains(&format!(
+                    "(deny file-write* (literal {}))",
+                    sbpl_quote(&data.join("config"))
+                )),
+                "{kind:?}: {profile}"
+            );
+        }
     }
 
     #[test]

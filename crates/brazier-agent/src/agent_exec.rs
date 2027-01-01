@@ -339,27 +339,22 @@ async fn execute_inner(
     // Bubblewrap cannot stop a sandboxed command from creating a file that does
     // not exist yet, and `.git/commondir` would move where Git reads config
     // from. It never belongs in a checkout's own `.git`, so one that appears
-    // during a sandboxed command is removed when the command ends. A
-    // background command can still write one later, so any call first removes
-    // one it finds, before anything runs.
-    let earlier_commondir = workspace
+    // during a sandboxed command is removed when the command ends, also behind
+    // a `.git` link or `gitdir:` file. A background command can still write
+    // one later, so any call first removes one it finds, before anything runs.
+    let git_directory = workspace
         .as_deref()
-        .map(|root| root.join(".git"))
-        .filter(|git| std::fs::symlink_metadata(git).is_ok_and(|m| m.is_dir()))
+        .and_then(crate::agent_sandbox::workspace_git_directory);
+    let earlier_commondir = git_directory
+        .as_ref()
         .map(|git| git.join("commondir"))
         .filter(|path| std::fs::symlink_metadata(path).is_ok())
         .map(|path| remove_planted_commondir(&path));
     let planted_commondir = (plan.environment == AgentEnvironment::Sandbox && spec.executes)
-        .then(|| {
-            workspace
-                .as_deref()
-                .map(|root| root.join(".git").join("commondir"))
-        })
+        .then_some(git_directory)
         .flatten()
-        .filter(|path| {
-            std::fs::symlink_metadata(path.parent().unwrap_or(path)).is_ok_and(|m| m.is_dir())
-                && std::fs::symlink_metadata(path).is_err()
-        });
+        .map(|git| git.join("commondir"))
+        .filter(|path| std::fs::symlink_metadata(path).is_err());
 
     // A panic inside a tool is reported to the model like any other failure;
     // it must not take the request, and with it the agent's turn, down.
@@ -5419,6 +5414,44 @@ startxref
             );
         }
         assert!(!marker.exists());
+    }
+
+    /// A `.git` link or `gitdir:` file naming a directory in the workspace
+    /// does not make that directory's config writable in the sandbox.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sandboxed_commands_cannot_edit_config_behind_a_git_link_or_gitfile() {
+        for link in [false, true] {
+            let harness = Harness::new(AgentPermissionMode::ApproveForMe).await;
+            if !require_usable_sandbox(&harness.broker) {
+                return;
+            }
+            let repo = harness.workspace.path();
+            let status = std::process::Command::new("git")
+                .args(["init", "-q", "--separate-git-dir=.gitdata"])
+                .current_dir(repo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            if link {
+                std::fs::remove_file(repo.join(".git")).unwrap();
+                std::os::unix::fs::symlink(".gitdata", repo.join(".git")).unwrap();
+            }
+            let before = std::fs::read_to_string(repo.join(".gitdata/config")).unwrap();
+            let response = harness
+                .call(
+                    "bash",
+                    json!({"command": "printf x >> .gitdata/config && exit 11; \
+                                        printf x >> .git/config && exit 12; \
+                                        printf x > .gitdata/hooks/pre-commit && exit 13; exit 0"}),
+                )
+                .await;
+            assert_eq!(response.exit_code, Some(0), "link={link}: {response:?}");
+            assert_eq!(
+                std::fs::read_to_string(repo.join(".gitdata/config")).unwrap(),
+                before
+            );
+        }
     }
 
     /// A background command can plant `.git/commondir` after its call has
