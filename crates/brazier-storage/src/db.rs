@@ -1453,6 +1453,31 @@ impl Database {
                 .await?;
             tx.commit().await?;
         }
+        if version < 28 {
+            // Digests used to be indexed in whatever case a message wrote them,
+            // while ownership and release checks use lowercase, so a blob a
+            // saved message named in capitals could be released and deleted.
+            // Fold each to its lowercase row; a row already there wins.
+            let mut tx = self.pool.begin().await?;
+            for sql in [
+                "INSERT OR IGNORE INTO attachments(sha256, mime_type, size_bytes, original_name, created_at)
+                 SELECT lower(sha256), mime_type, size_bytes, original_name, created_at
+                 FROM attachments WHERE sha256 <> lower(sha256)",
+                "INSERT OR IGNORE INTO message_attachments(message_id, sha256)
+                 SELECT message_id, lower(sha256) FROM message_attachments
+                 WHERE sha256 <> lower(sha256)",
+                "DELETE FROM message_attachments WHERE sha256 <> lower(sha256)",
+                "INSERT OR IGNORE INTO attachment_owners(user_id, sha256, created_at)
+                 SELECT user_id, lower(sha256), created_at FROM attachment_owners
+                 WHERE sha256 <> lower(sha256)",
+                "DELETE FROM attachment_owners WHERE sha256 <> lower(sha256)",
+                "DELETE FROM attachments WHERE sha256 <> lower(sha256)",
+                "INSERT OR IGNORE INTO schema_migrations(version) VALUES (28)",
+            ] {
+                sqlx::query(sql).execute(&mut *tx).await?;
+            }
+            tx.commit().await?;
+        }
 
         // The draft lease table used to come from a second version-20
         // migration in its own transaction, after the agent-run one had
@@ -1945,6 +1970,7 @@ impl Database {
         original_name: Option<&str>,
     ) -> anyhow::Result<()> {
         blob_store::validate_sha256(sha256)?;
+        let sha256 = &sha256.to_ascii_lowercase();
         sqlx::query(
             r#"INSERT INTO attachments(sha256, mime_type, size_bytes, original_name)
                VALUES(?, ?, ?, ?)
@@ -2056,7 +2082,7 @@ impl Database {
                         .map(str::to_owned)
                 };
                 if let Some(sha256) = field("sha256") {
-                    let entry = declared.entry(sha256).or_default();
+                    let entry = declared.entry(sha256.to_ascii_lowercase()).or_default();
                     entry.0 = entry.0.take().or_else(|| field("mime_type"));
                     entry.1 = entry.1.take().or_else(|| field("name"));
                 }
@@ -3031,6 +3057,95 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    // A digest is one file whatever its case: a saved message that names a
+    // blob in capitals keeps it from being released and deleted.
+    #[tokio::test]
+    async fn a_blob_named_in_capitals_by_a_saved_message_is_kept() {
+        let (_dir, db) = open().await;
+        let lower = "ab".repeat(32);
+        let upper = lower.to_ascii_uppercase();
+        db.upsert_attachment(&upper, "image/png", 12, None)
+            .await
+            .unwrap();
+        let owner = db.user(crate::users::ADMIN_USER_ID);
+        owner.grant_blob(&upper).await.unwrap();
+        let conversation = db.create_conversation("Capitals").await.unwrap();
+        db.create_message(
+            &conversation.id,
+            message(
+                None,
+                Role::User,
+                json!([{ "type": "image_url", "brazier_blob": { "sha256": upper } }]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            owner.release_blob(&lower).await.unwrap(),
+            crate::users::ReleasedBlob::Kept
+        );
+        assert_eq!(
+            crate::blob_store::blob_path(std::path::Path::new("/data"), &upper).unwrap(),
+            crate::blob_store::blob_path(std::path::Path::new("/data"), &lower).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn opening_folds_digests_saved_in_capitals() {
+        let (dir, db) = open().await;
+        let lower = "cd".repeat(32);
+        let upper = lower.to_ascii_uppercase();
+        let conversation = db.create_conversation("Old").await.unwrap();
+        let first = db
+            .create_message(&conversation.id, message(None, Role::User, json!("a")))
+            .await
+            .unwrap();
+        let second = db
+            .create_message(&conversation.id, message(None, Role::User, json!("b")))
+            .await
+            .unwrap();
+        // As an older daemon left them: one message names the blob in each
+        // case, and both the upper and lower attachment rows exist.
+        for statement in [
+            "INSERT INTO attachments(sha256, mime_type, size_bytes) VALUES (?1, 'image/png', 1)",
+            "INSERT INTO attachments(sha256, mime_type, size_bytes) VALUES (lower(?1), 'image/png', 1)",
+            "INSERT INTO message_attachments(message_id, sha256) VALUES (?2, ?1)",
+            "INSERT INTO message_attachments(message_id, sha256) VALUES (?2, lower(?1))",
+            "INSERT INTO message_attachments(message_id, sha256) VALUES (?3, ?1)",
+            "INSERT INTO attachment_owners(user_id, sha256) VALUES ('admin', ?1)",
+            "DELETE FROM schema_migrations WHERE version = 28",
+        ] {
+            sqlx::query(statement)
+                .bind(&upper)
+                .bind(&first.id)
+                .bind(&second.id)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        drop(db);
+        let db = Database::open(&dir.path().join("test.sqlite"))
+            .await
+            .unwrap();
+        let attachments: Vec<String> = sqlx::query_scalar("SELECT sha256 FROM attachments")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(attachments, vec![lower.clone()]);
+        let indexed: Vec<(String, String)> =
+            sqlx::query_as("SELECT message_id, sha256 FROM message_attachments ORDER BY rowid")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(indexed.len(), 2);
+        assert!(indexed.iter().all(|(_, sha256)| *sha256 == lower));
+        let owners: Vec<String> = sqlx::query_scalar("SELECT sha256 FROM attachment_owners")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(owners, vec![lower]);
     }
 
     #[tokio::test]

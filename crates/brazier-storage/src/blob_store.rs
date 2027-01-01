@@ -58,7 +58,10 @@ pub fn blobs_root(data_dir: &Path) -> PathBuf {
 
 pub fn blob_path(data_dir: &Path, sha256: &str) -> anyhow::Result<PathBuf> {
     validate_sha256(sha256)?;
-    Ok(blobs_root(data_dir).join(&sha256[..2]).join(sha256))
+    // Files are written under the lowercase digest; a digest in capitals must
+    // find the same file on a case-sensitive filesystem too.
+    let sha256 = sha256.to_ascii_lowercase();
+    Ok(blobs_root(data_dir).join(&sha256[..2]).join(&sha256))
 }
 
 pub fn validate_sha256(value: &str) -> anyhow::Result<()> {
@@ -249,7 +252,8 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Collect blob digests referenced in a message content value.
+/// Collect blob digests referenced in a message content value, lowercased so
+/// that the attachment index and the ownership checks agree on one key.
 pub fn blob_refs_in_content(content: &serde_json::Value) -> Vec<String> {
     let mut refs = Vec::new();
     if let serde_json::Value::Array(parts) = content {
@@ -259,7 +263,7 @@ pub fn blob_refs_in_content(content: &serde_json::Value) -> Vec<String> {
                 .and_then(|blob| blob.get("sha256"))
                 .and_then(serde_json::Value::as_str)
             {
-                refs.push(sha256.to_owned());
+                refs.push(sha256.to_ascii_lowercase());
             }
         }
     }
