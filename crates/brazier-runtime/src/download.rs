@@ -123,6 +123,30 @@ pub fn partial_path(data_dir: &Path, repo_id: &str, filename: &str) -> PathBuf {
     downloads_dir(data_dir).join(format!("{safe_repo}__{safe_file}.partial"))
 }
 
+/// Delete the per-file partials a snapshot download of `repo_id` left behind.
+///
+/// Snapshot files are fetched one at a time under [`partial_path`], so every
+/// partial for the repository shares its prefix. GGUF partials are left alone:
+/// no snapshot store downloads a `.gguf`, and a single-file download from the
+/// same repository may still be paused.
+pub async fn discard_snapshot_partials(data_dir: &Path, repo_id: &str) {
+    let prefix = format!("{}__", repo_id.replace('/', "__"));
+    let Ok(mut entries) = tokio::fs::read_dir(downloads_dir(data_dir)).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let lower = name.to_ascii_lowercase();
+        if name.starts_with(&prefix)
+            && lower.ends_with(".partial")
+            && !lower.ends_with(".gguf.partial")
+        {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
+}
+
 /// Build the Hugging Face resolve URL for a repository file.
 pub fn resolve_url(repo_id: &str, revision: &str, filename: &str) -> String {
     format!("https://huggingface.co/{repo_id}/resolve/{revision}/{filename}")
@@ -469,6 +493,7 @@ pub async fn download_gguf_with_progress(
                 expected
             );
         }
+        ensure_partial_is_ours(&partial, &request.filename, written).await?;
         written
     };
 
@@ -491,7 +516,7 @@ pub async fn download_gguf_with_progress(
         Some(StopReason::Pause) => anyhow::bail!("download paused"),
         None => {}
     }
-    tokio::fs::rename(&partial, &destination)
+    promote_partial(&partial, &destination)
         .await
         .context("promote partial download")?;
     let model_id = installed_download_model_id(data_dir, &destination, &request)?;
@@ -510,6 +535,29 @@ pub async fn download_gguf_with_progress(
     }
     progress(ProgressEvent::done(serde_json::to_value(&result)?));
     Ok(result)
+}
+
+/// Fail when the partial holds other bytes than this transfer wrote.
+///
+/// Two downloads of one file share its partial. Without a checksum from the
+/// Hub only the byte counter would be checked, and a file both wrote to would
+/// be promoted as a model.
+async fn ensure_partial_is_ours(
+    partial: &Path,
+    filename: &str,
+    written: u64,
+) -> anyhow::Result<()> {
+    let on_disk = tokio::fs::metadata(partial)
+        .await
+        .context("read partial download size")?
+        .len();
+    if on_disk != written {
+        let _ = tokio::fs::remove_file(partial).await;
+        anyhow::bail!(
+            "{filename} changed on disk while it downloaded ({on_disk} bytes on disk, {written} received); another download of the same file may have been running. The partial was removed; retry to download it again."
+        );
+    }
+    Ok(())
 }
 
 /// The Hub's LFS SHA-256 for a single file. `None` when the Hub has no LFS
@@ -723,6 +771,10 @@ async fn download_file_to_with_opts(
     download_file_to_partial(request, progress, partial).await
 }
 
+pub(crate) fn recipe_partial_path(data_dir: &Path, sha256: &str) -> PathBuf {
+    downloads_dir(data_dir).join(format!("catalog-{sha256}.partial"))
+}
+
 pub(crate) async fn download_recipe_file(
     client: &reqwest::Client,
     data_dir: &Path,
@@ -732,7 +784,7 @@ pub(crate) async fn download_recipe_file(
     job: &str,
     cancel: &Arc<StopFlag>,
 ) -> anyhow::Result<u64> {
-    let partial = downloads_dir(data_dir).join(format!("catalog-{}.partial", file.artifact.sha256));
+    let partial = recipe_partial_path(data_dir, &file.artifact.sha256);
     download_file_to_partial(
         FileDownload {
             client,
@@ -837,7 +889,7 @@ async fn download_file_to_partial(
             if checksum_matches {
                 // A previous attempt may have finished writing this file but
                 // been interrupted before the final rename.
-                tokio::fs::rename(&partial, destination)
+                promote_partial(&partial, destination)
                     .await
                     .context("promote completed partial download")?;
                 emit_file_download_progress(progress, snapshot, existing, Some(expected), job);
@@ -991,6 +1043,7 @@ async fn download_file_to_partial(
         emit_file_download_progress(progress, snapshot, written, total.or(Some(written)), job);
         file.flush().await?;
         drop(file);
+        ensure_partial_is_ours(&partial, filename, written).await?;
         (written, total)
     };
 
@@ -1026,10 +1079,54 @@ async fn download_file_to_partial(
         }
     }
 
-    tokio::fs::rename(&partial, destination)
+    promote_partial(&partial, destination)
         .await
         .context("promote partial download")?;
     Ok(written)
+}
+
+/// Move a finished partial into place.
+///
+/// Partials live in the data directory, but a destination can be on another
+/// filesystem (a projector beside a model in an extra library folder), where
+/// `rename` fails with EXDEV every time and a retry only reaches the same
+/// rename again. Across devices the bytes are copied to a temporary file in the
+/// destination directory and renamed there, so a reader never sees half a file.
+pub(crate) async fn promote_partial(from: &Path, to: &Path) -> std::io::Result<()> {
+    match tokio::fs::rename(from, to).await {
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {}
+        other => return other,
+    }
+    let (Some(directory), Some(name)) = (to.parent(), to.file_name()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "download destination has no parent directory",
+        ));
+    };
+    let mut staging_name = std::ffi::OsString::from(".");
+    staging_name.push(name);
+    staging_name.push(".brazier-promote");
+    let staging = directory.join(staging_name);
+    let copied = async {
+        tokio::fs::copy(from, &staging).await?;
+        OpenOptions::new()
+            .write(true)
+            .open(&staging)
+            .await?
+            .sync_all()
+            .await?;
+        tokio::fs::rename(&staging, to).await
+    }
+    .await;
+    if let Err(error) = copied {
+        let _ = tokio::fs::remove_file(&staging).await;
+        return Err(error);
+    }
+    if let Err(error) = tokio::fs::remove_file(from).await {
+        // The file is installed; a stale partial only costs disk space.
+        tracing::warn!(%error, partial = %from.display(), "could not remove promoted partial");
+    }
+    Ok(())
 }
 
 fn note_job_message(job: Option<(&Database, &str)>, message: &str) {
@@ -1083,6 +1180,24 @@ pub async fn download_external_file(
     .await
 }
 
+/// Mark a snapshot directory unfinished before its first file lands.
+///
+/// Files are promoted into the model directory as each one completes, so
+/// without the marker a half-downloaded snapshot is listed as installed. A
+/// directory that already holds a complete model is left unmarked: it stays
+/// usable while it is refreshed, and a cancel must not delete it.
+pub(crate) async fn begin_mlx_snapshot(root: &Path) -> anyhow::Result<()> {
+    if models_store::directory_is_mlx_model(root) {
+        return Ok(());
+    }
+    tokio::fs::create_dir_all(root)
+        .await
+        .context("create model directory")?;
+    tokio::fs::write(root.join(models_store::INCOMPLETE_SNAPSHOT_MARKER), b"")
+        .await
+        .context("mark model directory incomplete")
+}
+
 /// Download the files required for a local MLX model snapshot.
 pub async fn download_mlx_snapshot_with_progress(
     client: &reqwest::Client,
@@ -1123,6 +1238,8 @@ pub async fn download_mlx_snapshot_with_progress(
     if let Some((db, job_id)) = &job {
         db.start_download_job(job_id).await?;
     }
+    let root = models_store::mlx_download_root(data_dir, &request.repo_id)?;
+    begin_mlx_snapshot(&root).await?;
     let overall_total = files.iter().try_fold(0_u64, |total, file| {
         file.size.and_then(|size| total.checked_add(size))
     });
@@ -1162,7 +1279,12 @@ pub async fn download_mlx_snapshot_with_progress(
         .await?;
         total_bytes += bytes;
     }
-    let root = models_store::mlx_download_root(data_dir, &request.repo_id)?;
+    match tokio::fs::remove_file(root.join(models_store::INCOMPLETE_SNAPSHOT_MARKER)).await {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error).context("mark model directory complete");
+        }
+        _ => {}
+    }
     let detected = models_store::detect_mlx_kind(&root);
     let notice = if detected != requested {
         Some(format!(
@@ -1798,6 +1920,83 @@ mod tests {
         format!("http://{address}/file")
     }
 
+    /// When the Hub has no checksum only the byte counter was checked, so a
+    /// partial that another transfer also wrote to was promoted as is.
+    #[tokio::test]
+    async fn a_partial_another_writer_touched_is_not_promoted() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempdir().unwrap();
+        let destination = dir.path().join("model").join("weights.safetensors");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0_u8; 4096];
+            let _ = socket.read(&mut buffer).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\nfirst",
+                )
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+            let _ = resume_rx.await;
+            let _ = socket.write_all(b"end").await;
+            let _ = socket.shutdown().await;
+        });
+        let client = reqwest::Client::new();
+        let partial = partial_path(dir.path(), "acme/demo", "weights.safetensors");
+        let download = {
+            let partial = partial.clone();
+            async move {
+                let mut progress: ProgressCallback = Box::new(|_| {});
+                download_file_to_with_opts(
+                    FileDownload {
+                        client: &client,
+                        data_dir: dir.path(),
+                        repo_id: "acme/demo",
+                        revision: "main",
+                        filename: "weights.safetensors",
+                        source_url: Some(&url),
+                        destination: &destination,
+                        job: None,
+                        cancel: None,
+                        expected_size: None,
+                        expected_sha256: None,
+                        snapshot: None,
+                    },
+                    &mut progress,
+                )
+                .await
+                .map(|written| (written, destination.is_file(), partial.exists(), dir))
+            }
+        };
+        let interfere = async {
+            while std::fs::metadata(&partial)
+                .map(|meta| meta.len())
+                .unwrap_or(0)
+                < 5
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let mut other = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&partial)
+                .unwrap();
+            std::io::Write::write_all(&mut other, b"another writer's bytes").unwrap();
+            resume_tx.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(download, interfere);
+        let error =
+            result.expect_err("a partial with bytes this transfer did not write was promoted");
+        assert!(
+            format!("{error:#}").contains("changed on disk"),
+            "{error:#}"
+        );
+        assert!(!partial.exists(), "the corrupt partial was kept");
+    }
+
     #[tokio::test]
     async fn an_empty_snapshot_file_installs_instead_of_failing_forever() {
         let dir = tempdir().unwrap();
@@ -1966,6 +2165,39 @@ mod tests {
             error.to_string().contains("no longer queued or running"),
             "{error:#}"
         );
+    }
+
+    /// Partials live in the data directory, but a projector lands beside its
+    /// model, which may be in a library folder on another disk.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_partial_is_promoted_onto_another_filesystem() {
+        use std::os::unix::fs::MetadataExt;
+        let source = tempdir().unwrap();
+        let Ok(target) = tempfile::tempdir_in("/dev/shm") else {
+            eprintln!("skipped: /dev/shm is not available");
+            return;
+        };
+        let source_dev = std::fs::metadata(source.path()).unwrap().dev();
+        if source_dev == std::fs::metadata(target.path()).unwrap().dev() {
+            eprintln!("skipped: /dev/shm is on the same filesystem as the temp dir");
+            return;
+        }
+        let partial = source.path().join("mmproj.gguf.partial");
+        let destination = target.path().join("mmproj-f16.gguf");
+        std::fs::write(&partial, b"projector-bytes").unwrap();
+
+        promote_partial(&partial, &destination).await.unwrap();
+
+        assert_eq!(std::fs::read(&destination).unwrap(), b"projector-bytes");
+        assert!(!partial.exists(), "the source partial was left behind");
+        let leftovers: Vec<_> = std::fs::read_dir(target.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| name != "mmproj-f16.gguf")
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[tokio::test]

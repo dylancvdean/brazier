@@ -1323,9 +1323,17 @@ pub fn list_gguf_models(data_dir: &Path) -> anyhow::Result<Vec<ModelDescriptor>>
     Ok(models)
 }
 
+/// Present in a snapshot directory while its download is unfinished.
+pub const INCOMPLETE_SNAPSHOT_MARKER: &str = ".brazier-incomplete";
+
 pub fn directory_is_mlx_model(dir: &Path) -> bool {
-    if !dir.join("config.json").is_file() {
+    if !dir.join("config.json").is_file() || dir.join(INCOMPLETE_SNAPSHOT_MARKER).exists() {
         return false;
+    }
+    // Snapshot files land in the model directory one at a time, so a sharded
+    // model is whole only when every shard its index names is present.
+    if let Some(shards) = indexed_safetensors_shards(dir) {
+        return shards.iter().all(|shard| dir.join(shard).is_file());
     }
     std::fs::read_dir(dir)
         .ok()
@@ -1338,6 +1346,21 @@ pub fn directory_is_mlx_model(dir: &Path) -> bool {
                 || name.ends_with(".npz")
                 || name == "model.safetensors.index.json"
         })
+}
+
+/// Shard files named by `model.safetensors.index.json`, when it exists and parses.
+fn indexed_safetensors_shards(dir: &Path) -> Option<HashSet<String>> {
+    let text = std::fs::read_to_string(dir.join("model.safetensors.index.json")).ok()?;
+    let index: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let shards: HashSet<String> = index
+        .get("weight_map")?
+        .as_object()?
+        .values()
+        .filter_map(|file| file.as_str())
+        .filter(|file| validate_relative_path(file).is_ok())
+        .map(str::to_owned)
+        .collect();
+    (!shards.is_empty()).then_some(shards)
 }
 
 /// Classify a local MLX snapshot as text (mlx-lm) or vision (mlx-vlm).
@@ -3165,6 +3188,45 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "mlx:acme/text");
         assert_eq!(models[0].engine, "mlx-lm");
+    }
+
+    /// Snapshot files are promoted into the model directory as they land, so
+    /// a half-downloaded sharded model has a config and some shards.
+    #[test]
+    fn a_sharded_mlx_model_is_installed_only_with_every_shard() {
+        let dir = tempdir().unwrap();
+        let model = mlx_root(dir.path()).join("acme/sharded");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
+        std::fs::write(
+            model.join("model.safetensors.index.json"),
+            r#"{"metadata":{},"weight_map":{
+                "a.weight":"model-00001-of-00002.safetensors",
+                "b.weight":"model-00002-of-00002.safetensors",
+                "c.weight":"model-00002-of-00002.safetensors"}}"#,
+        )
+        .unwrap();
+        std::fs::write(model.join("model-00001-of-00002.safetensors"), b"mlx").unwrap();
+        assert!(!directory_is_mlx_model(&model));
+        assert!(list_mlx_models(dir.path()).unwrap().is_empty());
+
+        std::fs::write(model.join("model-00002-of-00002.safetensors"), b"mlx").unwrap();
+        assert!(directory_is_mlx_model(&model));
+    }
+
+    #[test]
+    fn an_mlx_snapshot_still_downloading_is_not_installed() {
+        let dir = tempdir().unwrap();
+        let model = mlx_root(dir.path()).join("acme/single");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
+        std::fs::write(model.join("model.safetensors"), b"mlx").unwrap();
+        std::fs::write(model.join(INCOMPLETE_SNAPSHOT_MARKER), b"").unwrap();
+        assert!(!directory_is_mlx_model(&model));
+        assert!(list_mlx_models(dir.path()).unwrap().is_empty());
+
+        std::fs::remove_file(model.join(INCOMPLETE_SNAPSHOT_MARKER)).unwrap();
+        assert!(directory_is_mlx_model(&model));
     }
 
     #[test]

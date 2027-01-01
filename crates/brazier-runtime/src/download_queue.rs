@@ -195,6 +195,61 @@ impl DownloadQueue {
     }
 }
 
+/// Remove the partial files of a job that will not be resumed.
+///
+/// The downloaders delete their partial when a cancel reaches them between
+/// chunks. A job cancelled while paused or still in line has no worker, and one
+/// cancelled during a retry backoff, before its first byte, or between snapshot
+/// files stops outside that loop, so without this its partial stays in the
+/// downloads folder for good.
+pub async fn discard_partials(data_dir: &Path, work: &QueuedWork) {
+    match work {
+        QueuedWork::Gguf(request) => {
+            let partial = download::partial_path(data_dir, &request.repo_id, &request.filename);
+            let _ = tokio::fs::remove_file(partial).await;
+        }
+        QueuedWork::Mlx(request) => {
+            download::discard_snapshot_partials(data_dir, &request.repo_id).await;
+            // Only a directory this download started carries the marker; one
+            // that held a complete model before stays.
+            if let Ok(root) = models_store::mlx_download_root(data_dir, &request.repo_id)
+                && root
+                    .join(models_store::INCOMPLETE_SNAPSHOT_MARKER)
+                    .is_file()
+            {
+                let _ = tokio::fs::remove_dir_all(root).await;
+            }
+        }
+        QueuedWork::Voice(request) | QueuedWork::StreamingAsr(request) => {
+            download::discard_snapshot_partials(data_dir, &request.repo_id).await;
+        }
+        QueuedWork::SdcppBundle(bundle) => {
+            for component in &bundle.components {
+                let partial = download::partial_path(data_dir, &component.repo_id, &component.path);
+                let _ = tokio::fs::remove_file(partial).await;
+            }
+        }
+        QueuedWork::RecipeModel(bundle) => {
+            for file in &bundle.files {
+                let partial = download::recipe_partial_path(data_dir, &file.artifact.sha256);
+                let _ = tokio::fs::remove_file(partial).await;
+            }
+        }
+        QueuedWork::Wikipedia(request) => {
+            let partial = download::partial_path(data_dir, "kiwix-wikipedia", &request.filename);
+            let _ = tokio::fs::remove_file(partial).await;
+        }
+        QueuedWork::Knowledge(request) => {
+            let source = match request {
+                crate::knowledge::InstallRequest::Kiwix(_) => "kiwix",
+                crate::knowledge::InstallRequest::Pack(_) => "knowledge-packs",
+            };
+            let partial = download::partial_path(data_dir, source, &request.filename());
+            let _ = tokio::fs::remove_file(partial).await;
+        }
+    }
+}
+
 /// Automatic resume attempts after a dropped connection, before the job is
 /// marked failed. Each attempt continues from the partial file.
 const TRANSIENT_RETRIES: u32 = 3;
@@ -309,6 +364,9 @@ async fn run_one(
             }
             Some(StopReason::Cancel) => {
                 let _ = db.cancel_download_job(&work.job_id).await;
+                // Before unregistering, so a resumed worker cannot start
+                // writing the partial this deletes.
+                discard_partials(data_dir, &work.work).await;
             }
             None => {
                 let _ = db.fail_download_job(&work.job_id, &error.to_string()).await;
@@ -583,6 +641,141 @@ mod tests {
         assert!(!active.is_running(&job.id), "a resume is not refused");
         let status = db.get_download_job_public(&job.id).await.unwrap().status;
         assert_eq!(status, "paused");
+    }
+
+    /// A cancel that reaches the worker before a byte arrives (or while it
+    /// waits to retry) stops it outside the chunk loop that deletes partials.
+    #[tokio::test]
+    async fn a_cancel_outside_the_transfer_discards_the_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("brazier.sqlite"))
+            .await
+            .unwrap();
+        let job = db
+            .create_download_job("acme/demo", "model.gguf", "main")
+            .await
+            .unwrap();
+        let partial = download::partial_path(dir.path(), "acme/demo", "model.gguf");
+        std::fs::create_dir_all(partial.parent().unwrap()).unwrap();
+        std::fs::write(&partial, b"resumable bytes").unwrap();
+
+        // A proxy that accepts and never answers holds the request open
+        // until the stop arrives, without touching the network.
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let _held = tokio::spawn(async move {
+            let mut sockets = Vec::new();
+            while let Ok((socket, _)) = proxy.accept().await {
+                sockets.push(socket);
+            }
+        });
+        let http = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(&proxy_url).unwrap())
+            .build()
+            .unwrap();
+        let active = Arc::new(ActiveDownloads::new());
+        let worker = {
+            let active = Arc::clone(&active);
+            let db = db.clone();
+            let data_dir = dir.path().to_path_buf();
+            let job_id = job.id.clone();
+            tokio::spawn(async move {
+                run_one(
+                    &http,
+                    &data_dir,
+                    &db,
+                    &active,
+                    QueuedDownload {
+                        job_id,
+                        work: QueuedWork::Gguf(DownloadRequest {
+                            repo_id: "acme/demo".into(),
+                            filename: "model.gguf".into(),
+                            revision: "main".into(),
+                            engine: "llama.cpp".into(),
+                            download_group: None,
+                            beside_model_id: None,
+                        }),
+                    },
+                )
+                .await
+            })
+        };
+        while !active.is_running(&job.id) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        db.cancel_download_job(&job.id).await.unwrap();
+        assert!(active.cancel(&job.id));
+        assert!(!worker.await.unwrap());
+
+        let status = db.get_download_job_public(&job.id).await.unwrap().status;
+        assert_eq!(status, "cancelled");
+        assert!(
+            !partial.exists(),
+            "the cancelled job's partial was left behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn discarding_a_snapshot_keeps_other_downloads_partials() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard = download::partial_path(dir.path(), "acme/mlx", "model-00001.safetensors");
+        let nested = download::partial_path(dir.path(), "acme/mlx", "sub/tokenizer.json");
+        let gguf = download::partial_path(dir.path(), "acme/mlx", "model.gguf");
+        let other = download::partial_path(dir.path(), "acme/other", "config.json");
+        std::fs::create_dir_all(shard.parent().unwrap()).unwrap();
+        for path in [&shard, &nested, &gguf, &other] {
+            std::fs::write(path, b"bytes").unwrap();
+        }
+
+        discard_partials(
+            dir.path(),
+            &QueuedWork::Mlx(MlxDownloadRequest {
+                repo_id: "acme/mlx".into(),
+                engine: "mlx-lm".into(),
+                revision: "main".into(),
+            }),
+        )
+        .await;
+
+        assert!(!shard.exists());
+        assert!(!nested.exists());
+        assert!(
+            gguf.exists(),
+            "a single-file download of the repo may be paused"
+        );
+        assert!(other.exists());
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_mlx_snapshot_removes_only_the_directory_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = |repo_id: &str| {
+            QueuedWork::Mlx(MlxDownloadRequest {
+                repo_id: repo_id.into(),
+                engine: "mlx-lm".into(),
+                revision: "main".into(),
+            })
+        };
+        let started = models_store::mlx_download_root(dir.path(), "acme/new").unwrap();
+        download::begin_mlx_snapshot(&started).await.unwrap();
+        std::fs::write(started.join("config.json"), b"{}").unwrap();
+        let installed = models_store::mlx_download_root(dir.path(), "acme/installed").unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(installed.join("config.json"), b"{}").unwrap();
+        std::fs::write(installed.join("model.safetensors"), b"mlx").unwrap();
+        download::begin_mlx_snapshot(&installed).await.unwrap();
+
+        discard_partials(dir.path(), &work("acme/new")).await;
+        discard_partials(dir.path(), &work("acme/installed")).await;
+
+        assert!(
+            !started.exists(),
+            "the half-filled snapshot was left behind"
+        );
+        assert!(
+            models_store::directory_is_mlx_model(&installed),
+            "an update over an installed model must not delete it"
+        );
     }
 
     #[test]

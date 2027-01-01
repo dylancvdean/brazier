@@ -91,6 +91,7 @@ async fn track_resumable_download(
 
 async fn finalize_direct_download(
     db: &crate::db::Database,
+    data_dir: &std::path::Path,
     active_downloads: &crate::active_downloads::ActiveDownloads,
     job_id: &str,
     cancel: &std::sync::Arc<crate::active_downloads::StopFlag>,
@@ -104,6 +105,7 @@ async fn finalize_direct_download(
             }
             Some(crate::active_downloads::StopReason::Cancel) => {
                 let _ = db.cancel_download_job(job_id).await;
+                discard_job_partials(db, data_dir, job_id).await;
             }
             None => {
                 let _ = db.fail_download_job(job_id, &error.to_string()).await;
@@ -11074,12 +11076,7 @@ async fn download_model(
         // Keep the original request on the job row even for the older
         // synchronous endpoint. The download tray can pause these jobs, and
         // resume needs the engine as well as the repository and filename.
-        let tracked = match track_resumable_download(
-            &state,
-            &crate::download_queue::QueuedWork::Gguf(request.clone()),
-        )
-        .await
-        {
+        let tracked = match track_gguf_download(&state, &request).await {
             Ok(tracked) => tracked,
             Err(error) => return error.into_response(),
         };
@@ -11095,6 +11092,7 @@ async fn download_model(
         .await;
         finalize_direct_download(
             &state.db,
+            &state.data_dir,
             &state.active_downloads,
             &job_id,
             &cancel,
@@ -11116,12 +11114,7 @@ async fn download_model(
     let db = state.db.clone();
     let active_downloads = state.active_downloads.clone();
     let cache_state = state.clone();
-    let tracked = match track_resumable_download(
-        &state,
-        &crate::download_queue::QueuedWork::Gguf(request.clone()),
-    )
-    .await
-    {
+    let tracked = match track_gguf_download(&state, &request).await {
         Ok(tracked) => tracked,
         Err(error) => return error.into_response(),
     };
@@ -11141,6 +11134,7 @@ async fn download_model(
         .await;
         finalize_direct_download(
             &db,
+            &data_dir,
             &active_downloads,
             &job_id,
             &cancel,
@@ -11220,6 +11214,7 @@ async fn download_mlx_model(
         .await;
         finalize_direct_download(
             &db,
+            &data_dir,
             &active_downloads,
             &job_id,
             &cancel,
@@ -11259,10 +11254,36 @@ async fn cancel_model_download(
         .await
         .map_err(ApiError::bad_request)?;
     let signalled = state.active_downloads.cancel(&request.job_id);
+    if !signalled {
+        // A paused or still-queued job has no worker to delete its partial.
+        discard_job_partials(&state.db, &state.data_dir, &request.job_id).await;
+    }
     Ok(Json(json!({
         "cancelled": request.job_id,
         "queued_only": !signalled
     })))
+}
+
+async fn discard_job_partials(db: &crate::db::Database, data_dir: &std::path::Path, job_id: &str) {
+    let Ok(job) = db.get_download_job_public(job_id).await else {
+        return;
+    };
+    let work = match job.payload.as_deref().map(serde_json::from_str) {
+        Some(Ok(work)) => work,
+        // Rows from before the queue stored their request were single GGUF files.
+        None if job.kind == "gguf" => {
+            crate::download_queue::QueuedWork::Gguf(download::DownloadRequest {
+                repo_id: job.repo_id,
+                filename: job.filename,
+                revision: job.revision,
+                engine: "llama.cpp".to_owned(),
+                beside_model_id: None,
+                download_group: None,
+            })
+        }
+        _ => return,
+    };
+    crate::download_queue::discard_partials(data_dir, &work).await;
 }
 
 /// Add work to the download queue.
@@ -11604,8 +11625,72 @@ async fn queue_model_download(
         )
         .map_err(ApiError::bad_request)?;
     }
+    let _creating = GGUF_JOB_LOCK.lock().await;
+    if let Some(job) = active_gguf_job(&state, &request, true).await? {
+        let placed_beside = match job.payload.as_deref().map(serde_json::from_str) {
+            Some(Ok(crate::download_queue::QueuedWork::Gguf(existing))) => existing.beside_model_id,
+            _ => None,
+        };
+        let same_placement = placed_beside == request.beside_model_id;
+        if !same_placement {
+            return Err(ApiError::conflict(
+                "that file is already downloading for another model; try again when it finishes",
+            ));
+        }
+        return Ok((
+            StatusCode::OK,
+            Json(json!({ "job_id": job.id, "status": job.status })),
+        ));
+    }
     let body = enqueue_work(&state, crate::download_queue::QueuedWork::Gguf(request)).await?;
     Ok((StatusCode::ACCEPTED, body))
+}
+
+/// Held while checking for an active download of a GGUF file and creating its
+/// job, so two quick requests cannot both find none and both start.
+static GGUF_JOB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A queued, running or (with `include_paused`) paused job for the same file.
+/// Every download of a file writes the same partial, so a second transfer
+/// would interleave its bytes with the first.
+async fn active_gguf_job(
+    state: &AppState,
+    request: &download::DownloadRequest,
+    include_paused: bool,
+) -> ApiResult<Option<crate::db::DownloadJob>> {
+    let jobs = state
+        .db
+        .list_download_jobs(500)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(jobs.into_iter().find(|job| {
+        job.kind == "gguf"
+            && job.repo_id == request.repo_id
+            && job.filename == request.filename
+            && job.revision == request.revision
+            && match job.status.as_str() {
+                "pending" | "downloading" => true,
+                "paused" => include_paused,
+                _ => false,
+            }
+    }))
+}
+
+async fn track_gguf_download(
+    state: &AppState,
+    request: &download::DownloadRequest,
+) -> ApiResult<(String, std::sync::Arc<crate::active_downloads::StopFlag>)> {
+    let _creating = GGUF_JOB_LOCK.lock().await;
+    if active_gguf_job(state, request, false).await?.is_some() {
+        return Err(ApiError::conflict(
+            "that file is already downloading; follow it in the downloads list",
+        ));
+    }
+    track_resumable_download(
+        state,
+        &crate::download_queue::QueuedWork::Gguf(request.clone()),
+    )
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -12425,6 +12510,7 @@ async fn download_streaming_asr_model(
         .await;
         finalize_direct_download(
             &db,
+            &data_dir,
             &active_downloads,
             &job_id,
             &cancel,
@@ -12763,6 +12849,7 @@ async fn install_sdcpp_bundle(
         .await;
         finalize_direct_download(
             &db,
+            &data_dir,
             &active_downloads,
             &job_id,
             &cancel,
@@ -19877,6 +19964,118 @@ mod tests {
                 json_request(&app, "POST", route, json!({ "job_id": "does-not-exist" })).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{route}");
         }
+
+        // A paused job has no worker to clean up after it, so cancelling it
+        // must discard the partial file itself.
+        let work = crate::download_queue::QueuedWork::Gguf(download::DownloadRequest {
+            repo_id: "acme/models".into(),
+            filename: "paused.gguf".into(),
+            revision: "main".into(),
+            engine: "llama.cpp".into(),
+            beside_model_id: None,
+            download_group: None,
+        });
+        let payload = serde_json::to_string(&work).unwrap();
+        let paused = state
+            .db
+            .create_queued_download_job(crate::db::QueuedDownloadJobInput {
+                repo_id: &work.repo_id(),
+                filename: &work.filename(),
+                revision: &work.revision(),
+                kind: work.kind(),
+                payload: Some(&payload),
+                label: Some(&work.label()),
+                status: "pending",
+            })
+            .await
+            .unwrap();
+        let partial = download::partial_path(&state.data_dir, "acme/models", "paused.gguf");
+        std::fs::create_dir_all(partial.parent().unwrap()).unwrap();
+        std::fs::write(&partial, b"half a model").unwrap();
+        for route in [
+            "/api/v1/models/download/pause",
+            "/api/v1/models/download/cancel",
+        ] {
+            let (status, body) =
+                json_request(&app, "POST", route, json!({ "job_id": &paused.id })).await;
+            assert_eq!(status, StatusCode::OK, "{route}: {body}");
+        }
+        assert!(
+            !partial.exists(),
+            "the cancelled job's partial was left behind"
+        );
+    }
+
+    /// A client whose every request waits on a loopback proxy that never
+    /// answers, so a queued transfer stays in flight without any network.
+    async fn silent_http_client() -> reqwest::Client {
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = proxy.accept().await {
+                held.push(socket);
+            }
+        });
+        reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(&proxy_url).unwrap())
+            .build()
+            .unwrap()
+    }
+
+    /// Two downloads of one file write the same partial, and a file assembled
+    /// by both can be promoted when no checksum is available.
+    #[tokio::test]
+    async fn queueing_the_same_file_twice_reuses_the_active_job() {
+        let dir = tempdir().unwrap();
+        let mut state = test_state(dir.path()).await;
+        state.http = silent_http_client().await;
+        state.download_queue = DownloadQueue::spawn(
+            state.http.clone(),
+            dir.path().to_path_buf(),
+            state.db.clone(),
+            Arc::clone(&state.active_downloads),
+            Arc::clone(&state.runtime),
+        );
+        let app = router(state.clone());
+        let body = json!({ "repo_id": "acme/models", "filename": "model-q4.gguf" });
+
+        let (status, first) =
+            json_request(&app, "POST", "/api/v1/models/download/queue", body.clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+        let (status, second) =
+            json_request(&app, "POST", "/api/v1/models/download/queue", body.clone()).await;
+        assert!(status.is_success(), "{second}");
+        assert_eq!(first["job_id"], second["job_id"]);
+        let active = state
+            .db
+            .list_download_jobs(50)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|job| matches!(job.status.as_str(), "pending" | "downloading" | "paused"))
+            .count();
+        assert_eq!(active, 1);
+
+        // Another revision is another file.
+        let (status, other) = json_request(
+            &app,
+            "POST",
+            "/api/v1/models/download/queue",
+            json!({ "repo_id": "acme/models", "filename": "model-q4.gguf", "revision": "v2" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{other}");
+        assert_ne!(first["job_id"], other["job_id"]);
+
+        // The direct endpoint would write the queued job's partial too.
+        let direct = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            json_request(&app, "POST", "/api/v1/models/download", body),
+        )
+        .await
+        .expect("a direct download of a queued file must not start");
+        assert_eq!(direct.0, StatusCode::CONFLICT, "{}", direct.1);
     }
 
     #[tokio::test]

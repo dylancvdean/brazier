@@ -50,6 +50,10 @@ fn flash_attention_was_disabled(log: &str) -> bool {
 const STARTUP_STDERR_LIMIT: usize = 4_000;
 const STARTUP_TELEMETRY_LIMIT: usize = 256 * 1024;
 
+/// How long a stopping llama-server with a disk prompt cache may spend saving
+/// its slots after SIGTERM before it is killed.
+pub(crate) const PROMPT_CACHE_SAVE_GRACE: Duration = Duration::from_secs(15);
+
 /// Allocations llama.cpp reports while loading a model.
 ///
 /// Backends use slightly different prefixes (CUDA0, Vulkan0, Metal, CPU,
@@ -2788,41 +2792,22 @@ impl LlamaServer {
         // builds are chatty while enumerating devices and loading shaders.
         // Drain stderr while polling so the child cannot deadlock on a full
         // pipe; retain only a bounded tail for a useful startup error.
-        let mut stderr_pipe = child.stderr.take().context("capture llama-server stderr")?;
-        let stderr_output = Arc::new(StdMutex::new(Vec::new()));
-        let stderr_capture = Arc::clone(&stderr_output);
-        let stderr_task = tokio::spawn(async move {
-            use tokio::io::AsyncReadExt;
-
-            let mut chunk = [0_u8; 8_192];
-            loop {
-                let read = stderr_pipe.read(&mut chunk).await?;
-                if read == 0 {
-                    break;
-                }
-                let mut output = stderr_capture
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                output.extend_from_slice(&chunk[..read]);
-                if output.len() > STARTUP_TELEMETRY_LIMIT {
-                    let first = output.len() - STARTUP_TELEMETRY_LIMIT;
-                    output.drain(..first);
-                }
-            }
-            Ok::<_, std::io::Error>(())
-        });
+        let stderr_pipe = child.stderr.take().context("capture llama-server stderr")?;
+        let (stderr_output, stderr_task, stderr_bytes) = spawn_counted_stderr_drain(stderr_pipe);
 
         let base_url = format!("http://127.0.0.1:{port}");
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()?;
         let health_url = format!("{base_url}/health");
-        let startup_secs = if plan.placement.ssd_bytes.is_some_and(|bytes| bytes > 0) {
-            300
-        } else {
-            60
-        };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(startup_secs);
+        // A large model on a slow disk can take many minutes to load. While it
+        // does, /health answers 503 and the load log keeps growing; only a
+        // server that shows neither is given up on early.
+        let model_bytes = std::fs::metadata(model_path).map_or(0, |meta| meta.len());
+        let mut startup = crate::server_startup::StartupWatch::new(
+            std::time::Instant::now(),
+            crate::server_startup::llama_startup_cap(model_bytes),
+        );
         loop {
             if let Some(status) = child.try_wait().context("poll llama-server")? {
                 let _ = stderr_task.await;
@@ -2840,10 +2825,20 @@ impl LlamaServer {
                     &stderr
                 ));
             }
-            match client.get(&health_url).send().await {
+            let health = client.get(&health_url).send().await;
+            match health {
                 Ok(response) if response.status().is_success() => break,
                 _ => {
-                    if tokio::time::Instant::now() > deadline {
+                    let now = std::time::Instant::now();
+                    startup.observe(
+                        now,
+                        health
+                            .as_ref()
+                            .ok()
+                            .map(|response| response.status().as_u16()),
+                        stderr_bytes.load(std::sync::atomic::Ordering::Relaxed),
+                    );
+                    if startup.expired(now) {
                         let _ = child.start_kill();
                         let status = child.wait().await.ok();
                         let _ = stderr_task.await;
@@ -3001,7 +2996,7 @@ impl LlamaServer {
                 // SAFETY: this is the unreaped child owned by this handle.
                 if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == 0
                     && let Ok(status) =
-                        tokio::time::timeout(Duration::from_secs(15), self.child.wait()).await
+                        tokio::time::timeout(PROMPT_CACHE_SAVE_GRACE, self.child.wait()).await
                 {
                     status?;
                     return Ok(());
@@ -3314,11 +3309,29 @@ type StderrDrain = (
     tokio::task::JoinHandle<std::io::Result<()>>,
 );
 
+type CountedStderrDrain = (
+    Arc<StdMutex<Vec<u8>>>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+    Arc<std::sync::atomic::AtomicU64>,
+);
+
 /// Continuously drain a child server's stderr pipe so it can never deadlock
 /// on a full OS pipe buffer, while retaining a bounded tail for startup errors.
-pub(crate) fn spawn_stderr_drain(mut stderr_pipe: tokio::process::ChildStderr) -> StderrDrain {
+pub(crate) fn spawn_stderr_drain(stderr_pipe: tokio::process::ChildStderr) -> StderrDrain {
+    let (output, task, _) = spawn_counted_stderr_drain(stderr_pipe);
+    (output, task)
+}
+
+/// [`spawn_stderr_drain`], also counting every byte read. The retained tail
+/// stops growing at its limit, so its length cannot show that a starting
+/// server is still writing.
+pub(crate) fn spawn_counted_stderr_drain(
+    mut stderr_pipe: tokio::process::ChildStderr,
+) -> CountedStderrDrain {
     let stderr_output = Arc::new(StdMutex::new(Vec::new()));
     let stderr_capture = Arc::clone(&stderr_output);
+    let bytes_read = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let bytes_counter = Arc::clone(&bytes_read);
     let task = tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
 
@@ -3336,10 +3349,11 @@ pub(crate) fn spawn_stderr_drain(mut stderr_pipe: tokio::process::ChildStderr) -
                 let first = output.len() - STARTUP_TELEMETRY_LIMIT;
                 output.drain(..first);
             }
+            bytes_counter.fetch_add(read as u64, std::sync::atomic::Ordering::Relaxed);
         }
         Ok::<_, std::io::Error>(())
     });
-    (stderr_output, task)
+    (stderr_output, task, bytes_read)
 }
 
 /// Find the earliest SSE frame boundary (`\n\n` or `\r\n\r\n`) in raw bytes.
