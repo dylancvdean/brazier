@@ -1457,25 +1457,37 @@ impl Database {
             // Digests used to be indexed in whatever case a message wrote them,
             // while ownership and release checks use lowercase, so a blob a
             // saved message named in capitals could be released and deleted.
-            // Fold each to its lowercase row; a row already there wins.
+            // Fold each to its lowercase row; a row already there wins. The
+            // keys of both sides change, so the foreign key is checked once,
+            // at commit.
             let mut tx = self.pool.begin().await?;
-            for sql in [
-                "INSERT OR IGNORE INTO attachments(sha256, mime_type, size_bytes, original_name, created_at)
-                 SELECT lower(sha256), mime_type, size_bytes, original_name, created_at
-                 FROM attachments WHERE sha256 <> lower(sha256)",
-                "INSERT OR IGNORE INTO message_attachments(message_id, sha256)
-                 SELECT message_id, lower(sha256) FROM message_attachments
-                 WHERE sha256 <> lower(sha256)",
-                "DELETE FROM message_attachments WHERE sha256 <> lower(sha256)",
-                "INSERT OR IGNORE INTO attachment_owners(user_id, sha256, created_at)
-                 SELECT user_id, lower(sha256), created_at FROM attachment_owners
-                 WHERE sha256 <> lower(sha256)",
-                "DELETE FROM attachment_owners WHERE sha256 <> lower(sha256)",
-                "DELETE FROM attachments WHERE sha256 <> lower(sha256)",
-                "INSERT OR IGNORE INTO schema_migrations(version) VALUES (28)",
-            ] {
-                sqlx::query(sql).execute(&mut *tx).await?;
+            sqlx::query("PRAGMA defer_foreign_keys = ON")
+                .execute(&mut *tx)
+                .await?;
+            for table in ["attachments", "message_attachments", "attachment_owners"] {
+                let exists: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+                )
+                .bind(table)
+                .fetch_one(&mut *tx)
+                .await?;
+                if exists == 0 {
+                    continue;
+                }
+                sqlx::query(&format!(
+                    "UPDATE OR IGNORE {table} SET sha256 = lower(sha256) WHERE sha256 <> lower(sha256)"
+                ))
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(&format!(
+                    "DELETE FROM {table} WHERE sha256 <> lower(sha256)"
+                ))
+                .execute(&mut *tx)
+                .await?;
             }
+            sqlx::query("INSERT OR IGNORE INTO schema_migrations(version) VALUES (28)")
+                .execute(&mut *tx)
+                .await?;
             tx.commit().await?;
         }
 
