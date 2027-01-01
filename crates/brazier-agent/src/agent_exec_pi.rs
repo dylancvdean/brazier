@@ -1069,9 +1069,12 @@ pub(super) async fn bash(
         bash_program(),
     )
     .await?;
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("cannot start `{command_line}`"))?;
+    let mut running = RunningCommand::new(
+        command
+            .spawn()
+            .with_context(|| format!("cannot start `{command_line}`"))?,
+    );
+    let child = &mut running.child;
     drop(child.stdin.take());
     let stdout = child
         .stdout
@@ -1095,6 +1098,8 @@ pub(super) async fn bash(
         output.cloned(),
         stream,
     ));
+    running.readers = vec![stdout_task.abort_handle(), stderr_task.abort_handle()];
+    let child = &mut running.child;
     let snapshot = || {
         collected
             .lock()
@@ -1122,7 +1127,7 @@ pub(super) async fn bash(
     let status = match tokio::time::timeout_at(deadline, child.wait()).await {
         Ok(result) => result?,
         Err(_) => {
-            kill_process_tree(&mut child);
+            kill_process_tree(child);
             let _ = child.wait().await;
             let _ = stdout_task.await;
             let _ = stderr_task.await;

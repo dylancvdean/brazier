@@ -2629,9 +2629,12 @@ async fn shell_run(
         .unwrap_or(DEFAULT_SHELL_TIMEOUT)
         .min(MAX_SHELL_TIMEOUT);
     let (mut command, _) = build_command(context, plan, workspace, arguments, command_line).await?;
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("cannot start `{command_line}`"))?;
+    let mut running = RunningCommand::new(
+        command
+            .spawn()
+            .with_context(|| format!("cannot start `{command_line}`"))?,
+    );
+    let child = &mut running.child;
     drop(child.stdin.take());
 
     let stdout = child
@@ -2655,6 +2658,8 @@ async fn shell_run(
         Some("[stderr]\n"),
         stream,
     ));
+    running.readers = vec![stdout_task.abort_handle(), stderr_task.abort_handle()];
+    let child = &mut running.child;
     let timed_out = || ToolOutcome {
         output: format!(
             "`{command_line}` was still running after {} ms and was terminated.",
@@ -2669,7 +2674,7 @@ async fn shell_run(
     let status = match tokio::time::timeout_at(deadline, child.wait()).await {
         Ok(result) => result?,
         Err(_) => {
-            kill_process_tree(&mut child);
+            kill_process_tree(child);
             let _ = child.wait().await;
             let _ = stdout_task.await;
             let _ = stderr_task.await;
@@ -2728,6 +2733,34 @@ async fn shell_run(
         changed_paths: Vec::new(),
         images: Vec::new(),
     })
+}
+
+/// A command started by `build_command` while its call runs. A call's future
+/// is dropped when the run is cancelled; this then stops the command's whole
+/// process group, not only the shell `kill_on_drop` reaches, and the tasks
+/// reading its output.
+struct RunningCommand {
+    child: tokio::process::Child,
+    readers: Vec<tokio::task::AbortHandle>,
+}
+
+impl RunningCommand {
+    fn new(child: tokio::process::Child) -> Self {
+        Self {
+            child,
+            readers: Vec::new(),
+        }
+    }
+}
+
+impl Drop for RunningCommand {
+    fn drop(&mut self) {
+        // After a reap this signals nothing, so a recycled group is safe.
+        kill_process_tree(&mut self.child);
+        for reader in &self.readers {
+            reader.abort();
+        }
+    }
 }
 
 /// Kill a command started by `build_command` together with the processes it
@@ -5788,6 +5821,53 @@ startxref
             "call waited {:?} for a leftover process",
             started.elapsed()
         );
+    }
+
+    /// Cancelling a run drops the tool call's future. What the command
+    /// forked must stop with it, not only the shell.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dropping_a_running_command_stops_its_children() {
+        let harness = Harness::new_host(AgentPermissionMode::SkipPermissions).await;
+        let pid_file = harness.workspace.path().join("child.pid");
+        for tool in ["shell_run", "bash"] {
+            let _ = std::fs::remove_file(&pid_file);
+            let call = host_call(
+                &harness,
+                tool,
+                json!({ "command": "sleep 60 & echo $! > child.pid; wait" }),
+            );
+            let pid = tokio::select! {
+                response = call => panic!("{tool} finished: {}", response.output),
+                pid = async {
+                    loop {
+                        if let Ok(text) = std::fs::read_to_string(&pid_file)
+                            && let Ok(value) = text.trim().parse::<i32>()
+                        {
+                            break value;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                } => pid,
+            };
+            let mut alive = true;
+            for _ in 0..20 {
+                alive = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .map(|stat| !stat.contains(") Z "))
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if alive {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            assert!(
+                !alive,
+                "{tool}: the command's child outlived the cancelled call"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
