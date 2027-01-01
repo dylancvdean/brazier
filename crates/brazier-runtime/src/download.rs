@@ -493,6 +493,7 @@ pub async fn download_gguf_with_progress(
                 expected
             );
         }
+        ensure_partial_is_ours(&partial, &request.filename, written).await?;
         written
     };
 
@@ -534,6 +535,29 @@ pub async fn download_gguf_with_progress(
     }
     progress(ProgressEvent::done(serde_json::to_value(&result)?));
     Ok(result)
+}
+
+/// Fail when the partial holds other bytes than this transfer wrote.
+///
+/// Two downloads of one file share its partial. Without a checksum from the
+/// Hub only the byte counter would be checked, and a file both wrote to would
+/// be promoted as a model.
+async fn ensure_partial_is_ours(
+    partial: &Path,
+    filename: &str,
+    written: u64,
+) -> anyhow::Result<()> {
+    let on_disk = tokio::fs::metadata(partial)
+        .await
+        .context("read partial download size")?
+        .len();
+    if on_disk != written {
+        let _ = tokio::fs::remove_file(partial).await;
+        anyhow::bail!(
+            "{filename} changed on disk while it downloaded ({on_disk} bytes on disk, {written} received); another download of the same file may have been running. The partial was removed; retry to download it again."
+        );
+    }
+    Ok(())
 }
 
 /// The Hub's LFS SHA-256 for a single file. `None` when the Hub has no LFS
@@ -1019,6 +1043,7 @@ async fn download_file_to_partial(
         emit_file_download_progress(progress, snapshot, written, total.or(Some(written)), job);
         file.flush().await?;
         drop(file);
+        ensure_partial_is_ours(&partial, filename, written).await?;
         (written, total)
     };
 
@@ -1893,6 +1918,83 @@ mod tests {
             let _ = socket.shutdown().await;
         });
         format!("http://{address}/file")
+    }
+
+    /// When the Hub has no checksum only the byte counter was checked, so a
+    /// partial that another transfer also wrote to was promoted as is.
+    #[tokio::test]
+    async fn a_partial_another_writer_touched_is_not_promoted() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempdir().unwrap();
+        let destination = dir.path().join("model").join("weights.safetensors");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0_u8; 4096];
+            let _ = socket.read(&mut buffer).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\nfirst",
+                )
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+            let _ = resume_rx.await;
+            let _ = socket.write_all(b"end").await;
+            let _ = socket.shutdown().await;
+        });
+        let client = reqwest::Client::new();
+        let partial = partial_path(dir.path(), "acme/demo", "weights.safetensors");
+        let download = {
+            let partial = partial.clone();
+            async move {
+                let mut progress: ProgressCallback = Box::new(|_| {});
+                download_file_to_with_opts(
+                    FileDownload {
+                        client: &client,
+                        data_dir: dir.path(),
+                        repo_id: "acme/demo",
+                        revision: "main",
+                        filename: "weights.safetensors",
+                        source_url: Some(&url),
+                        destination: &destination,
+                        job: None,
+                        cancel: None,
+                        expected_size: None,
+                        expected_sha256: None,
+                        snapshot: None,
+                    },
+                    &mut progress,
+                )
+                .await
+                .map(|written| (written, destination.is_file(), partial.exists(), dir))
+            }
+        };
+        let interfere = async {
+            while std::fs::metadata(&partial)
+                .map(|meta| meta.len())
+                .unwrap_or(0)
+                < 5
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let mut other = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&partial)
+                .unwrap();
+            std::io::Write::write_all(&mut other, b"another writer's bytes").unwrap();
+            resume_tx.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(download, interfere);
+        let error =
+            result.expect_err("a partial with bytes this transfer did not write was promoted");
+        assert!(
+            format!("{error:#}").contains("changed on disk"),
+            "{error:#}"
+        );
+        assert!(!partial.exists(), "the corrupt partial was kept");
     }
 
     #[tokio::test]
