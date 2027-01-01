@@ -987,13 +987,13 @@ async fn chat_message_trace_offers_reasoning_and_tool_copy_controls(cx: &mut Tes
             cx.notify();
         });
         w.render_frame(cx);
-        assert!(w.try_find("copy-reasoning-button-row-1-a1").is_none());
-        w.click("reasoning-toggle-row-1-a1", cx);
+        assert!(w.try_find("copy-reasoning-button-row-1-a1-0").is_none());
+        w.click("reasoning-toggle-row-1-a1-0", cx);
         w.render_frame(cx);
-        assert!(w.try_find("copy-reasoning-button-row-1-a1").is_some());
+        assert!(w.try_find("copy-reasoning-button-row-1-a1-0").is_some());
         w.click(("details", 1usize), cx);
         w.render_frame(cx);
-        w.click("copy-reasoning-button-row-1-a1", cx);
+        w.click("copy-reasoning-button-row-1-a1-0", cx);
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some("secret thought".to_owned())

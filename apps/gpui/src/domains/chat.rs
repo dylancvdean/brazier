@@ -1056,15 +1056,6 @@ impl Desktop {
                 .flex_1()
                 .gap(px(space::XS))
                 .child(header);
-            if !trace.reasoning.is_empty() {
-                content = content.child(self.render_reasoning_card(
-                    &trace.reasoning,
-                    &trace_scope,
-                    trace.reasoning_ms,
-                    false,
-                    cx,
-                ));
-            }
             for (segment_index, segment) in segments.iter().enumerate() {
                 match segment {
                     chat_extras::TurnSegment::Text { text, .. } => {
@@ -1073,7 +1064,15 @@ impl Desktop {
                             text,
                         ));
                     }
-                    chat_extras::TurnSegment::Reasoning { .. } => {}
+                    chat_extras::TurnSegment::Reasoning { text, ms, .. } => {
+                        content = content.child(self.render_reasoning_card(
+                            text,
+                            &format!("{trace_scope}-{segment_index}"),
+                            *ms,
+                            false,
+                            cx,
+                        ));
+                    }
                     chat_extras::TurnSegment::Tool { index } => {
                         if let Some(tool) = trace.tools.get(*index) {
                             if show {
@@ -1172,56 +1171,46 @@ impl Desktop {
                 );
             } else {
                 let mut live_content = column().min_w_0().flex_1().gap(px(space::SM));
-                if !self.reasoning.is_empty() {
-                    live_content = live_content.child(self.render_reasoning_card(
-                        &self.reasoning,
-                        "live",
-                        self.thinking_timer.millis(),
-                        self.thinking_timer.active(),
-                        cx,
-                    ));
-                }
-                if !expanded {
-                    for (index, tool) in self.chat_tools.iter().enumerate() {
-                        for (part_index, part) in tool.media.iter().enumerate() {
-                            if let Some(media) = self.chat_media_part(
-                                part,
-                                &format!("live-tool-{index}"),
-                                part_index,
+                let last_segment = self.live_segments.len().saturating_sub(1);
+                // Reasoning, prose and tool calls in the order they arrived, so
+                // each step's reasoning sits just before the step it led to.
+                for (segment_index, segment) in self.live_segments.iter().enumerate() {
+                    match segment {
+                        crate::LiveSegment::Text(text) => {
+                            live_content = live_content
+                                .child(markdown(format!("live-text-{segment_index}"), text));
+                        }
+                        crate::LiveSegment::Reasoning { text, from_ms, to_ms } => {
+                            let thinking =
+                                segment_index == last_segment && self.thinking_timer.active();
+                            let to = to_ms.or(self.thinking_timer.millis()).unwrap_or(*from_ms);
+                            live_content = live_content.child(self.render_reasoning_card(
+                                text,
+                                &format!("live-{segment_index}"),
+                                Some(to.saturating_sub(*from_ms)),
+                                thinking,
                                 cx,
-                            ) {
-                                live_content = live_content.child(media);
-                            }
+                            ));
                         }
-                    }
-                }
-                if self.live_segments.is_empty() {
-                    if expanded {
-                        for (index, tool) in self.chat_tools.iter().enumerate() {
-                            live_content =
-                                live_content.child(self.render_tool_card(tool, "live", index, cx));
-                        }
-                    }
-                    if !self.reply.is_empty() {
-                        live_content = live_content.child(markdown("reply", &self.reply));
-                    }
-                } else {
-                    for (segment_index, segment) in self.live_segments.iter().enumerate() {
-                        match segment {
-                            crate::LiveSegment::Text(text) => {
-                                live_content = live_content.child(markdown(
-                                    format!("live-text-{segment_index}"),
-                                    text,
-                                ));
-                            }
-                            crate::LiveSegment::Tool(index) if expanded => {
-                                if let Some(tool) = self.chat_tools.get(*index) {
-                                    live_content = live_content.child(self.render_tool_card(
-                                        tool, "live", *index, cx,
-                                    ));
+                        crate::LiveSegment::Tool(index) => {
+                            let Some(tool) = self.chat_tools.get(*index) else {
+                                continue;
+                            };
+                            if expanded {
+                                live_content = live_content
+                                    .child(self.render_tool_card(tool, "live", *index, cx));
+                            } else {
+                                for (part_index, part) in tool.media.iter().enumerate() {
+                                    if let Some(media) = self.chat_media_part(
+                                        part,
+                                        &format!("live-tool-{index}"),
+                                        part_index,
+                                        cx,
+                                    ) {
+                                        live_content = live_content.child(media);
+                                    }
                                 }
                             }
-                            _ => {}
                         }
                     }
                 }

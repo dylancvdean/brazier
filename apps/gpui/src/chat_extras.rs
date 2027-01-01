@@ -20,10 +20,23 @@ pub struct ToolTrace {
 #[derive(Clone)]
 #[allow(dead_code)]
 pub enum TurnSegment {
-    Text { message_id: String, text: String },
-    Reasoning { message_id: String },
-    Tool { index: usize },
-    Media { message_id: String, part: Value },
+    Text {
+        message_id: String,
+        text: String,
+    },
+    /// What this model call thought before the prose and tool calls after it.
+    Reasoning {
+        message_id: String,
+        text: String,
+        ms: Option<u64>,
+    },
+    Tool {
+        index: usize,
+    },
+    Media {
+        message_id: String,
+        part: Value,
+    },
 }
 
 pub struct TurnTrace {
@@ -320,7 +333,7 @@ impl DisplayedBranch {
                 || row.branch_id == id
                 || row.segments.iter().any(|segment| match segment {
                     TurnSegment::Text { message_id, .. }
-                    | TurnSegment::Reasoning { message_id }
+                    | TurnSegment::Reasoning { message_id, .. }
                     | TurnSegment::Media { message_id, .. } => message_id == id,
                     TurnSegment::Tool { .. } => false,
                 })
@@ -534,15 +547,21 @@ pub fn display_rows(path: Vec<Value>) -> Vec<DisplayRow> {
                     .trim()
                     .to_owned();
                 if !reasoning.is_empty() {
-                    if let Some(ms) = message["metadata"]["reasoning_ms"].as_u64() {
+                    let ms = message["metadata"]["reasoning_ms"].as_u64();
+                    if let Some(ms) = ms {
                         row.trace.reasoning_ms =
                             Some(row.trace.reasoning_ms.unwrap_or(0).saturating_add(ms));
                     }
                     let before = row.trace.reasoning.len();
                     merge_reasoning(&mut row.trace.reasoning, &reasoning);
-                    if row.trace.reasoning.len() > before {
+                    // Only what this call adds, so a model that repeats its
+                    // earlier reasoning does not show it twice.
+                    let added = row.trace.reasoning[before..].trim();
+                    if !added.is_empty() {
                         row.segments.push(TurnSegment::Reasoning {
                             message_id: message_id.clone(),
+                            text: added.to_owned(),
+                            ms,
                         });
                     }
                 }
@@ -1675,6 +1694,47 @@ mod tests {
             }
         }
         assert!(seen_tool && seen_after && seen_final);
+    }
+
+    #[::core::prelude::v1::test]
+    fn display_rows_keep_each_calls_reasoning_before_its_tool_call() {
+        let call = |id: &str, x: u32| {
+            json!([{"id":id,"function":{"name":"computer_use",
+                "arguments":format!("{{\"action\":\"left_click\",\"coordinate\":[{x},9]}}")}}])
+        };
+        let path = vec![
+            json!({"id":"u","role":"user","content":"open the app"}),
+            json!({"id":"a1","role":"assistant","parent_id":"u","content":"",
+                "metadata":{"reasoning_content":"Open the Start menu.","reasoning_ms":2000},
+                "tool_calls":call("c1", 1)}),
+            json!({"id":"t1","role":"tool","tool_call_id":"c1","content":"Done."}),
+            json!({"id":"a2","role":"assistant","parent_id":"t1","content":"",
+                "metadata":{"reasoning_content":"The menu closed. Reopen it.","reasoning_ms":3000},
+                "tool_calls":call("c2", 2)}),
+            json!({"id":"t2","role":"tool","tool_call_id":"c2","content":"Done."}),
+            json!({"id":"a3","role":"assistant","parent_id":"t2","content":"Opened."}),
+        ];
+        let rows = super::display_rows(path);
+        let order: Vec<String> = rows[1]
+            .segments
+            .iter()
+            .map(|segment| match segment {
+                super::TurnSegment::Reasoning { text, ms, .. } => format!("think {text} {ms:?}"),
+                super::TurnSegment::Tool { index } => format!("tool {index}"),
+                super::TurnSegment::Text { text, .. } => format!("text {text}"),
+                super::TurnSegment::Media { .. } => "media".into(),
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "think Open the Start menu. Some(2000)",
+                "tool 0",
+                "think The menu closed. Reopen it. Some(3000)",
+                "tool 1",
+                "text Opened.",
+            ]
+        );
     }
 
     #[::core::prelude::v1::test]

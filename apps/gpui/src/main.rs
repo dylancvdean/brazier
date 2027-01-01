@@ -198,6 +198,23 @@ impl ChatJobPayload {
 enum LiveSegment {
     Text(String),
     Tool(usize),
+    /// Reasoning between the reply's other parts, with the thinking timer's
+    /// reading when it started and, once something follows it, when it ended.
+    Reasoning {
+        text: String,
+        from_ms: u64,
+        to_ms: Option<u64>,
+    },
+}
+
+impl Desktop {
+    /// Reasoning ends where a tool call or reply text begins.
+    fn end_live_reasoning(&mut self) {
+        let now = self.thinking_timer.millis().unwrap_or(0);
+        if let Some(LiveSegment::Reasoning { to_ms, .. }) = self.live_segments.last_mut() {
+            to_ms.get_or_insert(now);
+        }
+    }
 }
 
 struct PendingChatJob {
@@ -5061,6 +5078,17 @@ impl Desktop {
                 {
                     self.thinking_timer.start();
                     self.reasoning.push_str(&t);
+                    if let Some(LiveSegment::Reasoning { text, .. }) = self.live_segments.last_mut()
+                    {
+                        text.push_str(&t);
+                    } else {
+                        let from_ms = self.thinking_timer.millis().unwrap_or(0);
+                        self.live_segments.push(LiveSegment::Reasoning {
+                            text: t,
+                            from_ms,
+                            to_ms: None,
+                        });
+                    }
                 }
             }
             Event::ChatTool(mut tool) => {
@@ -5069,6 +5097,7 @@ impl Desktop {
                     tool.is_error |= chat_extras::looks_like_error(&tool.result);
                     let index = self.chat_tools.len();
                     self.thinking_timer.pause();
+                    self.end_live_reasoning();
                     self.chat_tools.push(tool);
                     self.live_segments.push(LiveSegment::Tool(index));
                 }
@@ -6546,11 +6575,12 @@ impl Desktop {
                 }
                 if !delta.is_empty() {
                     self.thinking_timer.pause();
+                    self.end_live_reasoning();
                 }
                 self.reply.push_str(&delta);
                 if let Some(LiveSegment::Text(existing)) = self.live_segments.last_mut() {
                     existing.push_str(&delta);
-                } else {
+                } else if !delta.is_empty() {
                     self.live_segments.push(LiveSegment::Text(delta));
                 }
                 if !self.stopping && self.streaming_here() {
