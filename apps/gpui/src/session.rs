@@ -4225,6 +4225,8 @@ mod tests {
         crate::workspace::execute(&api, Action::Remove(id.into()), &tx, &mut jobs).await?;
         assert!(api.list(CHATS).await?.is_empty());
         drop(api);
+        // The daemon now finishes shutting down on a background thread.
+        tokio::task::spawn_blocking(crate::daemon::wait_for_shutdowns).await?;
         assert!(!dir.path().join("desktop-ready.json").exists());
         Ok(())
     }

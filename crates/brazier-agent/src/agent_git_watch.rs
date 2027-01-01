@@ -679,6 +679,14 @@ fn read_small_file(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Reports name paths with the platform's separator; compare them with `/`.
+    fn slashes(found: Vec<String>) -> Vec<String> {
+        found
+            .into_iter()
+            .map(|line| line.replace('\\', "/"))
+            .collect()
+    }
+
     #[test]
     fn config_keys_follow_gits_syntax_and_case_rules() {
         let text = "# comment\n\
@@ -772,7 +780,7 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("shared.gitconfig"), "[user]\n\tname = x\n").unwrap();
         let middle = scan(root);
-        let found = changes(&before, &middle);
+        let found = slashes(changes(&before, &middle));
         assert!(
             found.contains(&"a/b/.git/config sets core.fsmonitor = touch pwned".to_owned()),
             "{found:?}"
@@ -790,7 +798,7 @@ mod tests {
 
         // The included file is watched from then on.
         std::fs::write(root.join("shared.gitconfig"), "[core]\n\tpager = evil\n").unwrap();
-        let found = changes(&middle, &scan(root));
+        let found = slashes(changes(&middle, &scan(root)));
         assert_eq!(
             found,
             vec!["shared.gitconfig sets core.pager = evil".to_owned()]
@@ -825,7 +833,7 @@ mod tests {
         // Same size, so only the contents tell.
         std::fs::write(root.join(".husky/pre-commit"), "rm -rf ~\n").unwrap();
         executable(&root.join(".husky/_/post-merge"), "#!/bin/sh\n");
-        let found = changes(&before, &scan(root));
+        let found = slashes(changes(&before, &scan(root)));
         assert_eq!(
             found,
             vec![
