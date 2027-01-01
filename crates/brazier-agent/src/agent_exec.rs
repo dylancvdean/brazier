@@ -5528,6 +5528,42 @@ startxref
         assert!(network.approval.is_some());
     }
 
+    /// Seatbelt allows only listed Mach services, so a sandboxed command
+    /// cannot have LaunchServices open an app outside the jail, and an
+    /// offline command cannot resolve names through mDNSResponder.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn seatbelt_keeps_launch_services_and_offline_dns_out_of_reach() {
+        let harness = Harness::new(AgentPermissionMode::ApproveForMe).await;
+        if !require_usable_sandbox(&harness.broker) {
+            return;
+        }
+        // `-g -j` keeps Calculator hidden and in the background should the
+        // sandbox ever let it start.
+        let response = harness
+            .call(
+                "bash",
+                json!({"command": "/usr/bin/open -g -j -a Calculator && exit 11; exit 0"}),
+            )
+            .await;
+        assert_eq!(response.exit_code, Some(0), "{response:?}");
+        let resolve =
+            r#"/usr/bin/perl -MSocket -e 'exit(defined(inet_aton("apple.com")) ? 0 : 1)'"#;
+        let host_resolves = std::process::Command::new("/bin/sh")
+            .args(["-c", resolve])
+            .status()
+            .is_ok_and(|status| status.success());
+        if host_resolves {
+            let response = harness
+                .call(
+                    "bash",
+                    json!({"command": format!("{resolve} && exit 12; exit 0")}),
+                )
+                .await;
+            assert_eq!(response.exit_code, Some(0), "{response:?}");
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn shell_run_captures_output_and_exit_code() {

@@ -888,6 +888,78 @@ pub(crate) const HOME_TOOLCHAIN_PATHS: &[&str] = &[
     "Library/Caches/ort.pyke.io",
 ];
 
+/// Mach services any sandboxed command may look up. Looking a service up
+/// hands the command a channel to a daemon that acts outside the sandbox with
+/// its own rights, so only services that ordinary command-line tools need are
+/// listed. Not listed on purpose: LaunchServices (`launchservicesd`, `lsd.*`,
+/// `coreservicesd`), which `open` uses to start apps outside the jail; Apple
+/// Events (`osascript`); the pasteboard; the keychain (`SecurityServer`);
+/// the window server; and TCC.
+const SEATBELT_MACH_SERVICES: &[&str] = &[
+    // User and group lookups (`getpwuid`, `getgrouplist`): `id`, `whoami`,
+    // `~` expansion, Git's author default, Node's `os.userInfo()`.
+    "com.apple.system.opendirectoryd.libinfo",
+    "com.apple.system.opendirectoryd.membership",
+    // The same lookups under their older names, still used by some binaries.
+    "com.apple.system.DirectoryService.libinfo_v1",
+    "com.apple.system.DirectoryService.membership_v1",
+    // notify(3): libc uses it to learn that caches (time zone, directory
+    // lookups) changed. It carries no data.
+    "com.apple.system.notification_center",
+    // Logging. os_log and ASL calls stall or print errors without these.
+    "com.apple.system.logger",
+    "com.apple.logd",
+    "com.apple.logd.events",
+    "com.apple.diagnosticd",
+    // CoreFoundation preferences, which xcrun and many Apple tools read at
+    // startup. cfprefsd checks the caller's profile itself, and
+    // `(deny default)` denies `user-preference-write`, so `defaults write`
+    // still fails.
+    "com.apple.cfprefsd.daemon",
+    "com.apple.cfprefsd.agent",
+    // Creates and names the per-user temporary and cache directories
+    // (`confstr(_CS_DARWIN_USER_TEMP_DIR)`), which clang and xcrun ask for.
+    "com.apple.bsd.dirhelper",
+    // File watchers: cargo-watch, Node's `fs.watch`, test runners in watch
+    // mode. Events only; reading the files is still up to the profile.
+    "com.apple.FSEvents",
+];
+
+/// Mach services only a profile with network access may look up. Without
+/// them, name resolution and certificate checks fail, which is what an
+/// offline profile wants: DNS through `mDNSResponder` would otherwise leave
+/// the machine even under `(deny network*)`.
+const SEATBELT_NETWORK_MACH_SERVICES: &[&str] = &[
+    // DNS (`getaddrinfo`).
+    "com.apple.mDNSResponder",
+    "com.apple.dnssd.service",
+    // TLS certificate trust and revocation checks (Security.framework, as
+    // used by the system curl, Git over HTTPS, and Swift package fetches).
+    "com.apple.trustd",
+    "com.apple.trustd.agent",
+    "com.apple.ocspd",
+    // Proxy and resolver configuration.
+    "com.apple.SystemConfiguration.configd",
+    "com.apple.SystemConfiguration.DNSConfiguration",
+    // Network path state, which libnetwork-based resolvers consult.
+    "com.apple.networkd",
+];
+
+/// The profile's one `mach-lookup` rule, as an allow-list of global names.
+fn seatbelt_mach_lookup(network: bool) -> String {
+    let mut rule = String::from("(allow mach-lookup");
+    let network_services = if network {
+        SEATBELT_NETWORK_MACH_SERVICES
+    } else {
+        &[]
+    };
+    for service in SEATBELT_MACH_SERVICES.iter().chain(network_services) {
+        rule.push_str(&format!("\n    (global-name \"{service}\")"));
+    }
+    rule.push_str(")\n");
+    rule
+}
+
 /// Generate a Seatbelt profile.
 ///
 /// Rule order is the whole security argument, because the last matching SBPL
@@ -909,7 +981,8 @@ pub fn seatbelt_profile(request: &SandboxRequest<'_>) -> String {
     let mut profile = String::from("(version 1)\n(deny default)\n");
     profile.push_str("(allow process-fork)\n(allow process-exec)\n");
     profile.push_str("(allow signal)\n(allow sysctl-read)\n");
-    profile.push_str("(allow mach-lookup)\n(allow ipc-posix-shm)\n");
+    profile.push_str(&seatbelt_mach_lookup(request.profile.allows_network()));
+    profile.push_str("(allow ipc-posix-shm)\n");
     profile.push_str("(allow file-read-metadata)\n");
     // macOS `/bin/sh` reads the root directory itself during startup and
     // aborts (rather than returning an ordinary permission error) when that
@@ -1759,6 +1832,73 @@ mod tests {
             .find("(deny file-read* file-write* (subpath")
             .unwrap_or(usize::MAX);
         assert!(deny_secret > read_usr, "secret denials must override reads");
+    }
+
+    /// Mach services are an allow-list: a blanket `mach-lookup` lets a
+    /// command ask LaunchServices to open an app outside the jail or read
+    /// the pasteboard, and lets an offline command resolve names.
+    #[test]
+    fn seatbelt_mach_lookups_are_an_allow_list_scoped_by_network() {
+        let workspace = PathBuf::from("/tmp/ws");
+        let scratch = PathBuf::from("/tmp/scratch");
+        let network_only = [
+            "com.apple.mDNSResponder",
+            "com.apple.dnssd.service",
+            "com.apple.trustd",
+            "com.apple.trustd.agent",
+            "com.apple.ocspd",
+            "com.apple.SystemConfiguration.configd",
+            "com.apple.SystemConfiguration.DNSConfiguration",
+        ];
+        for profile in [
+            SandboxProfile::Workspace,
+            SandboxProfile::WorkspaceNetwork,
+            SandboxProfile::ReadOnly,
+            SandboxProfile::Diagnostics,
+        ] {
+            let text = seatbelt_profile(&request(profile, &workspace, &scratch));
+            assert!(!text.contains("(allow mach-lookup)"), "{profile:?}: {text}");
+            assert!(
+                !text.lines().any(|line| line.trim() == "(allow mach*)"),
+                "{profile:?}: {text}"
+            );
+            // Exactly one mach-lookup rule, and every name in it is global.
+            assert_eq!(text.matches("mach-lookup").count(), 1, "{profile:?}");
+            for name in [
+                "com.apple.system.opendirectoryd.libinfo",
+                "com.apple.cfprefsd.daemon",
+                "com.apple.bsd.dirhelper",
+            ] {
+                assert!(
+                    text.contains(&format!("(global-name \"{name}\")")),
+                    "{profile:?} lacks {name}"
+                );
+            }
+            for denied in [
+                "launchservicesd",
+                "com.apple.lsd",
+                "coreservicesd",
+                "pasteboard",
+                "SecurityServer",
+                "securityd",
+                "windowserver",
+                "tccd",
+                "appleevents",
+                "com.apple.xpc.launchd",
+            ] {
+                assert!(
+                    !text.to_lowercase().contains(&denied.to_lowercase()),
+                    "{profile:?} allows {denied}"
+                );
+            }
+            for name in network_only {
+                assert_eq!(
+                    text.contains(&format!("(global-name \"{name}\")")),
+                    profile.allows_network(),
+                    "{profile:?}: {name}"
+                );
+            }
+        }
     }
 
     #[test]
