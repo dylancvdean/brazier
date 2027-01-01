@@ -57,6 +57,18 @@ pub fn python_appears_runnable(python: &Path) -> bool {
             .is_ok_and(|status| status.success())
 }
 
+/// The last `count` lines, which is where a stuck server says what it was doing.
+fn tail_lines(text: &str, count: usize) -> &str {
+    let mut start = text.len();
+    for _ in 0..count {
+        match text[..start].rfind('\n') {
+            Some(index) => start = index,
+            None => return text,
+        }
+    }
+    text[start..].trim_start_matches('\n')
+}
+
 pub struct Server {
     child: Child,
     pub base_url: String,
@@ -215,12 +227,18 @@ impl Server {
             .spawn()
             .with_context(|| format!("spawn {} vLLM", python.display()))?;
         let stderr_pipe = child.stderr.take().context("capture vLLM stderr")?;
-        let (stderr_output, stderr_task) = crate::llama::spawn_stderr_drain(stderr_pipe);
+        let (stderr_output, stderr_task, stderr_bytes) =
+            crate::llama::spawn_counted_stderr_drain(stderr_pipe);
         let base_url = format!("http://127.0.0.1:{port}");
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+        // The first launch downloads the weights, which can take far longer
+        // than loading them; the download progress on stderr keeps it alive.
+        let mut startup = crate::server_startup::StartupWatch::new(
+            std::time::Instant::now(),
+            crate::server_startup::VLLM_STARTUP_CAP,
+        );
         loop {
             if let Some(status) = child.try_wait().context("poll vLLM server")? {
                 let _ = stderr_task.await;
@@ -235,18 +253,42 @@ impl Server {
                     &stderr
                 ));
             }
-            if client
-                .get(format!("{base_url}/health"))
-                .send()
-                .await
+            let health = client.get(format!("{base_url}/health")).send().await;
+            if health
+                .as_ref()
                 .is_ok_and(|response| response.status().is_success())
             {
                 break;
             }
-            if tokio::time::Instant::now() > deadline {
+            let now = std::time::Instant::now();
+            startup.observe(
+                now,
+                health
+                    .as_ref()
+                    .ok()
+                    .map(|response| response.status().as_u16()),
+                stderr_bytes.load(std::sync::atomic::Ordering::Relaxed),
+            );
+            if startup.expired(now) {
                 let _ = child.start_kill();
-                let _ = child.wait().await;
-                anyhow::bail!("vLLM server health check timed out at {base_url}");
+                let status = child.wait().await.ok();
+                let _ = stderr_task.await;
+                let stderr = stderr_output
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone();
+                let stderr = String::from_utf8_lossy(&stderr);
+                let detail = stderr.trim();
+                if detail.is_empty() {
+                    anyhow::bail!("vLLM server health check timed out at {base_url}");
+                }
+                anyhow::bail!(
+                    "vLLM server health check timed out at {base_url}{}\n\n{}",
+                    status
+                        .map(|value| format!(" ({value})"))
+                        .unwrap_or_default(),
+                    tail_lines(detail, 40),
+                );
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -284,6 +326,13 @@ mod tests {
         assert_eq!(model_id("Qwen/Qwen3-8B").unwrap(), "vllm:Qwen/Qwen3-8B");
         assert!(model_ref("vllm:../../etc").is_err());
         assert!(model_ref("mlx:Qwen/Qwen3").is_err());
+    }
+
+    #[test]
+    fn a_timeout_reports_the_end_of_the_log() {
+        assert_eq!(tail_lines("one\ntwo\nthree", 2), "two\nthree");
+        assert_eq!(tail_lines("only", 2), "only");
+        assert_eq!(tail_lines("a\nb", 5), "a\nb");
     }
 
     #[test]
