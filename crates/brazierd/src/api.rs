@@ -11259,10 +11259,36 @@ async fn cancel_model_download(
         .await
         .map_err(ApiError::bad_request)?;
     let signalled = state.active_downloads.cancel(&request.job_id);
+    if !signalled {
+        // A paused or still-queued job has no worker to delete its partial.
+        discard_job_partials(&state, &request.job_id).await;
+    }
     Ok(Json(json!({
         "cancelled": request.job_id,
         "queued_only": !signalled
     })))
+}
+
+async fn discard_job_partials(state: &AppState, job_id: &str) {
+    let Ok(job) = state.db.get_download_job_public(job_id).await else {
+        return;
+    };
+    let work = match job.payload.as_deref().map(serde_json::from_str) {
+        Some(Ok(work)) => work,
+        // Rows from before the queue stored their request were single GGUF files.
+        None if job.kind == "gguf" => {
+            crate::download_queue::QueuedWork::Gguf(download::DownloadRequest {
+                repo_id: job.repo_id,
+                filename: job.filename,
+                revision: job.revision,
+                engine: "llama.cpp".to_owned(),
+                beside_model_id: None,
+                download_group: None,
+            })
+        }
+        _ => return,
+    };
+    crate::download_queue::discard_partials(&state.data_dir, &work).await;
 }
 
 /// Add work to the download queue.
@@ -19877,6 +19903,46 @@ mod tests {
                 json_request(&app, "POST", route, json!({ "job_id": "does-not-exist" })).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{route}");
         }
+
+        // A paused job has no worker to clean up after it, so cancelling it
+        // must discard the partial file itself.
+        let work = crate::download_queue::QueuedWork::Gguf(download::DownloadRequest {
+            repo_id: "acme/models".into(),
+            filename: "paused.gguf".into(),
+            revision: "main".into(),
+            engine: "llama.cpp".into(),
+            beside_model_id: None,
+            download_group: None,
+        });
+        let payload = serde_json::to_string(&work).unwrap();
+        let paused = state
+            .db
+            .create_queued_download_job(crate::db::QueuedDownloadJobInput {
+                repo_id: &work.repo_id(),
+                filename: &work.filename(),
+                revision: &work.revision(),
+                kind: work.kind(),
+                payload: Some(&payload),
+                label: Some(&work.label()),
+                status: "pending",
+            })
+            .await
+            .unwrap();
+        let partial = download::partial_path(&state.data_dir, "acme/models", "paused.gguf");
+        std::fs::create_dir_all(partial.parent().unwrap()).unwrap();
+        std::fs::write(&partial, b"half a model").unwrap();
+        for route in [
+            "/api/v1/models/download/pause",
+            "/api/v1/models/download/cancel",
+        ] {
+            let (status, body) =
+                json_request(&app, "POST", route, json!({ "job_id": &paused.id })).await;
+            assert_eq!(status, StatusCode::OK, "{route}: {body}");
+        }
+        assert!(
+            !partial.exists(),
+            "the cancelled job's partial was left behind"
+        );
     }
 
     #[tokio::test]

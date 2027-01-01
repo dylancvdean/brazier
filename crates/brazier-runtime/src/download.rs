@@ -123,6 +123,30 @@ pub fn partial_path(data_dir: &Path, repo_id: &str, filename: &str) -> PathBuf {
     downloads_dir(data_dir).join(format!("{safe_repo}__{safe_file}.partial"))
 }
 
+/// Delete the per-file partials a snapshot download of `repo_id` left behind.
+///
+/// Snapshot files are fetched one at a time under [`partial_path`], so every
+/// partial for the repository shares its prefix. GGUF partials are left alone:
+/// no snapshot store downloads a `.gguf`, and a single-file download from the
+/// same repository may still be paused.
+pub async fn discard_snapshot_partials(data_dir: &Path, repo_id: &str) {
+    let prefix = format!("{}__", repo_id.replace('/', "__"));
+    let Ok(mut entries) = tokio::fs::read_dir(downloads_dir(data_dir)).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let lower = name.to_ascii_lowercase();
+        if name.starts_with(&prefix)
+            && lower.ends_with(".partial")
+            && !lower.ends_with(".gguf.partial")
+        {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
+}
+
 /// Build the Hugging Face resolve URL for a repository file.
 pub fn resolve_url(repo_id: &str, revision: &str, filename: &str) -> String {
     format!("https://huggingface.co/{repo_id}/resolve/{revision}/{filename}")
@@ -723,6 +747,10 @@ async fn download_file_to_with_opts(
     download_file_to_partial(request, progress, partial).await
 }
 
+pub(crate) fn recipe_partial_path(data_dir: &Path, sha256: &str) -> PathBuf {
+    downloads_dir(data_dir).join(format!("catalog-{sha256}.partial"))
+}
+
 pub(crate) async fn download_recipe_file(
     client: &reqwest::Client,
     data_dir: &Path,
@@ -732,7 +760,7 @@ pub(crate) async fn download_recipe_file(
     job: &str,
     cancel: &Arc<StopFlag>,
 ) -> anyhow::Result<u64> {
-    let partial = downloads_dir(data_dir).join(format!("catalog-{}.partial", file.artifact.sha256));
+    let partial = recipe_partial_path(data_dir, &file.artifact.sha256);
     download_file_to_partial(
         FileDownload {
             client,
