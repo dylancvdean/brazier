@@ -959,8 +959,9 @@ fn bash_program() -> (&'static str, &'static str) {
 
 async fn read_merged<R>(
     mut pipe: R,
-    collected: Arc<StdMutex<Vec<u8>>>,
+    collected: Arc<StdMutex<BoundedOutput>>,
     output: Option<mpsc::UnboundedSender<String>>,
+    stream: Arc<StreamBudget>,
 ) -> anyhow::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -974,9 +975,11 @@ where
         collected
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .extend_from_slice(&buffer[..count]);
-        if let Some(sender) = &output {
-            let _ = sender.send(String::from_utf8_lossy(&buffer[..count]).to_string());
+            .push(&buffer[..count]);
+        if let Some(sender) = &output
+            && let Some(chunk) = stream.admit(String::from_utf8_lossy(&buffer[..count]).to_string())
+        {
+            let _ = sender.send(chunk);
         }
     }
 }
@@ -1078,14 +1081,25 @@ pub(super) async fn bash(
         .stderr
         .take()
         .context("cannot capture command stderr")?;
-    let collected = Arc::new(StdMutex::new(Vec::new()));
-    let stdout_task = tokio::spawn(read_merged(stdout, collected.clone(), output.cloned()));
-    let stderr_task = tokio::spawn(read_merged(stderr, collected.clone(), output.cloned()));
+    let collected = Arc::new(StdMutex::new(BoundedOutput::new(OUTPUT_KEEP_BYTES)));
+    let stream = StreamBudget::new();
+    let stdout_task = tokio::spawn(read_merged(
+        stdout,
+        collected.clone(),
+        output.cloned(),
+        stream.clone(),
+    ));
+    let stderr_task = tokio::spawn(read_merged(
+        stderr,
+        collected.clone(),
+        output.cloned(),
+        stream,
+    ));
     let snapshot = || {
         collected
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .to_bytes()
     };
     let failed = |output: String, exit_code: Option<i32>| ToolOutcome {
         output,

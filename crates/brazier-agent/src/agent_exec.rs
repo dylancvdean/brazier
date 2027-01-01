@@ -52,6 +52,11 @@ const MAX_MODEL_OUTPUT_CHARS: usize = 24_000;
 const MAX_READ_BYTES: usize = 512 * 1024;
 /// Bytes of output retained per background process.
 const MAX_PROCESS_BUFFER_BYTES: usize = 1024 * 1024;
+/// A command's output is kept up to this many bytes from its start and as many
+/// from its end; what lies between is dropped.
+const OUTPUT_KEEP_BYTES: usize = 4 * 1024 * 1024;
+/// Streaming a command's output to the run stops after this many bytes.
+const OUTPUT_STREAM_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_SHELL_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_SHELL_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_SEARCH_RESULTS: usize = 200;
@@ -2637,8 +2642,19 @@ async fn shell_run(
         .stderr
         .take()
         .context("cannot capture command stderr")?;
-    let stdout_task = tokio::spawn(read_shell_pipe(stdout, output.cloned(), None));
-    let stderr_task = tokio::spawn(read_shell_pipe(stderr, output.cloned(), Some("[stderr]\n")));
+    let stream = StreamBudget::new();
+    let stdout_task = tokio::spawn(read_shell_pipe(
+        stdout,
+        output.cloned(),
+        None,
+        stream.clone(),
+    ));
+    let stderr_task = tokio::spawn(read_shell_pipe(
+        stderr,
+        output.cloned(),
+        Some("[stderr]\n"),
+        stream,
+    ));
     let timed_out = || ToolOutcome {
         output: format!(
             "`{command_line}` was still running after {} ms and was terminated.",
@@ -2726,16 +2742,18 @@ fn kill_process_tree(child: &mut tokio::process::Child) {
 }
 
 /// Read a child pipe without waiting for process completion, forwarding chunks
-/// to the HTTP stream while retaining the exact bytes for the final result.
+/// to the HTTP stream while retaining the bytes for the final result, within
+/// [`OUTPUT_KEEP_BYTES`] at each end.
 async fn read_shell_pipe<R>(
     mut pipe: R,
     output: Option<mpsc::UnboundedSender<String>>,
     prefix: Option<&'static str>,
+    stream: Arc<StreamBudget>,
 ) -> anyhow::Result<Vec<u8>>
 where
     R: AsyncRead + Unpin,
 {
-    let mut collected = Vec::new();
+    let mut collected = BoundedOutput::new(OUTPUT_KEEP_BYTES);
     let mut buffer = vec![0_u8; 8 * 1024];
     let mut sent_prefix = false;
     loop {
@@ -2743,7 +2761,7 @@ where
         if count == 0 {
             break;
         }
-        collected.extend_from_slice(&buffer[..count]);
+        collected.push(&buffer[..count]);
         if let Some(sender) = &output {
             let mut chunk = String::new();
             if !sent_prefix {
@@ -2751,10 +2769,95 @@ where
                 sent_prefix = true;
             }
             chunk.push_str(&String::from_utf8_lossy(&buffer[..count]));
-            let _ = sender.send(chunk);
+            if let Some(chunk) = stream.admit(chunk) {
+                let _ = sender.send(chunk);
+            }
         }
     }
-    Ok(collected)
+    Ok(collected.into_bytes())
+}
+
+/// A command's output as kept for its result: the first and the last
+/// `keep` bytes, with a note in place of whatever came between.
+struct BoundedOutput {
+    keep: usize,
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    omitted: u64,
+}
+
+impl BoundedOutput {
+    fn new(keep: usize) -> Self {
+        Self {
+            keep,
+            head: Vec::new(),
+            tail: std::collections::VecDeque::new(),
+            omitted: 0,
+        }
+    }
+
+    fn push(&mut self, mut bytes: &[u8]) {
+        let room = self.keep.saturating_sub(self.head.len()).min(bytes.len());
+        self.head.extend_from_slice(&bytes[..room]);
+        bytes = &bytes[room..];
+        if bytes.len() >= self.keep {
+            self.omitted += (self.tail.len() + bytes.len() - self.keep) as u64;
+            self.tail.clear();
+            bytes = &bytes[bytes.len() - self.keep..];
+        }
+        let excess = (self.tail.len() + bytes.len()).saturating_sub(self.keep);
+        self.tail.drain(..excess);
+        self.omitted += excess as u64;
+        self.tail.extend(bytes);
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = self.head.clone();
+        if self.omitted > 0 {
+            bytes.extend_from_slice(
+                format!("\n[... {} bytes omitted ...]\n", self.omitted).as_bytes(),
+            );
+        }
+        bytes.extend(self.tail.iter());
+        bytes
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.to_bytes()
+    }
+}
+
+/// How much of one command's output is streamed to the run. Every streamed
+/// chunk is stored with the run, so a command that prints without end stops
+/// being streamed; its result still holds both ends of the output.
+struct StreamBudget {
+    sent: std::sync::atomic::AtomicUsize,
+    stopped: std::sync::atomic::AtomicBool,
+}
+
+impl StreamBudget {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            sent: std::sync::atomic::AtomicUsize::new(0),
+            stopped: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// The chunk to stream, the note that streaming stopped, or nothing.
+    fn admit(&self, chunk: String) -> Option<String> {
+        use std::sync::atomic::Ordering;
+        let before = self.sent.fetch_add(chunk.len(), Ordering::Relaxed);
+        if before + chunk.len() <= OUTPUT_STREAM_BYTES {
+            return Some(chunk);
+        }
+        (!self.stopped.swap(true, Ordering::Relaxed)).then(|| {
+            format!(
+                "\n[Brazier stopped streaming this command's output after {} MiB. The result \
+                 keeps its start and end.]\n",
+                OUTPUT_STREAM_BYTES / (1024 * 1024)
+            )
+        })
+    }
 }
 
 async fn shell_start(
@@ -5439,6 +5542,99 @@ startxref
         assert_eq!(outcome.exit_code, Some(0));
     }
 
+    #[test]
+    fn bounded_output_keeps_both_ends_and_counts_the_middle() {
+        for pieces in [
+            vec!["abcdefghij"],
+            vec!["ab", "cdef", "g", "hij"],
+            vec!["abcde", "fghij"],
+        ] {
+            let mut output = BoundedOutput::new(4);
+            for piece in &pieces {
+                output.push(piece.as_bytes());
+            }
+            assert_eq!(
+                String::from_utf8(output.into_bytes()).unwrap(),
+                "abcd\n[... 2 bytes omitted ...]\nghij",
+                "{pieces:?}"
+            );
+        }
+        let mut short = BoundedOutput::new(4);
+        short.push(b"abcdef");
+        assert_eq!(short.into_bytes(), b"abcdef");
+    }
+
+    /// A command that prints without end must not fill the daemon's memory,
+    /// the run's event log or the result the model reads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn endless_command_output_is_kept_and_streamed_within_bounds() {
+        let harness = Harness::new(AgentPermissionMode::SkipPermissions).await;
+        let context = harness.context();
+        let workspace = workspace_root(&harness.session)
+            .expect("workspace")
+            .expect("workspace path");
+        let plan = CallPlan {
+            environment: AgentEnvironment::Host,
+            profile: SandboxProfile::Workspace,
+            sandbox: harness.broker.backend().describe_host(Some(&workspace)),
+            approval_id: None,
+        };
+        let total = 64 * 1024 * 1024;
+        let arguments = json!({
+            "command": format!("head -c {total} /dev/zero | tr '\\0' y"),
+            "timeout_ms": 60_000,
+        });
+        let streamed = |mut rx: mpsc::UnboundedReceiver<String>| {
+            let mut bytes = 0;
+            let mut chunks = Vec::new();
+            while let Ok(chunk) = rx.try_recv() {
+                bytes += chunk.len();
+                chunks.push(chunk);
+            }
+            (bytes, chunks.last().cloned().unwrap_or_default())
+        };
+        let limit = OUTPUT_STREAM_BYTES + 64 * 1024;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let outcome = shell_run(&context, &plan, Some(&workspace), &arguments, Some(&tx))
+            .await
+            .expect("shell_run");
+        let (bytes, last) = streamed(rx);
+        assert!(bytes <= limit, "shell_run streamed {bytes} bytes");
+        assert!(last.contains("stopped streaming"), "{last}");
+        assert!(
+            outcome.output.len() <= 2 * OUTPUT_KEEP_BYTES + 1024,
+            "shell_run kept {} bytes",
+            outcome.output.len()
+        );
+        assert!(
+            outcome.output.contains("bytes omitted"),
+            "{}",
+            &outcome.output[outcome.output.len() - 200..]
+        );
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let outcome = pi::bash(&context, &plan, Some(&workspace), &arguments, Some(&tx))
+            .await
+            .expect("bash");
+        let (bytes, last) = streamed(rx);
+        assert!(bytes <= limit, "bash streamed {bytes} bytes");
+        assert!(last.contains("stopped streaming"), "{last}");
+        let saved = outcome
+            .output
+            .rsplit_once("Full output: ")
+            .map(|(_, path)| path.trim_end_matches(']'))
+            .expect("bash saves long output");
+        let kept = std::fs::read(saved).expect("saved output");
+        assert!(
+            kept.len() <= 2 * OUTPUT_KEEP_BYTES + 1024,
+            "bash kept {}",
+            kept.len()
+        );
+        assert!(String::from_utf8_lossy(&kept).contains("bytes omitted"));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn shell_run_does_not_leak_secret_environment_variables() {
@@ -5734,10 +5930,7 @@ startxref
         );
         assert_eq!(quote_for(ShellKind::Cmd, "log").unwrap(), "\"log\"");
         // A closing quote after backslashes would be read as an escaped quote.
-        assert_eq!(
-            quote_for(ShellKind::Cmd, "dir\\").unwrap(),
-            "\"dir\\\\\""
-        );
+        assert_eq!(quote_for(ShellKind::Cmd, "dir\\").unwrap(), "\"dir\\\\\"");
         assert!(quote_for(ShellKind::Cmd, GIT_LOG_FORMAT).is_ok());
         for unsafe_argument in ["%PATH%", "a\"b", "a\rb", "a\nb"] {
             assert!(
