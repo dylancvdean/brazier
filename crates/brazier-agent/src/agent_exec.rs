@@ -2380,6 +2380,27 @@ async fn fs_delete(
             root.display()
         );
     }
+    // Opening the path refuses a final link, so a link is removed as itself.
+    // Its target is neither followed nor touched.
+    if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        if plan.environment == AgentEnvironment::Sandbox {
+            let root = workspace.context("this session has no workspace")?;
+            let parent = path.parent().unwrap_or(&path);
+            let parent_real = agent_policy::canonical_ancestor(parent);
+            anyhow::ensure!(
+                is_inside(&parent_real, root)
+                    || is_inside(&parent_real, &agent_policy::canonical_ancestor(root)),
+                "{} is outside the workspace",
+                path.display()
+            );
+        }
+        secure_remove(&path, false)?;
+        let display = relative_display(workspace, &path);
+        return Ok(ToolOutcome::changed(
+            format!("Deleted the link {display}."),
+            vec![display],
+        ));
+    }
     let opened =
         secure_open_read(&path).with_context(|| format!("{} does not exist", path.display()))?;
     let metadata = opened.metadata()?;
@@ -4619,6 +4640,31 @@ mod tests {
             .await
             .expect_err("a symlinked manifest must not select a project command");
         assert!(error.to_string().contains("could not detect"), "{error}");
+    }
+
+    /// fs_delete removes a link itself, never what it points to.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fs_delete_removes_a_symlink_and_keeps_its_target() {
+        let harness = Harness::new(AgentPermissionMode::SkipPermissions).await;
+        let root = harness.workspace.path();
+        std::fs::write(root.join("a.txt"), "kept").unwrap();
+        std::os::unix::fs::symlink("a.txt", root.join("link")).unwrap();
+        std::os::unix::fs::symlink("missing.txt", root.join("dangling")).unwrap();
+        for link in ["link", "dangling"] {
+            let response = harness.call("fs_delete", json!({ "path": link })).await;
+            assert_eq!(
+                response.status,
+                ToolExecStatus::Completed,
+                "{link}: {}",
+                response.output
+            );
+            assert!(
+                std::fs::symlink_metadata(root.join(link)).is_err(),
+                "{link} is still there"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "kept");
     }
 
     #[cfg(unix)]
