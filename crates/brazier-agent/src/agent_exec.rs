@@ -5455,8 +5455,9 @@ startxref
     }
 
     /// A background command can plant `.git/commondir` after its call has
-    /// returned. The next call removes it before anything runs.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    /// returned. The next call removes it before anything runs. Linux only:
+    /// Seatbelt denies creating `commondir` at all, so it can't be planted.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_commondir_planted_in_the_background_is_removed_by_the_next_call() {
         let harness = Harness::new(AgentPermissionMode::ApproveForMe).await;
